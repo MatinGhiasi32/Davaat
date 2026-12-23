@@ -2,6 +2,7 @@
 //! delegated ink trail, which lets the compositor draw the newest bit of ink without waiting for us.
 
 use crate::ink::Vertex;
+use crate::optin::PenGraphics;
 use windows::core::{s, w, Interface, Result, BOOL, PCSTR};
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -79,7 +80,7 @@ pub fn boost_refresh(on: bool) {
 }
 
 impl Gfx {
-    pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Gfx> {
+    pub fn new(hwnd: HWND, width: u32, height: u32, allowed: PenGraphics) -> Result<Gfx> {
         unsafe {
             let (mut device, mut ctx) = (None, None);
             let mut made = Err(windows::core::Error::empty());
@@ -88,7 +89,7 @@ impl Gfx {
                     None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx),
                 );
-                if made.is_ok() {
+                if made.is_ok() || !allowed.warp() {
                     break;
                 }
             }
@@ -121,7 +122,7 @@ impl Gfx {
             let visual = dcomp.CreateVisual()?;
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
-            let trail = dcomp
+            let trail = if !allowed.delegated_ink() { None } else { dcomp
                 .cast::<IDCompositionInkTrailDevice>()
                 .and_then(|d| d.CreateDelegatedInkTrailForSwapChain(&swap))
                 .and_then(|t| {
@@ -131,7 +132,7 @@ impl Gfx {
                     visual.AddVisual(&v, true, None)?;
                     Ok(t)
                 })
-                .ok();
+                .ok() };
             dcomp.Commit()?;
 
             let (vsb, psb) = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);

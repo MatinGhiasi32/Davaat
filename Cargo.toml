@@ -2,9 +2,34 @@
 name = "nightink"
 version = "0.1.0"
 edition = "2021"
+# The pen programs drive the graphics stack and inject input. Two Windows crashes followed tests with
+# them, so nothing builds them by default: list every program here and give it required-features.
+autobins = false
 
-[dependencies]
-windows = { version = "0.62", features = [
+[features]
+default = []
+# Both of these work only on Windows. Anywhere else they stop the build with an error.
+# Direct3D, DirectComposition and pen input: src/platform and the pen_prototype program.
+pen-prototype = ["dep:windows"]
+# Simulated pen and touch input: the pen_check program.
+pen-injection = ["dep:windows"]
+
+[[bin]]
+name = "pen_prototype"
+path = "src/bin/pen_prototype.rs"
+required-features = ["pen-prototype"]
+test = false
+bench = false
+
+[[bin]]
+name = "pen_check"
+path = "src/bin/pen_check.rs"
+required-features = ["pen-injection"]
+test = false
+bench = false
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
   "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11",
   "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi",

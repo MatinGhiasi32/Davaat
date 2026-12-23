@@ -1,6 +1,10 @@
 //! Drives the pen prototype with simulated pen and touch input (Windows' own injection API) and
 //! checks what it did. A real pen can still differ, so this does not replace trying one.
+//! It never starts or closes the prototype: that window belongs to the person who opened it.
+//! Being a windowed program keeps Windows from opening a console, so redirect the output to read it.
+#![windows_subsystem = "windows"]
 
+use nightink::optin;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::{w, Result, BOOL};
@@ -17,6 +21,10 @@ const TIP: u32 = 0;
 const SIDE: u32 = PEN_FLAG_BARREL;
 const BACK: u32 = PEN_FLAG_ERASER | PEN_FLAG_INVERTED;
 
+fn ask(hwnd: HWND, what: usize) -> f64 {
+    unsafe { SendMessageW(hwnd, WM_APP + 1, Some(WPARAM(what)), None).0 as f64 }
+}
+
 struct Rig {
     hwnd: HWND,
     pen: HSYNTHETICPOINTERDEVICE,
@@ -27,17 +35,21 @@ struct Rig {
 
 impl Rig {
     fn ask(&self, what: usize) -> f64 {
-        unsafe { SendMessageW(self.hwnd, WM_APP + 1, Some(WPARAM(what)), None).0 as f64 }
+        ask(self.hwnd, what)
     }
     fn at(&self, x: f32, y: f32) -> POINT {
         POINT { x: self.origin.x + x as i32, y: self.origin.y + y as i32 }
+    }
+    /// Stops keeping the window above all others, and leaves it open.
+    fn release(&self) {
+        let _ = unsafe { SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
     }
     /// Never inject into anyone else's window.
     fn ours(&self, p: POINT) {
         let top = unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) };
         if top != self.hwnd {
             println!("STOPPED: another window is in the way");
-            unsafe { let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); };
+            self.release();
             std::process::exit(2);
         }
     }
@@ -126,13 +138,12 @@ fn idle_ms() -> u32 {
 }
 
 fn main() -> Result<()> {
+    optin::or_exit(optin::input_injection(std::env::args_os().skip(1)));
     if idle_ms() < 20_000 {
         println!("STOPPED: someone is using the computer");
         std::process::exit(2);
     }
     unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); };
-    let exe = std::env::current_exe().unwrap().with_file_name("pen_prototype.exe");
-    let mut child = std::process::Command::new(exe).arg("--windowed").spawn().expect("start prototype");
     let mut hwnd = HWND::default();
     for _ in 0..100 {
         sleep(Duration::from_millis(50));
@@ -140,6 +151,14 @@ fn main() -> Result<()> {
             hwnd = h;
             break;
         }
+    }
+    if hwnd.is_invalid() || ask(hwnd, optin::IDENTITY_QUERY) != optin::IDENTITY as f64 {
+        println!("STOPPED: no prototype with the current safety gates is open");
+        std::process::exit(2);
+    }
+    if ask(hwnd, 0) != 0.0 {
+        println!("STOPPED: the prototype already has strokes on its page");
+        std::process::exit(2);
     }
     let mut origin = POINT::default();
     let (pen, touch) = unsafe {
@@ -204,12 +223,7 @@ fn main() -> Result<()> {
     println!("screen {:.1} Hz | input->sent {:.2} ms, p95 {:.2} | input->shown {:.2} ms, p95 {:.2}",
         r.ask(11) / 100.0, r.ask(12) / 1000.0, r.ask(13) / 1000.0, r.ask(14) / 1000.0, r.ask(15) / 1000.0);
     r.leave(1800.0, 830.0);
-    if std::env::args().any(|a| a == "--stay") {
-        println!("left open for a screenshot");
-        return Ok(());
-    }
-    unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); };
-    let _ = child.wait();
+    r.release();
     println!("{} failed", r.failed);
     std::process::exit((r.failed > 0) as i32);
 }

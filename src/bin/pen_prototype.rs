@@ -5,6 +5,7 @@
 use nightink::defaults::*;
 use nightink::gate::{Touch, TouchGate, View};
 use nightink::ink::*;
+use nightink::optin::{self, PenGraphics};
 use nightink::platform::clock::{ms, now_ms, qpc};
 use nightink::platform::gfx::{self, Gfx, Mesh};
 use nightink::platform::pointer::{self, Digitizers, Kind, PenPoint};
@@ -102,11 +103,11 @@ struct App {
 }
 
 impl App {
-    fn new(hwnd: HWND) -> Result<App> {
+    fn new(hwnd: HWND, allowed: PenGraphics) -> Result<App> {
         let mut r = RECT::default();
         unsafe { GetClientRect(hwnd, &mut r)? };
         let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
-        let gfx = Gfx::new(hwnd, r.right as u32, r.bottom as u32)?;
+        let gfx = Gfx::new(hwnd, r.right as u32, r.bottom as u32, allowed)?;
         let scale = dpi / 72.0;
         let font = gfx.text_format(13.0 * dpi / 96.0, false)?;
         Ok(App {
@@ -634,6 +635,7 @@ impl App {
             16 => self.strokes.last().map_or(0, |s| s.samples.len()) as f64,
             18 => self.seen_buttons as f64,
             17 => self.gfx.msaa_samples() as f64,
+            optin::IDENTITY_QUERY => optin::IDENTITY as f64,
             _ => -1.0,
         }) as isize
     }
@@ -764,7 +766,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn run() -> Result<()> {
+fn run(allowed: PenGraphics) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         gfx::see_real_refresh_rate();
@@ -789,7 +791,7 @@ fn run() -> Result<()> {
         ] {
             let _ = SetWindowFeedbackSetting(hwnd, f, 0, 4, Some(&off as *const _ as _));
         }
-        let mut app = Box::new(App::new(hwnd)?);
+        let mut app = Box::new(App::new(hwnd, allowed)?);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
         let windowed = std::env::args().any(|a| a == "--windowed");
         let _ = ShowWindow(hwnd, if windowed { SW_SHOW } else { SW_MAXIMIZE });
@@ -832,7 +834,8 @@ fn run() -> Result<()> {
 }
 
 fn main() {
-    let failed = match std::panic::catch_unwind(run) {
+    let allowed = optin::or_exit(optin::pen_graphics(std::env::args_os().skip(1)));
+    let failed = match std::panic::catch_unwind(move || run(allowed)) {
         Ok(Ok(())) => return,
         Ok(Err(e)) => format!("{e}"),
         Err(_) => "The prototype crashed.".into(),

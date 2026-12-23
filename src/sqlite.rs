@@ -1,4 +1,5 @@
-//! A thin safe wrapper over the SQLite that ships with Windows (winsqlite3.dll).
+//! A thin safe wrapper over SQLite: the one that ships with Windows (winsqlite3.dll), or the system's
+//! sqlite3 library elsewhere, which must be built thread-safe (SQLITE_THREADSAFE=1 or 2).
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
@@ -8,8 +9,11 @@ struct RawDb(c_void);
 #[repr(C)]
 struct RawStmt(c_void);
 
-#[link(name = "winsqlite3", kind = "raw-dylib")]
-extern "system" {
+// The same functions for both libraries; only the library and the calling convention differ.
+macro_rules! sqlite_functions {
+($link:meta, $abi:literal) => {
+#[$link]
+extern $abi {
     fn sqlite3_open_v2(name: *const c_char, db: *mut *mut RawDb, flags: c_int, vfs: *const c_char) -> c_int;
     fn sqlite3_close_v2(db: *mut RawDb) -> c_int;
     fn sqlite3_errmsg(db: *mut RawDb) -> *const c_char;
@@ -32,6 +36,16 @@ extern "system" {
     fn sqlite3_column_blob(st: *mut RawStmt, i: c_int) -> *const c_void;
     fn sqlite3_column_text(st: *mut RawStmt, i: c_int) -> *const c_char;
     fn sqlite3_column_bytes(st: *mut RawStmt, i: c_int) -> c_int;
+}
+};
+}
+#[cfg(windows)]
+sqlite_functions!(link(name = "winsqlite3", kind = "raw-dylib"), "system");
+#[cfg(not(windows))]
+sqlite_functions!(link(name = "sqlite3"), "C");
+#[cfg(not(windows))]
+extern "C" {
+    fn sqlite3_threadsafe() -> c_int;
 }
 
 const ROW: c_int = 100;
@@ -85,11 +99,25 @@ impl<'a> From<&'a [u8]> for Arg<'a> {
 }
 
 pub struct Db(*mut RawDb);
-// Used from one thread at a time; the library itself is built thread-safe.
+// SAFETY: a connection may move to another thread, but only one thread uses it at a time: Db is not Sync.
+// Even that needs an SQLite built thread-safe. `open` is the only way to make a Db and checks it, except on
+// Windows, where winsqlite3 is part of the system and is taken to be thread-safe.
 unsafe impl Send for Db {}
+
+/// `built` is what sqlite3_threadsafe() returns. 0 means SQLite was built without any locking, so two
+/// connections on two threads could corrupt its shared state.
+#[cfg(not(windows))]
+fn need_thread_safe(built: c_int) -> Result<()> {
+    if built == 0 {
+        return Err(Error { code: -1, message: "this system's SQLite was built without thread safety".into() });
+    }
+    Ok(())
+}
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
+        #[cfg(not(windows))]
+        need_thread_safe(unsafe { sqlite3_threadsafe() })?;
         let name = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Error { code: -1, message: "bad path".into() })?;
         let mut p = std::ptr::null_mut();
         // READWRITE | CREATE | NOMUTEX
@@ -240,5 +268,17 @@ impl Stmt<'_> {
 impl Drop for Stmt<'_> {
     fn drop(&mut self) {
         unsafe { sqlite3_finalize(self.st) };
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_sqlite_without_thread_safety_is_refused() {
+        assert!(need_thread_safe(0).is_err());
+        assert!(need_thread_safe(1).is_ok(), "serialized");
+        assert!(need_thread_safe(2).is_ok(), "multi-thread");
     }
 }
