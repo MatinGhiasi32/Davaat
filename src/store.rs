@@ -7,7 +7,7 @@
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
 use crate::model::*;
-use crate::sqlite::{Arg, Db, Error, Result};
+use crate::sqlite::{exact_name, file_name, Arg, Db, Error, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -100,6 +100,16 @@ pub struct Store {
     thread: Option<std::thread::JoinHandle<()>>,
     ticket: u64,
     pub path: PathBuf,
+}
+
+fn make_folder_of(path: &Path) -> Result<()> {
+    let Some(dir) = path.parent().filter(|d| !d.is_dir()) else { return Ok(()) };
+    let failed = |why: String| Error { code: -6, message: format!("could not make the folder {dir:?}: {why}") };
+    // Making "missing" only to leave it again would turn a wrong path into a right one.
+    if dir.ancestors().any(|a| a.ends_with("..") && !a.is_dir()) {
+        return Err(failed("it goes up from a folder that is not there".into()));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| failed(e.to_string()))
 }
 
 fn setup(db: &Db) -> Result<()> {
@@ -288,9 +298,8 @@ fn open_more(db: &Db, o: &mut Opening) -> Result<(Vec<Item>, bool)> {
 impl Store {
     /// `wake` is called from the background thread whenever there is a new event to collect.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Result<(Store, Contents)> {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        exact_name(path)?;
+        make_folder_of(path)?;
         let db = Db::open(path)?;
         setup(&db)?;
         let recovered = recover_draft(&db)?;
@@ -466,15 +475,26 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn()) {
     }
 }
 
+/// Whether `daily_backup` could have made this file, by its name: exactly "notes-", 14 digits and ".db".
+/// Old backups get deleted, so anything else in the folder must not be mistaken for one.
+fn is_backup(p: &Path) -> bool {
+    let stamp = p.file_name().and_then(|n| n.to_str()?.strip_prefix("notes-")?.strip_suffix(".db"));
+    stamp.is_some_and(|s| s.len() == 14 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Copies the whole library to `backups`, at most once a day, keeping the newest seven. SQLite reads
 /// every page while copying, so this also notices a damaged file while good copies still exist.
 pub fn daily_backup(library: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    file_name(library).map_err(|e| e.to_string())?;
     let dir = library.with_file_name("backups");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
-        .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("notes-")) && p.extension().is_some_and(|e| e == "db"))
+        .filter_map(|e| e.ok())
+        // The type of the entry itself: a link is not followed.
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| is_backup(p))
         .collect();
     old.sort();
     let age = |p: &PathBuf| p.metadata().ok()?.modified().ok()?.elapsed().ok();
@@ -484,8 +504,7 @@ pub fn daily_backup(library: &Path) -> std::result::Result<Option<PathBuf>, Stri
     let target = dir.join(format!("notes-{:014}.db", unix_ms()));
     let part = target.with_extension("part");
     let copy = || -> Result<()> {
-        let db = Db::open(library)?;
-        db.run("VACUUM INTO ?", &[part.to_string_lossy().as_ref().into()])
+        Db::open(library)?.copy_to(&part)
     };
     if let Err(e) = copy() {
         let _ = std::fs::remove_file(&part);
