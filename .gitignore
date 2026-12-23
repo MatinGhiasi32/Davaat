@@ -1,0 +1,4 @@
+/target
+/logs
+/*.exe
+logs-check*.txt

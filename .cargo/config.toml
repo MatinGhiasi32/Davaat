@@ -1,0 +1,4 @@
+# Link with the LLD that ships inside the Rust toolchain, so the project builds without Visual Studio
+# or MinGW. Don't add `[build] target`: cargo would then stop passing these flags to build scripts.
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-Clinker=rust-lld", "-Clinker-flavor=ld.lld", "-Clink-self-contained=yes"]

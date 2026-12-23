@@ -1,0 +1,244 @@
+//! A thin safe wrapper over the SQLite that ships with Windows (winsqlite3.dll).
+
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::Path;
+
+#[repr(C)]
+struct RawDb(c_void);
+#[repr(C)]
+struct RawStmt(c_void);
+
+#[link(name = "winsqlite3", kind = "raw-dylib")]
+extern "system" {
+    fn sqlite3_open_v2(name: *const c_char, db: *mut *mut RawDb, flags: c_int, vfs: *const c_char) -> c_int;
+    fn sqlite3_close_v2(db: *mut RawDb) -> c_int;
+    fn sqlite3_errmsg(db: *mut RawDb) -> *const c_char;
+    fn sqlite3_busy_timeout(db: *mut RawDb, ms: c_int) -> c_int;
+    fn sqlite3_exec(db: *mut RawDb, sql: *const c_char, cb: *const c_void, arg: *mut c_void, err: *mut *mut c_char) -> c_int;
+    fn sqlite3_prepare_v2(db: *mut RawDb, sql: *const c_char, n: c_int, st: *mut *mut RawStmt, tail: *mut *const c_char) -> c_int;
+    fn sqlite3_finalize(st: *mut RawStmt) -> c_int;
+    fn sqlite3_reset(st: *mut RawStmt) -> c_int;
+    fn sqlite3_clear_bindings(st: *mut RawStmt) -> c_int;
+    fn sqlite3_bind_parameter_count(st: *mut RawStmt) -> c_int;
+    fn sqlite3_step(st: *mut RawStmt) -> c_int;
+    fn sqlite3_bind_int64(st: *mut RawStmt, i: c_int, v: i64) -> c_int;
+    fn sqlite3_bind_double(st: *mut RawStmt, i: c_int, v: f64) -> c_int;
+    fn sqlite3_bind_null(st: *mut RawStmt, i: c_int) -> c_int;
+    fn sqlite3_bind_blob64(st: *mut RawStmt, i: c_int, p: *const c_void, n: u64, free: isize) -> c_int;
+    fn sqlite3_bind_text(st: *mut RawStmt, i: c_int, p: *const c_char, n: c_int, free: isize) -> c_int;
+    fn sqlite3_column_type(st: *mut RawStmt, i: c_int) -> c_int;
+    fn sqlite3_column_int64(st: *mut RawStmt, i: c_int) -> i64;
+    fn sqlite3_column_double(st: *mut RawStmt, i: c_int) -> f64;
+    fn sqlite3_column_blob(st: *mut RawStmt, i: c_int) -> *const c_void;
+    fn sqlite3_column_text(st: *mut RawStmt, i: c_int) -> *const c_char;
+    fn sqlite3_column_bytes(st: *mut RawStmt, i: c_int) -> c_int;
+}
+
+const ROW: c_int = 100;
+const DONE: c_int = 101;
+const TRANSIENT: isize = -1;
+
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub code: i32,
+    pub message: String,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} (code {})", self.message, self.code)
+    }
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub enum Arg<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(&'a str),
+    Blob(&'a [u8]),
+}
+impl From<i64> for Arg<'_> {
+    fn from(v: i64) -> Self {
+        Arg::Int(v)
+    }
+}
+impl From<f64> for Arg<'_> {
+    fn from(v: f64) -> Self {
+        Arg::Real(v)
+    }
+}
+impl From<Option<i64>> for Arg<'_> {
+    fn from(v: Option<i64>) -> Self {
+        v.map_or(Arg::Null, Arg::Int)
+    }
+}
+impl<'a> From<&'a str> for Arg<'a> {
+    fn from(v: &'a str) -> Self {
+        Arg::Text(v)
+    }
+}
+impl<'a> From<&'a [u8]> for Arg<'a> {
+    fn from(v: &'a [u8]) -> Self {
+        Arg::Blob(v)
+    }
+}
+
+pub struct Db(*mut RawDb);
+// Used from one thread at a time; the library itself is built thread-safe.
+unsafe impl Send for Db {}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Db> {
+        let name = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Error { code: -1, message: "bad path".into() })?;
+        let mut p = std::ptr::null_mut();
+        // READWRITE | CREATE | NOMUTEX
+        let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut p, 0x2 | 0x4 | 0x8000, std::ptr::null()) };
+        let db = Db(p);
+        if rc != 0 {
+            return Err(db.error(rc));
+        }
+        unsafe { sqlite3_busy_timeout(p, 3000) };
+        Ok(db)
+    }
+
+    fn error(&self, code: c_int) -> Error {
+        let message = if self.0.is_null() {
+            "out of memory".into()
+        } else {
+            unsafe { CStr::from_ptr(sqlite3_errmsg(self.0)) }.to_string_lossy().into_owned()
+        };
+        Error { code, message }
+    }
+
+    pub fn exec(&self, sql: &str) -> Result<()> {
+        let c = CString::new(sql).expect("no NUL in SQL");
+        match unsafe { sqlite3_exec(self.0, c.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()) } {
+            0 => Ok(()),
+            rc => Err(self.error(rc)),
+        }
+    }
+
+    pub fn prepare(&self, sql: &str) -> Result<Stmt<'_>> {
+        let mut st = std::ptr::null_mut();
+        let rc = unsafe { sqlite3_prepare_v2(self.0, sql.as_ptr() as _, sql.len() as c_int, &mut st, std::ptr::null_mut()) };
+        if rc != 0 {
+            return Err(self.error(rc));
+        }
+        Ok(Stmt { st, db: self })
+    }
+
+    pub fn run(&self, sql: &str, args: &[Arg]) -> Result<()> {
+        self.prepare(sql)?.run(args)
+    }
+
+    /// First column of the first row.
+    pub fn int(&self, sql: &str, args: &[Arg]) -> Result<Option<i64>> {
+        let mut st = self.prepare(sql)?;
+        st.bind(args)?;
+        Ok(if st.next()? { st.opt_int(0) } else { None })
+    }
+
+    /// Runs `f` in one transaction: all of it is saved, or none of it.
+    pub fn transaction<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        self.exec("BEGIN IMMEDIATE")?;
+        match f(self).and_then(|v| self.exec("COMMIT").map(|_| v)) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let _ = self.exec("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        unsafe { sqlite3_close_v2(self.0) };
+    }
+}
+
+pub struct Stmt<'a> {
+    st: *mut RawStmt,
+    db: &'a Db,
+}
+
+impl Stmt<'_> {
+    pub fn bind(&mut self, args: &[Arg]) -> Result<()> {
+        let wanted = unsafe {
+            sqlite3_reset(self.st);
+            sqlite3_clear_bindings(self.st);
+            sqlite3_bind_parameter_count(self.st)
+        };
+        assert_eq!(wanted as usize, args.len(), "wrong number of values for a statement");
+        for (i, a) in args.iter().enumerate() {
+            let i = i as c_int + 1;
+            let rc = unsafe {
+                match a {
+                    Arg::Null => sqlite3_bind_null(self.st, i),
+                    Arg::Int(v) => sqlite3_bind_int64(self.st, i, *v),
+                    Arg::Real(v) => sqlite3_bind_double(self.st, i, *v),
+                    Arg::Text(v) => sqlite3_bind_text(self.st, i, v.as_ptr() as _, v.len() as c_int, TRANSIENT),
+                    Arg::Blob(v) => sqlite3_bind_blob64(self.st, i, v.as_ptr() as _, v.len() as u64, TRANSIENT),
+                }
+            };
+            if rc != 0 {
+                return Err(self.db.error(rc));
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves to the next row; false when there are no more.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<bool> {
+        match unsafe { sqlite3_step(self.st) } {
+            ROW => Ok(true),
+            DONE => Ok(false),
+            rc => Err(self.db.error(rc)),
+        }
+    }
+
+    pub fn run(&mut self, args: &[Arg]) -> Result<()> {
+        self.bind(args)?;
+        while self.next()? {}
+        unsafe { sqlite3_reset(self.st) };
+        Ok(())
+    }
+
+    pub fn int(&self, i: i32) -> i64 {
+        unsafe { sqlite3_column_int64(self.st, i) }
+    }
+    pub fn opt_int(&self, i: i32) -> Option<i64> {
+        (unsafe { sqlite3_column_type(self.st, i) } != 5).then(|| self.int(i))
+    }
+    pub fn real(&self, i: i32) -> f64 {
+        unsafe { sqlite3_column_double(self.st, i) }
+    }
+    pub fn text(&self, i: i32) -> String {
+        unsafe {
+            let p = sqlite3_column_text(self.st, i);
+            if p.is_null() {
+                return String::new();
+            }
+            let n = sqlite3_column_bytes(self.st, i) as usize;
+            String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, n)).into_owned()
+        }
+    }
+    /// Borrows the statement exclusively, because reading any column may move the bytes.
+    pub fn blob(&mut self, i: i32) -> &[u8] {
+        unsafe {
+            let p = sqlite3_column_blob(self.st, i);
+            if p.is_null() {
+                return &[];
+            }
+            std::slice::from_raw_parts(p as *const u8, sqlite3_column_bytes(self.st, i) as usize)
+        }
+    }
+}
+
+impl Drop for Stmt<'_> {
+    fn drop(&mut self) {
+        unsafe { sqlite3_finalize(self.st) };
+    }
+}
