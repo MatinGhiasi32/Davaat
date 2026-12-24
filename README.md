@@ -13,6 +13,11 @@ library's name is the lock for that. It stays there and blocks nothing by itself
 running. The lock does not cover network folders or folders that are synced between computers, and on Windows it does
 not notice a second name (hard link) of the same file.
 
+A library in an older format is upgraded when it is opened. Before that, a complete copy of it goes into the folder
+`backups` as `before-upgrade-from-<version>-<number>.db`. Older versions of NightInk can open that copy, but not the
+upgraded library. After the upgrade NightInk never deletes it. Close any NightInk built before commit 3665607 first:
+it does not have the lock above, and could go on writing in the old format.
+
 ## Build and test
 
 ```

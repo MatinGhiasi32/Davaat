@@ -38,18 +38,8 @@ fn backup(library: &Path) -> Result<Option<PathBuf>> {
         return Err(error(format!("there is no library at {library:?}")));
     }
     let db = Db::open_existing(library)?;
-    let name = library.file_name().expect("inspect refuses a path without one");
-    let source = Source { id: identity(&db)?, name: exact_name(name.as_ref())?.into_bytes() };
-
-    let dir = library.with_file_name("backups");
-    if !dir.is_dir() {
-        match fs::create_dir(&dir) {
-            // Another run was just ahead.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
-            r => r.map_err(failed("make the folder", &dir))?,
-        }
-        sync_folder(&library.with_file_name("."))?;
-    }
+    let source = Source { id: Some(identity(&db)?), name: name_of(library)? };
+    let dir = make_folder(library)?;
     let _lock = lock(&dir)?;
     // No other run is busy here, so an unfinished file is what a run that died has left behind.
     files_in(&dir)?.iter().filter(|p| is_unfinished(p)).for_each(|p| drop(fs::remove_file(p)));
@@ -62,13 +52,7 @@ fn backup(library: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
 
-    let unfinished = reserve(&dir, &db)?;
-    let made = source.copy(&db, &unfinished).and_then(|_| source.publish(&dir, &unfinished));
-    if made.is_err() {
-        let _ = fs::remove_file(&unfinished);
-        let _ = fs::remove_file(with_end(&unfinished, "-journal"));
-    }
-    let new = made?;
+    let new = source.make(&db, &dir, "notes")?;
     step("sync folder")?;
     sync_folder(&dir)?;
     // Only now is the new one certain to stay.
@@ -84,6 +68,44 @@ fn backup(library: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(new))
 }
 
+/// A complete and checked copy of a library that is about to be upgraded from `version`. Its name is not that of a
+/// daily backup, so it is never counted as one and never deleted. Writes nothing in the library.
+///
+/// While the lock is held, nobody else opens the copy. The folder is the one next to the library, so if that is a
+/// backup itself, this is another lock than the one from `lock_to_open`. Nothing ever waits for either.
+pub(crate) fn before_upgrade(db: &Db, library: &Path, version: i64) -> Result<(PathBuf, Lock)> {
+    let source = Source { id: None, name: name_of(library)? };
+    let dir = make_folder(library)?;
+    let lock = lock(&dir)?;
+    let new = source.make(db, &dir, &format!("before-upgrade-from-{version}"))?;
+    if let Err(e) = step("sync folder").and_then(|_| sync_folder(&dir)) {
+        // There will be no upgrade, and the next try makes another one.
+        let _ = fs::remove_file(&new);
+        return Err(e);
+    }
+    Ok((new, lock))
+}
+
+/// The library's file name, as it is stored in its backups.
+fn name_of(library: &Path) -> Result<Vec<u8>> {
+    let name = library.file_name().ok_or_else(|| error(format!("{library:?} does not name a file")))?;
+    Ok(exact_name(name.as_ref())?.into_bytes())
+}
+
+/// The folder for the backups of a library.
+fn make_folder(library: &Path) -> Result<PathBuf> {
+    let dir = library.with_file_name("backups");
+    if !dir.is_dir() {
+        match fs::create_dir(&dir) {
+            // Another run was just ahead.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
+            r => r.map_err(failed("make the folder", &dir))?,
+        }
+        sync_folder(&library.with_file_name("."))?;
+    }
+    Ok(dir)
+}
+
 /// The files in a folder. Looks at the entries themselves: a link is not followed.
 fn files_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let all = fs::read_dir(dir).map_err(failed("read the folder", dir))?;
@@ -92,12 +114,25 @@ fn files_in(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// The library that is being backed up.
 struct Source {
-    id: String,
+    /// None if it may not have one yet, before an upgrade. Then the copy gets one of its own.
+    id: Option<String>,
     /// A copy of the library file has the same `id`. If it has another name it gets backups of its own.
     name: Vec<u8>,
 }
 
 impl Source {
+    /// Makes a copy with a name that starts with `prefix`, and checks it. After an error there is none. Its name is not
+    /// certain to stay until the folder is synced. Only while `dir` is locked.
+    fn make(&self, db: &Db, dir: &Path, prefix: &str) -> Result<PathBuf> {
+        let unfinished = reserve(dir, db)?;
+        let made = self.copy(db, &unfinished).and_then(|_| self.publish(dir, &unfinished, prefix));
+        if made.is_err() {
+            let _ = fs::remove_file(&unfinished);
+            let _ = fs::remove_file(with_end(&unfinished, "-journal"));
+        }
+        made
+    }
+
     /// Whether `file` is a backup of this library. Reads it without changing it.
     fn made(&self, file: &Path) -> Result<bool> {
         // With one of these next to it, somebody has it open or did not close it, and it may hold new notes.
@@ -106,8 +141,8 @@ impl Source {
             return Ok(false);
         }
         let db = Db::open_unchanged(file)?;
-        let mut st = db.prepare("SELECT 1 FROM identity WHERE id=? AND origin=? AND (SELECT count(*) FROM identity)=1")?;
-        st.bind(&[self.id.as_str().into(), self.name.as_slice().into()])?;
+        let mut st = db.prepare("SELECT 1 FROM identity WHERE id=ifnull(?,id) AND origin=? AND (SELECT count(*) FROM identity)=1")?;
+        st.bind(&[self.id.as_deref().map_or(Arg::Null, Arg::Text), self.name.as_slice().into()])?;
         st.next()
     }
 
@@ -116,6 +151,7 @@ impl Source {
         step("copy")?;
         db.copy_to(to)?;
         let copy = Db::open_existing(to)?;
+        identity(&copy)?;
         copy.run("UPDATE identity SET origin=?", &[Arg::Blob(&self.name)])?;
         drop(copy);
         step("check")?;
@@ -139,11 +175,15 @@ impl Source {
     }
 
     /// Gives the finished file its final name, which is one that nothing has yet, and never replaces a file.
-    fn publish(&self, dir: &Path, unfinished: &Path) -> Result<PathBuf> {
+    fn publish(&self, dir: &Path, unfinished: &Path, prefix: &str) -> Result<PathBuf> {
         step("publish")?;
         let first = unix_ms();
         for stamp in first..first + 1000 {
-            let to = dir.join(format!("notes-{stamp:014}.db"));
+            let to = dir.join(format!("{prefix}-{stamp:014}.db"));
+            // SQLite would take one of these for a part of the new file.
+            if ["-wal", "-journal"].iter().any(|end| with_end(&to, end).symlink_metadata().is_ok()) {
+                continue;
+            }
             // A plain rename could replace a file, so this gives it a second name and then takes the first away.
             match link(unfinished, &to) {
                 Ok(()) => {}
@@ -214,17 +254,32 @@ fn lock(dir: &Path) -> Result<Lock> {
     try_lock(&dir.join(LOCK_FILE)).map_err(error)?.ok_or_else(busy)
 }
 
-/// To be held while a library is opened. `file` is its real path, not a link. Only a file with the name of a backup
-/// is ever deleted, so any other needs no lock. An unfinished one can never be opened, only copied.
+/// The name that `before_upgrade` gives: the version, 14 digits and ".db".
+fn is_from_before_upgrade(p: &Path) -> bool {
+    let numbers = p.file_name().and_then(|n| n.to_str()?.strip_prefix("before-upgrade-from-")?.strip_suffix(".db")?.split_once('-'));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    numbers.is_some_and(|(version, stamp)| digits(version) && digits(stamp) && stamp.len() == 14)
+}
+
+/// To be held while a library is opened. `file` is its real path, not a link. Only a file with a name that is given
+/// here is ever deleted, so any other needs no lock. An unfinished one can never be opened, only copied.
 pub(crate) fn lock_to_open(file: &Path) -> Result<Option<Lock>> {
     if is_unfinished(file) {
         return Err(error(format!("{file:?} is an unfinished backup, which will be deleted; to open it, first copy it to another name, together with any -wal or -journal file of its own")));
     }
-    if !has_backup_name(file) {
+    if !has_backup_name(file) && !is_from_before_upgrade(file) {
         return Ok(None);
     }
+    // A backup that is gone, or was never finished. An empty new library in its place would look like lost notes.
+    let there = || match file.metadata() {
+        Ok(m) if m.len() > 0 => Ok(()),
+        _ => Err(error(format!("there is no backup at {file:?}, and a new library cannot have the name of one"))),
+    };
+    there()?;
     let dir = file.parent().unwrap_or(file);
     let lock = lock(dir)?;
+    // Again, because only now can no backup be deleted any more.
+    there()?;
     #[cfg(unix)]
     remove_second_name(dir, file)?;
     Ok(Some(lock))
@@ -237,6 +292,9 @@ pub(crate) fn lock_to_open(file: &Path) -> Result<Option<Lock>> {
 fn remove_second_name(dir: &Path, file: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let id = |p: &Path| p.symlink_metadata().map(|m| (m.dev(), m.ino()));
+    if file.symlink_metadata().is_ok_and(|m| m.nlink() < 2) {
+        return Ok(());
+    }
     let this = id(file).map_err(failed("look at", file))?;
     let second = |p: &&PathBuf| is_unfinished(p) && p.extension().is_some_and(|e| e == "part") && id(p).is_ok_and(|i| i == this);
     files_in(dir)?.iter().filter(second).for_each(|p| drop(fs::remove_file(p)));
@@ -266,7 +324,7 @@ fn sync_folder(dir: &Path) -> Result<()> {
 }
 
 /// Does nothing, except in the unit tests, which use it to fail or to crash at this point.
-fn step(_name: &str) -> Result<()> {
+pub(crate) fn step(_name: &str) -> Result<()> {
     #[cfg(test)]
     tests::at(_name)?;
     Ok(())
@@ -288,6 +346,8 @@ mod tests {
     thread_local! {
         /// The step to stop at, and whether to crash there or to fail.
         static STOP: Cell<Option<(&'static str, bool)>> = const { Cell::new(None) };
+        /// The code of the error it fails with.
+        static CODE: Cell<i32> = const { Cell::new(-9) };
         /// Something else that happens just before this step.
         static MEANWHILE: RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
         /// As on a disk that has no hard links.
@@ -300,7 +360,7 @@ mod tests {
         }
         match STOP.get() {
             Some((n, true)) if n == name => panic!("crashed on purpose at {name}"),
-            Some((n, false)) if n == name => Err(error(format!("failed on purpose at {name}"))),
+            Some((n, false)) if n == name => Err(Error { code: CODE.get(), message: format!("failed on purpose at {name}") }),
             _ => Ok(()),
         }
     }
@@ -508,7 +568,7 @@ mod tests {
     fn a_damaged_or_strange_copy_does_not_pass_the_check() {
         let (t, path, old) = library("check");
         let db = Db::open_existing(&path).unwrap();
-        let source = Source { id: identity(&db).unwrap(), name: b"./notes.db".to_vec() };
+        let source = Source { id: Some(identity(&db).unwrap()), name: b"./notes.db".to_vec() };
         let good = t.0.join("backups").join(old.last().unwrap());
         source.check(&good).unwrap();
         let copy = t.0.join("copy.db");
@@ -535,8 +595,8 @@ mod tests {
             db.exec("DELETE FROM identity WHERE id='x'").unwrap();
         }
         assert!(source.check(&path).is_err(), "the library itself is not a backup");
-        for (id, name) in [("other", &b"./notes.db"[..]), (&source.id, b"./other.db")] {
-            assert!(!Source { id: id.into(), name: name.into() }.made(&good).unwrap());
+        for (id, name) in [("other", &b"./notes.db"[..]), (source.id.as_ref().unwrap(), b"./other.db")] {
+            assert!(!Source { id: Some(id.into()), name: name.into() }.made(&good).unwrap());
         }
         assert_eq!(fs::read(&good).unwrap(), bytes, "looking changes nothing");
     }
@@ -570,7 +630,7 @@ mod tests {
     fn publishing_never_replaces_a_file() {
         let (t, path, _) = library("taken");
         let db = Db::open_existing(&path).unwrap();
-        let source = Source { id: identity(&db).unwrap(), name: b"./notes.db".to_vec() };
+        let source = Source { id: Some(identity(&db).unwrap()), name: b"./notes.db".to_vec() };
         for no_links in [false, true] {
             let dir = t.0.join(format!("taken-{no_links}"));
             fs::create_dir(&dir).unwrap();
@@ -581,7 +641,7 @@ mod tests {
             let taken: Vec<_> = (now..now + 500).map(|k| dir.join(format!("notes-{k:014}.db"))).collect();
             taken.iter().for_each(|p| fs::write(p, "theirs").unwrap());
             NO_LINKS.set(no_links);
-            let new = source.publish(&dir, &unfinished);
+            let new = source.publish(&dir, &unfinished, "notes");
             NO_LINKS.set(false);
             assert!(!taken.contains(&new.unwrap()));
             assert!(taken.iter().all(|p| fs::read(p).unwrap() == b"theirs"));
@@ -592,12 +652,217 @@ mod tests {
     #[test]
     fn a_file_that_was_replaced_after_the_first_look_gets_no_identity() {
         let t = temp("replaced");
-        for (k, sql) in ["CREATE TABLE x(a)", "PRAGMA application_id=0x4E494E4B; PRAGMA user_version=2; CREATE TABLE x(a)", ""].into_iter().enumerate() {
+        for (k, sql) in ["CREATE TABLE x(a)", "PRAGMA application_id=0x4E494E4B; PRAGMA user_version=99; CREATE TABLE x(a)", ""].into_iter().enumerate() {
             let path = t.0.join(k.to_string());
             Db::open(&path).unwrap().exec(sql).unwrap();
             let before = fs::read(&path).unwrap();
             assert!(identity(&Db::open_existing(&path).unwrap()).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    /// Copies a folder as it is at this moment, as if the program had been killed.
+    fn copy_folder(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for e in fs::read_dir(from).unwrap().map(|e| e.unwrap()) {
+            let to = to.join(e.file_name());
+            if e.path().is_dir() { copy_folder(&e.path(), &to) } else { assert!(fs::copy(e.path(), to).is_ok()) }
+        }
+    }
+
+    fn version(p: &Path) -> i64 {
+        Db::open_existing(p).unwrap().int("PRAGMA user_version", &[]).unwrap().unwrap()
+    }
+    fn mine(p: &Path) -> String {
+        text(&Db::open_existing(p).unwrap(), "SELECT value FROM setting WHERE key='mine'").unwrap()
+    }
+    fn schema(p: &Path) -> String {
+        text(&Db::open_existing(p).unwrap(), "SELECT group_concat(sql) FROM sqlite_master").unwrap()
+    }
+    /// What there is in the folder for backups, apart from the lock.
+    fn copies(dir: &Path) -> Vec<PathBuf> {
+        let all = files_in(&dir.join("backups")).unwrap_or_default();
+        all.into_iter().filter(|p| p.file_name() != Some(LOCK_FILE.as_ref())).collect()
+    }
+    /// A folder with a library as the very first programs made it, before there were identities.
+    fn first_format(t: &Temp) -> (PathBuf, PathBuf) {
+        let dir = t.0.join("in");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("notes.db");
+        let (s, _) = Store::open(&path, || {}).unwrap();
+        s.save(vec![crate::store::Op::PutSetting { key: "mine".into(), value: "kept".into() }]);
+        s.close().unwrap();
+        Db::open(&path).unwrap().exec("DROP TABLE identity; DROP TABLE kept_draft; PRAGMA user_version=1").unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn an_upgrade_that_fails_or_crashes_leaves_the_old_library() {
+        let stages = STEPS.into_iter().chain([("upgrade", false), ("upgraded", false)]);
+        for (k, ((stage, no_links), crash)) in stages.flat_map(|s| [(s, false), (s, true)]).enumerate() {
+            let t = temp(&format!("upgrade{k}"));
+            let (killed, untouched) = (t.0.join("killed"), t.0.join("untouched"));
+            let (dir, path) = first_format(&t);
+            let before = schema(&path);
+
+            NO_LINKS.set(no_links);
+            let (from, to) = (dir.clone(), killed.clone());
+            MEANWHILE.set(Some((stage, Box::new(move || copy_folder(&from, &to)))));
+            STOP.set(Some((stage, crash)));
+            let r = std::panic::catch_unwind(|| Store::open(&path, || {}).map(|_| ()));
+            STOP.set(None);
+            match r {
+                Ok(r) => {
+                    let e = r.unwrap_err().message;
+                    assert!(!crash && e.contains("changed nothing in them") && e.contains(stage), "{stage}: {e}");
+                    assert!(copies(&dir).is_empty(), "{stage}: {:?}", copies(&dir));
+                }
+                Err(_) => assert!(crash, "{stage}"),
+            }
+            // One is opened without looking at it first, because looking makes SQLite tidy up.
+            copy_folder(&killed, &untouched);
+            // As it is now, and as it would be if the program had been killed there.
+            for (p, look) in [(path, true), (killed.join("notes.db"), true), (untouched.join("notes.db"), false)] {
+                if look {
+                    assert_eq!((version(&p), mine(&p), schema(&p)), (1, "kept".into(), before.clone()), "{stage}, crash: {crash}");
+                }
+                let (s, c) = Store::open(&p, || {}).unwrap();
+                assert_eq!(c.settings["mine"], "kept");
+                let copy = c.old_copy.unwrap();
+                s.close().unwrap();
+                assert_eq!((version(&p), version(&copy), mine(&copy)), (2, 1, "kept".into()), "{stage}");
+                assert!(Store::open(&p, || {}).unwrap().1.old_copy.is_none(), "only once");
+            }
+            NO_LINKS.set(false);
+        }
+    }
+
+    /// In the same transaction as the number, so that no crash can leave a version 2 without them.
+    #[test]
+    fn the_step_to_version_2_adds_what_the_first_programs_did_not_have() {
+        let t = temp("step2");
+        let (_, path) = first_format(&t);
+        let db = Db::open(&path).unwrap();
+        crate::store::upgrade(&db, &crate::store::STEPS, |_| Ok((t.0.join("copy"), ()))).unwrap().unwrap();
+        let mut st = db.prepare("SELECT (SELECT user_version FROM pragma_user_version), (SELECT length(id) FROM identity), (SELECT count(*) FROM kept_draft)").unwrap();
+        assert!(st.next().unwrap());
+        assert_eq!((st.int(0), st.int(1), st.int(2)), (2, 32, 0));
+    }
+
+    #[test]
+    fn after_an_error_of_the_disk_the_copy_stays_and_is_named() {
+        // IOERR_FSYNC, CORRUPT and NOTADB. After these it is not certain what is on the disk.
+        for (k, code) in [1034, 11, 26].into_iter().enumerate() {
+            let t = temp(&format!("disk{k}"));
+            let (dir, path) = first_format(&t);
+            CODE.set(code);
+            STOP.set(Some(("upgraded", false)));
+            let r = Store::open(&path, || {});
+            STOP.set(None);
+            CODE.set(-9);
+            let e = r.err().unwrap();
+            let left = copies(&dir);
+            assert_eq!((e.code, left.len()), (code, 1));
+            assert!(e.message.contains(left[0].to_str().unwrap()) && e.message.contains("keep it"), "{e}");
+            assert_eq!((version(&left[0]), mine(&left[0])), (1, "kept".into()));
+            assert_eq!((version(&path), mine(&path)), (1, "kept".into()));
+            assert!(Store::open(&path, || {}).unwrap().1.old_copy.is_some());
+        }
+    }
+
+    /// As a program from before the editor lock could do.
+    #[test]
+    fn notes_saved_while_the_copy_was_made_stop_the_upgrade() {
+        for (k, stage) in ["check", "sync folder"].into_iter().enumerate() {
+            let t = temp(&format!("meanwhile{k}"));
+            let (dir, path) = first_format(&t);
+            let other = Db::open(&path).unwrap();
+            MEANWHILE.set(Some((stage, Box::new(move || other.exec("UPDATE setting SET value='newer' WHERE key='mine'").unwrap()))));
+            let e = Store::open(&path, || {}).err().expect("the copy does not have the newest notes").message;
+            assert!(e.contains("another program"), "{e}");
+            assert_eq!((version(&path), mine(&path)), (1, "newer".into()));
+            assert!(copies(&dir).is_empty());
+            let copy = Store::open(&path, || {}).unwrap().1.old_copy.unwrap();
+            assert_eq!((version(&copy), mine(&copy)), (1, "newer".into()));
+        }
+    }
+
+    #[test]
+    fn the_copy_cannot_be_opened_before_the_upgrade_has_ended() {
+        for (k, (stage, no_links)) in [("copy again", true), ("check again", true), ("sync folder", false), ("upgraded", false)].into_iter().enumerate() {
+            let t = temp(&format!("busy{k}"));
+            let (dir, path) = first_format(&t);
+            let opened = std::rc::Rc::new(Cell::new(None));
+            let (d, o) = (dir.clone(), opened.clone());
+            let open = move || {
+                let copy = copies(&d).into_iter().find(|p| !is_unfinished(p)).unwrap();
+                o.set(Some(Store::open(&copy, || {}).map(|_| ()).map_err(|e| e.message)));
+            };
+            NO_LINKS.set(no_links);
+            MEANWHILE.set(Some((stage, Box::new(open))));
+            let r = Store::open(&path, || {}).map(|(_, c)| c.old_copy.unwrap());
+            NO_LINKS.set(false);
+            let e = opened.take().unwrap().expect_err(stage);
+            assert!(e.contains("try again") || e.contains("no backup"), "{stage}: {e}");
+            // Afterwards it can. That is another library in the same folder, and nothing waits for a lock of its own.
+            let copy = r.unwrap();
+            assert_eq!(version(&copy), 1);
+            let second = Store::open(&copy, || {}).unwrap().1.old_copy.unwrap();
+            assert_eq!(second.parent().unwrap(), dir.join("backups").join("backups"));
+        }
+    }
+
+    #[test]
+    fn a_copy_never_gets_a_name_next_to_an_old_journal() {
+        let t = temp("journals");
+        let (dir, path) = first_format(&t);
+        fs::create_dir(dir.join("backups")).unwrap();
+        // The names of the next moments, some of which would be tried first.
+        let now = unix_ms();
+        let end = |stamp: i64| if stamp % 2 == 0 { "-wal" } else { "-journal" };
+        for stamp in now..now + 900 {
+            fs::write(dir.join(format!("backups/before-upgrade-from-1-{stamp:014}.db{}", end(stamp))), "left behind").unwrap();
+        }
+        let copy = Store::open(&path, || {}).unwrap().1.old_copy.unwrap();
+        assert!(["-wal", "-journal"].iter().all(|e| !with_end(&copy, e).exists()), "{copy:?}");
+        assert_eq!(mine(&copy), "kept");
+    }
+
+    #[test]
+    fn upgrades_take_every_step_in_order_or_none() {
+        use crate::store::upgrade;
+        let t = temp("steps");
+        let good = ["CREATE TABLE a(x); INSERT INTO a VALUES(1)", "ALTER TABLE a ADD COLUMN y; UPDATE a SET y=x+1", "CREATE TABLE b AS SELECT y+1 AS z FROM a"];
+        let bad = [good[0], good[1], "CREATE TABLE b(z); INSERT INTO nowhere VALUES(1)"];
+        for from in 1..=4 {
+            let db = Db::open(&t.0.join(format!("{from}.db"))).unwrap();
+            for done in &good[..from as usize - 1] {
+                db.exec(done).unwrap();
+            }
+            db.exec(&format!("PRAGMA application_id=0x4E494E4B; PRAGMA user_version={from}")).unwrap();
+            let tables = || text(&db, "SELECT group_concat(sql) FROM sqlite_master").unwrap();
+            let version = || db.int("PRAGMA user_version", &[]).unwrap();
+            let before = tables();
+            let copy = t.0.join("copy");
+            if from < 4 {
+                let e = upgrade(&db, &good, |_| Err::<(PathBuf, ()), _>(error("no room".into()))).unwrap_err();
+                assert!(e.message.contains("no room") && e.message.contains("no copy"), "{e}");
+                assert!(upgrade(&db, &bad, |_| { fs::write(&copy, "").unwrap(); Ok((copy.clone(), ())) }).is_err());
+                assert!(!copy.exists(), "a copy that is not needed");
+                assert_eq!((version(), tables()), (Some(from), before));
+                // Somebody else changes it while it is being copied. Then the copy may be the only one of its kind.
+                let changed = |_| {
+                    fs::write(&copy, "").unwrap();
+                    db.exec("PRAGMA user_version=77").map(|_| (copy.clone(), ()))
+                };
+                assert!(upgrade(&db, &good, changed).unwrap_err().message.contains("another program"));
+                assert!(copy.exists() && version() == Some(77));
+                db.exec(&format!("PRAGMA user_version={from}")).unwrap();
+                assert_eq!(upgrade(&db, &good, |v| { assert_eq!(v, from); Ok((copy.clone(), ())) }).unwrap(), Some(copy));
+                assert_eq!(db.int("SELECT z FROM b", &[]).unwrap(), Some(3));
+            }
+            assert_eq!(version(), Some(4));
+            assert!(upgrade::<()>(&db, &good, |_| panic!("nothing to do")).unwrap().is_none());
         }
     }
 }

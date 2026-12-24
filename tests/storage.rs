@@ -228,7 +228,7 @@ fn undo_and_redo_restore_the_file_exactly() {
                 let b = items[i].clone();
                 item(*i, Some(b.clone()), Some(Arc::new(b.transformed(Xform { sx: 1.3, sy: 0.9, dx: 5.0, dy: -3.0 }))))
             }).collect(),
-            6 => l.change(page, |n| { n.style.lines = Lines::Grid; n.style.spacing = 10.0 + step as f32; }),
+            6 => l.change(page, |n| { n.style.set_lines(Lines::Grid); n.style.set_spacing(10.0 + step as f32); }),
             7 => l.change(page, |n| n.name = format!("صفحه {step}")),
             8 => l.set("pens", format!("pen,{:06X},0.5", step)),
             _ => {
@@ -1036,8 +1036,8 @@ fn files_that_are_not_ours_or_newer_stay_exactly_as_they_are() {
         ("another program's, with changes in the -wal file", "PRAGMA journal_mode=WAL; CREATE TABLE x(a)", true),
         ("another program's that says so", "PRAGMA application_id=7; CREATE TABLE x(a)", false),
         ("another program's without tables", "PRAGMA user_version=0; PRAGMA application_id=0; CREATE TABLE x(a); DROP TABLE x", false),
-        ("newer", "ours; PRAGMA user_version=2; CREATE TABLE later(a)", false),
-        ("newer, but only the -wal file says so", "ours; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version=2; CREATE TABLE later(a)", true),
+        ("newer", "ours; PRAGMA user_version=99; CREATE TABLE later(a)", false),
+        ("newer, but only the -wal file says so", "ours; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version=99; CREATE TABLE later(a)", true),
         ("ours no longer, but only the -wal file says so", "ours; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA application_id=7", true),
     ];
     for (k, (what, sql, live)) in cases.into_iter().enumerate() {
@@ -1085,7 +1085,7 @@ fn a_wal_file_that_does_not_belong_to_its_file_is_not_used() {
     };
     let theirs = "CREATE TABLE x(a); INSERT INTO x VALUES('theirs')";
     let in_wal_mode = &format!("PRAGMA journal_mode=WAL; {theirs}");
-    let newer = &format!("{FIRST_FORMAT} PRAGMA user_version=2; {theirs}");
+    let newer = &format!("{FIRST_FORMAT} PRAGMA user_version=99; {theirs}");
     let ours = wal_of("a", FIRST_FORMAT);
     // Notes that were added after the header had reached the file.
     let ours_later = wal_of("b", &format!("{FIRST_FORMAT} PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO setting VALUES('k','v')"));
@@ -1898,4 +1898,326 @@ fn a_draft_that_is_not_a_stroke_is_refused_and_not_forgotten() {
     // The others were saved, and the draft before it is still there.
     let (_s, c) = Store::open(&t, || {}).unwrap();
     assert!(c.recovered_stroke && c.settings["k"] == "v");
+}
+
+// ---- format versions -----------------------------------------------------------------------------
+
+/// A library that the last program of format version 1 wrote: two pages with a style of their own, ink, an image, an
+/// unfinished stroke and settings.
+const VERSION_1: &str = include_str!("version1.sql");
+
+fn version_1(path: &Path) {
+    Db::open(path).unwrap().exec(VERSION_1).unwrap();
+}
+
+/// What a query finds, as text.
+fn rows(path: &Path, sql: &str) -> Vec<String> {
+    let db = Db::open_existing(path).unwrap();
+    let mut st = db.prepare(sql).unwrap();
+    let mut v = vec![];
+    while st.next().unwrap() {
+        v.push(st.text(0));
+    }
+    v
+}
+
+const ALL_ITEMS: &str = "SELECT id||' '||page||' '||kind||' '||z||' '||x0||' '||y0||' '||x1||' '||y1||' '||tall||' '||ifnull(asset,'-')||' '||hex(data) FROM item ORDER BY id";
+const ALL_NODES: &str = "SELECT id||' '||ifnull(parent,'-')||' '||kind||' '||name||' '||pos||' '||color||' '||style FROM node ORDER BY id";
+const ALL_SETTINGS: &str = "SELECT key||' '||value FROM setting ORDER BY key";
+const THE_REST: &str = "SELECT 'draft '||id||hex(data) FROM draft UNION ALL SELECT 'asset '||id||mime||hex(data) FROM asset";
+
+#[test]
+fn a_library_of_version_1_is_upgraded_and_a_copy_stays() {
+    let t = temp("version-1");
+    version_1(&t);
+    let version = |p: &Path| rows(p, "PRAGMA user_version");
+    let all = |p: &Path| [ALL_ITEMS, ALL_NODES, ALL_SETTINGS, THE_REST].map(|q| rows(p, q));
+    let before = all(&t);
+    assert_eq!((version(&t), before.each_ref().map(|r| r.len())), (vec!["1".into()], [4, 4, 2, 2]));
+    // Neither a backup of today, nor seven of them, are in place of the copy.
+    let daily = daily_backup(&t).unwrap().unwrap();
+    assert_eq!(version(&t), ["1"], "a backup does not upgrade anything");
+
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    let copy = c.old_copy.clone().expect("a copy of the old library");
+    assert!(c.recovered_stroke && !c.created);
+    let l = Library::new(c);
+    let look = Look { lines: Lines::Grid, spacing: 14.17, margin: false, paper: [1, 2, 3], ..Default::default() };
+    assert_eq!([l.nodes[&3].style.look(), l.nodes[&4].style.look(), l.default_style().look()], [&look; 3]);
+    assert_eq!(l.nodes[&1].style, PageStyle::default());
+    assert_eq!(l.nodes[&3].name, "it's a page; یادداشت");
+    let ids = |p| s.read_page(p).unwrap().iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!((ids(3), ids(4)), (vec![1, 2, 3, 5], vec![4]));
+    assert_eq!(s.read_asset(1), Some(b"picture".to_vec()));
+    s.close().unwrap();
+    assert_eq!(version(&t), ["2"]);
+    let after = all(&t);
+    assert_eq!((&after[0][..4], &after[1..3]), (&before[0][..], &before[1..3]), "what was there is exactly as it was");
+
+    // The copy is the old library, for old programs, and complete with the stroke that was not finished.
+    assert_eq!((version(&copy), all(&copy)), (vec!["1".into()], before.clone()));
+    assert_eq!(rows(&copy, "PRAGMA integrity_check"), ["ok"]);
+    let bytes = std::fs::read(&copy).unwrap();
+    make_old(&copy);
+    make_old(&daily);
+    for _ in 0..9 {
+        make_old(&daily_backup(&t).unwrap().expect("the copy does not count as a daily backup"));
+    }
+    assert_eq!(backups_in(&t.dir).len(), 8);
+    assert!(std::fs::read(&copy).unwrap() == bytes);
+    assert!(Store::open(&t, || {}).unwrap().1.old_copy.is_none(), "only once");
+    // Going back: this program would upgrade it again, after another copy.
+    let back = t.dir.join("back.db");
+    std::fs::copy(&copy, &back).unwrap();
+    let c = Store::open(&back, || {}).unwrap().1;
+    assert!(c.recovered_stroke && c.old_copy.is_some_and(|c| c != copy));
+}
+
+#[test]
+fn without_a_copy_there_is_no_upgrade() {
+    let t = temp("no-copy");
+    version_1(&t);
+    // In the very first form of version 1, so that nothing may be added to it either.
+    let db = Db::open(&t).unwrap();
+    db.exec("DROP TABLE identity; DROP TABLE kept_draft").unwrap();
+    drop(db);
+    const TABLES: &str = "SELECT type||name||ifnull(sql,'') FROM sqlite_master ORDER BY name";
+    let before = [TABLES, ALL_ITEMS, ALL_NODES, ALL_SETTINGS, THE_REST].map(|q| rows(&t, q));
+    std::fs::write(t.dir.join("backups"), "a file where the folder should be").unwrap();
+    for _ in 0..2 {
+        let e = Store::open(&t, || {}).err().unwrap().message;
+        assert!(e.contains("no copy") && e.contains("changed nothing") && e.contains("room") && e.contains("-wal"), "{e}");
+        assert_eq!(rows(&t, "PRAGMA user_version"), ["1"]);
+        assert_eq!([TABLES, ALL_ITEMS, ALL_NODES, ALL_SETTINGS, THE_REST].map(|q| rows(&t, q)), before);
+    }
+    std::fs::remove_file(t.dir.join("backups")).unwrap();
+    let copy = Store::open(&t, || {}).unwrap().1.old_copy.unwrap();
+    // Both have what a library needs now.
+    assert_eq!((id_of(&t).len(), id_of(&copy).len()), (32, 32));
+    assert_eq!(rows(&copy, ALL_ITEMS), before[1]);
+}
+
+/// Somebody puts a newer copy in the place of a library that had crashed, and the -wal file of that is still there.
+#[test]
+fn an_older_wal_file_is_never_mixed_into_a_newer_library() {
+    let t = temp("older-wal");
+    write_one(&t, 1);
+    let crashed = t.dir.join("crashed.db");
+    let db = Db::open(&crashed).unwrap();
+    db.exec(VERSION_1).unwrap();
+    let wal = plus(&t, "-wal");
+    std::fs::copy(plus(&crashed, "-wal"), &wal).unwrap();
+    drop(db);
+    std::fs::remove_file(plus(&t, "-editor")).unwrap();
+    let before = contents_of(&t.dir);
+    for lock_file in [false, true] {
+        if lock_file {
+            std::fs::write(plus(&t, "-editor"), "").unwrap();
+        }
+        let e = Store::open(&t, || {}).err().expect("two libraries were mixed").message;
+        assert!(e.contains("-wal") && e.contains("another folder") && e.contains("do not delete"), "{e}");
+        assert!(daily_backup(&t).is_err());
+        let mut now = contents_of(&t.dir);
+        assert_eq!(now.remove(plus(Path::new("notes.db"), "-editor").as_os_str()).is_some(), lock_file);
+        assert!(now == before);
+    }
+    // What the message says helps.
+    std::fs::create_dir(t.dir.join("away")).unwrap();
+    std::fs::rename(&wal, t.dir.join("away/notes.db-wal")).unwrap();
+    assert_eq!(read_all(&t).len(), 1);
+}
+
+#[test]
+fn an_upgrade_that_is_still_in_the_wal_file_survives_a_crash() {
+    let t = temp("upgrade-wal");
+    // The library crashed in version 1, with its newest notes only in the -wal file.
+    let live = t.dir.join("live.db");
+    let db = Db::open(&live).unwrap();
+    db.exec(VERSION_1).unwrap();
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO setting VALUES('late','x')").unwrap();
+    copy_live(&live, &t);
+    drop(db);
+    let version_in = |file: &[u8]| i32::from_be_bytes(file[60..64].try_into().unwrap());
+    let late = "SELECT value FROM setting WHERE key='late'";
+    let alone = t.dir.join("alone.db");
+    std::fs::copy(&t, &alone).unwrap();
+    assert!(rows(&alone, late).is_empty(), "it is really only in the -wal file");
+
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert_eq!(rows(&c.old_copy.unwrap(), late), ["x"]);
+    // Killed now. Nothing has looked at this copy when it is opened.
+    let killed = t.dir.join("killed.db");
+    copy_live(&t, &killed);
+    assert_eq!(version_in(&std::fs::read(&killed).unwrap()), 1);
+    assert_eq!(nightink::wal::header(&plus(&killed, "-wal")).unwrap().map(|h| version_in(&h)), Some(2));
+    drop(s);
+    let (s, c) = Store::open(&killed, || {}).unwrap();
+    assert!(c.old_copy.is_none() && c.settings["late"] == "x");
+    assert_eq!(s.read_page(3).unwrap().len(), 4);
+    s.close().unwrap();
+    assert_eq!(rows(&killed, "PRAGMA user_version"), ["2"]);
+}
+
+/// The number and our name have always been written together, so nothing is known about a file like this.
+#[test]
+fn a_library_without_a_version_is_left_alone() {
+    let t = temp("version-0");
+    version_1(&t);
+    for version in [0, -1] {
+        Db::open(&t).unwrap().exec(&format!("PRAGMA user_version={version}")).unwrap();
+        let before = contents_of(&t.dir);
+        let e = Store::open(&t, || {}).err().unwrap().message;
+        assert!(e.contains("not in which version"), "{e}");
+        assert!(daily_backup(&t).is_err());
+        assert!(contents_of(&t.dir) == before);
+    }
+}
+
+#[test]
+fn what_a_newer_version_wrote_in_a_page_survives() {
+    let t = temp("newer-style");
+    let (s, mut l) = open(&t);
+    let (page, e) = l.starter();
+    s.save(ops_of(&e));
+    s.close().unwrap();
+    let newer = "paper=0A0B0C;lines=grid;lines=dots;dot_size=3;spacing=12mm;line=133B57;margin=left;margin_color=910000;later;x=a=b";
+    let db = Db::open(&t).unwrap();
+    db.run("UPDATE node SET style=? WHERE id=?", &[newer.into(), page.into()]).unwrap();
+    db.run("INSERT INTO setting VALUES('page_style',?)", &[newer.into()]).unwrap();
+    let style = || rows(&t, "SELECT style FROM node WHERE kind=3 ORDER BY id");
+    let setting = || rows(&t, "SELECT value FROM setting WHERE key='page_style'").remove(0);
+    // Saves an edit, and opens the library again.
+    let run = |e: Edit| {
+        assert!(!e.is_empty());
+        let (s, _) = open(&t);
+        s.save(ops_of(&e));
+        s.close().unwrap();
+        open(&t).1
+    };
+
+    // An edit that has nothing to do with it.
+    let e = open(&t).1.change(page, |n| n.name = "renamed".into());
+    let mut l = run(e);
+    assert_eq!(style()[0], newer);
+    // Each edit of the page, and the same of the setting: made, undone, redone and undone.
+    let grid = newer.replace("lines=grid;lines=dots", "lines=grid");
+    let edits: [(&dyn Fn(&mut PageStyle), String); 5] = [
+        (&|s| s.set_paper([1, 2, 3]), newer.replace("0A0B0C", "010203")),
+        (&|s| s.set_lines(Lines::Grid), grid.clone()),
+        (&|s| s.set_lines(Lines::Ruled), grid.replace("lines=grid", "lines=ruled")),
+        // What is chosen is shown already, because this version cannot read what is there.
+        (&|s| s.set_spacing(Look::default().spacing), newer.replace("12mm", "33.12")),
+        (&|s| s.set_margin(true), newer.replace("left", "1")),
+    ];
+    for (f, want) in edits {
+        let mut h = History::default();
+        let mut both = l.change(page, |n| f(&mut n.style));
+        let mut new = l.default_style();
+        f(&mut new);
+        both.extend(l.set("page_style", new.encode()));
+        assert_eq!(both.len(), 2, "{want}");
+        h.push(both.clone());
+        l = run(both);
+        for again in [true, false] {
+            assert_eq!((&style()[0], &setting()), (&want, &want));
+            l = run(h.undo().unwrap());
+            assert_eq!((style()[0].as_str(), setting().as_str()), (newer, newer));
+            if again {
+                l = run(h.redo().unwrap());
+            }
+        }
+    }
+    // One value and then the default, in one session.
+    let first = l.change(page, |n| n.style.set_lines(Lines::Grid));
+    l.apply(&first);
+    let second = l.change(page, |n| n.style.set_lines(Lines::Ruled));
+    let mut l = run([first, second].concat());
+    assert_eq!(style()[0], grid.replace("lines=grid", "lines=ruled"));
+
+    // A new page, after this one or as the first in its section, looks the same as far as this version knows. A key
+    // it does not know could be about the other page only.
+    let section = l.nodes[&page].parent;
+    let book = l.nodes[&section.unwrap()].parent;
+    let mut e = l.create(Kind::Page, section, "after", 1).1;
+    let (empty, e2) = l.create(Kind::Section, book, "empty", 1);
+    e.extend(e2);
+    e.extend(l.create(Kind::Page, Some(empty), "first", 0).1);
+    run(e);
+    let known = "paper=0A0B0C;lines=ruled;spacing=12mm;line=133B57;margin=left;margin_color=910000";
+    assert_eq!(style()[1..], [known.to_string(), known.replace("lines=ruled", "lines=grid;lines=dots")]);
+}
+
+#[test]
+fn kinds_and_data_of_a_newer_version_survive() {
+    let t = temp("newer-data");
+    write_one(&t, 1);
+    let page = open(&t).1.page_in(1).unwrap();
+    let db = Db::open(&t).unwrap();
+    // An image with more after what version 1 knows, and a stroke with a second flag.
+    let (data, img) = image(2, 7);
+    let mut long = encode_body(&img.body).1;
+    long.extend(b"rotated");
+    let mut flagged = encode_ink(ink(3, &mut Rng(3), 3.0).stroke().unwrap());
+    flagged[1] |= 2;
+    for (id, kind, data, asset) in [(2, KIND_IMAGE, &long, Some(7)), (3, KIND_INK, &flagged, None)] {
+        db.run("INSERT INTO item SELECT ?,page,?,z,0,0,9,9,0,?,0,? FROM item WHERE id=1", &[id.into(), kind.into(), asset.into(), data.as_slice().into()]).unwrap();
+    }
+    db.run("INSERT INTO node SELECT 50,parent,7,'a whiteboard',pos-1,0,color,0,0,NULL,style FROM node WHERE id=?", &[page.into()]).unwrap();
+    let (s, l) = open(&t);
+    s.save(vec![data]);
+    let items = s.read_page(page).unwrap();
+    let e: Edit = [2, 3].map(|id| {
+        let i = Arc::new(items.iter().find(|i| i.id == id).unwrap().clone());
+        Change::Item { page, id, before: Some(i.clone()), after: Some(Arc::new(i.transformed(Xform::shift(5.0, 0.0)))) }
+    }).into();
+    s.save(ops_of(&e));
+    let e = l.change(50, |n| n.name = "renamed".into());
+    s.save(ops_of(&e));
+    assert!(s.flush());
+    let mut st = db.prepare("SELECT data FROM item WHERE id>1 ORDER BY id").unwrap();
+    assert!(st.next().unwrap());
+    assert!(st.blob(0).ends_with(b"rotated") && st.blob(0).len() == long.len(), "{:?}", st.blob(0));
+    assert_ne!(st.blob(0), long, "it was moved");
+    assert!(st.next().unwrap());
+    assert_eq!(st.blob(0)[1], flagged[1]);
+    assert_eq!(rows(&t, "SELECT kind||name FROM node WHERE id=50"), ["7renamed"]);
+    drop(st);
+    s.close().unwrap();
+    let (s, l) = open(&t);
+    assert_eq!(s.read_asset(7), Some(vec![7; 3]));
+    assert!(s.read_page(page).unwrap().iter().any(|i| matches!(&i.body, Body::Image { rect, .. } if rect.x0 == 5.0)), "still shown");
+    assert_eq!(l.page_in(1), Some(page), "what is no page is not opened as one");
+}
+
+// ---- names and links -----------------------------------------------------------------------------
+
+#[test]
+fn a_new_library_cannot_have_the_name_of_a_backup() {
+    let t = temp("backup-name");
+    for (k, main) in [None, Some("")].into_iter().enumerate() {
+        for name in ["notes", "before-upgrade-from-1"] {
+            let path = t.dir.join(format!("{name}-{k:014}.db"));
+            if let Some(m) = main {
+                std::fs::write(&path, m).unwrap();
+            }
+            let before = names_in(&t.dir);
+            let e = Store::open(&path, || {}).err().expect("an empty library in place of a backup").message;
+            assert!(e.contains("no backup"), "{e}");
+            assert_eq!(names_in(&t.dir), before);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_knows_where_its_library_really_is() {
+    let t = temp("real-path");
+    let first = write_one(&t, 1);
+    write_one(&t.dir.join("other.db"), 2);
+    let link = t.dir.join("link.db");
+    std::os::unix::fs::symlink("notes.db", &link).unwrap();
+    let (s, _) = open(&link);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("other.db", &link).unwrap();
+    assert_eq!(read_all(&daily_backup(&s.path).unwrap().unwrap()), [first]);
 }

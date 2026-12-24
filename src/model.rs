@@ -78,7 +78,8 @@ impl Xform {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
     Ink(Stroke),
-    Image { asset: Id, rect: Rect },
+    /// `more` is what a newer version stored after that. It is kept, and otherwise ignored.
+    Image { asset: Id, rect: Rect, more: Vec<u8> },
     /// Something a newer version wrote. Kept and moved around untouched, never drawn. `asset` is the image it uses.
     Unknown { kind: i64, asset: Option<Id>, data: Vec<u8> },
 }
@@ -99,7 +100,7 @@ impl Item {
         Item { id, z, bounds: ink_bounds(&s), body: Body::Ink(s) }
     }
     pub fn image(id: Id, z: i64, asset: Id, rect: Rect) -> Item {
-        Item { id, z, bounds: rect, body: Body::Image { asset, rect } }
+        Item { id, z, bounds: rect, body: Body::Image { asset, rect, more: vec![] } }
     }
     pub fn transformed(&self, t: Xform) -> Item {
         let mut out = self.clone();
@@ -146,8 +147,9 @@ pub enum Lines {
     Grid,
 }
 
+/// How a page looks, as far as this version can tell.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PageStyle {
+pub struct Look {
     pub paper: [u8; 3],
     pub lines: Lines,
     pub spacing: f32,
@@ -156,9 +158,9 @@ pub struct PageStyle {
     pub margin_color: [u8; 3],
 }
 
-impl Default for PageStyle {
+impl Default for Look {
     fn default() -> Self {
-        PageStyle {
+        Look {
             paper: defaults::PAGE,
             lines: Lines::Ruled,
             spacing: defaults::RULE_SPACING_PT,
@@ -169,33 +171,135 @@ impl Default for PageStyle {
     }
 }
 
-impl PageStyle {
-    pub fn encode(&self) -> String {
-        let l = match self.lines {
+impl Look {
+    /// The keys this version knows, with the values as they are stored.
+    fn known(&self) -> [(&'static str, String); 6] {
+        let lines = match self.lines {
             Lines::Blank => "blank",
             Lines::Ruled => "ruled",
             Lines::Grid => "grid",
         };
-        format!(
-            "paper={};lines={l};spacing={};line={};margin={};margin_color={}",
-            hex(self.paper), self.spacing, hex(self.line_color), self.margin as u8, hex(self.margin_color)
-        )
+        [
+            ("paper", hex(self.paper)),
+            ("lines", lines.into()),
+            ("spacing", self.spacing.to_string()),
+            ("line", hex(self.line_color)),
+            ("margin", (self.margin as u8).to_string()),
+            ("margin_color", hex(self.margin_color)),
+        ]
     }
-    /// Unknown keys are ignored and missing ones keep their default.
+
+    /// Changes nothing if this version does not know the key or cannot read the value.
+    fn read(&mut self, key: &str, v: &str) {
+        match key {
+            "paper" => self.paper = unhex(v).unwrap_or(self.paper),
+            "lines" => self.lines = match v {
+                "blank" => Lines::Blank,
+                "ruled" => Lines::Ruled,
+                "grid" => Lines::Grid,
+                _ => self.lines,
+            },
+            "spacing" => self.spacing = v.parse().ok().filter(good_spacing).unwrap_or(self.spacing),
+            "line" => self.line_color = unhex(v).unwrap_or(self.line_color),
+            "margin" => self.margin = match v {
+                "0" => false,
+                "1" => true,
+                _ => self.margin,
+            },
+            "margin_color" => self.margin_color = unhex(v).unwrap_or(self.margin_color),
+            _ => {}
+        }
+    }
+}
+
+fn good_spacing(v: &f32) -> bool {
+    (2.0..=500.0).contains(v)
+}
+
+/// The style of a page: `key=value` parts with ";" between them. The text is what counts. It has all that a newer
+/// version wrote, also what this one cannot read, and only choosing a value for a key changes the parts with that key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageStyle {
+    text: String,
+    look: Look,
+}
+
+impl Default for PageStyle {
+    fn default() -> Self {
+        PageStyle::decode("")
+    }
+}
+
+/// `key` in `key=value`, or all of it if there is no value.
+fn key_of(part: &str) -> &str {
+    part.split_once('=').map_or(part, |p| p.0)
+}
+
+impl PageStyle {
+    /// What is missing, or cannot be read, looks like the default. What is missing is added, so that the page keeps
+    /// this look if the defaults ever change.
     pub fn decode(s: &str) -> PageStyle {
-        let mut p = PageStyle::default();
-        for (k, v) in s.split(';').filter_map(|kv| kv.split_once('=')) {
-            match k {
-                "paper" => p.paper = unhex(v).unwrap_or(p.paper),
-                "lines" => p.lines = match v { "blank" => Lines::Blank, "grid" => Lines::Grid, _ => Lines::Ruled },
-                "spacing" => p.spacing = v.parse().ok().filter(|v: &f32| (2.0..=500.0).contains(v)).unwrap_or(p.spacing),
-                "line" => p.line_color = unhex(v).unwrap_or(p.line_color),
-                "margin" => p.margin = v == "1",
-                "margin_color" => p.margin_color = unhex(v).unwrap_or(p.margin_color),
-                _ => {}
+        let mut p = PageStyle { text: s.into(), look: Look::default() };
+        for (key, value) in s.split(';').filter_map(|part| part.split_once('=')) {
+            p.look.read(key, value);
+        }
+        for (key, value) in Look::default().known() {
+            if s.split(';').all(|part| key_of(part) != key) {
+                p.put(key, &value);
             }
         }
         p
+    }
+    pub fn encode(&self) -> String {
+        self.text.clone()
+    }
+    pub fn look(&self) -> &Look {
+        &self.look
+    }
+
+    /// One part in place of all with this key, or at the end if there are none.
+    fn put(&mut self, key: &str, value: &str) {
+        let new = format!("{key}={value}");
+        let mut parts: Vec<&str> = self.text.split(';').filter(|_| !self.text.is_empty()).collect();
+        let at = parts.iter().position(|p| key_of(p) == key).unwrap_or(parts.len());
+        parts.retain(|p| key_of(p) != key);
+        parts.insert(at, &new);
+        self.text = parts.join(";");
+    }
+    /// The user chose a value, maybe the one that was shown already because the stored one could not be read.
+    fn choose(&mut self, key: &str, f: impl FnOnce(&mut Look)) {
+        f(&mut self.look);
+        let value = self.look.known().into_iter().find(|k| k.0 == key).expect("one of the known keys").1;
+        self.put(key, &value);
+    }
+    pub fn set_paper(&mut self, v: [u8; 3]) {
+        self.choose("paper", |l| l.paper = v);
+    }
+    pub fn set_lines(&mut self, v: Lines) {
+        self.choose("lines", |l| l.lines = v);
+    }
+    /// Ignores a distance that could not be read again.
+    pub fn set_spacing(&mut self, v: f32) {
+        if good_spacing(&v) {
+            self.choose("spacing", |l| l.spacing = v);
+        }
+    }
+    pub fn set_line_color(&mut self, v: [u8; 3]) {
+        self.choose("line", |l| l.line_color = v);
+    }
+    pub fn set_margin(&mut self, v: bool) {
+        self.choose("margin", |l| l.margin = v);
+    }
+    pub fn set_margin_color(&mut self, v: [u8; 3]) {
+        self.choose("margin_color", |l| l.margin_color = v);
+    }
+
+    /// The same look for a new page. Leaves out the keys that are not known here: they may be about what is on the
+    /// old page, and there they stay.
+    pub fn for_new_page(&self) -> PageStyle {
+        let known = self.look.known();
+        let parts: Vec<&str> = self.text.split(';').filter(|p| known.iter().any(|k| k.0 == key_of(p))).collect();
+        PageStyle { text: parts.join(";"), look: self.look }
     }
 }
 
@@ -210,9 +314,30 @@ pub fn unhex(s: &str) -> Option<[u8; 3]> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
-    Notebook = 1,
-    Section = 2,
-    Page = 3,
+    Notebook,
+    Section,
+    Page,
+    /// Something a newer version made. It can be listed, renamed, moved, deleted and restored, but not opened.
+    Other(i64),
+}
+
+impl Kind {
+    pub fn from_code(code: i64) -> Kind {
+        match code {
+            1 => Kind::Notebook,
+            2 => Kind::Section,
+            3 => Kind::Page,
+            _ => Kind::Other(code),
+        }
+    }
+    pub fn code(self) -> i64 {
+        match self {
+            Kind::Notebook => 1,
+            Kind::Section => 2,
+            Kind::Page => 3,
+            Kind::Other(code) => code,
+        }
+    }
 }
 
 /// A notebook, section or page.
@@ -403,10 +528,11 @@ pub fn encode_ink(s: &Stroke) -> Vec<u8> {
 }
 
 pub fn decode_ink(mut d: &[u8]) -> Option<Stroke> {
-    if d.len() < 10 || d[0] != INK_V1 {
+    // A flag that is not known here would be lost when the stroke is saved again.
+    if d.len() < 10 || d[0] != INK_V1 || d[1] > 1 {
         return None;
     }
-    let (highlighter, color) = (d[1] & 1 != 0, [d[2], d[3], d[4]]);
+    let (highlighter, color) = (d[1] == 1, [d[2], d[3], d[4]]);
     let width_pt = f32::from_le_bytes(d[5..9].try_into().ok()?);
     d = &d[9..];
     let n = get(&mut d)?;
@@ -428,12 +554,13 @@ pub fn decode_ink(mut d: &[u8]) -> Option<Stroke> {
 pub fn encode_body(b: &Body) -> (i64, Vec<u8>) {
     match b {
         Body::Ink(s) => (KIND_INK, encode_ink(s)),
-        Body::Image { asset, rect } => {
+        Body::Image { asset, rect, more } => {
             let mut o = vec![1u8];
             o.extend(asset.to_le_bytes());
             for v in [rect.x0, rect.y0, rect.x1, rect.y1] {
                 o.extend(v.to_le_bytes());
             }
+            o.extend(more);
             (KIND_IMAGE, o)
         }
         Body::Unknown { kind, data, .. } => (*kind, data.clone()),
@@ -447,7 +574,7 @@ pub fn decode_body(kind: i64, asset: Option<Id>, d: &[u8]) -> Body {
         KIND_IMAGE if d.len() >= 25 && d[0] == 1 => {
             let f = |i: usize| f32::from_le_bytes(d[9 + i * 4..13 + i * 4].try_into().unwrap());
             let asset = i64::from_le_bytes(d[1..9].try_into().unwrap());
-            Some(Body::Image { asset, rect: Rect { x0: f(0), y0: f(1), x1: f(2), y1: f(3) } })
+            Some(Body::Image { asset, rect: Rect { x0: f(0), y0: f(1), x1: f(2), y1: f(3) }, more: d[25..].to_vec() })
         }
         _ => None,
     };
@@ -496,10 +623,45 @@ mod tests {
 
     #[test]
     fn styles_and_pens_round_trip() {
-        let s = PageStyle { lines: Lines::Grid, spacing: 14.17, margin: false, ..Default::default() };
+        let mut s = PageStyle::default();
+        s.set_lines(Lines::Grid);
+        s.set_spacing(14.17);
+        s.set_margin(false);
+        s.set_paper([1, 2, 3]);
+        s.set_line_color([4, 5, 6]);
+        s.set_margin_color([7, 8, 9]);
+        let look = Look { paper: [1, 2, 3], lines: Lines::Grid, spacing: 14.17, line_color: [4, 5, 6], margin: false, margin_color: [7, 8, 9] };
+        assert_eq!((s.look(), s.encode().split(';').count()), (&look, 6));
         assert_eq!(PageStyle::decode(&s.encode()), s);
-        assert_eq!(PageStyle::decode("future=1;spacing=junk"), PageStyle::default());
+        let odd = PageStyle::decode("future=1;spacing=junk");
+        assert_eq!(odd.look(), PageStyle::default().look());
+        assert!(odd.encode().starts_with("future=1;spacing=junk;paper="));
+        assert_eq!(PageStyle::decode(&odd.encode()), odd);
         assert_eq!(decode_pens(&encode_pens(&default_pens())), default_pens());
+    }
+
+    #[test]
+    fn only_choosing_a_value_replaces_what_could_not_be_read() {
+        // Whatever is not chosen stays as it is, with repeated and empty parts.
+        let odd = "x=1;lines=grid;lines=dots;x=2;;later;paper=;spacing=20;margin=1;line=000000;margin_color=000000";
+        let mut s = PageStyle::decode(odd);
+        assert_eq!((s.encode().as_str(), s.look().lines), (odd, Lines::Grid));
+        s.set_margin(false);
+        assert_eq!(s.encode(), odd.replace("margin=1", "margin=0"));
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0, 501.0] {
+            s.set_spacing(bad);
+        }
+        assert_eq!((s.look().spacing, s.encode()), (20.0, odd.replace("margin=1", "margin=0")));
+        s.set_lines(Lines::Grid);
+        assert_eq!(s.encode(), odd.replace("margin=1", "margin=0").replace("lines=grid;lines=dots", "lines=grid"));
+        // Also the default, at once or after something else.
+        for first in [None, Some(Lines::Grid)] {
+            let mut s = PageStyle::decode("lines=dots");
+            assert_eq!(s.look().lines, Lines::Ruled);
+            first.into_iter().for_each(|l| s.set_lines(l));
+            s.set_lines(Lines::Ruled);
+            assert!(s.encode().starts_with("lines=ruled;") && !s.encode().contains("dots"));
+        }
     }
 
     #[test]

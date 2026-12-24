@@ -20,7 +20,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const APP_ID: i64 = 0x4E49_4E4B; // "NINK"
-const VERSION: i64 = 1;
+/// The format of a library, in its `user_version`. A program refuses a library with a higher one.
+///
+/// A newer program may add these without a new version, because this one keeps them as they are when it saves again:
+/// - keys and values in a page style, which is in `node.style` and in the setting `page_style`;
+/// - item kinds, item data that starts with another byte, and more data after an image of version 1;
+/// - node kinds, settings with other names, and tables.
+///
+/// Anything else needs a new version, with a step in `STEPS`. A new column would be emptied by INSERT OR REPLACE.
+/// Above all, `item.asset` must be the only way in which anything uses an asset: on closing, every other asset is
+/// deleted. So a PDF page or a picture in a page style needs a new version too.
+const VERSION: i64 = 2;
+/// What turns each version into the next one, starting with version 1.
+pub(crate) const STEPS: [&str; VERSION as usize - 1] = [
+    // 1 to 2: the tables are the same. But programs of version 1 throw away what they cannot read in a page style, so
+    // they must not open a library in which something may be stored there that they do not know.
+    ADDED,
+];
 /// `Error::code` when somebody has the library open already.
 pub const ALREADY_OPEN: i32 = -10;
 /// Not a stroke, so not something a draft can hold.
@@ -50,7 +66,7 @@ CREATE TABLE setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE draft(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, z INTEGER NOT NULL, data BLOB NOT NULL);
 ";
 
-/// Added to version 1 later. Programs that do not know these tables ignore them, so the version stays the same.
+/// Added to version 1 later, so they may be missing there. Programs that do not know these tables ignore them.
 /// `origin` is empty in a library. In a backup it is the file name of the library it was made from.
 const ADDED: &str = "
 CREATE TABLE IF NOT EXISTS identity(id TEXT NOT NULL, origin BLOB);
@@ -141,6 +157,9 @@ pub struct Contents {
     pub kept_draft: Option<String>,
     /// There was no library here before. Worth a warning if there should have been.
     pub created: bool,
+    /// The library had an older format and was upgraded. This is a complete copy from before that, which older
+    /// programs can open. Nothing ever deletes it.
+    pub old_copy: Option<PathBuf>,
 }
 
 pub struct Store {
@@ -150,6 +169,8 @@ pub struct Store {
     /// See `Store::waiting`.
     waiting: Arc<[AtomicUsize; 2]>,
     ticket: u64,
+    /// The file itself and not a link to it, so that a backup is of this library whatever happens to the link. On
+    /// Windows it is the path that was given to `open`, for the reason given there.
     pub path: PathBuf,
 }
 
@@ -202,6 +223,10 @@ fn check_owner(app: i64, version: i64) -> Result<()> {
     if app != APP_ID {
         return Err(Error { code: -2, message: "this file is not a NightInk library".into() });
     }
+    if version < 1 {
+        // Every program has always written both numbers in one transaction, so nothing is known about such a file.
+        return Err(Error { code: -2, message: "this file says that it is a NightInk library, but not in which version of the format".into() });
+    }
     if version > VERSION {
         return Err(Error { code: -3, message: "these notes were saved by a newer version of NightInk".into() });
     }
@@ -242,6 +267,16 @@ pub(crate) fn inspect(path: &Path) -> Result<bool> {
     if let Some(h) = wal::header(&wal).map_err(|e| failed(&wal, e))? {
         let number = |at: usize| i32::from_be_bytes(h[at..at + 4].try_into().unwrap()) as i64;
         check_owner(number(68), number(60))?;
+        if app == APP_ID && check_owner(app, version).is_ok() && number(60) < version {
+            // No program does this. The file was replaced, by a backup for instance, and this belongs to the old one.
+            return Err(Error {
+                code: -7,
+                message: format!(
+                    "{wal:?} is from an older format than {path:?}, so it belongs to another copy of these notes and would damage \
+                     this one. It may hold notes that are nowhere else. Move it to another folder, do not delete it, and open the notes again"
+                ),
+            });
+        }
         if blank {
             // A new library of which everything is still in the -wal. Nothing in the file can be lost.
             return Ok(true);
@@ -254,10 +289,62 @@ fn owner(db: &Db) -> Result<(i64, i64)> {
     Ok((db.int("PRAGMA application_id", &[])?.unwrap_or(0), db.int("PRAGMA user_version", &[])?.unwrap_or(0)))
 }
 
-/// Makes the tables in a new library, and what is missing in an older one. True if it is new.
-fn setup(db: &Db) -> Result<bool> {
+/// Turns a library of an older version into one of this version, all in one transaction. First makes a copy of the old
+/// one, and writes nothing without that. Returns where the copy is, or None if there was nothing to do. `copy` also
+/// returns what protects the copy until this has ended.
+///
+/// Programs from before the editor lock (commit 3665607) must be closed. What they save during the copy is noticed
+/// here, but one that goes on writing after the upgrade would not know the new format.
+pub(crate) fn upgrade<L>(db: &Db, steps: &[&str], copy: impl FnOnce(i64) -> Result<(PathBuf, L)>) -> Result<Option<PathBuf>> {
+    // The first number changes when anybody else commits something.
+    let state = |db: &Db| Ok::<_, Error>((db.int("PRAGMA data_version", &[])?, owner(db)?));
+    let before = state(db)?;
+    let (app, version) = before.1;
+    let newest = steps.len() as i64 + 1;
+    if app != APP_ID || !(1..newest).contains(&version) {
+        return Ok(None);
+    }
+    let failed = |what: String, e: Error| Error {
+        code: e.code,
+        message: format!("these notes are in the format of an older NightInk, and {what} ({})", e.message),
+    };
+    let (copy, _lock) = copy(version).map_err(|e| {
+        let what = "they were not upgraded, because no copy of them could be made first. NightInk has changed nothing in \
+                    them. Make sure that the disk has room for another copy, and that the folder \"backups\" next to them can \
+                    be written. If you move or copy them to another place or a shorter path, take the file with the same \
+                    name and \"-wal\" at the end along, if there is one";
+        failed(what.into(), e)
+    })?;
+    let upgraded = db.transaction(|db| {
+        backup::step("upgrade")?;
+        if state(db)? != before {
+            return Err(Error { code: -8, message: "another program has changed them meanwhile; close it and try again".into() });
+        }
+        for (from, sql) in (1..).zip(steps).skip(version as usize - 1) {
+            db.exec(&format!("{sql}; PRAGMA user_version={}", from + 1))?;
+        }
+        backup::step("upgraded")
+    });
+    let Err(e) = upgraded else { return Ok(Some(copy)) };
+    // Without this, every try would leave one more copy. But it goes only if the old library is certainly all there:
+    // not after IOERR, CORRUPT or NOTADB, and only if a new transaction can begin and finds every page in order.
+    let all_there = |db: &Db| {
+        let mut st = db.prepare("PRAGMA quick_check")?;
+        Ok(owner(db)? == before.1 && st.next()? && st.text(0) == "ok")
+    };
+    if !matches!(e.code & 0xff, 10 | 11 | 26) && db.transaction(all_there).unwrap_or(false) {
+        let _ = std::fs::remove_file(copy);
+        return Err(failed("upgrading them failed. NightInk has changed nothing in them. Try again".into(), e));
+    }
+    Err(failed(format!("upgrading them failed. A complete copy from before that is in {copy:?}; keep it. Try again"), e))
+}
+
+/// Makes the tables in a new library, upgrades an older one, and adds what is missing. Whether it is new, and the copy
+/// from before an upgrade.
+fn setup(db: &Db, path: &Path) -> Result<(bool, Option<PathBuf>)> {
     // FULL makes every commit wait until the data is really on the disk.
     db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
+    let old_copy = upgrade(db, &STEPS, |version| backup::before_upgrade(db, path, version))?;
     // All or nothing, so a crash leaves either no library or a whole one.
     let new = db.transaction(|db| {
         let (app, version) = owner(db)?;
@@ -274,7 +361,7 @@ fn setup(db: &Db) -> Result<bool> {
         Ok(new)
     })?;
     db.exec("PRAGMA journal_mode=WAL")?;
-    Ok(new)
+    Ok((new, old_copy))
 }
 
 /// What tells this library from all others: 32 random digits. A copy of the file has the same.
@@ -310,11 +397,7 @@ pub(crate) fn read_contents(db: &Db) -> Result<Contents> {
         nodes.push(Node {
             id: st.int(0),
             parent: st.opt_int(1),
-            kind: match st.int(2) {
-                1 => Kind::Notebook,
-                2 => Kind::Section,
-                _ => Kind::Page,
-            },
+            kind: Kind::from_code(st.int(2)),
             name: st.text(3),
             pos: st.real(4),
             level: st.int(5),
@@ -330,7 +413,7 @@ pub(crate) fn read_contents(db: &Db) -> Result<Contents> {
         settings.insert(st.text(0), st.text(1));
     }
     let next = |table: &str| db.int(&format!("SELECT max(id) FROM {table}"), &[]).map(|v| v.unwrap_or(0) + 1);
-    Ok(Contents { nodes, settings, next_node: next("node")?, next_item: next("item")?, next_asset: next("asset")?, recovered_stroke: false, kept_draft: None, created: false })
+    Ok(Contents { nodes, settings, next_node: next("node")?, next_item: next("item")?, next_asset: next("asset")?, recovered_stroke: false, kept_draft: None, created: false, old_copy: None })
 }
 
 /// Turns the stroke that was in progress when the app died into a normal one. One that cannot be put back is moved
@@ -346,7 +429,7 @@ fn recover_draft(db: &Db) -> Result<(bool, Option<String>)> {
         let (mut restored, mut kept) = (false, None);
         for (id, page, z, data) in drafts {
             let saved = db.int("SELECT page=? AND kind=? AND data=? FROM item WHERE id=?", &[page.into(), KIND_INK.into(), data.as_slice().into(), id.into()])?;
-            let on_page = db.int("SELECT 1 FROM node WHERE id=? AND kind=?", &[page.into(), (Kind::Page as i64).into()])?.is_some();
+            let on_page = db.int("SELECT 1 FROM node WHERE id=? AND kind=?", &[page.into(), Kind::Page.code().into()])?.is_some();
             let why = match (saved, decode_ink(&data)) {
                 (Some(1), _) => continue, // Exactly this stroke is on its page already.
                 (Some(_), _) => "something else was saved under its number",
@@ -403,7 +486,7 @@ fn save_one(db: &Db, op: &Op) -> Result<()> {
         Op::PutNode(n) => db.run(
             "INSERT OR REPLACE INTO node(id,parent,kind,name,pos,level,color,created,modified,deleted,style) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             &[
-                n.id.into(), n.parent.into(), (n.kind as i64).into(), n.name.as_str().into(), n.pos.into(), n.level.into(),
+                n.id.into(), n.parent.into(), n.kind.code().into(), n.name.as_str().into(), n.pos.into(), n.level.into(),
                 hex(n.color).as_str().into(), n.created.into(), now().into(), n.deleted.into(), n.style.encode().as_str().into(),
             ],
         ),
@@ -498,6 +581,9 @@ impl Store {
     /// computer. Next to the library is an empty file for that, with "-editor" after its name. It means nothing by
     /// itself and stays. Not noticed are other names of the file (hard links) on Windows, other computers that use
     /// the same network folder, and copies that a sync service keeps.
+    ///
+    /// A library of an older format is copied and upgraded first, which takes as long as making and checking a backup.
+    /// See `Contents::old_copy`.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Result<(Store, Contents)> {
         exact_name(path)?;
         make_folder_of(path)?;
@@ -519,10 +605,10 @@ impl Store {
         let backup = backup::lock_to_open(&file)?;
         let editor = lock_editor(&file, &editor)?;
         let db = if inspect(used)? { Db::open_existing(used)? } else { Db::open(used)? };
-        let created = setup(&db)?;
+        let (created, old_copy) = setup(&db, used)?;
         drop(backup);
         let (recovered_stroke, kept_draft) = recover_draft(&db)?;
-        let contents = Contents { recovered_stroke, kept_draft, created, ..read_contents(&db)? };
+        let contents = Contents { recovered_stroke, kept_draft, created, old_copy, ..read_contents(&db)? };
         let (tx, rx) = channel();
         let (etx, events) = channel();
         let waiting = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
@@ -536,7 +622,7 @@ impl Store {
                 left
             })
             .map_err(|e| Error { code: -4, message: e.to_string() })?;
-        Ok((Store { tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: path.into() }, contents))
+        Ok((Store { tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: used.into() }, contents))
     }
 
     fn send(&self, r: Request) {
@@ -629,9 +715,9 @@ fn size(op: &Op) -> usize {
         Op::PutItem { item, .. } | Op::Draft { item, .. } => match &item.body {
             Body::Ink(s) => size_of::<Item>() + size_of_val(&s.samples[..]),
             Body::Unknown { data, .. } => size_of::<Item>() + data.len(),
-            Body::Image { .. } => size_of::<Item>(),
+            Body::Image { more, .. } => size_of::<Item>() + more.len(),
         },
-        Op::PutNode(n) => size_of::<Node>() + n.name.len(),
+        Op::PutNode(n) => size_of::<Node>() + n.name.len() + n.style.encode().len(),
         Op::PutSetting { key, value } => key.len() + value.len(),
         Op::PutAsset { data, .. } => data.len(),
         Op::Purge(ids) => size_of_val(&ids[..]),

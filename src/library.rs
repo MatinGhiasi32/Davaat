@@ -107,7 +107,7 @@ impl Library {
             color: COLORS[(id as usize) % COLORS.len()],
             created: unix_ms(),
             deleted: None,
-            style: like.map_or_else(|| self.default_style(), |n| n.style),
+            style: like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page()),
         };
         (id, vec![self.put(n)])
     }
@@ -182,15 +182,15 @@ impl Library {
         let mut edit = vec![];
         let old_section = n.parent.and_then(|p| self.nodes.get(&p));
         let old_book = match n.kind {
-            Kind::Page => old_section.and_then(|s| s.parent),
-            _ => n.parent,
+            Kind::Page | Kind::Other(_) => old_section.and_then(|s| s.parent),
+            Kind::Notebook | Kind::Section => n.parent,
         };
         let book = old_book.filter(|b| self.alive(*b)).or_else(|| self.children(None).first().map(|n| n.id)).unwrap_or_else(|| {
             let (b, e) = self.create(Kind::Notebook, None, "Recovered", 0);
             edit.extend(e);
             b
         });
-        let parent = if n.kind == Kind::Page {
+        let parent = if matches!(n.kind, Kind::Page | Kind::Other(_)) {
             self.children(Some(book)).iter().find(|s| s.name == "Recovered").map(|s| s.id).unwrap_or_else(|| {
                 let (s, e) = self.create(Kind::Section, Some(book), "Recovered", usize::MAX);
                 edit.extend(e);
@@ -251,7 +251,7 @@ mod tests {
     use super::*;
 
     fn lib() -> Library {
-        let c = Contents { nodes: vec![], settings: HashMap::new(), next_node: 1, next_item: 1, next_asset: 1, recovered_stroke: false, kept_draft: None, created: true };
+        let c = Contents { nodes: vec![], settings: HashMap::new(), next_node: 1, next_item: 1, next_asset: 1, recovered_stroke: false, kept_draft: None, created: true, old_copy: None };
         Library::new(c)
     }
     fn names(l: &Library, p: Id) -> String {
