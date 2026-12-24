@@ -1598,13 +1598,19 @@ fn a_link_switched_during_opening_locks_what_is_edited() {
     };
     switch(files[0]);
     let stop = std::sync::atomic::AtomicBool::new(false);
+    let refused = AtomicU32::new(0);
     let wrong: Vec<String> = std::thread::scope(|s| {
         s.spawn(|| (0..).take_while(|_| !stop.load(Ordering::Relaxed)).for_each(|k: usize| switch(files[k % 2])));
         // No panic in here: the other thread would go on for ever.
         let one = |_| {
-            let (_s, c) = match Store::open(&link, || {}) {
-                Ok(o) => o,
-                Err(e) => return Some(e.message),
+            let (_s, c) = loop {
+                match Store::open(&link, || {}) {
+                    Ok(o) => break o,
+                    // Seen once in this test. A program that only replaced a link and looked it up was told about once
+                    // in 40,000 times that it leads to a folder. Refusing is safe then, but it must stay rare.
+                    Err(e) if e.message.ends_with("a link to something that is not a file") && refused.fetch_add(1, Ordering::Relaxed) < 5 => {}
+                    Err(e) => return Some(e.message),
+                }
             };
             let taken = |f: &&str| Store::open(&dir.join(f), || {}).is_err_and(|e| e.code == ALREADY_OPEN);
             let locked: Vec<&str> = files.into_iter().filter(taken).collect();
@@ -1928,15 +1934,27 @@ const THE_REST: &str = "SELECT 'draft '||id||hex(data) FROM draft UNION ALL SELE
 
 #[test]
 fn a_library_of_version_1_is_upgraded_and_a_copy_stays() {
+    upgrade_from(1);
+}
+
+/// Its tables are the same.
+#[test]
+fn a_library_of_version_2_is_upgraded_too() {
+    upgrade_from(2);
+}
+
+fn upgrade_from(old: i64) {
     let t = temp("version-1");
     version_1(&t);
+    Db::open(&t).unwrap().exec(&format!("PRAGMA user_version={old}")).unwrap();
+    let old = old.to_string();
     let version = |p: &Path| rows(p, "PRAGMA user_version");
     let all = |p: &Path| [ALL_ITEMS, ALL_NODES, ALL_SETTINGS, THE_REST].map(|q| rows(p, q));
     let before = all(&t);
-    assert_eq!((version(&t), before.each_ref().map(|r| r.len())), (vec!["1".into()], [4, 4, 2, 2]));
+    assert_eq!((version(&t), before.each_ref().map(|r| r.len())), (vec![old.clone()], [4, 4, 2, 2]));
     // Neither a backup of today, nor seven of them, are in place of the copy.
     let daily = daily_backup(&t).unwrap().unwrap();
-    assert_eq!(version(&t), ["1"], "a backup does not upgrade anything");
+    assert_eq!(version(&t), [old.clone()], "a backup does not upgrade anything");
 
     let (s, c) = Store::open(&t, || {}).unwrap();
     let copy = c.old_copy.clone().expect("a copy of the old library");
@@ -1945,17 +1963,19 @@ fn a_library_of_version_1_is_upgraded_and_a_copy_stays() {
     let look = Look { lines: Lines::Grid, spacing: 14.17, margin: false, paper: [1, 2, 3], ..Default::default() };
     assert_eq!([l.nodes[&3].style.look(), l.nodes[&4].style.look(), l.default_style().look()], [&look; 3]);
     assert_eq!(l.nodes[&1].style, PageStyle::default());
+    let style = &l.nodes[&3].style;
+    assert_eq!((style.size(), style.breaks(), style.groups()), (Size::A4, vec![], vec![]));
     assert_eq!(l.nodes[&3].name, "it's a page; یادداشت");
     let ids = |p| s.read_page(p).unwrap().iter().map(|i| i.id).collect::<Vec<_>>();
     assert_eq!((ids(3), ids(4)), (vec![1, 2, 3, 5], vec![4]));
     assert_eq!(s.read_asset(1), Some(b"picture".to_vec()));
     s.close().unwrap();
-    assert_eq!(version(&t), ["2"]);
+    assert_eq!(version(&t), ["3"]);
     let after = all(&t);
     assert_eq!((&after[0][..4], &after[1..3]), (&before[0][..], &before[1..3]), "what was there is exactly as it was");
 
     // The copy is the old library, for old programs, and complete with the stroke that was not finished.
-    assert_eq!((version(&copy), all(&copy)), (vec!["1".into()], before.clone()));
+    assert_eq!((version(&copy), all(&copy)), (vec![old.clone()], before.clone()));
     assert_eq!(rows(&copy, "PRAGMA integrity_check"), ["ok"]);
     let bytes = std::fs::read(&copy).unwrap();
     make_old(&copy);
@@ -2021,8 +2041,12 @@ fn an_older_wal_file_is_never_mixed_into_a_newer_library() {
         assert_eq!(now.remove(plus(Path::new("notes.db"), "-editor").as_os_str()).is_some(), lock_file);
         assert!(now == before);
     }
-    // What the message says helps.
+    // What the message says helps, in this order.
+    let e = Store::open(&t, || {}).err().unwrap().message;
+    let at = ["close every NightInk", "copy both files together", "move ", "do not come back"].map(|what| e.find(what).expect(what));
+    assert!(at.is_sorted(), "{e}");
     std::fs::create_dir(t.dir.join("away")).unwrap();
+    copy_live(&t, &t.dir.join("away/both.db"));
     std::fs::rename(&wal, t.dir.join("away/notes.db-wal")).unwrap();
     assert_eq!(read_all(&t).len(), 1);
 }
@@ -2049,13 +2073,13 @@ fn an_upgrade_that_is_still_in_the_wal_file_survives_a_crash() {
     let killed = t.dir.join("killed.db");
     copy_live(&t, &killed);
     assert_eq!(version_in(&std::fs::read(&killed).unwrap()), 1);
-    assert_eq!(nightink::wal::header(&plus(&killed, "-wal")).unwrap().map(|h| version_in(&h)), Some(2));
+    assert_eq!(nightink::wal::header(&plus(&killed, "-wal")).unwrap().map(|h| version_in(&h)), Some(3));
     drop(s);
     let (s, c) = Store::open(&killed, || {}).unwrap();
     assert!(c.old_copy.is_none() && c.settings["late"] == "x");
     assert_eq!(s.read_page(3).unwrap().len(), 4);
     s.close().unwrap();
-    assert_eq!(rows(&killed, "PRAGMA user_version"), ["2"]);
+    assert_eq!(rows(&killed, "PRAGMA user_version"), ["3"]);
 }
 
 /// The number and our name have always been written together, so nothing is known about a file like this.
@@ -2220,4 +2244,320 @@ fn a_store_knows_where_its_library_really_is() {
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink("other.db", &link).unwrap();
     assert_eq!(read_all(&daily_backup(&s.path).unwrap().unwrap()), [first]);
+}
+
+// ---- numbers -------------------------------------------------------------------------------------
+
+/// A number may still be named somewhere: in a group on a page, or in an edit that could not be saved. So nothing new
+/// may ever get it.
+#[test]
+fn a_number_is_never_given_out_twice() {
+    let t = temp("numbers");
+    let (s, mut l) = open(&t);
+    let (page, e) = l.starter();
+    l.apply(&e);
+    s.save(ops_of(&e));
+    let mut given = BTreeSet::new();
+    let mut take = |l: &mut Library, how: &str| {
+        let (node, _) = l.create(Kind::Page, None, "", 0);
+        let new = [("item", l.item_id()), ("node", node), ("asset", l.asset_id())];
+        assert!(new.iter().all(|n| given.insert(*n)), "{how}: {new:?} again");
+        new.map(|n| n.1)
+    };
+    // Deleted, then closed.
+    let [id, ..] = take(&mut l, "new");
+    s.save(vec![put(page, &ink(id, &mut Rng(1), 1.0))]);
+    s.save(vec![Op::DeleteItem { id }]);
+    s.close().unwrap();
+    // Refused, or never saved at all.
+    let (s, mut l) = open(&t);
+    let [id, ..] = take(&mut l, "after deleting");
+    let mut bad = ink(id, &mut Rng(2), 1.0);
+    bad.bounds.x0 = f32::NAN;
+    s.save(vec![put(page, &bad)]);
+    assert_eq!(s.close().unwrap_err().refused.len(), 1);
+    // Not saved yet, and saved after opening again.
+    let (s, mut l) = open(&t);
+    let [id, node, asset] = take(&mut l, "after a refusal");
+    let db = Db::open(&t).unwrap();
+    db.exec("CREATE TRIGGER no BEFORE INSERT ON node BEGIN SELECT RAISE(ABORT,'not now'); END").unwrap();
+    let mut n = l.nodes[&page].clone();
+    (n.id, n.name) = (node, "late".into());
+    s.save(vec![Op::PutNode(Box::new(n)), Op::PutAsset { id: asset, mime: String::new(), data: Arc::new(vec![1]) }, put(node, &Item::image(id, 1, asset, Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }))]);
+    let left = s.close().unwrap_err().waiting;
+    assert_eq!(left.len(), 3);
+    db.exec("DROP TRIGGER no").unwrap();
+    let (s, mut l) = open(&t);
+    s.save(left);
+    let [new, ..] = take(&mut l, "after opening with unsaved edits");
+    s.save(vec![put(page, &ink(new, &mut Rng(3), 1.0)), Op::Purge(vec![node])]);
+    assert!(s.flush());
+    // Killed, with a stroke that was being drawn and one that nobody ever saved.
+    let [draft, ..] = take(&mut l, "later");
+    s.save(vec![Op::Draft { page, item: Arc::new(ink(draft, &mut Rng(4), 1.0)) }]);
+    assert!(s.flush());
+    take(&mut l, "never saved");
+    let killed = t.dir.join("killed.db");
+    copy_live(&t, &killed);
+    drop((s, l));
+    for round in 0..3 {
+        take(&mut open(&killed).1, &format!("after a crash, {round}"));
+    }
+}
+
+#[test]
+fn an_upgrade_finds_every_number_in_use() {
+    for used in [
+        "INSERT INTO node SELECT 1000,parent,kind,name,pos,level,color,created,modified,deleted,style FROM node WHERE id=3",
+        "UPDATE item SET id=1000 WHERE id=1",
+        "INSERT INTO asset VALUES(1000,'',x'00')",
+        "UPDATE draft SET id=1000",
+        "INSERT INTO kept_draft VALUES(1000,3,1,x'00','',0)",
+    ] {
+        let t = temp("in-use");
+        version_1(&t);
+        let db = Db::open(&t).unwrap();
+        db.exec(used).unwrap();
+        assert_eq!(db.int("SELECT changes()", &[]).unwrap(), Some(1), "{used}");
+        drop(db);
+        let (_s, mut l) = open(&t);
+        assert_eq!([l.item_id(), l.asset_id(), l.create(Kind::Page, None, "", 0).0], [1001; 3], "{used}");
+    }
+}
+
+// ---- paper, breaks and groups ----------------------------------------------------------------------
+
+#[test]
+fn paper_breaks_and_groups_are_edits_like_any_other() {
+    for old in 0..3 {
+        let t = temp("sheets");
+        if old > 0 {
+            version_1(&t);
+            Db::open(&t).unwrap().exec(&format!("PRAGMA user_version={old}")).unwrap();
+        } else {
+            let (s, mut l) = open(&t);
+            s.save(ops_of(&l.starter().1));
+            s.close().unwrap();
+        }
+        // With something from a newer version next to it.
+        let was = "later=1;paper=0A0B0C;lines=dots;spacing=20;line=133B57;margin=1;margin_color=910000;x";
+        open(&t).0.close().unwrap();
+        Db::open(&t).unwrap().run("UPDATE node SET style=? WHERE id=3", &[was.into()]).unwrap();
+        let edits: [(fn(&mut PageStyle) -> bool, &str); 3] = [
+            (|s| s.set_size(Size::Custom(612.0, 792.5)), ";size=612x792.5"),
+            (|s| s.set_breaks(&[1500.25, 700.0]), ";breaks=700,1500.25"),
+            (|s| s.set_groups(&[vec![3, 1], vec![1 << 33, 7, 3]]), ";keep=1+3,3+7+8589934592"),
+        ];
+        let stored = |p: &Path| rows(p, "SELECT style FROM node WHERE id=3").remove(0);
+        // Saves it, and returns what is there after a crash and after closing.
+        let run = |e: Edit| {
+            let (s, _) = open(&t);
+            s.save(ops_of(&e));
+            assert!(s.flush());
+            let killed = t.dir.join("killed.db");
+            copy_live(&t, &killed);
+            let there = open(&killed).1.nodes[&3].style.encode();
+            s.close().unwrap();
+            assert_eq!(stored(&t), there);
+            let l = open(&t).1;
+            assert_eq!(l.nodes[&3].style.encode(), there);
+            (l, there)
+        };
+        let (mut l, mut h, mut texts) = (open(&t).1, History::default(), vec![was.to_string()]);
+        for (f, adds) in edits {
+            let e = l.change(3, |n| assert!(f(&mut n.style)));
+            assert_eq!(e.len(), 1);
+            h.push(e.clone());
+            texts.push(format!("{}{adds}", texts.last().unwrap()));
+            let there;
+            (l, there) = run(e);
+            assert_eq!(&there, texts.last().unwrap());
+            assert!(l.change(3, |n| assert!(f(&mut n.style))).is_empty(), "the same again is no edit");
+        }
+        let style = &l.nodes[&3].style;
+        assert_eq!((style.size(), style.breaks()), (Size::Custom(612.0, 792.5), vec![700.0, 1500.25]));
+        assert_eq!(style.groups(), [vec![1, 3], vec![3, 7, 1 << 33]]);
+        for text in texts[..3].iter().rev() {
+            assert_eq!(&run(h.undo().unwrap()).1, text);
+        }
+        assert!(!h.can_undo());
+        for text in &texts[1..] {
+            assert_eq!(&run(h.redo().unwrap()).1, text);
+        }
+        // Taking all away again leaves what was there before.
+        let (l, _) = run(l.change(3, |n| assert!(n.style.set_breaks(&[]) && n.style.set_groups(&[]))));
+        assert_eq!(l.nodes[&3].style.encode(), texts[1]);
+
+        // Refused, handed back, and saved after all.
+        let e = l.change(3, |n| {
+            n.style.set_breaks(&[5.0]);
+            n.pos = f64::NAN;
+        });
+        let (s, _) = open(&t);
+        s.save(ops_of(&e));
+        let mut left = s.close().unwrap_err();
+        assert_eq!((left.refused.len(), stored(&t)), (1, texts[1].clone()));
+        let Op::PutNode(mut n) = left.refused.remove(0).op else { panic!() };
+        n.pos = 1.0;
+        let (s, _) = open(&t);
+        s.save(vec![Op::PutNode(n)]);
+        s.close().unwrap();
+        assert_eq!(open(&t).1.nodes[&3].style.breaks(), [5.0]);
+    }
+}
+
+#[test]
+fn a_group_never_gets_an_item_that_the_user_did_not_choose() {
+    let t = temp("groups");
+    let (s, mut l) = open(&t);
+    let (page, e) = l.starter();
+    l.apply(&e);
+    s.save(ops_of(&e));
+    let items = [1, 2, 3].map(|n| Arc::new(ink(l.item_id(), &mut Rng(n), n as f32)));
+    let ids = items.each_ref().map(|i| i.id);
+    s.save(items.iter().map(|i| Op::PutItem { page, item: i.clone() }).collect());
+    let e = l.change(page, |n| assert!(n.style.set_groups(&[ids.to_vec()])));
+    l.apply(&e);
+    s.save(ops_of(&e));
+    // Deleting does not change the group, so undoing it brings the item back into it.
+    let mut h = History::default();
+    let gone = |i: &Arc<Item>| vec![Change::Item { page, id: i.id, before: Some(i.clone()), after: None }];
+    h.push(gone(&items[2]));
+    s.save(ops_of(&gone(&items[2])));
+    s.save(ops_of(&h.undo().unwrap()));
+    assert!(s.read_page(page).unwrap().iter().any(|i| i.id == ids[2]));
+    s.save(ops_of(&h.redo().unwrap()));
+    // Another page, with a group of its own, is removed for good.
+    let (other, e) = l.create(Kind::Page, l.nodes[&page].parent, "", 1);
+    l.apply(&e);
+    let lost = ink(l.item_id(), &mut Rng(4), 1.0);
+    s.save(ops_of(&e));
+    s.save(vec![put(other, &lost)]);
+    let e = l.change(other, |n| assert!(n.style.set_groups(&[vec![ids[0], lost.id]])));
+    assert_eq!(e.len(), 1);
+    s.save(ops_of(&e));
+    s.save(vec![Op::Purge(vec![other])]);
+    s.close().unwrap();
+    for round in 0..3 {
+        let (s, mut l) = open(&t);
+        assert_eq!(l.nodes[&page].style.groups(), [ids.to_vec()]);
+        let there: Vec<Id> = s.read_page(page).unwrap().iter().map(|i| i.id).collect();
+        assert_eq!(there.iter().filter(|id| ids.contains(id)).count(), 2, "{round}");
+        let new = ink(l.item_id(), &mut Rng(5), 1.0);
+        assert!(!ids.contains(&new.id) && new.id != lost.id);
+        s.save(vec![put(page, &new)]);
+        s.close().unwrap();
+    }
+}
+
+#[test]
+fn bad_paper_breaks_and_groups_do_no_harm() {
+    let t = temp("bad-sheets");
+    version_1(&t);
+    open(&t).0.close().unwrap();
+    let many = |s: &str| vec![s; 300_000].join(",");
+    let bad = format!(
+        "size=NaNxinf;size=;size;breaks=NaN,-5,0,,inf,1e39,x,12,{};keep=a+b,+,,-1+0,9223372036854775808+4,1+x+2,{};paper=010203;lines=grid",
+        many("7"),
+        many("3+4"),
+    );
+    Db::open(&t).unwrap().run("UPDATE node SET style=? WHERE id=3", &[bad.as_str().into()]).unwrap();
+    let (s, l) = open(&t);
+    let style = &l.nodes[&3].style;
+    assert_eq!((style.size(), style.breaks(), style.look().paper, style.look().lines), (Size::A4, vec![7.0, 12.0], [1, 2, 3], Lines::Grid));
+    let groups = style.groups();
+    assert_eq!(groups[..2], [[1, 2], [3, 4]]);
+    assert!(groups.concat().len() <= 10_000);
+    assert_eq!(s.read_page(3).unwrap().len(), 4);
+    // Another edit of the page keeps it all. Choosing again replaces it.
+    s.save(ops_of(&l.change(3, |n| n.name = "other".into())));
+    s.close().unwrap();
+    let l = open(&t).1;
+    assert!(l.nodes[&3].style.encode().starts_with(&bad));
+    let e = l.change(3, |n| assert!(n.style.set_size(Size::A4) && n.style.set_breaks(&[8.0]) && n.style.set_groups(&[])));
+    let (s, _) = open(&t);
+    s.save(ops_of(&e));
+    s.close().unwrap();
+    assert!(rows(&t, "SELECT style FROM node WHERE id=3")[0].starts_with("size=a4;breaks=8;paper=010203;lines=grid;"));
+}
+
+/// Whatever is left of the counter, an opening never gives out what a row or a group has, and never gives up.
+#[test]
+fn a_damaged_counter_brings_no_number_back() {
+    const LIMIT: Id = 1 << 62;
+    const TAKEN: Id = 1 << 32;
+    let top = LIMIT - TAKEN;
+    let row = |id: Id| format!("INSERT INTO item SELECT {id},page,kind,z,x0,y0,x1,y1,tall,asset,modified,data FROM item WHERE id=1");
+    let mut damages = vec![
+        "SELECT 1".to_string(),
+        "DROP TABLE next_id".into(),
+        "DROP TABLE next_id; CREATE TABLE next_id(other)".into(),
+        "DELETE FROM next_id".into(),
+        "INSERT INTO next_id VALUES(2)".into(),
+        // Something has a number whose own row is gone.
+        "DELETE FROM next_id; UPDATE item SET asset=900 WHERE id=2".into(),
+        "DELETE FROM next_id; INSERT INTO node SELECT 901,902,kind,name,pos,level,color,created,modified,deleted,style FROM node WHERE id=2".into(),
+        "DELETE FROM next_id; UPDATE item SET page=903 WHERE id=2".into(),
+        row(LIMIT - 1),
+        row(top),
+        row(top - 1),
+        row(i64::MAX),
+        format!("DELETE FROM next_id; {}; {}; {}", row(LIMIT - 1), row(LIMIT / 2), row(i64::MAX)),
+        format!("UPDATE node SET style=replace(style,'keep=1+4','keep=1+4,7+{}')", LIMIT - 1),
+        format!("DELETE FROM next_id; UPDATE node SET style=replace(style,'keep=1+4','keep=1+4,{}+x')", 1i64 << 40),
+    ];
+    damages.extend(["-5", "0", "1", "4", "'x'"].map(|v| format!("UPDATE next_id SET id={v}")));
+    damages.extend([top - 1, top, top + 1, LIMIT, i64::MAX].map(|v| format!("UPDATE next_id SET id={v}")));
+    for damage in &damages {
+        let t = temp("counter");
+        let (s, mut l) = open(&t);
+        let (page, e) = l.starter();
+        l.apply(&e);
+        s.save(ops_of(&e));
+        let ids = [1, 2, 3, 4].map(|n| {
+            let i = ink(l.item_id(), &mut Rng(n), n as f32);
+            s.save(vec![put(page, &i)]);
+            i.id
+        });
+        assert_eq!(ids, [1, 2, 3, 4]);
+        s.save(ops_of(&l.change(page, |n| assert!(n.style.set_groups(&[vec![1, 4]])))));
+        s.save(vec![Op::DeleteItem { id: 4 }]);
+        s.close().unwrap();
+        Db::open(&t).unwrap().exec(damage).unwrap();
+        // Opening can repair this, so a backup of it is worth as much as any other.
+        let backup = daily_backup(&t).unwrap().expect(damage);
+        assert!(daily_backup(&t).unwrap().is_none(), "{damage}: the backup does not count");
+        let mut given = BTreeSet::new();
+        for (round, file) in [&*t, &t, &t, &backup].into_iter().enumerate() {
+            let now = |sql: &str| -> BTreeSet<Id> { rows(file, sql).iter().map(|id| id.parse().unwrap()).collect() };
+            let mut used = now("SELECT id FROM item UNION SELECT id FROM node UNION SELECT id FROM asset UNION SELECT asset FROM item WHERE asset>0 UNION SELECT page FROM item UNION SELECT parent FROM node WHERE parent>0");
+            used.extend(in_groups(file));
+            assert!(used.contains(&4));
+            // What it says is used, if it can be true.
+            let counter = Db::open(file).unwrap().int("SELECT max(id) FROM next_id WHERE typeof(id)='integer'", &[]).ok().flatten();
+            let items = rows(file, "SELECT id FROM item").len();
+            let (s, c) = Store::open(file, || {}).unwrap_or_else(|e| panic!("{damage}: {e}"));
+            let from = c.next_id;
+            assert!(from > 0 && from <= top, "{damage}: {from}");
+            assert!(used.range(from..from + TAKEN).next().is_none(), "{damage}: {from} and {used:?}");
+            assert!(counter.is_none_or(|c| c > top || from >= c), "{damage}: {from} after {counter:?}");
+            let new = Library::new(c).item_id();
+            // One is given out and never saved, so that only a repaired counter knows of it.
+            let saved = round != 1;
+            s.save(if saved { vec![put(page, &ink(new, &mut Rng(9), 1.0))] } else { vec![] });
+            s.close().unwrap();
+            assert_eq!(rows(file, "SELECT id FROM item").len(), items + saved as usize, "{damage}: replaced something");
+            assert!(file == &backup || given.insert(new), "{damage}: {new} again");
+        }
+    }
+    // Nothing at all to go by.
+    let t = temp("counter-empty");
+    open(&t).0.close().unwrap();
+    Db::open(&t).unwrap().exec("UPDATE next_id SET id=-5").unwrap();
+    assert_eq!(open(&t).1.item_id(), 1);
+}
+
+/// All that is named in the groups of all pages.
+fn in_groups(file: &Path) -> Vec<Id> {
+    rows(file, "SELECT style FROM node").iter().flat_map(|s| s.split(';')).filter_map(|p| p.strip_prefix("keep=")).flat_map(|v| v.split([',', '+'])).filter_map(|id| id.parse().ok()).collect()
 }

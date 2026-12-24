@@ -22,9 +22,9 @@ impl Library {
         Library {
             nodes: c.nodes.into_iter().map(|n| (n.id, n)).collect(),
             settings: c.settings,
-            next_node: c.next_node,
-            next_item: c.next_item,
-            next_asset: c.next_asset,
+            next_node: c.next_id,
+            next_item: c.next_id,
+            next_asset: c.next_id,
         }
     }
 
@@ -48,7 +48,10 @@ impl Library {
         }
     }
 
-    pub fn set(&self, key: &str, value: String) -> Edit {
+    pub fn set(&self, key: &str, mut value: String) -> Edit {
+        if key == "page_style" {
+            value = PageStyle::text_for_any_page(&value);
+        }
         let before = self.settings.get(key).cloned().unwrap_or_default();
         if before == value { vec![] } else { vec![Change::Setting { key: key.into(), before, after: value }] }
     }
@@ -96,6 +99,7 @@ impl Library {
         self.next_node += 1;
         // A new page looks like the page before it, so a chosen background carries on.
         let siblings = self.children(parent);
+        let at = at.min(siblings.len());
         let like = at.checked_sub(1).and_then(|i| siblings.get(i)).filter(|_| kind == Kind::Page);
         let n = Node {
             id,
@@ -104,7 +108,8 @@ impl Library {
             name: name.into(),
             pos: self.position(parent, at, &[]),
             level: like.map_or(0, |n| n.level),
-            color: COLORS[(id as usize) % COLORS.len()],
+            // The numbers of each opening start 1 << 32 further on.
+            color: COLORS[(id + (id >> 32)) as usize % COLORS.len()],
             created: unix_ms(),
             deleted: None,
             style: like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page()),
@@ -113,7 +118,7 @@ impl Library {
     }
 
     pub fn default_style(&self) -> PageStyle {
-        self.settings.get("page_style").map_or_else(PageStyle::default, |s| PageStyle::decode(s))
+        self.settings.get("page_style").map_or_else(PageStyle::default, |s| PageStyle::decode(&PageStyle::text_for_any_page(s)))
     }
 
     pub fn change(&self, id: Id, f: impl FnOnce(&mut Node)) -> Edit {
@@ -251,7 +256,7 @@ mod tests {
     use super::*;
 
     fn lib() -> Library {
-        let c = Contents { nodes: vec![], settings: HashMap::new(), next_node: 1, next_item: 1, next_asset: 1, recovered_stroke: false, kept_draft: None, created: true, old_copy: None };
+        let c = Contents { nodes: vec![], settings: HashMap::new(), next_id: 1, recovered_stroke: false, kept_draft: None, created: true, old_copy: None };
         Library::new(c)
     }
     fn names(l: &Library, p: Id) -> String {
@@ -325,5 +330,44 @@ mod tests {
         let e = l.restore(s);
         l.apply(&e);
         assert_eq!(names(&l, s), "bcd");
+    }
+    #[test]
+    fn a_new_page_gets_the_paper_but_not_what_is_about_another_page() {
+        let (mut l, _, s) = setup();
+        let has = |l: &Library, id: Id| {
+            let s = &l.nodes[&id].style;
+            (s.size(), s.breaks().len(), s.groups().len())
+        };
+        let choose = |s: &mut PageStyle, size: Size| assert!(s.set_size(size) && s.set_breaks(&[500.0]) && s.set_groups(&[vec![1, 2]]));
+        let first = l.children(Some(s))[0].id;
+        let wide = Size::Custom(900.0, 300.0);
+        l.apply(&l.change(first, |n| choose(&mut n.style, wide)));
+        let (next, e) = l.create(Kind::Page, Some(s), "", 1);
+        l.apply(&e);
+        assert_eq!((has(&l, first), has(&l, next)), ((wide, 1, 1), (wide, 0, 0)));
+        // The same through the default. What this version does not know may be about a look, and stays in the setting.
+        let mut new = PageStyle::decode("later=1");
+        choose(&mut new, Size::Custom(300.0, 900.0));
+        l.apply(&l.set("page_style", new.encode()));
+        let d = l.default_style();
+        assert_eq!((d.size(), d.breaks().len(), d.groups().len()), (Size::Custom(300.0, 900.0), 0, 0));
+        assert!(l.settings["page_style"].starts_with("later=1;"));
+        assert!(l.set("page_style", new.encode()).is_empty());
+        // Even if they got in there in another way.
+        l.settings.insert("page_style".into(), new.encode());
+        let d = l.default_style();
+        assert_eq!((d.size(), d.breaks().len(), d.groups().len()), (Size::Custom(300.0, 900.0), 0, 0));
+        let (id, e) = l.create(Kind::Page, Some(s), "", 0);
+        l.apply(&e);
+        assert_eq!(has(&l, id), (Size::Custom(300.0, 900.0), 0, 0));
+        // At the end there is a page before it, however far past the end the caller counts.
+        let last = l.children(Some(s)).last().unwrap().id;
+        l.apply(&l.change(last, |n| choose(&mut n.style, wide)));
+        for at in [l.children(Some(s)).len(), 1000, usize::MAX] {
+            let (id, e) = l.create(Kind::Page, Some(s), "", at);
+            l.apply(&e);
+            assert_eq!(l.children(Some(s)).last().unwrap().id, id);
+            assert_eq!(has(&l, id), (wide, 0, 0), "{at}");
+        }
     }
 }

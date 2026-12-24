@@ -27,15 +27,22 @@ const APP_ID: i64 = 0x4E49_4E4B; // "NINK"
 /// - item kinds, item data that starts with another byte, and more data after an image of version 1;
 /// - node kinds, settings with other names, and tables.
 ///
+/// The number of an item, node or asset may also be named in a page style, like the items in `keep`, and in edits that
+/// are not saved yet. So nothing new ever gets a number that was given out before: all come from `next_id`. This holds
+/// for one kind of thing in one library. A backup that is opened, or a copy of the file, goes on with the same numbers.
+///
 /// Anything else needs a new version, with a step in `STEPS`. A new column would be emptied by INSERT OR REPLACE.
 /// Above all, `item.asset` must be the only way in which anything uses an asset: on closing, every other asset is
 /// deleted. So a PDF page or a picture in a page style needs a new version too.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 /// What turns each version into the next one, starting with version 1.
 pub(crate) const STEPS: [&str; VERSION as usize - 1] = [
     // 1 to 2: the tables are the same. But programs of version 1 throw away what they cannot read in a page style, so
     // they must not open a library in which something may be stored there that they do not know.
     ADDED,
+    // 2 to 3: programs of version 2 give the numbers of deleted items to new ones, which would then be in the groups
+    // of the old ones.
+    NUMBERS,
 ];
 /// `Error::code` when somebody has the library open already.
 pub const ALREADY_OPEN: i32 = -10;
@@ -74,6 +81,14 @@ INSERT INTO identity(id) SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SEL
 CREATE TABLE IF NOT EXISTS kept_draft(
   id INTEGER NOT NULL, page INTEGER NOT NULL, z INTEGER NOT NULL, data BLOB NOT NULL, why TEXT NOT NULL, kept INTEGER NOT NULL);
 ";
+
+/// The counter. Each opening leaves one row: the first number that was never given out.
+const NUMBERS: &str = "CREATE TABLE IF NOT EXISTS next_id(id INTEGER NOT NULL)";
+/// Each opening takes this many numbers at once, so none has to be saved when it is used.
+const NUMBERS_PER_OPENING: i64 = 1 << 32;
+/// All numbers are below this, which is enough for a billion openings. Only damage can make a larger one, and none is
+/// ever given out next to it.
+const LAST_NUMBER: i64 = 1 << 62;
 
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -136,9 +151,10 @@ pub struct Refused {
 /// The edits that were not on disk when a library was closed.
 #[derive(Clone, Debug, Default)]
 pub struct Unsaved {
-    /// In order. These could still be saved. Open the library again, save them before anything else, and then close
-    /// and open it once more: the ids that `Contents` gave out may be the ones used here. Closing with everything
-    /// saved also removes images that only these edits use.
+    /// In order. These could still be saved: open the library again and save them before anything else. Closing with
+    /// everything saved removes images that only these edits use. The new `Contents` does not have them yet, so read the
+    /// library again afterwards. Only the very library that they come from may get them, not a backup or a copy of it:
+    /// there the same numbers may mean something else by now.
     pub waiting: Vec<Op>,
     pub refused: Vec<Refused>,
     pub why: String,
@@ -148,9 +164,8 @@ pub struct Unsaved {
 pub struct Contents {
     pub nodes: Vec<Node>,
     pub settings: HashMap<String, String>,
-    pub next_node: Id,
-    pub next_item: Id,
-    pub next_asset: Id,
+    /// Items, nodes and assets made from now on get numbers from here on.
+    pub next_id: Id,
     /// A stroke that was being drawn when the app last stopped was put back.
     pub recovered_stroke: bool,
     /// Such a stroke was found but could not be put back, for this reason. It is kept in the table `kept_draft`.
@@ -273,7 +288,9 @@ pub(crate) fn inspect(path: &Path) -> Result<bool> {
                 code: -7,
                 message: format!(
                     "{wal:?} is from an older format than {path:?}, so it belongs to another copy of these notes and would damage \
-                     this one. It may hold notes that are nowhere else. Move it to another folder, do not delete it, and open the notes again"
+                     this one. It may hold notes that are nowhere else. First close every NightInk. Then copy both files together to \
+                     another folder, and do not delete that copy. Only then move {wal:?} away, and open the notes again. Notes that \
+                     are only in this \"-wal\" file do not come back that way, so keep the copy"
                 ),
             });
         }
@@ -339,14 +356,70 @@ pub(crate) fn upgrade<L>(db: &Db, steps: &[&str], copy: impl FnOnce(i64) -> Resu
     Err(failed(format!("upgrading them failed. A complete copy from before that is in {copy:?}; keep it. Try again"), e))
 }
 
-/// Makes the tables in a new library, upgrades an older one, and adds what is missing. Whether it is new, and the copy
-/// from before an upgrade.
-fn setup(db: &Db, path: &Path) -> Result<(bool, Option<PathBuf>)> {
-    // FULL makes every commit wait until the data is really on the disk.
-    db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
-    let old_copy = upgrade(db, &STEPS, |version| backup::before_upgrade(db, path, version))?;
+/// Whether there is a counter that can be read.
+fn has_counter(db: &Db) -> bool {
+    db.prepare("SELECT id FROM next_id").is_ok()
+}
+
+/// The first of the numbers for this opening. None of them is in use, named by something, or below a counter that can
+/// be true. Normally that is just the counter. If the counter or a row is damaged, or there is no counter yet, it is
+/// the start of the longest stretch without any number that is still there.
+fn free_numbers(db: &Db) -> Result<Id> {
+    let last = LAST_NUMBER - NUMBERS_PER_OPENING;
+    let counter = if has_counter(db) {
+        db.int("SELECT max(id) FROM next_id WHERE typeof(id)='integer' AND id BETWEEN 1 AND ?", &[last.into()])?
+    } else {
+        None
+    };
+    let from = counter.unwrap_or(1);
+    let mut used = vec![];
+    // Also what a row names although it is gone itself: a new image must not appear in an old place.
+    for (table, id) in [("node", "id"), ("node", "parent"), ("item", "id"), ("item", "page"), ("item", "asset"), ("asset", "id"), ("draft", "id"), ("draft", "page"), ("kept_draft", "id"), ("kept_draft", "page")] {
+        let mut st = db.prepare(&format!("SELECT {id} FROM {table} WHERE {id}>=? AND {id}<?"))?;
+        st.bind(&[from.into(), LAST_NUMBER.into()])?;
+        while st.next()? {
+            used.push(st.int(0));
+        }
+    }
+    let mut st = db.prepare("SELECT style FROM node WHERE instr(style,'keep=')")?;
+    while st.next()? {
+        used.extend(PageStyle::kept_ids(&st.text(0)).filter(|id| (from..LAST_NUMBER).contains(id)));
+    }
+    longest_gap(from, LAST_NUMBER, used).filter(|(_, many)| *many >= NUMBERS_PER_OPENING).map(|g| g.0).ok_or_else(|| Error {
+        code: -8,
+        message: "too many of the numbers in these notes are damaged, so that nothing new can be added safely. NightInk has changed nothing in them".into(),
+    })
+}
+
+/// The start and the length of the longest stretch in `from..to` without any of `used`, which are all in there.
+fn longest_gap(from: Id, to: Id, mut used: Vec<Id>) -> Option<(Id, i64)> {
+    used.push(to);
+    used.sort_unstable();
+    let mut start = from;
+    let gaps = used.into_iter().map(|id| {
+        let gap = (start, id - start);
+        start = id + 1;
+        gap
+    });
+    gaps.max_by_key(|g| g.1)
+}
+
+/// Takes the numbers for this opening, and returns the first.
+fn take_numbers(db: &Db) -> Result<Id> {
+    backup::step("numbers")?;
+    let first = free_numbers(db)?;
+    if !has_counter(db) {
+        db.exec(&format!("DROP TABLE IF EXISTS next_id; {NUMBERS}"))?;
+    }
+    db.exec(&format!("DELETE FROM next_id; INSERT INTO next_id VALUES({})", first + NUMBERS_PER_OPENING))?;
+    Ok(first)
+}
+
+/// Makes the tables in a new library, and adds what is missing. Whether it is new, and the first number for something
+/// new.
+fn setup(db: &Db) -> Result<(bool, Id)> {
     // All or nothing, so a crash leaves either no library or a whole one.
-    let new = db.transaction(|db| {
+    let (new, next_id) = db.transaction(|db| {
         let (app, version) = owner(db)?;
         let tables = db.int("SELECT count(*) FROM sqlite_master", &[])?.unwrap_or(0);
         let new = (app, version, tables) == (0, 0, 0);
@@ -358,10 +431,22 @@ fn setup(db: &Db, path: &Path) -> Result<(bool, Option<PathBuf>)> {
         db.exec(ADDED)?;
         // A backup that is opened may get new notes, so from now on it is a library and is never cleaned up.
         db.exec("UPDATE identity SET origin=NULL WHERE origin IS NOT NULL")?;
-        Ok(new)
+        Ok((new, take_numbers(db)?))
     })?;
     db.exec("PRAGMA journal_mode=WAL")?;
-    Ok((new, old_copy))
+    Ok((new, next_id))
+}
+
+/// Adds what somebody can do about it, and where the copy is if there was an upgrade just before.
+fn not_opened(mut e: Error, old_copy: &Option<PathBuf>) -> Error {
+    // FULL, IOERR, READONLY and CANTOPEN.
+    if matches!(e.code & 0xff, 13 | 10 | 8 | 14) && e.code > 0 {
+        e.message = format!("the notes cannot be opened now, but they are unchanged by this. If the disk is full, free some space. Then try again ({})", e.message);
+    }
+    if let Some(copy) = old_copy {
+        e.message += &format!(". They were upgraded from an older format just before. A complete copy from before that is in {copy:?}; keep it");
+    }
+    e
 }
 
 /// What tells this library from all others: 32 random digits. A copy of the file has the same.
@@ -382,8 +467,11 @@ pub(crate) fn identity(db: &Db) -> Result<String> {
 
 /// Whether everything that opening a library reads can be read. Together with SQLite's own check, which looks at
 /// every byte, this tells a usable copy from one that is not.
+///
+/// A damaged counter does not make a copy worse, because opening repairs it. But there must be numbers left.
 pub(crate) fn check_reads(db: &Db) -> Result<()> {
     read_contents(db)?;
+    free_numbers(db)?;
     for sql in [READ_DRAFTS, READ_ITEMS, READ_ASSET, "SELECT id,page,z,data,why,kept FROM kept_draft"] {
         db.prepare(sql)?;
     }
@@ -412,8 +500,7 @@ pub(crate) fn read_contents(db: &Db) -> Result<Contents> {
     while st.next()? {
         settings.insert(st.text(0), st.text(1));
     }
-    let next = |table: &str| db.int(&format!("SELECT max(id) FROM {table}"), &[]).map(|v| v.unwrap_or(0) + 1);
-    Ok(Contents { nodes, settings, next_node: next("node")?, next_item: next("item")?, next_asset: next("asset")?, recovered_stroke: false, kept_draft: None, created: false, old_copy: None })
+    Ok(Contents { nodes, settings, next_id: 0, recovered_stroke: false, kept_draft: None, created: false, old_copy: None })
 }
 
 /// Turns the stroke that was in progress when the app died into a normal one. One that cannot be put back is moved
@@ -605,10 +692,17 @@ impl Store {
         let backup = backup::lock_to_open(&file)?;
         let editor = lock_editor(&file, &editor)?;
         let db = if inspect(used)? { Db::open_existing(used)? } else { Db::open(used)? };
-        let (created, old_copy) = setup(&db, used)?;
-        drop(backup);
-        let (recovered_stroke, kept_draft) = recover_draft(&db)?;
-        let contents = Contents { recovered_stroke, kept_draft, created, old_copy, ..read_contents(&db)? };
+        // FULL makes every commit wait until the data is really on the disk.
+        db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
+        let old_copy = upgrade(&db, &STEPS, |version| backup::before_upgrade(&db, used, version))?;
+        let read = || {
+            let (created, next_id) = setup(&db)?;
+            drop(backup);
+            let (recovered_stroke, kept_draft) = recover_draft(&db)?;
+            Ok(Contents { recovered_stroke, kept_draft, created, next_id, ..read_contents(&db)? })
+        };
+        let contents = read().map_err(|e| not_opened(e, &old_copy))?;
+        let contents = Contents { old_copy, ..contents };
         let (tx, rx) = channel();
         let (etx, events) = channel();
         let waiting = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
@@ -872,5 +966,22 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_gap_is_found() {
+        let gap = |used: &[Id]| longest_gap(10, 100, used.to_vec()).unwrap();
+        assert_eq!(gap(&[]), (10, 90));
+        assert_eq!(gap(&[12, 10, 12, 11]), (13, 87));
+        assert_eq!(gap(&[99, 20]), (21, 78));
+        assert_eq!(gap(&[99, 98, 30, 11]), (31, 67));
+        let all: Vec<Id> = (10..100).collect();
+        assert_eq!(gap(&all).1, 0);
+        assert_eq!(gap(&all[1..]), (10, 1));
     }
 }

@@ -177,7 +177,7 @@ impl Source {
     /// Gives the finished file its final name, which is one that nothing has yet, and never replaces a file.
     fn publish(&self, dir: &Path, unfinished: &Path, prefix: &str) -> Result<PathBuf> {
         step("publish")?;
-        let first = unix_ms();
+        let first = now();
         for stamp in first..first + 1000 {
             let to = dir.join(format!("{prefix}-{stamp:014}.db"));
             // SQLite would take one of these for a part of the new file.
@@ -330,6 +330,14 @@ pub(crate) fn step(_name: &str) -> Result<()> {
     Ok(())
 }
 
+fn now() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = tests::NOW.get() {
+        return t;
+    }
+    unix_ms()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +360,8 @@ mod tests {
         static MEANWHILE: RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
         /// As on a disk that has no hard links.
         pub static NO_LINKS: Cell<bool> = const { Cell::new(false) };
+        /// The time for the names of copies, if it is not the real one.
+        pub static NOW: Cell<Option<i64>> = const { Cell::new(None) };
     }
 
     pub fn at(name: &str) -> Result<()> {
@@ -692,7 +702,7 @@ mod tests {
         let (s, _) = Store::open(&path, || {}).unwrap();
         s.save(vec![crate::store::Op::PutSetting { key: "mine".into(), value: "kept".into() }]);
         s.close().unwrap();
-        Db::open(&path).unwrap().exec("DROP TABLE identity; DROP TABLE kept_draft; PRAGMA user_version=1").unwrap();
+        Db::open(&path).unwrap().exec("DROP TABLE identity; DROP TABLE kept_draft; DROP TABLE next_id; PRAGMA user_version=1").unwrap();
         (dir, path)
     }
 
@@ -730,11 +740,32 @@ mod tests {
                 assert_eq!(c.settings["mine"], "kept");
                 let copy = c.old_copy.unwrap();
                 s.close().unwrap();
-                assert_eq!((version(&p), version(&copy), mine(&copy)), (2, 1, "kept".into()), "{stage}");
+                assert_eq!((version(&p), version(&copy), mine(&copy)), (3, 1, "kept".into()), "{stage}");
                 assert!(Store::open(&p, || {}).unwrap().1.old_copy.is_none(), "only once");
             }
             NO_LINKS.set(false);
         }
+    }
+
+    /// Nothing is lost, and the message says so, also what to do and where the copy is.
+    #[test]
+    fn when_no_numbers_can_be_saved_the_message_helps() {
+        let t = temp("no-numbers");
+        let (dir, path) = first_format(&t);
+        for old in [true, false] {
+            STOP.set(Some(("numbers", false)));
+            CODE.set(13);
+            let e = Store::open(&path, || {}).err().unwrap();
+            (STOP.take(), CODE.set(-9));
+            assert_eq!((version(&path), mine(&path), e.code), (3, "kept".into(), 13));
+            assert!(["unchanged", "free some space", "try again"].iter().all(|what| e.message.contains(what)), "{e}");
+            let copies = copies(&dir);
+            assert_eq!(copies.len(), 1);
+            assert_eq!(e.message.contains(&format!("{:?}", copies[0])), old, "{e}");
+        }
+        let (s, c) = Store::open(&path, || {}).unwrap();
+        assert!(c.old_copy.is_none() && c.settings["mine"] == "kept" && c.next_id == 1);
+        s.close().unwrap();
     }
 
     /// In the same transaction as the number, so that no crash can leave a version 2 without them.
@@ -743,7 +774,7 @@ mod tests {
         let t = temp("step2");
         let (_, path) = first_format(&t);
         let db = Db::open(&path).unwrap();
-        crate::store::upgrade(&db, &crate::store::STEPS, |_| Ok((t.0.join("copy"), ()))).unwrap().unwrap();
+        crate::store::upgrade(&db, &crate::store::STEPS[..1], |_| Ok((t.0.join("copy"), ()))).unwrap().unwrap();
         let mut st = db.prepare("SELECT (SELECT user_version FROM pragma_user_version), (SELECT length(id) FROM identity), (SELECT count(*) FROM kept_draft)").unwrap();
         assert!(st.next().unwrap());
         assert_eq!((st.int(0), st.int(1), st.int(2)), (2, 32, 0));
@@ -817,14 +848,14 @@ mod tests {
         let t = temp("journals");
         let (dir, path) = first_format(&t);
         fs::create_dir(dir.join("backups")).unwrap();
-        // The names of the next moments, some of which would be tried first.
-        let now = unix_ms();
-        let end = |stamp: i64| if stamp % 2 == 0 { "-wal" } else { "-journal" };
-        for stamp in now..now + 900 {
-            fs::write(dir.join(format!("backups/before-upgrade-from-1-{stamp:014}.db{}", end(stamp))), "left behind").unwrap();
-        }
+        let name = |stamp: i64, end: &str| dir.join(format!("backups/before-upgrade-from-1-{stamp:014}.db{end}"));
+        // The names that are tried first.
+        fs::write(name(5000, "-wal"), "left behind").unwrap();
+        fs::write(name(5001, "-journal"), "left behind").unwrap();
+        NOW.set(Some(5000));
         let copy = Store::open(&path, || {}).unwrap().1.old_copy.unwrap();
-        assert!(["-wal", "-journal"].iter().all(|e| !with_end(&copy, e).exists()), "{copy:?}");
+        NOW.set(None);
+        assert_eq!(copy, name(5002, ""));
         assert_eq!(mine(&copy), "kept");
     }
 

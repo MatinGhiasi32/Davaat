@@ -216,6 +216,47 @@ fn good_spacing(v: &f32) -> bool {
     (2.0..=500.0).contains(v)
 }
 
+/// The size of a sheet of paper, in points (1/72 inch), like everything on a page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Size {
+    #[default]
+    A4,
+    Custom(f32, f32),
+}
+
+impl Size {
+    /// Width and height.
+    pub fn points(self) -> (f32, f32) {
+        match self {
+            Size::A4 => (595.28, 841.89), // 210 by 297 mm
+            Size::Custom(w, h) => (w, h),
+        }
+    }
+    fn good(&self) -> bool {
+        // From 1 to 200 inches, the largest page that every PDF reader takes.
+        let good = |v: f32| (72.0..=14400.0).contains(&v);
+        good(self.points().0) && good(self.points().1)
+    }
+    fn read(v: &str) -> Option<Size> {
+        if v == "a4" {
+            return Some(Size::A4);
+        }
+        let (w, h) = v.split_once('x')?;
+        Some(Size::Custom(w.parse().ok()?, h.parse().ok()?)).filter(Size::good)
+    }
+}
+
+/// Keys about what is on a page, which no other page and no default may get.
+const FOR_ONE_PAGE: [&str; 2] = ["breaks", "keep"];
+const MAX_BREAKS: usize = 1000;
+/// In all groups of a page together.
+const MAX_KEPT: usize = 10_000;
+
+/// A million points are over a thousand sheets.
+fn good_break(y: &f32) -> bool {
+    *y > 0.0 && *y <= 1e6
+}
+
 /// The style of a page: `key=value` parts with ";" between them. The text is what counts. It has all that a newer
 /// version wrote, also what this one cannot read, and only choosing a value for a key changes the parts with that key.
 #[derive(Clone, Debug, PartialEq)]
@@ -245,7 +286,7 @@ impl PageStyle {
         }
         for (key, value) in Look::default().known() {
             if s.split(';').all(|part| key_of(part) != key) {
-                p.put(key, &value);
+                p.put(key, Some(&value));
             }
         }
         p
@@ -257,20 +298,20 @@ impl PageStyle {
         &self.look
     }
 
-    /// One part in place of all with this key, or at the end if there are none.
-    fn put(&mut self, key: &str, value: &str) {
-        let new = format!("{key}={value}");
+    /// One part in place of all with this key, or at the end if there are none. Without a value they are only removed.
+    fn put(&mut self, key: &str, value: Option<&str>) {
+        let new = value.map(|v| format!("{key}={v}"));
         let mut parts: Vec<&str> = self.text.split(';').filter(|_| !self.text.is_empty()).collect();
         let at = parts.iter().position(|p| key_of(p) == key).unwrap_or(parts.len());
         parts.retain(|p| key_of(p) != key);
-        parts.insert(at, &new);
+        parts.splice(at..at, new.as_deref());
         self.text = parts.join(";");
     }
     /// The user chose a value, maybe the one that was shown already because the stored one could not be read.
     fn choose(&mut self, key: &str, f: impl FnOnce(&mut Look)) {
         f(&mut self.look);
         let value = self.look.known().into_iter().find(|k| k.0 == key).expect("one of the known keys").1;
-        self.put(key, &value);
+        self.put(key, Some(&value));
     }
     pub fn set_paper(&mut self, v: [u8; 3]) {
         self.choose("paper", |l| l.paper = v);
@@ -294,11 +335,93 @@ impl PageStyle {
         self.choose("margin_color", |l| l.margin_color = v);
     }
 
-    /// The same look for a new page. Leaves out the keys that are not known here: they may be about what is on the
-    /// old page, and there they stay.
+    fn values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
+        self.text.split(';').filter_map(|part| part.split_once('=')).filter(move |p| p.0 == key).map(|p| p.1)
+    }
+
+    /// The paper that the page is divided into for a PDF. A4 if nobody chose one, or if it cannot be read.
+    pub fn size(&self) -> Size {
+        self.values("size").filter_map(Size::read).last().unwrap_or_default()
+    }
+    /// Where the user wants a new sheet to begin: distances from the top of the page, from small to large. They stay
+    /// where they are when something on the page moves.
+    pub fn breaks(&self) -> Vec<f32> {
+        let all = self.values("breaks").flat_map(|v| v.split(','));
+        let mut v: Vec<f32> = all.filter_map(|y| y.parse().ok()).filter(good_break).take(MAX_BREAKS).collect();
+        v.sort_by(f32::total_cmp);
+        v.dedup();
+        v
+    }
+    /// Items that the user wants on one sheet. Some may be deleted by now, or never have been on this page. They must
+    /// be ignored, but stay here in case the deleting is undone. No number is ever used again for something else.
+    pub fn groups(&self) -> Vec<Vec<Id>> {
+        let mut left = MAX_KEPT;
+        let all = self.values("keep").flat_map(|v| v.split(','));
+        let groups = all.map(|g| {
+            let ids: Vec<Id> = g.split('+').filter_map(|id| id.parse().ok()).filter(|id| *id > 0).take(left).collect();
+            left -= ids.len();
+            ids
+        });
+        groups.filter(|g| g.len() > 1).collect()
+    }
+
+    // These replace all that was chosen before. They return false and change nothing if a value could not be read again
+    // or there are too many.
+    pub fn set_size(&mut self, v: Size) -> bool {
+        let text = match v {
+            Size::A4 => "a4".into(),
+            Size::Custom(w, h) => format!("{w}x{h}"),
+        };
+        v.good() && {
+            self.put("size", Some(&text));
+            true
+        }
+    }
+    pub fn set_breaks(&mut self, v: &[f32]) -> bool {
+        let good = v.len() <= MAX_BREAKS && v.iter().all(good_break);
+        if good {
+            let mut v = v.to_vec();
+            v.sort_by(f32::total_cmp);
+            v.dedup();
+            self.put_list("breaks", v.iter().map(f32::to_string).collect());
+        }
+        good
+    }
+    /// One item alone is no group, and is left out.
+    pub fn set_groups(&mut self, v: &[Vec<Id>]) -> bool {
+        let good = v.iter().map(Vec::len).sum::<usize>() <= MAX_KEPT && v.iter().flatten().all(|id| *id > 0);
+        if good {
+            let groups = v.iter().map(|g| {
+                let mut g = g.clone();
+                g.sort();
+                g.dedup();
+                g
+            });
+            let text = |g: Vec<Id>| g.iter().map(Id::to_string).collect::<Vec<_>>().join("+");
+            self.put_list("keep", groups.filter(|g| g.len() > 1).map(text).collect());
+        }
+        good
+    }
+    fn put_list(&mut self, key: &str, v: Vec<String>) {
+        self.put(key, Some(v.join(",")).as_deref().filter(|v| !v.is_empty()));
+    }
+
+    /// All ids in the groups of a style, also those beyond what `groups` returns.
+    pub(crate) fn kept_ids(text: &str) -> impl Iterator<Item = Id> + '_ {
+        let values = text.split(';').filter_map(|p| p.split_once('=')).filter(|p| p.0 == "keep").map(|p| p.1);
+        values.flat_map(|v| v.split([',', '+'])).filter_map(|id| id.parse().ok())
+    }
+
+    /// `text` without the parts that are about what is on one page.
+    pub fn text_for_any_page(text: &str) -> String {
+        text.split(';').filter(|p| !FOR_ONE_PAGE.contains(&key_of(p))).collect::<Vec<_>>().join(";")
+    }
+
+    /// The same look and paper for a new page. Leaves out breaks, groups and the keys that are not known here: they may
+    /// be about what is on the old page, and there they stay.
     pub fn for_new_page(&self) -> PageStyle {
         let known = self.look.known();
-        let parts: Vec<&str> = self.text.split(';').filter(|p| known.iter().any(|k| k.0 == key_of(p))).collect();
+        let parts: Vec<&str> = self.text.split(';').filter(|p| key_of(p) == "size" || known.iter().any(|k| k.0 == key_of(p))).collect();
         PageStyle { text: parts.join(";"), look: self.look }
     }
 }
@@ -662,6 +785,35 @@ mod tests {
             s.set_lines(Lines::Ruled);
             assert!(s.encode().starts_with("lines=ruled;") && !s.encode().contains("dots"));
         }
+    }
+
+    #[test]
+    fn paper_breaks_and_groups_keep_out_what_cannot_be_read_again() {
+        let old = PageStyle::default();
+        assert_eq!((old.size(), old.breaks(), old.groups()), (Size::A4, vec![], vec![]));
+        let mut s = PageStyle::decode("new=1");
+        assert!(s.set_size(Size::Custom(72.0, 14400.0)) && s.set_breaks(&[9.5, 0.1, 9.5]) && s.set_groups(&[vec![5, 4, 5], vec![6], vec![]]));
+        let good = s.clone();
+        assert_eq!((s.size(), s.breaks(), s.groups()), (Size::Custom(72.0, 14400.0), vec![0.1, 9.5], vec![vec![4, 5]]));
+        assert_eq!(PageStyle::decode(&s.encode()), s);
+        let twice = PageStyle::decode("size=100x200;breaks=9;size=300x400;keep=1+2;size=1x1;breaks=7;keep=3+4");
+        assert_eq!((twice.size(), twice.breaks(), twice.groups()), (Size::Custom(300.0, 400.0), vec![7.0, 9.0], vec![vec![1, 2], vec![3, 4]]));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -700.0, 1e-40, 2e7] {
+            assert!(!s.set_size(Size::Custom(bad, 700.0)) && !s.set_size(Size::Custom(700.0, bad)), "{bad}");
+            // Only just more than nothing is a place on the page.
+            assert_eq!(s.clone().set_breaks(&[100.0, bad]), bad == 1e-40, "{bad}");
+        }
+        assert!(!s.set_breaks(&vec![1.0; MAX_BREAKS + 1]));
+        assert!(!s.set_groups(&[vec![1, 0]]) && !s.set_groups(&[vec![1, -2]]) && !s.set_groups(&vec![vec![1, 2]; MAX_KEPT / 2 + 1]));
+        assert_eq!(s, good);
+        // As many as are allowed can be read again, all of them.
+        let (breaks, ids): (Vec<f32>, Vec<Id>) = ((1..=MAX_BREAKS).map(|y| y as f32).collect(), (1..=MAX_KEPT as Id).collect());
+        assert!(s.set_breaks(&breaks) && s.set_groups(&[ids.clone()]));
+        assert_eq!((s.breaks(), s.groups()), (breaks, vec![ids]));
+        let more: Vec<String> = (1..=MAX_BREAKS + 5).map(|y| y.to_string()).collect();
+        assert_eq!(PageStyle::decode(&format!("breaks={}", more.join(","))).breaks().len(), MAX_BREAKS);
+        assert!(s.set_breaks(&[]) && s.set_groups(&[vec![8]]) && s.set_size(Size::A4));
+        assert!(s.encode().starts_with("new=1;") && s.encode().ends_with(";size=a4"));
     }
 
     #[test]
