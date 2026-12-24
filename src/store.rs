@@ -109,24 +109,37 @@ pub enum Op {
 }
 
 pub fn ops_of(edit: &[Change]) -> Vec<Op> {
-    edit.iter()
-        .map(|c| match c {
-            Change::Item { page, after: Some(i), .. } => Op::PutItem { page: *page, item: i.clone() },
-            Change::Item { id, after: None, .. } => Op::DeleteItem { id: *id },
-            Change::Node { after: Some(n), .. } => Op::PutNode(n.clone()),
-            Change::Node { id, after: None, .. } => Op::DeleteNode { id: *id },
-            Change::Setting { key, after, .. } => Op::PutSetting { key: key.clone(), value: after.clone() },
-        })
-        .collect()
+    edit.iter().map(|c| op_of(c, false)).collect()
+}
+
+/// The exact operations History's undo would produce, without moving either stack.
+pub(crate) fn undo_ops_of(edit: &[Change]) -> Vec<Op> {
+    edit.iter().rev().map(|c| op_of(c, true)).collect()
+}
+
+fn op_of(change: &Change, undo: bool) -> Op {
+    match change {
+        Change::Item { page, id, before, after } => match if undo { before } else { after } {
+            Some(item) => Op::PutItem { page: *page, item: item.clone() },
+            None => Op::DeleteItem { id: *id },
+        },
+        Change::Node { id, before, after } => match if undo { before } else { after } {
+            Some(node) => Op::PutNode(node.clone()),
+            None => Op::DeleteNode { id: *id },
+        },
+        Change::Setting { key, before, after } => Op::PutSetting { key: key.clone(), value: if undo { before } else { after }.clone() },
+    }
 }
 
 enum Request {
     Save(Vec<Op>),
     Open { page: Id, ticket: u64, top: f32, bottom: f32 },
     ReadPage { page: Id, reply: Sender<Result<Vec<Item>>> },
+    ReadContents(Sender<Result<Contents>>),
+    ConfirmInk { intents: Vec<Op>, reply: Sender<Result<Vec<Option<&'static str>>>> },
     Asset { id: Id, reply: Option<Sender<Option<Vec<u8>>>> },
-    Flush(Sender<bool>),
-    TakeRefused(Sender<Vec<Refused>>),
+    Flush(Sender<(bool, bool)>), // drained, no outstanding refusals
+    TakeRefused(Sender<Vec<IndexedRefusal>>),
 }
 
 #[derive(Debug)]
@@ -148,6 +161,20 @@ pub enum Event {
 #[derive(Clone, Debug)]
 pub struct Refused {
     pub op: Op,
+    pub why: String,
+}
+
+// Only the editor needs stream positions: repeated writes to one item can be byte-identical
+// but have different outcomes. Public Store callers still receive the same Ops and Refused values.
+pub(crate) struct IndexedRefusal {
+    pub index: u64,
+    pub refusal: Refused,
+}
+
+pub(crate) struct StoppedWrites {
+    pub waiting_start: u64,
+    pub waiting: Vec<Op>,
+    pub refused: Vec<IndexedRefusal>,
     pub why: String,
 }
 
@@ -183,7 +210,7 @@ pub struct Contents {
 pub struct Store {
     tx: Option<Sender<Request>>,
     pub events: Receiver<Event>,
-    thread: Option<std::thread::JoinHandle<Unsaved>>,
+    thread: Option<std::thread::JoinHandle<StoppedWrites>>,
     /// See `Store::waiting`.
     waiting: Arc<[AtomicUsize; 2]>,
     ticket: u64,
@@ -619,6 +646,57 @@ fn put_item(db: &Db, page: Id, i: &Item) -> Result<()> {
     )
 }
 
+/// Confirm the editor's last intent for each affected ink ID in one committed read snapshot.
+/// Never load or decode an unexpected blob. A missing row, a different row, and exact ink behind
+/// an inaccessible hierarchy are distinct outcomes. Never modify a possible legacy draft here.
+fn confirm_ink_intents(db: &Db, intents: &[Op]) -> Result<Vec<Option<&'static str>>> {
+    db.exec("BEGIN")?;
+    let checked = intents.iter().map(|op| check_ink_intent(db, op)).collect::<Result<Vec<_>>>();
+    match checked.and_then(|out| db.exec("COMMIT").map(|_| out)) {
+        Ok(out) => Ok(out),
+        Err(err) => { let _ = db.exec("ROLLBACK"); Err(err) }
+    }
+}
+
+fn check_ink_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
+    let id = match op {
+        Op::PutItem { item, .. } if item.stroke().is_some() => item.id,
+        Op::DeleteItem { id } => *id,
+        _ => return Err(Error { code: -8, message: "not an ink intent".into() }),
+    };
+    // Even if this draft would be moved aside by legacy recovery, absence is not yet proven.
+    // A valid same-ID draft can become an ordinary item at reopen after a successful delete.
+    if db.int("SELECT 1 FROM draft WHERE id=?", &[id.into()])?.is_some() {
+        return Ok(Some("a same-ID draft remains and may be recovered on reopen"));
+    }
+    let Op::PutItem { page, item } = op else {
+        return Ok(db.int("SELECT 1 FROM item WHERE id=?", &[id.into()])?.map(|_| "the item still exists after deletion"));
+    };
+    let data = encode_ink(item.stroke().expect("ink intent"));
+    let b = item.bounds;
+    match db.int(
+        "SELECT page=? AND z=? AND kind=? AND x0=? AND y0=? AND x1=? AND y1=? \
+         AND tall=? AND asset IS NULL AND data=? FROM item WHERE id=?",
+        &[
+            (*page).into(), item.z.into(), KIND_INK.into(),
+            (b.x0 as f64).into(), (b.y0 as f64).into(), (b.x1 as f64).into(), (b.y1 as f64).into(),
+            ((b.h() > TALL) as i64).into(), data.as_slice().into(), id.into(),
+        ],
+    )? {
+        None => return Ok(Some("the expected ink row is missing")),
+        Some(1) => {}
+        Some(_) => return Ok(Some("the stored row differs from the intended ink")),
+    }
+    // Mirror the portable editor's supported_page + alive policy, not just the leaf kind.
+    let reachable = db.int(
+        "SELECT 1 FROM node AS p JOIN node AS s ON s.id=p.parent JOIN node AS n ON n.id=s.parent \
+         WHERE p.id=? AND p.kind=? AND s.kind=? AND n.kind=? AND n.parent IS NULL \
+         AND p.deleted IS NULL AND s.deleted IS NULL AND n.deleted IS NULL",
+        &[(*page).into(), Kind::Page.code().into(), Kind::Section.code().into(), Kind::Notebook.code().into()],
+    )?.is_some();
+    Ok((!reachable).then_some("the exact ink is stored on an inaccessible page"))
+}
+
 fn save_one(db: &Db, op: &Op) -> Result<()> {
     match op {
         Op::PutItem { page, item } => {
@@ -787,7 +865,7 @@ impl Store {
     pub fn save(&self, ops: Vec<Op>) {
         if !ops.is_empty() {
             self.waiting[0].fetch_add(ops.len(), Relaxed);
-            self.waiting[1].fetch_add(ops.iter().map(size).sum(), Relaxed);
+            self.waiting[1].fetch_add(ops.iter().map(estimated_op_bytes).sum(), Relaxed);
             self.send(Request::Save(ops));
         }
     }
@@ -810,6 +888,19 @@ impl Store {
         self.send(Request::ReadPage { page, reply });
         r.recv().unwrap_or_else(|_| Err(Error { code: -5, message: "the saving thread stopped".into() }))
     }
+    /// Reload a recovered editor's model without resolving or reopening its path.
+    pub(crate) fn read_live_contents(&self) -> Result<Contents> {
+        let (reply, r) = channel();
+        self.send(Request::ReadContents(reply));
+        r.recv().unwrap_or_else(|_| Err(Error { code: -5, message: "the saving thread stopped".into() }))
+    }
+    /// After a drained barrier and collection of refusals, check only the non-refused final
+    /// ink intents. The single editor owns all submissions between these ordered requests.
+    pub(crate) fn confirm_ink(&self, intents: Vec<Op>) -> Result<Vec<Option<&'static str>>> {
+        let (reply, r) = channel();
+        self.send(Request::ConfirmInk { intents, reply });
+        r.recv().unwrap_or_else(|_| Err(Error { code: -5, message: "the saving thread stopped".into() }))
+    }
     pub fn request_asset(&self, id: Id) {
         self.send(Request::Asset { id, reply: None });
     }
@@ -820,6 +911,9 @@ impl Store {
     }
     /// The edits that the database refused for good. They are handed over once, and then no longer count.
     pub fn take_refused(&self) -> Vec<Refused> {
+        self.take_indexed_refused().into_iter().map(|r| r.refusal).collect()
+    }
+    pub(crate) fn take_indexed_refused(&self) -> Vec<IndexedRefusal> {
         let (tx, rx) = channel();
         self.send(Request::TakeRefused(tx));
         rx.recv().unwrap_or_default()
@@ -830,24 +924,31 @@ impl Store {
     /// Can take a while: when another program has the library locked, every try to save takes SQLite's 3 s, and
     /// there may be several, for this and for each `flush` still in the queue. It always ends, because nothing is
     /// tried again without end.
-    pub fn close(mut self) -> std::result::Result<(), Unsaved> {
-        match self.stop() {
-            Some(Ok(u)) if u.waiting.is_empty() && u.refused.is_empty() => Ok(()),
-            Some(Ok(u)) => Err(u),
-            _ => Err(Unsaved { why: "the saving thread had stopped, so the last edits may be lost".into(), ..Default::default() }),
+    pub fn close(self) -> std::result::Result<(), Unsaved> {
+        match self.close_with_positions() {
+            Some(u) if u.waiting.is_empty() && u.refused.is_empty() => Ok(()),
+            Some(u) => Err(Unsaved { waiting: u.waiting, refused: u.refused.into_iter().map(|r| r.refusal).collect(), why: u.why }),
+            None => Err(Unsaved { why: "the saving thread had stopped, so the last edits may be lost".into(), ..Default::default() }),
         }
     }
-    fn stop(&mut self) -> Option<std::thread::Result<Unsaved>> {
+    pub(crate) fn close_with_positions(mut self) -> Option<StoppedWrites> {
+        self.stop()?.ok()
+    }
+    fn stop(&mut self) -> Option<std::thread::Result<StoppedWrites>> {
         self.tx = None;
         self.thread.take().map(|t| t.join())
     }
     /// Waits until everything so far is on disk. False if some of it is not, because it could not be written yet
     /// or because it was refused and nobody has called `take_refused`.
     pub fn flush(&self) -> bool {
+        self.save_barrier() == Some((true, true))
+    }
+    pub(crate) fn save_barrier(&self) -> Option<(bool, bool)> {
         let (tx, rx) = channel();
         self.send(Request::Flush(tx));
-        rx.recv().unwrap_or(false)
+        rx.recv().ok()
     }
+
 }
 
 impl Drop for Store {
@@ -863,38 +964,38 @@ fn is_final(code: i32) -> bool {
     matches!(code, 18 | 20 | 275 | 1299 | 3091 | NOT_A_STROKE)
 }
 
-/// About how much memory an edit takes.
-fn size(op: &Op) -> usize {
+/// Estimated bytes per operation, shared by Store's waiting counters and Editor admission.
+pub(crate) fn estimated_op_bytes(op: &Op) -> usize {
     let more = match op {
-        Op::PutItem { item, .. } | Op::Draft { item, .. } => match &item.body {
-            Body::Ink(s) => size_of::<Item>() + size_of_val(&s.samples[..]),
-            Body::Unknown { data, .. } => size_of::<Item>() + data.len(),
-            Body::Image { more, .. } => size_of::<Item>() + more.len(),
-        },
-        Op::PutNode(n) => size_of::<Node>() + n.name.len() + n.style.encode().len(),
-        Op::PutSetting { key, value } => key.len() + value.len(),
-        Op::PutAsset { data, .. } => data.len(),
+        Op::PutItem { item, .. } | Op::Draft { item, .. } => size_of::<Item>().saturating_add(match &item.body {
+            Body::Ink(s) => size_of_val(&s.samples[..]),
+            Body::Unknown { data, .. } => data.len(),
+            Body::Image { more, .. } => more.len(),
+        }),
+        Op::PutNode(n) => size_of::<Node>().saturating_add(n.name.len()).saturating_add(n.style.encode().len()),
+        Op::PutSetting { key, value } => key.len().saturating_add(value.len()),
+        Op::PutAsset { mime, data, .. } => mime.len().saturating_add(data.len()),
         Op::Purge(ids) => size_of_val(&ids[..]),
         Op::DeleteItem { .. } | Op::DeleteNode { .. } => 0,
     };
-    size_of::<Op>() + more
+    size_of::<Op>().saturating_add(more)
 }
 
 /// Writes the edits in order, all together if possible. If the database refuses one, it is set aside and the others
 /// are still written. Stops at any other error. Returns how many edits at the front are dealt with.
-fn save_in_order(db: &Db, ops: &[Op], refused: &mut Vec<Refused>) -> (usize, Result<()>) {
+fn save_in_order(db: &Db, ops: &[Op], start: u64, refused: &mut Vec<IndexedRefusal>) -> (usize, Result<()>) {
     match db.transaction(|db| ops.iter().try_for_each(|o| save_one(db, o))) {
         Ok(()) => (ops.len(), Ok(())),
         Err(e) if !is_final(e.code) => (0, Err(e)),
         Err(e) if ops.len() == 1 => {
-            refused.push(Refused { op: ops[0].clone(), why: e.to_string() });
+            refused.push(IndexedRefusal { index: start, refusal: Refused { op: ops[0].clone(), why: e.to_string() } });
             (1, Ok(()))
         }
         Err(_) => {
             let (a, b) = ops.split_at(ops.len() / 2);
-            match save_in_order(db, a, refused) {
+            match save_in_order(db, a, start, refused) {
                 (n, Ok(())) => {
-                    let (m, r) = save_in_order(db, b, refused);
+                    let (m, r) = save_in_order(db, b, start + n as u64, refused);
                     (n + m, r)
                 }
                 stopped => stopped,
@@ -903,14 +1004,15 @@ fn save_in_order(db: &Db, ops: &[Op], refused: &mut Vec<Refused>) -> (usize, Res
     }
 }
 
-fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), waiting: &[AtomicUsize; 2]) -> Unsaved {
+fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), waiting: &[AtomicUsize; 2]) -> StoppedWrites {
     let emit = |e| {
         if tx.send(e).is_ok() {
             wake();
         }
     };
     let mut unsaved: Vec<Op> = vec![];
-    let mut refused: Vec<Refused> = vec![];
+    let mut refused: Vec<IndexedRefusal> = vec![];
+    let mut first_waiting = 0u64;
     let mut any_refused = false;
     let mut why = String::new();
     let mut failing = false;
@@ -956,6 +1058,12 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
             Ok(Request::ReadPage { page, reply }) => {
                 let _ = reply.send(read_items(&db, "page=? ORDER BY z,id", &[page.into()]));
             }
+            Ok(Request::ReadContents(reply)) => { let _ = reply.send(read_contents(&db)); }
+            Ok(Request::ConfirmInk { intents, reply }) => {
+                let verified = if unsaved.is_empty() && refused.is_empty() { confirm_ink_intents(&db, &intents) }
+                    else { Err(Error { code: -8, message: "ink proof requires a drained saver and collected refusals".into() }) };
+                let _ = reply.send(verified);
+            }
             Ok(Request::Asset { id, reply }) => {
                 let data = (|| {
                     let mut st = db.prepare(READ_ASSET)?;
@@ -976,14 +1084,15 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
         }
         if !unsaved.is_empty() && (save_now || last_try.elapsed() > Duration::from_millis(500)) {
             let before = refused.len();
-            let (done, result) = save_in_order(&db, &unsaved, &mut refused);
-            waiting[1].fetch_sub(unsaved.drain(..done).map(|o| size(&o)).sum(), Relaxed);
+            let (done, result) = save_in_order(&db, &unsaved, first_waiting, &mut refused);
+            first_waiting += done as u64;
+            waiting[1].fetch_sub(unsaved.drain(..done).map(|o| estimated_op_bytes(&o)).sum(), Relaxed);
             waiting[0].fetch_sub(done, Relaxed);
             // Counted from the end: with a locked library, trying alone takes seconds.
             last_try = Instant::now();
             if refused.len() > before {
                 any_refused = true;
-                why = refused.last().map(|r| r.why.clone()).unwrap_or_default();
+                why = refused.last().map(|r| r.refusal.why.clone()).unwrap_or_default();
                 emit(Event::Refused(refused.len() - before, why.clone()));
             }
             match result {
@@ -1001,14 +1110,14 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
             }
         }
         if let Some(r) = flush {
-            let _ = r.send(unsaved.is_empty() && refused.is_empty());
+            let _ = r.send((unsaved.is_empty(), refused.is_empty()));
         }
         if closing {
             if unsaved.is_empty() && !any_refused {
                 // If it fails, the next time does it.
                 let _ = drop_unused_assets(&db);
             }
-            return Unsaved { waiting: unsaved, refused, why };
+            return StoppedWrites { waiting_start: first_waiting, waiting: unsaved, refused, why };
         }
         if held.is_none() {
             if let Some(o) = &mut opening {

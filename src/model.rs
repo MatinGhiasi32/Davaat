@@ -564,6 +564,13 @@ impl History {
             self.done.remove(0);
         }
     }
+    /// Inspect the source edit without moving it; undo applies it in reverse order and direction.
+    pub(crate) fn peek_undo(&self) -> Option<&[Change]> {
+        self.done.last().map(Vec::as_slice)
+    }
+    pub(crate) fn peek_redo(&self) -> Option<&[Change]> {
+        self.undone.last().map(Vec::as_slice)
+    }
     /// The changes to apply to undo the last edit.
     pub fn undo(&mut self) -> Option<Edit> {
         let e = self.done.pop()?;

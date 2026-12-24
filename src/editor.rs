@@ -1,0 +1,1291 @@
+//! Portable, single-owner writing session. No device input, viewport, or timers are created here.
+//!
+//! Keep the library in an app-owned local folder. While open, this session owns the Store and its
+//! editor lock. Retry means draining that Store's original ordered queue, not issuing the operations
+//! again. A close report is detached evidence: a new Store cannot establish history continuity from
+//! a path, identity, or ID allocator value, so there is deliberately no API to submit a close report.
+//!
+//! The viewport owns the volatile preview. Its absence is never a disposition. Bind an editor token
+//! at contact start and submit only the entire Stroke returned by a successful ink lift. Retracted,
+//! invalid and blocked contacts must be explicitly discarded; no contact path writes Op::Draft.
+
+use crate::backup::daily_backup;
+use crate::ink::{Sample, Stroke};
+use crate::library::Library;
+use crate::model::{Body, Edit, History, Id, Item, Kind, Lines, Node, PageStyle};
+use crate::page::Page;
+use crate::sqlite::{Db, Error};
+use crate::store::{estimated_op_bytes, ops_of, undo_ops_of, unix_ms, Event, IndexedRefusal, Op, Refused, Store};
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
+
+pub const RETRY_MS: i64 = 500;
+pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep NightInk open until they are saved.";
+pub const BACKUP_MS: i64 = 20 * 60 * 60 * 1_000;
+const BACKUP_ERROR_MS: i64 = 60 * 1_000;
+pub const MAX_STROKE_SAMPLES: usize = 16_384;
+const MAX_OUTSTANDING_OPS: usize = 256;
+const MAX_OUTSTANDING_BYTES: usize = 8 * 1024 * 1024;
+// One complete Held lift always fits once the earlier shadow has drained.
+const _: () = assert!(std::mem::size_of::<Op>() + std::mem::size_of::<Item>()
+    + MAX_STROKE_SAMPLES * std::mem::size_of::<Sample>() <= MAX_OUTSTANDING_BYTES);
+const MAX_COORD: f32 = 1_000_000.0;
+const MAX_WIDTH: f32 = 512.0;
+
+/// Session generation binds the library/Store, not just its path or persisted identity. The item
+/// reservation also binds page, stacking position, and this occurrence of the caller's contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactToken {
+    session: u64,
+    contact: u64,
+    page: Id,
+    id: Id,
+    z: i64,
+}
+
+impl ContactToken {
+    pub fn contact(self) -> u64 { self.contact }
+    pub fn page(self) -> Id { self.page }
+    pub fn id(self) -> Id { self.id }
+    pub fn z(self) -> i64 { self.z }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactPhase {
+    Preview,
+    /// A rejected whole lift is sticky; no shorter prefix can now be accepted for this contact.
+    BlockedPreview,
+    /// A valid whole lift is in editor custody, but has not entered Store's write queue.
+    Held,
+    Pending,
+    Durable,
+    Discarded,
+    Refused,
+    Uncertain,
+}
+
+impl ContactPhase {
+    fn settled(self) -> bool { matches!(self, Self::Durable | Self::Discarded) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactStatus {
+    pub token: ContactToken,
+    pub phase: ContactPhase,
+}
+
+/// The editor did not accept this exact payload. It is returned to the adapter, not truncated.
+#[derive(Debug)]
+pub struct UnacceptedStroke {
+    pub error: EditError,
+    pub stroke: Stroke,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ink<'a> {
+    pub id: Id,
+    pub z: i64,
+    pub stroke: &'a Stroke,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditError {
+    NoPage,
+    UnsupportedPage,
+    ActiveContact,
+    ContactUnresolved,
+    StaleContact,
+    AlreadyFinalized,
+    InvalidInk,
+    StrokeFull,
+    SaveBlocked,
+    QueueFull,
+    IdsExhausted,
+    ZOrderExhausted,
+    StoreUnavailable,
+}
+
+#[derive(Debug)]
+pub enum SelectError {
+    Edit(EditError),
+    Read(Error),
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenInfo {
+    pub created: bool,
+    pub starter_created: bool,
+    pub recovered_stroke: bool,
+    pub kept_draft: Option<String>,
+    pub old_copy: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftNotice {
+    pub id: Id,
+    pub page: Id,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveStatus {
+    pub waiting_ops: usize,
+    /// Store's waiting-byte estimate. Admission instead includes the entire unacknowledged
+    /// editor shadow, so a save barrier may be needed even when this counter reaches zero.
+    pub waiting_bytes: usize,
+    /// Final submitted ink intents not yet confirmed on the original Store. An empty saver queue
+    /// and a Durable contact from a past lift do not prove a later undo/redo.
+    pub unverified_ink: usize,
+    /// A refusal needs attention even if its payload has already been handed to the caller.
+    pub repair_required: bool,
+    pub retained_refusals: usize,
+    pub last_refusal: Option<String>,
+    /// A retry succeeded, but previous undo/redo history was not proven against the reloaded state.
+    pub history_reset: bool,
+    pub blocked: Option<String>,
+    pub contact: Option<ContactStatus>,
+    pub read_error: Option<String>,
+}
+
+/// Bytes and MIME as stored/submitted, not a decoded image. Multiple copies of the same ID can
+/// have different bytes if a write was refused; the caller must not guess which one to replay.
+#[derive(Clone, Debug)]
+pub struct SavedAsset {
+    pub id: Id,
+    pub mime: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// In-memory custody of writes requiring attention, not a journal or a replay authorization.
+/// Keep this value until it can be repaired or exported. Dropping it does not save it to disk.
+#[derive(Debug, Default)]
+#[must_use = "keep the recovery report until its contents have been addressed"]
+pub struct Recovery {
+    pub source: PathBuf,
+    pub waiting: Vec<Op>,
+    /// A finalized whole stroke that never entered Store's queue.
+    pub held: Option<Op>,
+    pub contact: Option<ContactStatus>,
+    pub refused: Vec<Refused>,
+    /// Writes whose exact outcome could not be verified on their original Store.
+    pub uncertain: Vec<Op>,
+    pub assets: Vec<SavedAsset>,
+    pub why: Option<String>,
+}
+
+impl Recovery {
+    pub fn clean(&self) -> bool {
+        self.waiting.is_empty() && self.held.is_none() && self.refused.is_empty() && self.uncertain.is_empty() && self.why.is_none()
+            && self.contact.is_none_or(|s| s.phase.settled())
+    }
+}
+
+#[must_use = "a blocked close returns the live editor; a closed session may return unsaved writes"]
+pub enum CloseOutcome {
+    Closed(Recovery),
+    StillOpen { editor: Box<Editor>, why: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BackupOutcome {
+    NotDue,
+    Deferred,
+    Checked(Option<PathBuf>),
+    Failed(String),
+}
+
+struct ContactSlot {
+    status: ContactStatus,
+    whole: Option<Arc<Item>>,
+}
+
+impl ContactSlot {
+    fn op(&self) -> Option<Op> {
+        self.whole.as_ref().map(|item| Op::PutItem { page: self.status.token.page, item: item.clone() })
+    }
+}
+
+/// One editor owns the Store, optimistic model, and undo history. Only one caller drives it.
+/// `open`, selection, explicit flush/retry, backup and close may block on SQLite. An adapter
+/// should keep those calls away from the UI thread. Feed `tick` logical milliseconds regularly.
+/// Always use `close` explicitly; dropping the value cannot return refused or pending operations.
+#[must_use = "use Editor::close to receive any unsaved writes"]
+pub struct Editor {
+    store: Store,
+    library: Library,
+    page: Option<Page>,
+    history: History,
+    opened: OpenInfo,
+    remaining_ids: u32,
+    session: u64,
+    contact: Option<ContactSlot>,
+    now: i64,
+    next_flush: Option<i64>,
+    next_backup: i64,
+    // Keep an exact copy of submitted operations until a barrier proves they are durable. This
+    // is never a second write queue. It preserves asset payloads and covers an uncertain close.
+    submitted: Vec<Op>,
+    // The admission budget covers this entire unacknowledged shadow, even after the worker
+    // drains some of it. Every waiting Store operation is already counted in this shadow.
+    submitted_bytes: usize,
+    submitted_start: u64,
+    // These absolute positions distinguish identical payloads from recurring undo/redo.
+    // All three collections are bounded by the current shadow; refusal stops new edits.
+    refused: Vec<IndexedRefusal>,
+    refused_positions: BTreeSet<u64>,
+    verified_ink: BTreeSet<u64>,
+    proof_failure: Option<String>,
+    repair_required: bool,
+    last_refusal: Option<String>,
+    blocked: Option<String>,
+    reload: bool,
+    history_reset: bool,
+    read_error: Option<String>,
+    worker_lost: bool,
+}
+
+impl Editor {
+    pub fn open_now(path: &Path) -> Result<Self, Error> {
+        Self::open(path, unix_ms())
+    }
+
+    pub fn open(path: &Path, now: i64) -> Result<Self, Error> {
+        Self::open_with_wake(path, now, || {})
+    }
+
+    fn open_with_wake(path: &Path, now: i64, wake: impl Fn() + Send + 'static) -> Result<Self, Error> {
+        let session = reserve_session_generation()?;
+        let now = logical_time(now);
+        let (store, contents) = Store::open(path, wake)?;
+        let mut opened = OpenInfo {
+            created: contents.created,
+            starter_created: false,
+            recovered_stroke: contents.recovered_stroke,
+            kept_draft: contents.kept_draft.clone(),
+            old_copy: contents.old_copy.clone(),
+        };
+        let mut library = Library::new(contents);
+        let mut starter = vec![];
+        let mut starter_bytes = 0;
+        let mut read_error = None;
+        // If a starter was interrupted before any content was committed, a later fresh opening
+        // can still start writing. Never do this over orphaned items, assets or preserved drafts.
+        let blank = if !library.nodes.is_empty() { false } else if opened.created { true } else {
+            match empty_library(&store) {
+                Ok(empty) => empty,
+                Err(e) => { read_error = Some(e.to_string()); false }
+            }
+        };
+        let page = if blank {
+            let (id, edit) = library.starter();
+            starter = ops_of(&edit);
+            starter_bytes = queue_bytes(0, 0, &starter).map_err(|_| Error {
+                code: -8, message: "the default paper makes the starter exceed the editor save budget".into(),
+            })?;
+            library.apply(&edit);
+            opened.starter_created = true;
+            Some(loaded_page(id, vec![]))
+        } else {
+            first_page(&library).map(|id| match store.read_page(id) {
+                Ok(items) => loaded_page(id, items),
+                Err(e) => { read_error = Some(e.to_string()); Page::new(id) }
+            })
+        };
+        let reload = read_error.is_some() && page.is_some();
+        let mut editor = Self {
+            store, library, page, history: History::default(), opened,
+            // Store reserved 2^32 IDs before returning Contents. Never step into another block.
+            remaining_ids: u32::MAX,
+            session, contact: None, now, next_flush: None, next_backup: now,
+            submitted: vec![], submitted_bytes: 0, submitted_start: 0, refused: vec![],
+            refused_positions: BTreeSet::new(), verified_ink: BTreeSet::new(), proof_failure: None,
+            repair_required: false, last_refusal: None, blocked: None,
+            reload, history_reset: false, read_error, worker_lost: false,
+        };
+        editor.submit(starter, starter_bytes);
+        Ok(editor)
+    }
+
+    pub fn opened(&self) -> &OpenInfo { &self.opened }
+    pub fn path(&self) -> &Path { &self.store.path }
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> { self.library.nodes.values() }
+    pub fn page_id(&self) -> Option<Id> { self.page.as_ref().map(|p| p.id) }
+    pub fn paper(&self) -> Option<&PageStyle> { self.library.nodes.get(&self.page_id()?).map(|n| &n.style) }
+    pub fn contact_status(&self) -> Option<ContactStatus> { self.contact.as_ref().map(|c| c.status) }
+
+    /// Separate, whole, unsaved ink for inspection or a visibly pending display, never committed ink.
+    pub fn pending_ink(&self) -> Option<Ink<'_>> {
+        let c = self.contact.as_ref()?;
+        let i = c.whole.as_ref()?;
+        Some(Ink { id: i.id, z: i.z, stroke: i.stroke()? })
+    }
+    pub fn can_undo(&self) -> bool { self.history.can_undo() && self.can_edit() }
+    pub fn can_redo(&self) -> bool { self.history.can_redo() && self.can_edit() }
+
+    /// Displayable current-page ink in storage stacking order. The viewport can decide how to paint it.
+    pub fn ink(&self) -> Vec<Ink<'_>> {
+        let mut out: Vec<_> = self.page.iter().flat_map(|p| p.items.values()).filter_map(|item| {
+            display_ink(item).map(|stroke| Ink { id: item.id, z: item.z, stroke })
+        }).collect();
+        out.sort_unstable_by_key(|i| (i.z, i.id));
+        out
+    }
+
+    /// The demo cannot display these items (including images and ink it cannot safely draw).
+    /// Nothing on this list is deleted or re-encoded by the editor.
+    pub fn undisplayable_items(&self) -> Vec<Id> {
+        let mut ids: Vec<_> = self.page.iter().flat_map(|p| p.items.values())
+            .filter(|item| display_ink(item).is_none()).map(|item| item.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub fn undisplayable_nodes(&self) -> Vec<Id> {
+        let mut ids: Vec<_> = self.library.nodes.values().filter(|n| {
+            match n.kind {
+                Kind::Notebook => n.parent.is_some(),
+                Kind::Section => !n.parent.and_then(|id| self.library.nodes.get(&id)).is_some_and(|p| p.kind == Kind::Notebook && p.parent.is_none()),
+                Kind::Page => n.deleted.is_none() && !supported_page(&self.library, n.id),
+                Kind::Other(_) => true,
+            }
+        }).map(|n| n.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// `opened().kept_draft` is only for this opening. Older kept drafts remain on disk and can
+    /// be listed without reading/re-encoding their ink. No automatic replay is attempted.
+    pub fn kept_drafts(&self) -> Result<Vec<DraftNotice>, Error> {
+        let db = Db::open_existing(&self.store.path)?;
+        let mut st = db.prepare("SELECT id,page,why FROM kept_draft ORDER BY kept,id")?;
+        let mut notices = vec![];
+        while st.next()? {
+            notices.push(DraftNotice { id: st.int(0), page: st.int(1), why: st.text(2) });
+        }
+        Ok(notices)
+    }
+
+    pub fn select_page(&mut self, id: Id, now: i64) -> Result<(), SelectError> {
+        if self.unsettled() { return Err(SelectError::Edit(EditError::ContactUnresolved)); }
+        if !supported_page(&self.library, id) { return Err(SelectError::Edit(EditError::UnsupportedPage)); }
+        let status = self.flush(now);
+        if status.repair_required || status.blocked.is_some() || status.read_error.is_some() || status.waiting_ops != 0 {
+            return Err(SelectError::Edit(EditError::SaveBlocked));
+        }
+        if !supported_page(&self.library, id) { return Err(SelectError::Edit(EditError::UnsupportedPage)); }
+        let items = self.call_store(|store| store.read_page(id)).ok_or(SelectError::Edit(EditError::StoreUnavailable))?
+            .map_err(SelectError::Read)?;
+        self.page = Some(loaded_page(id, items));
+        self.read_error = None;
+        Ok(())
+    }
+
+    pub fn reserve_contact(&mut self, contact: u64, now: i64) -> Result<ContactToken, EditError> {
+        self.advance(now);
+        self.allow_edit()?;
+        let page = self.page.as_ref().ok_or(EditError::NoPage)?;
+        let z = page.items.values().map(|i| i.z).max().unwrap_or(0).max(0).checked_add(1).ok_or(EditError::ZOrderExhausted)?;
+        self.remaining_ids = self.remaining_ids.checked_sub(1).ok_or(EditError::IdsExhausted)?;
+        let token = ContactToken { session: self.session, contact, page: page.id, id: self.library.item_id(), z };
+        self.contact = Some(ContactSlot { status: ContactStatus { token, phase: ContactPhase::Preview }, whole: None });
+        Ok(token)
+    }
+
+    /// Called only for a known volatile disposition, never just because the overlay disappeared.
+    /// There are no disk writes to undo. A completed stroke cannot be "cancelled" by this API.
+    pub fn discard_contact(&mut self, token: ContactToken) -> Result<ContactStatus, EditError> {
+        let c = self.contact.as_mut().filter(|c| c.status.token == token).ok_or(EditError::StaleContact)?;
+        match c.status.phase {
+            ContactPhase::Preview | ContactPhase::BlockedPreview => c.status.phase = ContactPhase::Discarded,
+            ContactPhase::Discarded => {},
+            _ => return Err(EditError::AlreadyFinalized),
+        }
+        Ok(c.status)
+    }
+
+    /// Transfer the whole Stroke from a successful ink lift. Success means this editor owns it,
+    /// not that it is durable. Query the token's phase; never resend an accepted lift on retry.
+    pub fn accept_stroke(&mut self, token: ContactToken, stroke: Stroke, now: i64) -> Result<ContactStatus, UnacceptedStroke> {
+        self.advance(now);
+        self.observe();
+        let error = match self.contact_status() {
+            Some(c) if c.token == token && c.phase != ContactPhase::Preview => Some(EditError::AlreadyFinalized),
+            Some(c) if c.token == token && self.page_id() == Some(token.page) => {
+                if stroke.samples.len() > MAX_STROKE_SAMPLES { Some(EditError::StrokeFull) }
+                else if !valid_width(stroke.width_pt) || stroke.samples.is_empty() || !stroke.samples.iter().all(valid_sample) { Some(EditError::InvalidInk) }
+                else { None }
+            }
+            _ => Some(EditError::StaleContact),
+        };
+        if let Some(error) = error {
+            if matches!(error, EditError::StrokeFull | EditError::InvalidInk) {
+                self.contact.as_mut().expect("validated preview token").status.phase = ContactPhase::BlockedPreview;
+            }
+            return Err(UnacceptedStroke { error, stroke });
+        }
+        let whole = Arc::new(Item::ink(token.id, token.z, stroke));
+        self.contact = Some(ContactSlot { status: ContactStatus { token, phase: ContactPhase::Held }, whole: Some(whole) });
+        self.queue_held();
+        Ok(self.contact_status().expect("accepted contact"))
+    }
+
+    /// Change just the guide-line kind, preserving all other paper keys (including unknown ones).
+    pub fn set_lines(&mut self, lines: Lines, now: i64) -> Result<bool, EditError> {
+        self.advance(now);
+        self.allow_edit()?;
+        let id = self.page_id().ok_or(EditError::NoPage)?;
+        let edit = self.library.change(id, |n| n.style.set_lines(lines));
+        if edit.is_empty() { return Ok(false); }
+        let ops = ops_of(&edit);
+        let bytes = self.check_submission(&ops)?;
+        self.apply(&edit, ops, bytes);
+        self.history.push(edit);
+        Ok(true)
+    }
+
+    pub fn undo(&mut self, now: i64) -> Result<bool, EditError> {
+        self.advance(now);
+        self.allow_edit()?;
+        let Some(source) = self.history.peek_undo() else { return Ok(false); };
+        let ops = undo_ops_of(source);
+        let bytes = self.check_submission(&ops)?;
+        let edit = self.history.undo().expect("peeked undo");
+        self.apply(&edit, ops, bytes);
+        Ok(true)
+    }
+
+    pub fn redo(&mut self, now: i64) -> Result<bool, EditError> {
+        self.advance(now);
+        self.allow_edit()?;
+        let Some(source) = self.history.peek_redo() else { return Ok(false); };
+        let ops = ops_of(source);
+        let bytes = self.check_submission(&ops)?;
+        let edit = self.history.redo().expect("peeked redo");
+        self.apply(&edit, ops, bytes);
+        Ok(true)
+    }
+
+    /// Advance original-Store acknowledgements, including an immediate barrier once the worker
+    /// reports no queued operations. Failed saves are retried on the injected 500 ms cadence. Store
+    /// also has its inherited real-time retry; this never resubmits an accepted operation.
+    pub fn tick(&mut self, now: i64) -> SaveStatus {
+        self.advance(now);
+        self.observe();
+        let waiting = self.store.waiting().0;
+        let completing = self.submitted.iter().any(|op| ink_id(op).is_some())
+            || self.contact_status().is_some_and(|c| matches!(c.phase, ContactPhase::Held | ContactPhase::Pending));
+        if !self.worker_lost && self.proof_failure.is_none() && (!self.repair_required || waiting != 0)
+            && (self.next_flush.is_some_and(|at| self.now >= at) || (self.reload && self.next_flush.is_none())
+                || (completing && waiting == 0 && self.blocked.is_none() && self.read_error.is_none()))
+        {
+            return self.flush(self.now);
+        }
+        self.status()
+    }
+
+    /// Drain the original Store and check last ink intents before retiring the bounded shadow.
+    /// A second barrier is needed only if a preceding blocker cleared and we can send a held lift.
+    pub fn flush(&mut self, now: i64) -> SaveStatus {
+        self.advance(now);
+        self.observe();
+        for _ in 0..2 {
+            if self.proof_failure.is_some() || self.worker_lost { break; }
+            self.queue_held();
+            let barrier = self.call_store(Store::save_barrier).flatten();
+            self.observe();
+            let Some((drained, _)) = barrier else { self.writer_lost(); break; };
+            if self.worker_lost { break; }
+            if !drained {
+                self.next_flush = Some(self.now.saturating_add(RETRY_MS));
+                break;
+            }
+            self.blocked = None;
+            self.next_flush = None;
+            let reloaded = self.reload;
+            if reloaded {
+                match self.reload_live() {
+                    Ok(()) => { self.reload = false; self.read_error = None; }
+                    Err(e) => {
+                        self.read_error = Some(e.to_string());
+                        self.next_flush = Some(self.now.saturating_add(RETRY_MS));
+                        break;
+                    }
+                }
+            }
+            if !self.check_final_ink() { break; }
+            self.ack_completion(reloaded);
+            if self.repair_required || self.proof_failure.is_some() { break; }
+            self.submitted_start += self.submitted.len() as u64;
+            self.submitted.clear();
+            self.submitted_bytes = 0;
+            self.verified_ink.clear();
+            if !self.contact_status().is_some_and(|c| c.phase == ContactPhase::Held) { break; }
+        }
+        self.status()
+    }
+
+    pub fn status(&self) -> SaveStatus {
+        let (waiting_ops, waiting_bytes) = self.store.waiting();
+        let unverified_ink = final_ink_positions(self.submitted_start, &self.submitted).values()
+            .filter(|i| !self.verified_ink.contains(i)).count();
+        SaveStatus { waiting_ops, waiting_bytes, unverified_ink, repair_required: self.repair_required,
+            retained_refusals: self.refused.len(), last_refusal: self.last_refusal.clone(), blocked: self.blocked.clone(),
+            history_reset: self.history_reset, contact: self.contact_status(),
+            read_error: self.proof_failure.clone().or_else(|| self.read_error.clone()) }
+    }
+
+    /// Hand off refused edits and retain a separate copy of their asset payloads, even when a
+    /// subsequent clean Store close removes unreferenced assets from the library. Does not reset
+    /// the divergence latch: close and reopen to get a new editable view of the actual disk state.
+    pub fn take_refused(&mut self) -> Result<Recovery, Error> {
+        self.observe();
+        // Barrier after already submitted saves, not after future background retries. Any refusal
+        // arriving later remains with this Store and is included in a subsequent handoff/close.
+        if let Some(refused) = self.call_store(Store::take_indexed_refused) { self.absorb(refused); }
+        let assets = self.assets_for(self.refused.iter().map(|r| &r.refusal.op))?;
+        let contact = self.contact_status().filter(|c| self.refused.iter().any(|r| is_contact_write(&r.refusal.op, c.token)));
+        let refused = std::mem::take(&mut self.refused).into_iter().map(|r| r.refusal).collect();
+        Ok(Recovery { source: self.store.path.clone(), refused, contact, assets, ..Recovery::default() })
+    }
+
+    pub fn backup_due(&self, now: i64) -> bool { logical_time(now).max(self.now) >= self.next_backup }
+
+    /// Optional caller-driven, blocking maintenance. The existing backup code is still authoritative
+    /// about actual file ages/retention. Don't run it on a half-saved or diverged view of the library.
+    pub fn backup_if_due(&mut self, now: i64) -> BackupOutcome {
+        self.advance(now);
+        if !self.backup_due(self.now) { return BackupOutcome::NotDue; }
+        self.observe();
+        if !self.can_edit() || self.store.waiting().0 != 0 {
+            return BackupOutcome::Deferred;
+        }
+        let status = self.flush(self.now);
+        if status.repair_required || status.blocked.is_some() || status.waiting_ops != 0 || status.read_error.is_some() {
+            return BackupOutcome::Deferred;
+        }
+        let result = daily_backup(&self.store.path);
+        self.next_backup = self.now.saturating_add(if result.is_ok() { BACKUP_MS } else { BACKUP_ERROR_MS });
+        match result { Ok(path) => BackupOutcome::Checked(path), Err(e) => BackupOutcome::Failed(e) }
+    }
+
+    pub fn close(mut self, now: i64) -> CloseOutcome {
+        self.advance(now);
+        if self.contact_status().is_some_and(|c| matches!(c.phase, ContactPhase::Preview | ContactPhase::BlockedPreview)) {
+            return CloseOutcome::StillOpen { editor: Box::new(self), why: "finish or explicitly discard the live contact; a missing overlay is not a disposition".into() };
+        }
+        self.observe();
+        if !self.submitted.is_empty() || self.contact_status().is_some_and(|c| matches!(c.phase, ContactPhase::Held | ContactPhase::Pending)) {
+            self.flush(self.now);
+        }
+        self.finish_close()
+    }
+
+    fn finish_close(self) -> CloseOutcome {
+        // Capture asset dependencies before Store::close can purge unused data.
+        let assets = match self.assets_for(self.submitted.iter().chain(self.refused.iter().map(|r| &r.refusal.op))) {
+            Ok(assets) => assets,
+            Err(e) => return CloseOutcome::StillOpen { editor: Box::new(self), why: e.to_string() },
+        };
+        let final_ink = final_ink_positions(self.submitted_start, &self.submitted);
+        let mut report = Recovery { source: self.store.path.clone(), why: self.proof_failure.or(self.read_error), ..Recovery::default() };
+        let mut refused = self.refused;
+        let mut known_refused = self.refused_positions;
+        let mut known_waiting = BTreeSet::new();
+        let stopped = self.store.close_with_positions();
+        let unknown_worker = self.worker_lost || stopped.is_none();
+        if let Some(stopped) = stopped {
+            if !stopped.waiting.is_empty() || !stopped.refused.is_empty() {
+                report.why.get_or_insert(stopped.why);
+            }
+            for (offset, op) in stopped.waiting.into_iter().enumerate() {
+                let index = stopped.waiting_start + offset as u64;
+                known_waiting.insert(index);
+                if latest_ink_or_other(&final_ink, index, &op) { report.waiting.push(op); }
+            }
+            for r in stopped.refused {
+                known_refused.insert(r.index);
+                if latest_ink_or_other(&final_ink, r.index, &r.refusal.op) { refused.push(r); }
+            }
+        }
+        if unknown_worker {
+            report.why.get_or_insert_with(|| "the writer disconnected before its final state could be confirmed".into());
+        }
+        report.refused = refused.into_iter().map(|r| r.refusal).collect();
+        for (offset, op) in self.submitted.into_iter().enumerate() {
+            let index = self.submitted_start + offset as u64;
+            if let Some(id) = ink_id(&op) {
+                if known_refused.contains(&index) {
+                    // Do not turn a handed-back or superseded refusal into a clean close.
+                    report.why.get_or_insert_with(|| "an ink write was refused; keep any recovery already handed back".into());
+                } else if final_ink.get(&id) == Some(&index) && !known_waiting.contains(&index) && !self.verified_ink.contains(&index) {
+                    // A shutdown retry can drain the original queue, but cannot provide live proof.
+                    report.why.get_or_insert_with(|| "the final ink operation was not verified before the saving thread stopped".into());
+                    report.uncertain.push(op);
+                }
+            } else if unknown_worker && !known_waiting.contains(&index) && !known_refused.contains(&index) {
+                report.uncertain.push(op);
+            }
+        }
+        if let Some(mut contact) = self.contact {
+            let token = contact.status.token;
+            match contact.status.phase {
+                ContactPhase::Held => report.held = contact.op(),
+                ContactPhase::Pending | ContactPhase::Uncertain => {
+                    if report.refused.iter().any(|r| is_contact_write(&r.op, token)) {
+                        contact.status.phase = ContactPhase::Refused;
+                    } else if report.waiting.iter().any(|op| is_contact_write(op, token)) {
+                        contact.status.phase = ContactPhase::Pending;
+                    } else {
+                        contact.status.phase = ContactPhase::Uncertain;
+                        if !report.uncertain.iter().any(|op| is_contact_write(op, token)) {
+                            report.uncertain.extend(contact.op());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            report.contact = Some(contact.status);
+        }
+        if !report.clean() { report.assets = assets; }
+        CloseOutcome::Closed(report)
+    }
+
+    fn queue_held(&mut self) {
+        if !self.submitted.is_empty() || self.store.waiting().0 != 0 || !self.can_write() { return; }
+        let Some(c) = &self.contact else { return };
+        if c.status.phase != ContactPhase::Held { return; }
+        let token = c.status.token;
+        if !self.page.as_ref().is_some_and(|p| p.id == token.page && !p.items.contains_key(&token.id)) {
+            self.contact.as_mut().unwrap().status.phase = ContactPhase::Uncertain;
+            return;
+        }
+        let ops = vec![c.op().expect("held completion has an item")];
+        let Ok(bytes) = self.check_submission(&ops) else { return; };
+        self.contact.as_mut().unwrap().status.phase = ContactPhase::Pending;
+        self.submit(ops, bytes);
+    }
+
+    fn check_final_ink(&mut self) -> bool {
+        let final_ink = final_ink_positions(self.submitted_start, &self.submitted);
+        let mut keys = vec![];
+        let mut ops = vec![];
+        for (offset, op) in self.submitted.iter().enumerate() {
+            let index = self.submitted_start + offset as u64;
+            let Some(id) = ink_id(op) else { continue };
+            if final_ink.get(&id) == Some(&index) && !self.refused_positions.contains(&index) && !self.verified_ink.contains(&index) {
+                keys.push((index, id));
+                ops.push(op.clone());
+            }
+        }
+        if ops.is_empty() { return true; }
+        let result = self.call_store(|store| store.confirm_ink(ops));
+        self.observe();
+        if self.worker_lost { return false; }
+        match result {
+            Some(Ok(out)) if out.len() == keys.len() => {
+                for ((index, id), issue) in keys.into_iter().zip(out) {
+                    if let Some(issue) = issue {
+                        self.proof_failure.get_or_insert_with(|| format!("could not verify final ink {id}: {issue}"));
+                    } else {
+                        self.verified_ink.insert(index);
+                    }
+                }
+            }
+            Some(Err(e)) => self.proof_failure = Some(format!("could not verify final ink: {e}")),
+            _ => self.proof_failure = Some("could not verify final ink: incomplete writer readback".into()),
+        }
+        if self.proof_failure.is_some() {
+            if let Some(c) = self.contact.as_mut().filter(|c| c.status.phase == ContactPhase::Pending) {
+                c.status.phase = ContactPhase::Uncertain;
+            }
+            return false;
+        }
+        true
+    }
+
+    fn ack_completion(&mut self, reloaded: bool) {
+        let Some(c) = &mut self.contact else { return };
+        if c.status.phase != ContactPhase::Pending { return; }
+        let token = c.status.token;
+        let index = final_ink_positions(self.submitted_start, &self.submitted).get(&token.id).copied();
+        if !index.is_some_and(|i| self.verified_ink.contains(&i)) {
+            c.status.phase = ContactPhase::Uncertain;
+            self.proof_failure = Some("no proof for the pending completed stroke".into());
+            return;
+        }
+        let item = c.whole.clone().expect("pending completion has an item");
+        let page = self.page.as_mut().filter(|p| p.id == token.page);
+        if !page.as_ref().is_some_and(|p|
+            if reloaded { p.items.get(&token.id) == Some(&item) } else { !p.items.contains_key(&token.id) })
+        {
+            c.status.phase = ContactPhase::Uncertain;
+            if let Some(index) = index { self.verified_ink.remove(&index); }
+            self.proof_failure = Some("the current page disagrees with the verified stroke".into());
+            return;
+        }
+        if !reloaded {
+            let page = page.expect("validated page");
+            let e = vec![page.change(token.id, Some(item))];
+            page.apply(&e);
+            page.log.clear();
+            self.history.push(e);
+        }
+        c.status.phase = ContactPhase::Durable;
+        c.whole = None;
+    }
+
+    /// Rebuild the live view only after its original Store has drained. Keep the current ID reservation,
+    /// not the placeholder allocator of read_contents. A queue barrier does not prove every optimistic
+    /// history entry corresponds to the reloaded disk (or to pages other than the one in view).
+    fn reload_live(&mut self) -> Result<(), Error> {
+        let contents = self.call_store(Store::read_live_contents)
+            .unwrap_or_else(|| Err(Error { code: -5, message: "the writer disconnected during reload".into() }))?;
+        let disk = Library::new(contents);
+        let selected = self.page_id().filter(|id| supported_page(&disk, *id)).or_else(|| first_page(&disk));
+        let restored = selected.map(|id| {
+            self.call_store(|store| store.read_page(id))
+                .unwrap_or_else(|| Err(Error { code: -5, message: "the writer disconnected during reload".into() }))
+                .map(|items| loaded_page(id, items))
+        }).transpose()?;
+        self.library.nodes = disk.nodes;
+        self.library.settings = disk.settings;
+        self.page = restored;
+        self.history_reset |= self.history.can_undo() || self.history.can_redo();
+        self.history.clear();
+        Ok(())
+    }
+
+    fn advance(&mut self, now: i64) { self.now = self.now.max(logical_time(now)); }
+
+    fn observe(&mut self) {
+        let mut take = false;
+        loop {
+            match self.store.events.try_recv() {
+                Ok(Event::SaveFailed(why)) => self.blocked = Some(why),
+                Ok(Event::SaveRecovered) => { self.blocked = None; self.reload = true; }
+                Ok(Event::Refused(_, why)) => { self.repair_required = true; self.last_refusal = Some(why); take = true; }
+                Ok(Event::ReadFailed(why)) => self.read_error = Some(why),
+                Ok(Event::Items { .. } | Event::Asset { .. }) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.writer_lost();
+                    break;
+                }
+            }
+        }
+        if take {
+            if let Some(refused) = self.call_store(Store::take_indexed_refused) { self.absorb(refused); }
+        }
+    }
+
+    fn writer_lost(&mut self) {
+        self.worker_lost = true;
+        if let Some(c) = &mut self.contact {
+            if c.status.phase == ContactPhase::Pending { c.status.phase = ContactPhase::Uncertain; }
+        }
+        self.blocked = Some("the writer disconnected; preserve unsaved changes".into());
+    }
+
+    fn call_store<T>(&mut self, f: impl FnOnce(&Store) -> T) -> Option<T> {
+        if self.worker_lost { return None; }
+        // Store's send can panic if the receiver disappears between observation and send. Never
+        // unwind the session away with its shadow log and completed ink in that case.
+        match catch_unwind(AssertUnwindSafe(|| f(&self.store))) {
+            Ok(value) => Some(value),
+            Err(_) => { self.writer_lost(); None }
+        }
+    }
+
+    fn absorb(&mut self, refused: Vec<IndexedRefusal>) {
+        if refused.is_empty() { return; }
+        self.repair_required = true;
+        self.last_refusal = refused.last().map(|r| r.refusal.why.clone());
+        let final_ink = final_ink_positions(self.submitted_start, &self.submitted);
+        for r in refused {
+            self.refused_positions.insert(r.index);
+            if let Some(c) = &mut self.contact {
+                if c.status.phase == ContactPhase::Pending && is_contact_write(&r.refusal.op, c.status.token) {
+                    c.status.phase = ContactPhase::Refused;
+                }
+            }
+            if latest_ink_or_other(&final_ink, r.index, &r.refusal.op) { self.refused.push(r); }
+        }
+    }
+
+    fn can_write(&self) -> bool { self.allow_write().is_ok() }
+    fn unsettled(&self) -> bool { self.contact_status().is_some_and(|c| !c.phase.settled()) }
+    fn can_edit(&self) -> bool { !self.unsettled() && self.can_write() }
+    fn allow_write(&self) -> Result<(), EditError> {
+        if self.worker_lost { return Err(EditError::StoreUnavailable); }
+        if self.blocked.is_some() || self.repair_required || self.reload || self.read_error.is_some() || self.proof_failure.is_some() { return Err(EditError::SaveBlocked); }
+        if self.submitted.len() >= MAX_OUTSTANDING_OPS || self.submitted_bytes >= MAX_OUTSTANDING_BYTES { return Err(EditError::QueueFull); }
+        Ok(())
+    }
+
+    fn allow_edit(&mut self) -> Result<(), EditError> {
+        self.observe();
+        if self.unsettled() { return Err(EditError::ContactUnresolved); }
+        self.allow_write()
+    }
+
+    fn check_submission(&self, ops: &[Op]) -> Result<usize, EditError> {
+        self.submitted_start.checked_add(self.submitted.len() as u64).and_then(|n| n.checked_add(ops.len() as u64))
+            .ok_or(EditError::QueueFull)?;
+        queue_bytes(self.submitted.len(), self.submitted_bytes, ops)
+    }
+
+    fn apply(&mut self, edit: &Edit, ops: Vec<Op>, projected_bytes: usize) {
+        self.library.apply(edit);
+        if let Some(page) = &mut self.page { page.apply(edit); page.log.clear(); }
+        self.submit(ops, projected_bytes);
+    }
+
+    /// Only call with a checked projection; the sole owner cannot enqueue between check and submit.
+    fn submit(&mut self, ops: Vec<Op>, projected_bytes: usize) {
+        if ops.is_empty() { return; }
+        self.submitted.extend(ops.iter().cloned());
+        self.submitted_bytes = projected_bytes;
+        self.next_flush.get_or_insert_with(|| self.now.saturating_add(RETRY_MS));
+        let _ = self.call_store(|store| store.save(ops));
+    }
+
+    fn assets_for<'a>(&self, ops: impl Iterator<Item = &'a Op>) -> Result<Vec<SavedAsset>, Error> {
+        let ids: BTreeSet<_> = ops.filter_map(referenced_asset).collect();
+        if ids.is_empty() { return Ok(vec![]); }
+        let mut out: Vec<_> = self.submitted.iter().chain(self.refused.iter().map(|r| &r.refusal.op)).filter_map(|op| match op {
+            Op::PutAsset { id, mime, data } if ids.contains(id) => Some(SavedAsset { id: *id, mime: mime.as_bytes().to_vec(), bytes: data.clone() }),
+            _ => None,
+        }).collect();
+        if self.worker_lost {
+            if ids.iter().all(|id| out.iter().any(|a| a.id == *id)) { return Ok(out); }
+            return Err(Error { code: -8, message: "cannot identify every stored asset after disconnect; keep the recovery session".into() });
+        }
+        let db = Db::open_existing(&self.store.path)?;
+        for id in ids {
+            let mut s = db.prepare("SELECT CAST(mime AS BLOB),data FROM asset WHERE id=?")?;
+            s.bind(&[id.into()])?;
+            if s.next()? {
+                let mime = s.blob(0).to_vec();
+                let bytes = s.blob(1);
+                if !out.iter().any(|a| a.id == id && a.mime == mime && a.bytes.as_slice() == bytes) {
+                    out.push(SavedAsset { id, mime, bytes: Arc::new(bytes.to_vec()) });
+                }
+            } else if !out.iter().any(|a| a.id == id) {
+                return Err(Error { code: -8, message: format!("asset {id} needed by a pending or refused edit could not be preserved") });
+            }
+        }
+        Ok(out)
+    }
+}
+
+// Limit the count and aggregate byte estimate, including an entire prospective batch. A
+// successful Store barrier releases the shadow estimate; background progress alone does not.
+fn queue_bytes(existing_ops: usize, existing_bytes: usize, ops: &[Op]) -> Result<usize, EditError> {
+    existing_ops.checked_add(ops.len()).filter(|&n| n <= MAX_OUTSTANDING_OPS).ok_or(EditError::QueueFull)?;
+    if existing_bytes > MAX_OUTSTANDING_BYTES { return Err(EditError::QueueFull); }
+    ops.iter().try_fold(existing_bytes, |total, op|
+        total.checked_add(estimated_op_bytes(op)).filter(|&n| n <= MAX_OUTSTANDING_BYTES).ok_or(EditError::QueueFull))
+}
+
+fn empty_library(store: &Store) -> Result<bool, Error> {
+    let db = Db::open_existing(&store.path)?;
+    db.int("SELECT NOT EXISTS(SELECT 1 FROM item) AND NOT EXISTS(SELECT 1 FROM draft) \
+        AND NOT EXISTS(SELECT 1 FROM kept_draft) AND NOT EXISTS(SELECT 1 FROM asset)", &[]).map(|v| v == Some(1))
+}
+
+fn reserve_session_generation() -> Result<u64, Error> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut have = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = have.checked_add(1).ok_or_else(|| Error { code: -8, message: "editor generations exhausted".into() })?;
+        match NEXT.compare_exchange_weak(have, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(value) => return Ok(value),
+            Err(value) => have = value,
+        }
+    }
+}
+
+fn ink_id(op: &Op) -> Option<Id> {
+    match op {
+        Op::PutItem { item, .. } if item.stroke().is_some() => Some(item.id),
+        Op::DeleteItem { id } => Some(*id),
+        _ => None,
+    }
+}
+
+fn final_ink_positions(start: u64, ops: &[Op]) -> BTreeMap<Id, u64> {
+    ops.iter().enumerate().filter_map(|(offset, op)| ink_id(op).map(|id| (id, start + offset as u64))).collect()
+}
+
+fn latest_ink_or_other(final_ink: &BTreeMap<Id, u64>, index: u64, op: &Op) -> bool {
+    ink_id(op).is_none_or(|id| final_ink.get(&id) == Some(&index))
+}
+
+fn is_contact_write(op: &Op, token: ContactToken) -> bool {
+    matches!(op, Op::PutItem { page, item } if *page == token.page && item.id == token.id && item.z == token.z)
+}
+
+fn referenced_asset(op: &Op) -> Option<Id> {
+    let (Op::PutItem { item, .. } | Op::Draft { item, .. }) = op else { return None };
+    match item.body {
+        Body::Image { asset, .. } => Some(asset),
+        Body::Unknown { asset, .. } => asset,
+        Body::Ink(_) => None,
+    }
+}
+
+// Keep deadline arithmetic in range even if an injected clock reaches the integer boundary.
+fn logical_time(now: i64) -> i64 { now.clamp(0, i64::MAX - BACKUP_MS) }
+
+fn valid_sample(p: &Sample) -> bool {
+    p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD && (0.0..=1.0).contains(&p.p)
+}
+fn valid_width(width: f32) -> bool { width > 0.0 && width <= MAX_WIDTH }
+
+fn display_ink(item: &Item) -> Option<&Stroke> {
+    item.stroke().filter(|s| valid_width(s.width_pt) && !s.samples.is_empty() && s.samples.iter().all(valid_sample))
+}
+
+fn supported_page(library: &Library, id: Id) -> bool {
+    let Some(page) = library.nodes.get(&id) else { return false };
+    let Some(section) = page.parent.and_then(|id| library.nodes.get(&id)) else { return false };
+    let Some(book) = section.parent.and_then(|id| library.nodes.get(&id)) else { return false };
+    (page.kind, section.kind, book.kind) == (Kind::Page, Kind::Section, Kind::Notebook) && book.parent.is_none() && library.alive(id)
+}
+
+fn first_page(library: &Library) -> Option<Id> {
+    for book in library.children(None).into_iter().filter(|n| n.kind == Kind::Notebook) {
+        for section in library.children(Some(book.id)).into_iter().filter(|n| n.kind == Kind::Section) {
+            if let Some(page) = library.children(Some(section.id)).into_iter().find(|n| n.kind == Kind::Page) { return Some(page.id); }
+        }
+    }
+    None
+}
+
+fn loaded_page(id: Id, items: Vec<Item>) -> Page {
+    let mut p = Page::new(id);
+    p.load(items);
+    p.loaded = true;
+    p.log.clear();
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Rect;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let p = std::env::temp_dir().join(format!("nightink-editor-refused-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("synthetic recovery directory: {e}"),
+                }
+            }
+        }
+        fn file(&self) -> PathBuf { self.0.join("notes.db") }
+    }
+    impl Drop for Dir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    fn submit(editor: &mut Editor, ops: Vec<Op>) {
+        let bytes = editor.check_submission(&ops).unwrap();
+        editor.submit(ops, bytes);
+    }
+
+    fn asset(id: Id) -> Op { Op::PutAsset { id, mime: "image/synthetic".into(), data: Arc::new(vec![id as u8; 17]) } }
+    fn image(page: Id, id: Id, asset: Id, bad: bool) -> Op {
+        let mut item = Item::image(id, id, asset, Rect { x0: 0.0, y0: 0.0, x1: 20.0, y1: 20.0 });
+        if bad { item.bounds.x0 = f32::NAN; }
+        Op::PutItem { page, item: Arc::new(item) }
+    }
+    fn closed(editor: Editor) -> Recovery {
+        match editor.close(0) {
+            CloseOutcome::Closed(r) => r,
+            CloseOutcome::StillOpen { why, .. } => panic!("close unexpectedly retained the Store: {why}"),
+        }
+    }
+
+    #[test]
+    fn queue_admission_checks_exact_limits_and_the_entire_batch() {
+        let empty = Op::DeleteItem { id: 1 };
+        let bytes = estimated_op_bytes(&empty);
+        assert_eq!(queue_bytes(MAX_OUTSTANDING_OPS - 1, MAX_OUTSTANDING_BYTES - bytes, &[empty.clone()]), Ok(MAX_OUTSTANDING_BYTES));
+        assert_eq!(queue_bytes(MAX_OUTSTANDING_OPS - 1, 0, &[empty.clone(), empty.clone()]), Err(EditError::QueueFull));
+        assert_eq!(queue_bytes(0, MAX_OUTSTANDING_BYTES - bytes, &[empty.clone(), empty.clone()]), Err(EditError::QueueFull));
+        assert_eq!(queue_bytes(usize::MAX, 0, &[empty.clone()]), Err(EditError::QueueFull));
+        assert_eq!(queue_bytes(0, usize::MAX, &[empty]), Err(EditError::QueueFull));
+    }
+
+    #[test]
+    fn undo_projection_reverses_operation_order_and_prices_the_actual_direction() {
+        use crate::model::Change;
+        let item = Arc::new(Item::image(17, 1, 21, Rect { x0: 0.0, y0: 0.0, x1: 20.0, y1: 20.0 }));
+        let edit = vec![
+            Change::Item { page: 5, id: 17, before: None, after: Some(item) },
+            Change::Setting { key: "k".into(), before: "old".into(), after: "much longer".into() },
+        ];
+        let forward = ops_of(&edit);
+        let undo = undo_ops_of(&edit);
+        assert!(matches!(forward.as_slice(), [Op::PutItem { page: 5, .. }, Op::PutSetting { value, .. }] if value == "much longer"));
+        assert!(matches!(undo.as_slice(), [Op::PutSetting { value, .. }, Op::DeleteItem { id: 17 }] if value == "old"));
+        let inverse_cost = undo.iter().map(estimated_op_bytes).sum::<usize>();
+        let occupied = MAX_OUTSTANDING_BYTES - inverse_cost;
+        assert_eq!(queue_bytes(0, occupied, &undo), Ok(MAX_OUTSTANDING_BYTES));
+        assert_eq!(queue_bytes(0, occupied, &forward), Err(EditError::QueueFull));
+    }
+
+    #[test]
+    fn shutdown_success_without_a_live_readback_transfers_the_whole_item_once() {
+        let dir = Dir::new();
+        let path = dir.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        editor.flush(0);
+        let db = Db::open_existing(&path).unwrap();
+        db.exec("CREATE TRIGGER stop_lift BEFORE INSERT ON item BEGIN SELECT RAISE(ABORT,'waiting'); END").unwrap();
+        let token = editor.reserve_contact(1, 1).unwrap();
+        let whole = Stroke { color: [19, 51, 72], width_pt: 3.0, highlighter: true,
+            samples: vec![Sample { x: 2.0, y: 3.0, p: 0.5 }, Sample { x: 4.0, y: 6.0, p: 0.75 }] };
+        assert_eq!(editor.accept_stroke(token, whole.clone(), 2).unwrap().phase, ContactPhase::Pending);
+        assert_eq!(editor.flush(3).waiting_ops, 1);
+        // Model the blocker clearing only after close's last live barrier. The original Store
+        // still retries on shutdown, but this path no longer has a live canonical readback.
+        db.exec("DROP TRIGGER stop_lift").unwrap();
+        drop(db);
+        let CloseOutcome::Closed(report) = editor.finish_close() else { panic!("expected a custody report"); };
+        assert!(!report.clean() && report.why.as_deref().is_some_and(|why| why.contains("not verified")));
+        assert_eq!(report.contact.unwrap().phase, ContactPhase::Uncertain);
+        assert!(report.waiting.is_empty() && report.refused.is_empty() && report.held.is_none());
+        let [Op::PutItem { page, item }] = report.uncertain.as_slice() else { panic!("expected one whole lift: {report:?}"); };
+        assert_eq!((*page, item.as_ref()), (token.page(), &Item::ink(token.id(), token.z(), whole)));
+        let reopened = Editor::open(&path, 4).unwrap();
+        assert_eq!(reopened.ink()[0].stroke, item.stroke().unwrap());
+        assert!(!reopened.can_undo() && !reopened.opened().recovered_stroke);
+        assert!(closed(reopened).clean());
+    }
+
+    fn test_ink(id: Id) -> Item {
+        Item::ink(id, 1, Stroke { color: [15, 41, 52], width_pt: 2.0, highlighter: false,
+            samples: vec![Sample { x: 2.0, y: 3.0, p: 0.5 }, Sample { x: 4.0, y: 6.0, p: 0.75 }] })
+    }
+
+    fn put_test_ink(page: Id, id: Id) -> Op { Op::PutItem { page, item: Arc::new(test_ink(id)) } }
+
+    fn start_redo(editor: &mut Editor) -> ContactToken {
+        let token = editor.reserve_contact(4, 1).unwrap();
+        editor.accept_stroke(token, test_ink(token.id()).stroke().unwrap().clone(), 1).unwrap();
+        assert_eq!(editor.flush(1).contact.unwrap().phase, ContactPhase::Durable);
+        assert!(editor.undo(2).unwrap());
+        assert_eq!(editor.flush(2).unverified_ink, 0);
+        token
+    }
+
+    #[test]
+    fn redo_saved_only_at_shutdown_is_still_unverified() {
+        let dir = Dir::new();
+        let path = dir.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let token = start_redo(&mut editor);
+        let db = Db::open_existing(&path).unwrap();
+        db.exec("CREATE TRIGGER stop_redo BEFORE INSERT ON item BEGIN SELECT RAISE(ABORT,'waiting'); END").unwrap();
+        assert!(editor.redo(3).unwrap());
+        assert_eq!(editor.flush(4).waiting_ops, 1);
+        // Clear only after the last live barrier. Shutdown may save the row but cannot certify it.
+        db.exec("DROP TRIGGER stop_redo").unwrap();
+        drop(db);
+        let CloseOutcome::Closed(report) = editor.finish_close() else { panic!("expected a custody report"); };
+        assert!(!report.clean() && report.why.as_deref().unwrap().contains("not verified"));
+        assert!(report.waiting.is_empty() && report.refused.is_empty() && report.held.is_none());
+        let [Op::PutItem { page, item }] = report.uncertain.as_slice() else { panic!("expected one redo: {report:?}"); };
+        assert_eq!((*page, item.as_ref()), (token.page(), &test_ink(token.id())));
+        let reopened = Editor::open(&path, 5).unwrap();
+        assert_eq!(reopened.ink()[0].stroke, item.stroke().unwrap());
+        assert!(!reopened.can_undo() && !reopened.opened().recovered_stroke);
+        assert!(closed(reopened).clean());
+    }
+
+    #[test]
+    fn a_writer_disconnect_keeps_the_exact_pending_redo() {
+        let dir = Dir::new();
+        let path = dir.file();
+        let mut editor = Editor::open_with_wake(&path, 0, || panic!("synthetic writer disconnect")).unwrap();
+        let token = start_redo(&mut editor);
+        let db = Db::open_existing(&path).unwrap();
+        db.exec("CREATE TRIGGER stop_redo BEFORE INSERT ON item BEGIN SELECT RAISE(ABORT,'waiting'); END").unwrap();
+        assert!(editor.redo(3).unwrap());
+        let status = editor.flush(4);
+        assert_eq!(status.unverified_ink, 1);
+        assert_eq!(editor.reserve_contact(5, 5), Err(EditError::StoreUnavailable));
+        let report = closed(editor);
+        assert!(!report.clean() && report.why.as_deref().unwrap().contains("disconnected"));
+        assert!(report.waiting.is_empty() && report.refused.is_empty() && report.held.is_none());
+        let [Op::PutItem { page, item }] = report.uncertain.as_slice() else { panic!("expected one redo: {report:?}"); };
+        assert_eq!((*page, item.as_ref()), (token.page(), &test_ink(token.id())));
+        db.exec("DROP TRIGGER stop_redo").unwrap();
+        drop(db);
+        let reopened = Editor::open(&path, 6).unwrap();
+        assert!(reopened.ink().is_empty() && !reopened.opened().recovered_stroke);
+        assert!(closed(reopened).clean());
+    }
+
+    #[test]
+    fn superseded_refusal_cannot_mask_an_identical_final_write_or_other_custody() {
+        let dir = Dir::new();
+        let path = dir.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        editor.flush(0);
+        let page = editor.page_id().unwrap();
+        let db = Db::open_existing(&path).unwrap();
+        db.exec("CREATE TABLE fixture_failure(v INTEGER NOT NULL); \
+            CREATE TRIGGER refused BEFORE INSERT ON item WHEN NEW.id=103 OR \
+            (NEW.id=101 AND NOT EXISTS(SELECT 1 FROM setting WHERE key='fixture-switch')) \
+            BEGIN INSERT INTO fixture_failure VALUES(NULL); END; \
+            CREATE TRIGGER lose_other AFTER INSERT ON item WHEN NEW.id=102 BEGIN DELETE FROM item WHERE id=NEW.id; END;").unwrap();
+        submit(&mut editor, vec![put_test_ink(page, 101), Op::PutSetting { key: "fixture-switch".into(), value: "yes".into() },
+            put_test_ink(page, 102), put_test_ink(page, 101), put_test_ink(page, 103)]);
+        let status = editor.flush(1);
+        assert_eq!((status.waiting_ops, status.unverified_ink, status.retained_refusals), (0, 2, 1));
+        assert!(status.repair_required && status.read_error.unwrap().contains("102"));
+        let handoff = editor.take_refused().unwrap();
+        assert!(matches!(handoff.refused.as_slice(), [Refused { op: Op::PutItem { item, .. }, .. }] if item.as_ref() == &test_ink(103)));
+        let report = closed(editor);
+        assert!(!report.clean() && report.refused.is_empty() && report.waiting.is_empty());
+        assert!(matches!(report.uncertain.as_slice(), [Op::PutItem { item, .. }] if item.as_ref() == &test_ink(102)));
+        drop(db);
+        let reopened = Editor::open(&path, 2).unwrap();
+        assert_eq!(reopened.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [101]);
+        assert!(closed(reopened).clean());
+    }
+
+    #[test]
+    fn waiting_final_intent_wins_over_earlier_refusal_and_keeps_other_unverified_ink() {
+        let dir = Dir::new();
+        let path = dir.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        editor.flush(0);
+        let page = editor.page_id().unwrap();
+        let db = Db::open_existing(&path).unwrap();
+        db.exec("CREATE TABLE fixture_failure(v INTEGER NOT NULL); \
+            CREATE TRIGGER refused BEFORE INSERT ON item WHEN NEW.id=101 \
+            BEGIN INSERT INTO fixture_failure VALUES(NULL); END; \
+            CREATE TRIGGER wait BEFORE INSERT ON item WHEN NEW.id=103 BEGIN SELECT RAISE(ABORT,'hold queue'); END;").unwrap();
+        // The left split handles 101 (refused) and 102 (saved); the right split stalls.
+        // 101's identical second write is waiting, and 103's final operation is a delete.
+        submit(&mut editor, vec![put_test_ink(page, 101), put_test_ink(page, 102), put_test_ink(page, 103),
+            put_test_ink(page, 101), Op::DeleteItem { id: 103 }]);
+        let status = editor.flush(1);
+        assert_eq!((status.waiting_ops, status.unverified_ink), (3, 3));
+        assert!(editor.take_refused().unwrap().refused.is_empty());
+        let report = closed(editor);
+        assert!(!report.clean() && report.refused.is_empty());
+        assert!(matches!(report.waiting.as_slice(), [Op::PutItem { item, .. }, Op::DeleteItem { id: 103 }] if item.as_ref() == &test_ink(101)));
+        assert!(matches!(report.uncertain.as_slice(), [Op::PutItem { item, .. }] if item.as_ref() == &test_ink(102)));
+        drop(db);
+        let reopened = Editor::open(&path, 2).unwrap();
+        assert_eq!(reopened.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [102]);
+        assert!(closed(reopened).clean());
+    }
+
+    #[test]
+    fn handed_off_refusal_owns_asset_after_an_unrelated_clean_close() {
+        let dir = Dir::new();
+        let path = dir.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let page = editor.page_id().unwrap();
+        submit(&mut editor, vec![asset(81)]);
+        assert_eq!(editor.flush(0).waiting_ops, 0);
+        submit(&mut editor, vec![image(page, 80, 81, true)]);
+        let status = editor.flush(0);
+        assert_eq!(status.waiting_ops, 0);
+        assert!(status.repair_required);
+        assert_eq!(status.retained_refusals, 1);
+        assert!(status.last_refusal.unwrap().contains("NOT NULL"));
+        let report = editor.take_refused().unwrap();
+        assert!(matches!(report.refused.as_slice(), [Refused { op: Op::PutItem { item, .. }, .. }] if item.id == 80));
+        assert!(editor.take_refused().unwrap().clean(), "handoff is not duplicated");
+        assert!(editor.status().repair_required, "handoff does not authorize further edits on a divergent view");
+        assert!(closed(editor).clean());
+        assert!(closed(Editor::open(&path, 10).unwrap()).clean());
+        let db = Db::open_existing(&path).unwrap();
+        assert_eq!(db.int("SELECT count(*) FROM asset WHERE id=81", &[]).unwrap(), Some(0));
+        assert_eq!(report.assets.len(), 1);
+        assert_eq!((report.assets[0].id, report.assets[0].mime.as_slice(), report.assets[0].bytes.as_slice()), (81, b"image/synthetic".as_slice(), [81; 17].as_slice()));
+    }
+
+    #[test]
+    fn completed_lift_waits_behind_an_existing_block_and_is_not_appended_to_it() {
+        let dir = Dir::new();
+        let path = dir.file();
+        for will_recover in [true, false] {
+            let mut editor = Editor::open(&path, 0).unwrap();
+            editor.flush(0);
+            let prefix = editor.ink().len();
+            let token = editor.reserve_contact(10, 0).unwrap();
+            let db = Db::open_existing(&path).unwrap();
+            db.exec("CREATE TRIGGER stop_settings BEFORE INSERT ON setting BEGIN SELECT RAISE(ABORT,'waiting for settings'); END").unwrap();
+            // Model a previously queued edit becoming blocked while the viewport holds its contact.
+            submit(&mut editor, vec![Op::PutSetting { key: "k".into(), value: "retained".into() }]);
+            assert_eq!(editor.flush(0).waiting_ops, 1);
+            let s = Stroke { color: [255; 3], width_pt: 2.0, highlighter: false, samples: vec![Sample { x: 2.0, y: 3.0, p: 0.5 }] };
+            assert_eq!(editor.accept_stroke(token, s.clone(), 1).unwrap().phase, ContactPhase::Held);
+            assert_eq!(editor.pending_ink().unwrap().stroke, &s);
+            assert_eq!(editor.status().waiting_ops, 1, "the final stroke was never appended behind the blocked prefix");
+            assert_eq!(editor.ink().len(), prefix);
+            assert_eq!(editor.reserve_contact(11, 1), Err(EditError::ContactUnresolved));
+            assert_eq!(editor.discard_contact(token), Err(EditError::AlreadyFinalized));
+            assert_eq!(db.int("SELECT count(*) FROM draft", &[]).unwrap(), Some(0));
+            if will_recover {
+                db.exec("DROP TRIGGER stop_settings").unwrap();
+                assert_eq!(editor.next_flush, Some(RETRY_MS));
+                let settled = editor.tick(RETRY_MS);
+                assert_eq!(settled.contact.unwrap().phase, ContactPhase::Durable, "{settled:?}");
+                assert_eq!(editor.ink().len(), prefix + 1);
+                assert!(closed(editor).clean());
+            } else {
+                let report = closed(editor);
+                assert!(matches!(report.waiting.as_slice(), [Op::PutSetting { key, .. }] if key == "k"));
+                assert!(matches!(report.held, Some(Op::PutItem { item, .. }) if item.id == token.id() && item.stroke() == Some(&s)));
+                assert_eq!(report.contact.unwrap().phase, ContactPhase::Held);
+                db.exec("DROP TRIGGER stop_settings").unwrap();
+                assert_eq!(db.int("SELECT count(*) FROM item", &[]).unwrap(), Some(prefix as i64));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_waiting_and_refused_close_retains_both_saved_and_queued_assets() {
+        let dir = Dir::new();
+        let path = dir.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let page = editor.page_id().unwrap();
+        submit(&mut editor, vec![asset(91)]);
+        editor.flush(0);
+        Db::open_existing(&path).unwrap().exec("CREATE TRIGGER stop_settings BEFORE INSERT ON setting BEGIN INSERT INTO absent VALUES(1); END").unwrap();
+        submit(&mut editor, vec![image(page, 90, 91, true), Op::PutSetting { key: "k".into(), value: "first".into() }, asset(93), image(page, 92, 93, false)]);
+        let status = editor.flush(10);
+        assert_eq!(status.waiting_ops, 3);
+        assert!(status.repair_required && status.blocked.is_some());
+        assert_eq!(editor.next_flush, Some(10 + RETRY_MS));
+        assert_eq!(editor.tick(10 + RETRY_MS - 1).waiting_ops, 3);
+        assert_eq!(editor.next_flush, Some(10 + RETRY_MS));
+        assert_eq!(editor.tick(10 + RETRY_MS).waiting_ops, 3);
+        assert_eq!(editor.next_flush, Some(10 + 2 * RETRY_MS));
+        let report = closed(editor);
+        assert!(matches!(report.refused.as_slice(), [Refused { op: Op::PutItem { item, .. }, .. }] if item.id == 90));
+        assert!(matches!(report.waiting.as_slice(), [Op::PutSetting { value, .. }, Op::PutAsset { id: 93, .. }, Op::PutItem { item, .. }] if value == "first" && item.id == 92));
+        assert!(report.assets.iter().any(|a| a.id == 91 && a.bytes.as_slice() == [91; 17]));
+        assert!(report.assets.iter().any(|a| a.id == 93 && a.bytes.as_slice() == [93; 17]));
+        assert!(closed(Editor::open(&path, 100).unwrap()).clean());
+        assert_eq!(Db::open_existing(&path).unwrap().int("SELECT count(*) FROM asset", &[]).unwrap(), Some(0));
+        assert_eq!(report.waiting.len(), 3, "a reopened Store never consumes the detached envelope");
+    }
+}
