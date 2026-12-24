@@ -17,6 +17,7 @@ extern $abi {
     fn sqlite3_open_v2(name: *const c_char, db: *mut *mut RawDb, flags: c_int, vfs: *const c_char) -> c_int;
     fn sqlite3_close_v2(db: *mut RawDb) -> c_int;
     fn sqlite3_errmsg(db: *mut RawDb) -> *const c_char;
+    fn sqlite3_extended_result_codes(db: *mut RawDb, on: c_int) -> c_int;
     fn sqlite3_busy_timeout(db: *mut RawDb, ms: c_int) -> c_int;
     fn sqlite3_exec(db: *mut RawDb, sql: *const c_char, cb: *const c_void, arg: *mut c_void, err: *mut *mut c_char) -> c_int;
     fn sqlite3_prepare_v2(db: *mut RawDb, sql: *const c_char, n: c_int, st: *mut *mut RawStmt, tail: *mut *const c_char) -> c_int;
@@ -54,6 +55,7 @@ const TRANSIENT: isize = -1;
 
 #[derive(Debug, Clone)]
 pub struct Error {
+    /// SQLite's extended code, which has the plain one in its lowest byte. Negative if it is not from SQLite.
     pub code: i32,
     pub message: String,
 }
@@ -175,20 +177,58 @@ pub(crate) fn file_name(path: &Path) -> Result<CString> {
     }
 }
 
+/// SQLite only says "unable to open database file" when a path is longer than it can handle (about 500 bytes on
+/// Linux), so this says it.
+fn too_long(e: Error, path: &Path) -> Error {
+    let n = std::path::absolute(path).map_or(0, |p| p.as_os_str().len());
+    if e.code & 0xff != 14 || n < 500 {
+        return e;
+    }
+    refuse(path, &format!("it is {n} bytes long, which is too long for SQLite ({e})"))
+}
+
 impl Db {
     /// Opens the database in the file `path`, making it if needed. It is always a file, whatever its name.
     pub fn open(path: &Path) -> Result<Db> {
+        // READWRITE | CREATE
+        Db::open_with(path, &file_name(path)?, 0x2 | 0x4)
+    }
+
+    /// Like `open`, but fails if there is no such file.
+    pub fn open_existing(path: &Path) -> Result<Db> {
+        Db::open_with(path, &file_name(path)?, 0x2)
+    }
+
+    /// Opens a file only to read it. Nothing on disk changes: no lock, no "-wal" or "-shm" file next to it. In
+    /// return it does not see changes that are still in a "-wal" file, and nobody else may be writing.
+    ///
+    /// Never read a database with std::fs instead: on Unix, closing any handle to a file drops all the locks this
+    /// program has on it, also those of an open `Db`. SQLite takes care of that for its own handles.
+    pub fn open_unchanged(path: &Path) -> Result<Db> {
+        use std::fmt::Write;
+        let mut uri = String::from("file:");
+        for b in file_name(path)?.as_bytes() {
+            let _ = if b.is_ascii_alphanumeric() { uri.write_char(*b as char) } else { write!(uri, "%{b:02X}") };
+        }
+        uri.push_str("?immutable=1");
+        // READONLY | URI
+        Db::open_with(path, &CString::new(uri).expect("zero bytes were refused"), 0x1 | 0x40)
+    }
+
+    fn open_with(path: &Path, name: &CStr, flags: c_int) -> Result<Db> {
         #[cfg(not(windows))]
         need_thread_safe(unsafe { sqlite3_threadsafe() })?;
-        let name = file_name(path)?;
         let mut p = std::ptr::null_mut();
-        // READWRITE | CREATE | NOMUTEX
-        let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut p, 0x2 | 0x4 | 0x8000, std::ptr::null()) };
+        // NOMUTEX
+        let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut p, flags | 0x8000, std::ptr::null()) };
         let db = Db(p);
         if rc != 0 {
-            return Err(db.error(rc));
+            return Err(too_long(db.error(rc), path));
         }
-        unsafe { sqlite3_busy_timeout(p, 3000) };
+        unsafe {
+            sqlite3_extended_result_codes(p, 1);
+            sqlite3_busy_timeout(p, 3000);
+        }
         Ok(db)
     }
 
@@ -240,7 +280,7 @@ impl Db {
         if rc != 0 {
             return Err(self.error(rc));
         }
-        while st.next()? {}
+        while st.next().map_err(|e| too_long(e, path))? {}
         Ok(())
     }
 

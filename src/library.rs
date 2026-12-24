@@ -251,7 +251,7 @@ mod tests {
     use super::*;
 
     fn lib() -> Library {
-        let c = Contents { nodes: vec![], settings: HashMap::new(), next_node: 1, next_item: 1, next_asset: 1, recovered_stroke: false };
+        let c = Contents { nodes: vec![], settings: HashMap::new(), next_node: 1, next_item: 1, next_asset: 1, recovered_stroke: false, kept_draft: None, created: true };
         Library::new(c)
     }
     fn names(l: &Library, p: Id) -> String {

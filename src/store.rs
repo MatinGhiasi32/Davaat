@@ -6,10 +6,14 @@
 //!
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
+use crate::backup;
 use crate::model::*;
 use crate::sqlite::{exact_name, file_name, Arg, Db, Error, Result};
+use crate::wal;
 use std::collections::HashMap;
+use std::mem::{size_of, size_of_val};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +24,10 @@ const VERSION: i64 = 1;
 /// only needs to look this far above it.
 const TALL: f32 = 400.0;
 const CHUNK: i64 = 2000;
+
+const READ_DRAFTS: &str = "SELECT id,page,z,data FROM draft";
+const READ_ITEMS: &str = "SELECT id,z,x0,y0,x1,y1,kind,data FROM item";
+const READ_ASSET: &str = "SELECT data FROM asset WHERE id=?";
 
 const SCHEMA: &str = "
 CREATE TABLE node(
@@ -35,6 +43,15 @@ CREATE INDEX item_asset ON item(asset) WHERE asset IS NOT NULL;
 CREATE TABLE asset(id INTEGER PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL);
 CREATE TABLE setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE draft(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, z INTEGER NOT NULL, data BLOB NOT NULL);
+";
+
+/// Added to version 1 later. Programs that do not know these tables ignore them, so the version stays the same.
+/// `origin` is empty in a library. In a backup it is the file name of the library it was made from.
+const ADDED: &str = "
+CREATE TABLE IF NOT EXISTS identity(id TEXT NOT NULL, origin BLOB);
+INSERT INTO identity(id) SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM identity);
+CREATE TABLE IF NOT EXISTS kept_draft(
+  id INTEGER NOT NULL, page INTEGER NOT NULL, z INTEGER NOT NULL, data BLOB NOT NULL, why TEXT NOT NULL, kept INTEGER NOT NULL);
 ";
 
 #[derive(Clone, Debug)]
@@ -69,6 +86,7 @@ enum Request {
     ReadPage { page: Id, reply: Sender<Result<Vec<Item>>> },
     Asset { id: Id, reply: Option<Sender<Option<Vec<u8>>>> },
     Flush(Sender<bool>),
+    TakeRefused(Sender<Vec<Refused>>),
 }
 
 #[derive(Debug)]
@@ -78,9 +96,27 @@ pub enum Event {
     Asset { id: Id, data: Option<Vec<u8>> },
     /// Edits could not be written. They are kept and retried until they can be.
     SaveFailed(String),
+    /// So many edits can never be written, and why the last of them cannot. `Store::take_refused` returns them.
+    Refused(usize, String),
     /// Writing works again.
     SaveRecovered,
     ReadFailed(String),
+}
+
+/// An edit that the database will never accept.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    pub op: Op,
+    pub why: String,
+}
+
+/// The edits that were not on disk when a library was closed.
+#[derive(Clone, Debug, Default)]
+pub struct Unsaved {
+    /// In order. These could still be saved, for instance after opening the library again.
+    pub waiting: Vec<Op>,
+    pub refused: Vec<Refused>,
+    pub why: String,
 }
 
 /// Everything except page contents, read at startup.
@@ -92,12 +128,18 @@ pub struct Contents {
     pub next_asset: Id,
     /// A stroke that was being drawn when the app last stopped was put back.
     pub recovered_stroke: bool,
+    /// Such a stroke was found but could not be put back, for this reason. It is kept in the table `kept_draft`.
+    pub kept_draft: Option<String>,
+    /// There was no library here before. Worth a warning if there should have been.
+    pub created: bool,
 }
 
 pub struct Store {
     tx: Option<Sender<Request>>,
     pub events: Receiver<Event>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<Unsaved>>,
+    /// See `Store::waiting`.
+    waiting: Arc<[AtomicUsize; 2]>,
     ticket: u64,
     pub path: PathBuf,
 }
@@ -112,14 +154,7 @@ fn make_folder_of(path: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| failed(e.to_string()))
 }
 
-fn setup(db: &Db) -> Result<()> {
-    // FULL makes every commit wait until the data is really on the disk.
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
-    let (app, version) = (db.int("PRAGMA application_id", &[])?.unwrap_or(0), db.int("PRAGMA user_version", &[])?.unwrap_or(0));
-    let tables = db.int("SELECT count(*) FROM sqlite_master", &[])?.unwrap_or(0);
-    if version == 0 && tables == 0 {
-        return db.transaction(|db| db.exec(&format!("{SCHEMA} PRAGMA application_id={APP_ID}; PRAGMA user_version={VERSION};")));
-    }
+fn check_owner(app: i64, version: i64) -> Result<()> {
     if app != APP_ID {
         return Err(Error { code: -2, message: "this file is not a NightInk library".into() });
     }
@@ -129,7 +164,102 @@ fn setup(db: &Db) -> Result<()> {
     Ok(())
 }
 
-fn read_contents(db: &Db) -> Result<Contents> {
+/// Whether there is a library at `path`: false if there is no file or an empty one, and an error if it is not a
+/// library that this version can use. Changes nothing, whatever is there.
+pub(crate) fn inspect(path: &Path) -> Result<bool> {
+    file_name(path)?;
+    let failed = |p: &Path, e: std::io::Error| Error { code: -7, message: format!("cannot look at {p:?}: {e}") };
+    let size = |p: &Path| match std::fs::metadata(p) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(failed(p, e)),
+    };
+    // SQLite puts this file next to the real one, not next to a link.
+    let mut wal = std::fs::canonicalize(path).unwrap_or(path.into()).into_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    if size(path)? == 0 {
+        if size(&wal)? > 0 {
+            // SQLite would delete it.
+            return Err(Error { code: -7, message: format!("{path:?} is missing or empty, but {wal:?} may still hold notes from it") });
+        }
+        return Ok(false);
+    }
+    // Both the file and its -wal must be ours. If one was replaced, SQLite would mix the two.
+    let owner = |db: Db| {
+        let (app, version) = owner(&db)?;
+        Ok((app, version, (app, version) == (0, 0) && db.int("SELECT count(*) FROM sqlite_master", &[])? == Some(0)))
+    };
+    let (app, version, blank) = match Db::open_unchanged(path).and_then(owner) {
+        // Not a database at all.
+        Err(e) if e.code & 0xff == 26 => (0, 0, false),
+        r => r?,
+    };
+    if let Some(h) = wal::header(&wal).map_err(|e| failed(&wal, e))? {
+        let number = |at: usize| i32::from_be_bytes(h[at..at + 4].try_into().unwrap()) as i64;
+        check_owner(number(68), number(60))?;
+        if blank {
+            // A new library of which everything is still in the -wal. Nothing in the file can be lost.
+            return Ok(true);
+        }
+    }
+    check_owner(app, version).map(|_| true)
+}
+
+fn owner(db: &Db) -> Result<(i64, i64)> {
+    Ok((db.int("PRAGMA application_id", &[])?.unwrap_or(0), db.int("PRAGMA user_version", &[])?.unwrap_or(0)))
+}
+
+/// Makes the tables in a new library, and what is missing in an older one. True if it is new.
+fn setup(db: &Db) -> Result<bool> {
+    // FULL makes every commit wait until the data is really on the disk.
+    db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
+    // All or nothing, so a crash leaves either no library or a whole one.
+    let new = db.transaction(|db| {
+        let (app, version) = owner(db)?;
+        let tables = db.int("SELECT count(*) FROM sqlite_master", &[])?.unwrap_or(0);
+        let new = (app, version, tables) == (0, 0, 0);
+        if new {
+            db.exec(&format!("{SCHEMA} PRAGMA application_id={APP_ID}; PRAGMA user_version={VERSION};"))?;
+        } else {
+            check_owner(app, version)?;
+        }
+        db.exec(ADDED)?;
+        // A backup that is opened may get new notes, so from now on it is a library and is never cleaned up.
+        db.exec("UPDATE identity SET origin=NULL WHERE origin IS NOT NULL")?;
+        Ok(new)
+    })?;
+    db.exec("PRAGMA journal_mode=WAL")?;
+    Ok(new)
+}
+
+/// What tells this library from all others: 32 random digits. A copy of the file has the same.
+pub(crate) fn identity(db: &Db) -> Result<String> {
+    db.transaction(|db| {
+        // Again, because the file may have been replaced after `inspect`.
+        let (app, version) = owner(db)?;
+        check_owner(app, version)?;
+        db.exec(ADDED)?;
+        let mut st = db.prepare("SELECT id FROM identity")?;
+        let id = if st.next()? { st.text(0) } else { String::new() };
+        if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) || st.next()? {
+            return Err(Error { code: -8, message: "the library's identity is damaged".into() });
+        }
+        Ok(id)
+    })
+}
+
+/// Whether everything that opening a library reads can be read. Together with SQLite's own check, which looks at
+/// every byte, this tells a usable copy from one that is not.
+pub(crate) fn check_reads(db: &Db) -> Result<()> {
+    read_contents(db)?;
+    for sql in [READ_DRAFTS, READ_ITEMS, READ_ASSET, "SELECT id,page,z,data,why,kept FROM kept_draft"] {
+        db.prepare(sql)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_contents(db: &Db) -> Result<Contents> {
     let mut nodes = vec![];
     let mut st = db.prepare("SELECT id,parent,kind,name,pos,level,color,created,deleted,style FROM node")?;
     while st.next()? {
@@ -156,28 +286,40 @@ fn read_contents(db: &Db) -> Result<Contents> {
         settings.insert(st.text(0), st.text(1));
     }
     let next = |table: &str| db.int(&format!("SELECT max(id) FROM {table}"), &[]).map(|v| v.unwrap_or(0) + 1);
-    Ok(Contents { nodes, settings, next_node: next("node")?, next_item: next("item")?, next_asset: next("asset")?, recovered_stroke: false })
+    Ok(Contents { nodes, settings, next_node: next("node")?, next_item: next("item")?, next_asset: next("asset")?, recovered_stroke: false, kept_draft: None, created: false })
 }
 
-/// Turns the stroke that was in progress when the app died into a normal one.
-fn recover_draft(db: &Db) -> Result<bool> {
-    let mut found = None;
-    let mut st = db.prepare("SELECT id,page,z,data FROM draft")?;
-    if st.next()? {
-        let (id, page, z) = (st.int(0), st.int(1), st.int(2));
-        found = Some((id, page, z, decode_ink(st.blob(3))));
-    }
-    drop(st);
-    let Some((id, page, z, stroke)) = found else { return Ok(false) };
+/// Turns the stroke that was in progress when the app died into a normal one. One that cannot be put back is moved
+/// out of the way, where it can never be lost or restored twice. Returns whether a stroke was put back, and why
+/// one was not.
+fn recover_draft(db: &Db) -> Result<(bool, Option<String>)> {
     db.transaction(|db| {
-        let exists = db.int("SELECT 1 FROM item WHERE id=?", &[id.into()])?.is_some();
-        let live = db.int("SELECT 1 FROM node WHERE id=?", &[page.into()])?.is_some();
-        let restore = !exists && live && stroke.is_some();
-        if let (true, Some(s)) = (restore, stroke) {
-            put_item(db, page, &Item::ink(id, z, s))?;
+        let mut drafts = vec![];
+        let mut st = db.prepare(READ_DRAFTS)?;
+        while st.next()? {
+            drafts.push((st.int(0), st.int(1), st.int(2), st.blob(3).to_vec()));
+        }
+        let (mut restored, mut kept) = (false, None);
+        for (id, page, z, data) in drafts {
+            let saved = db.int("SELECT page=? AND kind=? AND data=? FROM item WHERE id=?", &[page.into(), KIND_INK.into(), data.as_slice().into(), id.into()])?;
+            let on_page = db.int("SELECT 1 FROM node WHERE id=? AND kind=?", &[page.into(), (Kind::Page as i64).into()])?.is_some();
+            let why = match (saved, decode_ink(&data)) {
+                (Some(1), _) => continue, // Exactly this stroke is on its page already.
+                (Some(_), _) => "something else was saved under its number",
+                (None, None) => "it is damaged, or was saved by a newer version",
+                (None, Some(_)) if !on_page => "its page no longer exists",
+                (None, Some(s)) => {
+                    put_item(db, page, &Item::ink(id, z, s))?;
+                    restored = true;
+                    continue;
+                }
+            };
+            let args = [id.into(), page.into(), z.into(), data.as_slice().into(), why.into(), now().into()];
+            db.run("INSERT INTO kept_draft(id,page,z,data,why,kept) VALUES(?,?,?,?,?,?)", &args)?;
+            kept = Some(why.to_string());
         }
         db.exec("DELETE FROM draft")?;
-        Ok(restore)
+        Ok((restored, kept))
     })
 }
 
@@ -244,7 +386,7 @@ fn drop_unused_assets(db: &Db) -> Result<()> {
 }
 
 fn read_items(db: &Db, filter: &str, args: &[Arg]) -> Result<Vec<Item>> {
-    let mut st = db.prepare(&format!("SELECT id,z,x0,y0,x1,y1,kind,data FROM item WHERE {filter}"))?;
+    let mut st = db.prepare(&format!("{READ_ITEMS} WHERE {filter}"))?;
     st.bind(args)?;
     let mut out = vec![];
     while st.next()? {
@@ -296,23 +438,29 @@ fn open_more(db: &Db, o: &mut Opening) -> Result<(Vec<Item>, bool)> {
 }
 
 impl Store {
-    /// `wake` is called from the background thread whenever there is a new event to collect.
+    /// `wake` is called from the background thread whenever there is a new event to collect. It must only pass that
+    /// on and return at once: saving waits for it, and calling this Store from it could wait for ever.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Result<(Store, Contents)> {
         exact_name(path)?;
         make_folder_of(path)?;
-        let db = Db::open(path)?;
-        setup(&db)?;
-        let recovered = recover_draft(&db)?;
+        inspect(path)?;
+        // Until it is no longer marked as a backup, a backup could be deleted as too old.
+        let lock = backup::lock_to_open(path)?;
+        let db = if inspect(path)? { Db::open_existing(path)? } else { Db::open(path)? };
+        let created = setup(&db)?;
+        drop(lock);
+        let (recovered_stroke, kept_draft) = recover_draft(&db)?;
         drop_unused_assets(&db)?;
-        let mut contents = read_contents(&db)?;
-        contents.recovered_stroke = recovered;
+        let contents = Contents { recovered_stroke, kept_draft, created, ..read_contents(&db)? };
         let (tx, rx) = channel();
         let (etx, events) = channel();
+        let waiting = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let count = waiting.clone();
         let thread = std::thread::Builder::new()
             .name("notes-saver".into())
-            .spawn(move || worker(db, rx, etx, wake))
+            .spawn(move || worker(db, rx, etx, wake, &count))
             .map_err(|e| Error { code: -4, message: e.to_string() })?;
-        Ok((Store { tx: Some(tx), events, thread: Some(thread), ticket: 0, path: path.into() }, contents))
+        Ok((Store { tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: path.into() }, contents))
     }
 
     fn send(&self, r: Request) {
@@ -322,8 +470,15 @@ impl Store {
     }
     pub fn save(&self, ops: Vec<Op>) {
         if !ops.is_empty() {
+            self.waiting[0].fetch_add(ops.len(), Relaxed);
+            self.waiting[1].fetch_add(ops.iter().map(size).sum(), Relaxed);
             self.send(Request::Save(ops));
         }
+    }
+    /// How many edits are not on disk yet, and roughly how many bytes of memory they take. They are never dropped to
+    /// save memory, so if saving keeps failing the app should warn while there is still room. Answers at once.
+    pub fn waiting(&self) -> (usize, usize) {
+        (self.waiting[0].load(Relaxed), self.waiting[1].load(Relaxed))
     }
     /// Starts reading a page. Items arrive as events carrying the returned ticket.
     pub fn open_page(&mut self, page: Id, top: f32, bottom: f32) -> u64 {
@@ -344,7 +499,31 @@ impl Store {
         self.send(Request::Asset { id, reply: Some(reply) });
         r.recv().ok().flatten()
     }
-    /// Waits until everything so far is on disk. False if it could not be written.
+    /// The edits that the database refused for good. They are handed over once, and then no longer count.
+    pub fn take_refused(&self) -> Vec<Refused> {
+        let (tx, rx) = channel();
+        self.send(Request::TakeRefused(tx));
+        rx.recv().unwrap_or_default()
+    }
+    /// Tries once more to write everything and stops. An error has the edits that are not on disk. Just dropping
+    /// a Store also tries, but cannot tell.
+    ///
+    /// Can take a while: when another program has the library locked, every try to save takes SQLite's 3 s, and
+    /// there may be several, for this and for each `flush` still in the queue. It always ends, because nothing is
+    /// tried again without end.
+    pub fn close(mut self) -> std::result::Result<(), Unsaved> {
+        match self.stop() {
+            Some(Ok(u)) if u.waiting.is_empty() && u.refused.is_empty() => Ok(()),
+            Some(Ok(u)) => Err(u),
+            _ => Err(Unsaved { why: "the saving thread had stopped, so the last edits may be lost".into(), ..Default::default() }),
+        }
+    }
+    fn stop(&mut self) -> Option<std::thread::Result<Unsaved>> {
+        self.tx = None;
+        self.thread.take().map(|t| t.join())
+    }
+    /// Waits until everything so far is on disk. False if some of it is not, because it could not be written yet
+    /// or because it was refused and nobody has called `take_refused`.
     pub fn flush(&self) -> bool {
         let (tx, rx) = channel();
         self.send(Request::Flush(tx));
@@ -354,25 +533,70 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let _ = self.stop();
+    }
+}
+
+/// Whether SQLite's extended code says that the data itself is not acceptable, so that trying again cannot help:
+/// TOOBIG, MISMATCH, and of the broken constraints CHECK, NOTNULL and DATATYPE. The others, like UNIQUE or a
+/// trigger's, depend on what else is in the library.
+fn is_final(code: i32) -> bool {
+    matches!(code, 18 | 20 | 275 | 1299 | 3091)
+}
+
+/// About how much memory an edit takes.
+fn size(op: &Op) -> usize {
+    let more = match op {
+        Op::PutItem { item, .. } | Op::Draft { item, .. } => match &item.body {
+            Body::Ink(s) => size_of::<Item>() + size_of_val(&s.samples[..]),
+            Body::Unknown { data, .. } => size_of::<Item>() + data.len(),
+            Body::Image { .. } => size_of::<Item>(),
+        },
+        Op::PutNode(n) => size_of::<Node>() + n.name.len(),
+        Op::PutSetting { key, value } => key.len() + value.len(),
+        Op::PutAsset { data, .. } => data.len(),
+        Op::Purge(ids) => size_of_val(&ids[..]),
+        Op::DeleteItem { .. } | Op::DeleteNode { .. } => 0,
+    };
+    size_of::<Op>() + more
+}
+
+/// Writes the edits in order, all together if possible. If the database refuses one, it is set aside and the others
+/// are still written. Stops at any other error. Returns how many edits at the front are dealt with.
+fn save_in_order(db: &Db, ops: &[Op], refused: &mut Vec<Refused>) -> (usize, Result<()>) {
+    match db.transaction(|db| ops.iter().try_for_each(|o| save_one(db, o))) {
+        Ok(()) => (ops.len(), Ok(())),
+        Err(e) if !is_final(e.code) => (0, Err(e)),
+        Err(e) if ops.len() == 1 => {
+            refused.push(Refused { op: ops[0].clone(), why: e.to_string() });
+            (1, Ok(()))
+        }
+        Err(_) => {
+            let (a, b) = ops.split_at(ops.len() / 2);
+            match save_in_order(db, a, refused) {
+                (n, Ok(())) => {
+                    let (m, r) = save_in_order(db, b, refused);
+                    (n + m, r)
+                }
+                stopped => stopped,
+            }
         }
     }
 }
 
-fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn()) {
+fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), waiting: &[AtomicUsize; 2]) -> Unsaved {
     let emit = |e| {
         if tx.send(e).is_ok() {
             wake();
         }
     };
     let mut unsaved: Vec<Op> = vec![];
+    let mut refused: Vec<Refused> = vec![];
+    let mut why = String::new();
     let mut failing = false;
     let mut last_try = Instant::now();
     let mut opening: Option<Opening> = None;
     let mut held: Option<Request> = None;
-    let write = |ops: &[Op]| db.transaction(|db| ops.iter().try_for_each(|o| save_one(db, o)));
     loop {
         let next = match held.take() {
             Some(r) => Ok(r),
@@ -414,7 +638,7 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn()) {
             }
             Ok(Request::Asset { id, reply }) => {
                 let data = (|| {
-                    let mut st = db.prepare("SELECT data FROM asset WHERE id=?")?;
+                    let mut st = db.prepare(READ_ASSET)?;
                     st.bind(&[id.into()])?;
                     Ok::<_, Error>(if st.next()? { Some(st.blob(0).to_vec()) } else { None })
                 })().ok().flatten();
@@ -427,34 +651,39 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn()) {
                 flush = Some(r);
                 save_now = true;
             }
+            Ok(Request::TakeRefused(r)) => drop(r.send(std::mem::take(&mut refused))),
             Err(_) => {}
         }
         if !unsaved.is_empty() && (save_now || last_try.elapsed() > Duration::from_millis(500)) {
+            let before = refused.len();
+            let (done, result) = save_in_order(&db, &unsaved, &mut refused);
+            waiting[1].fetch_sub(unsaved.drain(..done).map(|o| size(&o)).sum(), Relaxed);
+            waiting[0].fetch_sub(done, Relaxed);
+            // Counted from the end: with a locked library, trying alone takes seconds.
             last_try = Instant::now();
-            match write(&unsaved) {
+            if refused.len() > before {
+                why = refused.last().map(|r| r.why.clone()).unwrap_or_default();
+                emit(Event::Refused(refused.len() - before, why.clone()));
+            }
+            match result {
                 Ok(()) => {
-                    unsaved.clear();
                     if std::mem::take(&mut failing) {
                         emit(Event::SaveRecovered);
                     }
                 }
-                // One edit the database will never accept must not block the ones behind it.
-                Err(e) if e.code & 0xff == 19 => {
-                    let bad = unsaved.drain(..).filter(|o| write(std::slice::from_ref(o)).is_err()).count();
-                    emit(Event::SaveFailed(format!("{bad} edits were refused: {e}")));
-                }
                 Err(e) => {
+                    why = e.to_string();
                     if !std::mem::replace(&mut failing, true) {
-                        emit(Event::SaveFailed(e.to_string()));
+                        emit(Event::SaveFailed(why.clone()));
                     }
                 }
             }
         }
         if let Some(r) = flush {
-            let _ = r.send(unsaved.is_empty());
+            let _ = r.send(unsaved.is_empty() && refused.is_empty());
         }
         if closing {
-            return;
+            return Unsaved { waiting: unsaved, refused, why };
         }
         if held.is_none() {
             if let Some(o) = &mut opening {
@@ -473,47 +702,4 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn()) {
             }
         }
     }
-}
-
-/// Whether `daily_backup` could have made this file, by its name: exactly "notes-", 14 digits and ".db".
-/// Old backups get deleted, so anything else in the folder must not be mistaken for one.
-fn is_backup(p: &Path) -> bool {
-    let stamp = p.file_name().and_then(|n| n.to_str()?.strip_prefix("notes-")?.strip_suffix(".db"));
-    stamp.is_some_and(|s| s.len() == 14 && s.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Copies the whole library to `backups`, at most once a day, keeping the newest seven. SQLite reads
-/// every page while copying, so this also notices a damaged file while good copies still exist.
-pub fn daily_backup(library: &Path) -> std::result::Result<Option<PathBuf>, String> {
-    file_name(library).map_err(|e| e.to_string())?;
-    let dir = library.with_file_name("backups");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok())
-        // The type of the entry itself: a link is not followed.
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .filter(|p| is_backup(p))
-        .collect();
-    old.sort();
-    let age = |p: &PathBuf| p.metadata().ok()?.modified().ok()?.elapsed().ok();
-    if old.last().and_then(age).is_some_and(|a| a < Duration::from_secs(20 * 3600)) {
-        return Ok(None);
-    }
-    let target = dir.join(format!("notes-{:014}.db", unix_ms()));
-    let part = target.with_extension("part");
-    let copy = || -> Result<()> {
-        Db::open(library)?.copy_to(&part)
-    };
-    if let Err(e) = copy() {
-        let _ = std::fs::remove_file(&part);
-        return Err(e.to_string());
-    }
-    std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
-    old.push(target.clone());
-    while old.len() > 7 {
-        let _ = std::fs::remove_file(old.remove(0));
-    }
-    Ok(Some(target))
 }

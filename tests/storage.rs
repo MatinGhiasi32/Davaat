@@ -1,5 +1,6 @@
 //! Saving, crash recovery and undo, against real files on disk.
 
+use nightink::backup::{daily_backup, LOCK_FILE};
 use nightink::ink::{Sample, Stroke};
 use nightink::library::Library;
 use nightink::model::*;
@@ -313,6 +314,7 @@ fn killed_while_writing_loses_nothing_saved() {
                 let out = child.0.stdout.take().unwrap();
                 let reader = std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).collect::<Vec<_>>());
                 std::thread::sleep(Duration::from_millis(700 + 137 * k));
+                assert!(child.0.try_wait().unwrap().is_none(), "the writer stopped before it was killed");
                 child.0.kill().unwrap();
                 child.0.wait().unwrap();
                 let lines = reader.join().unwrap();
@@ -448,6 +450,13 @@ fn names_in(dir: &Path) -> BTreeSet<OsString> {
     std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name()).collect()
 }
 
+/// What is in the backups folder of the libraries in `dir`, apart from the lock file that is always there.
+fn backups_in(dir: &Path) -> BTreeSet<OsString> {
+    let mut names = names_in(&dir.join("backups"));
+    names.remove(OsStr::new(LOCK_FILE));
+    names
+}
+
 fn plus(path: &Path, end: &str) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(end);
@@ -485,7 +494,7 @@ fn all_uses_keep_to(folder: &Path, file: &OsStr) {
 
     let backup = daily_backup(&path).unwrap().expect("first backup");
     assert_eq!(backup.parent(), Some(&*folder.join("backups")));
-    assert_eq!(names_in(&folder.join("backups")), [backup.file_name().unwrap().to_owned()].into());
+    assert_eq!(backups_in(folder), [backup.file_name().unwrap().to_owned()].into());
     assert_eq!(read_all(&backup), both);
 
     // The same name as the target of a copy, which must never replace what is there.
@@ -613,7 +622,7 @@ fn a_failed_backup_leaves_the_old_one() {
         make_old(&old);
         std::fs::write(&t, damaged).unwrap();
         assert!(daily_backup(&t).is_err(), "the library is damaged");
-        assert_eq!(names_in(&t.dir.join("backups")), [old.file_name().unwrap().to_owned()].into(), "and no half-made one");
+        assert_eq!(backups_in(&t.dir), [old.file_name().unwrap().to_owned()].into(), "and no half-made one");
         assert!(std::fs::read(&old).unwrap() == kept);
     }
 
@@ -627,56 +636,91 @@ fn a_failed_backup_leaves_the_old_one() {
     assert_eq!(read_all(&new), [second]);
 }
 
+/// Two more old backups than are kept, all of them really made from the library `t`.
+fn nine_old_backups(t: &Path) -> Vec<PathBuf> {
+    let first = daily_backup(t).unwrap().unwrap();
+    let all: Vec<PathBuf> = (11..=19).map(|k| first.with_file_name(format!("notes-{k:014}.db"))).collect();
+    for f in &all {
+        std::fs::copy(&first, f).unwrap();
+        make_old(f);
+    }
+    std::fs::remove_file(first).unwrap();
+    all
+}
+
+fn file_names<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> BTreeSet<OsString> {
+    paths.into_iter().map(|p| p.file_name().unwrap().to_owned()).collect()
+}
+
 #[test]
 fn only_our_own_old_backups_are_deleted() {
     let t = temp("rotate");
     let first = write_one(&t, 1);
+    let ours = nine_old_backups(&t);
     let dir = t.dir.join("backups");
-    std::fs::create_dir(&dir).unwrap();
-    let ours: Vec<PathBuf> = (1..=8).map(|k| dir.join(format!("notes-{k:014}.db"))).collect();
+    // Real copies under names that no backup gets, and files with a right name that are something else. Some are
+    // newer than any backup, and all were made just now.
     let mut others: Vec<PathBuf> = ["notes-from mum.db", "notes-1.db", "notes-000000000000001.db", "notes-00000000000001.txt"].map(|n| dir.join(n)).into();
     #[cfg(unix)]
     others.push(dir.join(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"notes-0000000000000\xff.db")));
-    for f in ours.iter().chain(&others) {
-        std::fs::write(f, "x").unwrap();
+    for f in &others {
+        std::fs::copy(&ours[0], f).unwrap();
     }
-    ours.iter().for_each(|f| make_old(f));
-    let new = daily_backup(&t).unwrap().expect("files that are not ours do not count as today's backup");
+    let names = ["1", "2", "3", "4", "5"].map(|k| [dir.join(format!("notes-0000000000000{k}.db")), dir.join(format!("notes-9999999999999{k}.db"))]);
+    let foreign = t.dir.join("foreign.db");
+    Db::open(&foreign).unwrap().exec("CREATE TABLE x(a)").unwrap();
+    // From before backups said where they came from.
+    let unmarked = t.dir.join("unmarked.db");
+    old_library(&unmarked);
+    // One that has been opened since, and so may have got new notes.
+    let opened = t.dir.join("opened.db");
+    std::fs::copy(&ours[0], &opened).unwrap();
+    drop(open(&opened));
+    let text = t.dir.join("text");
+    std::fs::write(&text, "x").unwrap();
+    for (from, to) in [&foreign, &unmarked, &opened, &text, &t.library].into_iter().zip(&names) {
+        for f in to {
+            std::fs::copy(from, f).unwrap();
+            others.push(f.clone());
+        }
+    }
+    // Our own, but somebody is using it or did not close it.
+    for (n, end) in [("notes-00000000000006.db", "-wal"), ("notes-00000000000007.db", "-journal")] {
+        std::fs::copy(&ours[0], dir.join(n)).unwrap();
+        std::fs::write(plus(&dir.join(n), end), "x").unwrap();
+        others.extend([dir.join(n), plus(&dir.join(n), end)]);
+    }
+    let bytes: Vec<_> = others.iter().map(|f| std::fs::read(f).unwrap()).collect();
+    let new = daily_backup(&t).unwrap().expect("what is not ours does not count as today's backup");
     assert_eq!(read_all(&new), [first]);
-    let want = ours[2..].iter().chain(&others).chain([&new]).map(|p| p.file_name().unwrap().to_owned()).collect();
-    assert_eq!(names_in(&dir), want);
+    assert_eq!(backups_in(&t.dir), file_names(ours[3..].iter().chain(&others).chain([&new])));
+    assert!(others.iter().map(|f| std::fs::read(f).unwrap()).eq(bytes), "and is not changed");
 }
 
 #[test]
 fn only_real_files_count_as_backups() {
     let t = temp("kinds");
     let first = write_one(&t, 1);
+    let ours = nine_old_backups(&t);
     let dir = t.dir.join("backups");
+    let mut others = vec![];
     // Both the oldest and the newest name, each made just now.
-    let folders = ["notes-00000000000001.db", "notes-99999999999998.db"].map(|n| dir.join(n));
-    folders.iter().for_each(|f| std::fs::create_dir_all(f).unwrap());
-    let mut want: BTreeSet<OsString> = names_in(&dir);
+    for n in ["notes-00000000000001.db", "notes-99999999999998.db"] {
+        others.push(dir.join(n));
+        std::fs::create_dir(dir.join(n)).unwrap();
+    }
     #[cfg(unix)]
     {
-        let elsewhere = t.dir.join("elsewhere");
-        std::fs::write(&elsewhere, "x").unwrap();
+        // Links to what would count if it were in the folder itself.
+        let elsewhere = t.dir.join("elsewhere.db");
+        std::fs::copy(&ours[0], &elsewhere).unwrap();
         for n in ["notes-00000000000002.db", "notes-99999999999999.db"] {
+            others.push(dir.join(n));
             std::os::unix::fs::symlink(&elsewhere, dir.join(n)).unwrap();
-            want.insert(n.into());
-        }
-    }
-    // Enough real ones that two must go.
-    for k in 11..=18 {
-        let f = dir.join(format!("notes-{k:014}.db"));
-        std::fs::write(&f, "x").unwrap();
-        make_old(&f);
-        if k > 12 {
-            want.insert(f.file_name().unwrap().to_owned());
         }
     }
     let new = daily_backup(&t).unwrap().expect("a folder or a link is not today's backup");
-    want.insert(new.file_name().unwrap().to_owned());
-    assert_eq!(names_in(&dir), want);
+    assert_eq!(backups_in(&t.dir), file_names(ours[3..].iter().chain(&others).chain([&new])));
     assert_eq!(read_all(&new), [first]);
 }
 
@@ -906,4 +950,511 @@ fn inherited_variables_make_no_test_write() {
             let _ = std::fs::remove_file(t.dir.join(KEY_FILE));
         }
     }
+}
+
+// ---- opening, closing and backing up ---------------------------------------------------------------
+
+/// For a test that might wait for ever: runs it in a program of its own, which can be stopped. Only when that has
+/// ended is the folder removed.
+fn alone(test: &str, seconds: u64) {
+    let t = temp(test);
+    let mut running = Running(child(test, &t).stdout(std::process::Stdio::null()).spawn().unwrap());
+    let since = Instant::now();
+    let status = loop {
+        if let Some(s) = running.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(since.elapsed() < Duration::from_secs(seconds), "{test} is still busy after {seconds} s");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{test} failed, see above");
+    assert!(!t.dir.join(KEY_FILE).exists(), "{test} did nothing");
+}
+
+/// What version 1 of the format looked like at first, with one page and one stroke.
+const FIRST_FORMAT: &str = "
+PRAGMA journal_mode=WAL;
+BEGIN;
+CREATE TABLE node(
+  id INTEGER PRIMARY KEY, parent INTEGER, kind INTEGER NOT NULL, name TEXT NOT NULL, pos REAL NOT NULL,
+  level INTEGER NOT NULL DEFAULT 0, color TEXT NOT NULL, created INTEGER NOT NULL, modified INTEGER NOT NULL,
+  deleted INTEGER, style TEXT NOT NULL DEFAULT '');
+CREATE TABLE item(
+  id INTEGER PRIMARY KEY, page INTEGER NOT NULL, kind INTEGER NOT NULL, z INTEGER NOT NULL,
+  x0 REAL NOT NULL, y0 REAL NOT NULL, x1 REAL NOT NULL, y1 REAL NOT NULL,
+  tall INTEGER NOT NULL, asset INTEGER, modified INTEGER NOT NULL, data BLOB NOT NULL);
+CREATE INDEX item_place ON item(page, tall, y0, id);
+CREATE INDEX item_asset ON item(asset) WHERE asset IS NOT NULL;
+CREATE TABLE asset(id INTEGER PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL);
+CREATE TABLE setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE draft(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, z INTEGER NOT NULL, data BLOB NOT NULL);
+PRAGMA application_id=0x4E494E4B;
+PRAGMA user_version=1;
+INSERT INTO setting VALUES('from','the first format');
+COMMIT;
+";
+
+fn old_library(path: &Path) -> Db {
+    let db = Db::open(path).unwrap();
+    db.exec(FIRST_FORMAT).unwrap();
+    db
+}
+
+/// Copies a library as a crash would leave it: with the newest changes in the -wal file.
+fn copy_live(from: &Path, to: &Path) {
+    std::fs::copy(from, to).unwrap();
+    std::fs::copy(plus(from, "-wal"), plus(to, "-wal")).unwrap();
+}
+
+fn id_of(path: &Path) -> String {
+    let db = Db::open(path).unwrap();
+    let mut st = db.prepare("SELECT id FROM identity").unwrap();
+    assert!(st.next().unwrap());
+    let id = st.text(0);
+    assert!(!st.next().unwrap(), "just one");
+    id
+}
+
+fn contents_of(dir: &Path) -> BTreeMap<OsString, Vec<u8>> {
+    names_in(dir).into_iter().map(|n| (n.clone(), std::fs::read(dir.join(n)).unwrap())).collect()
+}
+
+#[test]
+fn files_that_are_not_ours_or_newer_stay_exactly_as_they_are() {
+    let t = temp("foreign");
+    let make = t.dir.join("make.db");
+    let cases: [(&str, &str, bool); 8] = [
+        ("another program's", "CREATE TABLE x(a); INSERT INTO x VALUES(1)", false),
+        ("another program's, in WAL mode", "PRAGMA journal_mode=WAL; CREATE TABLE x(a)", false),
+        ("another program's, with changes in the -wal file", "PRAGMA journal_mode=WAL; CREATE TABLE x(a)", true),
+        ("another program's that says so", "PRAGMA application_id=7; CREATE TABLE x(a)", false),
+        ("another program's without tables", "PRAGMA user_version=0; PRAGMA application_id=0; CREATE TABLE x(a); DROP TABLE x", false),
+        ("newer", "ours; PRAGMA user_version=2; CREATE TABLE later(a)", false),
+        ("newer, but only the -wal file says so", "ours; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version=2; CREATE TABLE later(a)", true),
+        ("ours no longer, but only the -wal file says so", "ours; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA application_id=7", true),
+    ];
+    for (k, (what, sql, live)) in cases.into_iter().enumerate() {
+        let dir = t.dir.join(k.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("notes.db");
+        let db = match sql.strip_prefix("ours; ") {
+            Some(sql) => {
+                let db = old_library(&make);
+                db.exec(sql).unwrap();
+                db
+            }
+            None => {
+                let db = Db::open(&make).unwrap();
+                db.exec(sql).unwrap();
+                db
+            }
+        };
+        if live {
+            copy_live(&make, &path);
+        }
+        drop(db);
+        if !live {
+            std::fs::copy(&make, &path).unwrap();
+        }
+        std::fs::remove_file(&make).unwrap();
+        let before = contents_of(&dir);
+        let e = Store::open(&path, || {}).err().unwrap_or_else(|| panic!("opened {what}"));
+        assert!(e.message.contains(if what.starts_with("newer") { "newer version" } else { "not a NightInk library" }), "{what}: {e}");
+        assert!(contents_of(&dir) == before, "{what}: Store::open changed something");
+        assert!(daily_backup(&path).is_err(), "{what}");
+        assert!(contents_of(&dir) == before, "{what}: daily_backup changed something");
+    }
+}
+
+/// A file that was replaced while the -wal of the one before it stayed. SQLite would mix the two.
+#[test]
+fn a_wal_file_that_does_not_belong_to_its_file_is_not_used() {
+    let t = temp("mixed");
+    let wal_of = |name: &str, sql: &str| {
+        let p = t.dir.join(name);
+        let db = Db::open(&p).unwrap();
+        db.exec(sql).unwrap();
+        std::fs::read(plus(&p, "-wal")).unwrap()
+    };
+    let theirs = "CREATE TABLE x(a); INSERT INTO x VALUES('theirs')";
+    let in_wal_mode = &format!("PRAGMA journal_mode=WAL; {theirs}");
+    let newer = &format!("{FIRST_FORMAT} PRAGMA user_version=2; {theirs}");
+    let ours = wal_of("a", FIRST_FORMAT);
+    // Notes that were added after the header had reached the file.
+    let ours_later = wal_of("b", &format!("{FIRST_FORMAT} PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO setting VALUES('k','v')"));
+    let from = |wal: &[u8]| {
+        std::fs::write(t.dir.join("w"), wal).unwrap();
+        nightink::wal::header(&t.dir.join("w")).unwrap().map(|h| h[68..72].to_vec())
+    };
+    assert_eq!((from(&ours), from(&ours_later)), (Some(b"NINK".to_vec()), None));
+    let cases = [
+        ("theirs, our -wal", theirs, &ours),
+        ("theirs in WAL mode, our -wal", in_wal_mode, &ours),
+        ("theirs, our -wal without a header", theirs, &ours_later),
+        ("theirs, empty but with their number, our -wal", "PRAGMA application_id=7", &ours),
+        ("newer, our -wal", newer, &ours),
+        ("newer, our -wal without a header", newer, &ours_later),
+        ("ours, their -wal", FIRST_FORMAT, &wal_of("c", in_wal_mode)),
+        ("ours, newer -wal", FIRST_FORMAT, &wal_of("d", newer)),
+    ];
+    for (k, (what, sql, wal)) in cases.into_iter().enumerate() {
+        let dir = t.dir.join(format!("case{k}"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("notes.db");
+        Db::open(&path).unwrap().exec(sql).unwrap();
+        std::fs::write(plus(&path, "-wal"), wal).unwrap();
+        let before = contents_of(&dir);
+        let e = Store::open(&path, || {}).err().unwrap_or_else(|| panic!("opened {what}"));
+        assert!(e.message.contains(if what.contains("newer") { "newer version" } else { "not a NightInk library" }), "{what}: {e}");
+        assert!(daily_backup(&path).is_err(), "{what}");
+        assert!(contents_of(&dir) == before, "{what}: something changed");
+    }
+}
+
+/// Compares with SQLite itself, for a -wal file cut off at many places.
+#[test]
+fn the_wal_file_is_read_as_sqlite_reads_it() {
+    for (page_size, restart) in [(512, false), (4096, false), (4096, true), (65536, false)] {
+        let t = temp("wal");
+        let db = Db::open(&t).unwrap();
+        db.exec(&format!("PRAGMA page_size={page_size}; PRAGMA journal_mode=WAL; PRAGMA user_version=1000; PRAGMA wal_checkpoint(TRUNCATE)")).unwrap();
+        for v in 1..=12 {
+            // Some transactions change the header and some do not, and some take several pages.
+            db.exec(&format!("BEGIN; CREATE TABLE t{v}(a); INSERT INTO t{v} VALUES(zeroblob({})); PRAGMA user_version={v}; COMMIT; INSERT INTO t1 VALUES(1)", v * 300)).unwrap();
+        }
+        if restart {
+            // SQLite writes from the start of the file again and leaves the old rest behind.
+            db.exec("PRAGMA wal_checkpoint(RESTART)").unwrap();
+            (20..26).for_each(|v| db.exec(&format!("PRAGMA user_version={v}")).unwrap());
+        }
+        let whole = std::fs::read(plus(&t, "-wal")).unwrap();
+        let copy = t.dir.join("copy.db");
+        let mut r = Rng(page_size as u64);
+        let mut seen = BTreeSet::new();
+        for k in 0..60 {
+            let mut wal = whole[..if k == 0 { whole.len() } else { r.below(whole.len()) }].to_vec();
+            if k % 3 == 1 {
+                wal.extend((0..900).map(|_| r.next() as u8));
+            } else if k % 3 == 2 && wal.len() > 100 {
+                let at = r.below(wal.len());
+                wal[at] ^= 1;
+            }
+            let _ = std::fs::remove_file(plus(&copy, "-shm"));
+            std::fs::copy(&t, &copy).unwrap();
+            std::fs::write(plus(&copy, "-wal"), &wal).unwrap();
+            let version = |h: &[u8]| u32::from_be_bytes(h[60..64].try_into().unwrap()) as i64;
+            let ours = nightink::wal::header(&plus(&copy, "-wal")).unwrap().map_or_else(|| version(&std::fs::read(&copy).unwrap()), |h| version(&h));
+            let theirs = Db::open(&copy).unwrap().int("PRAGMA user_version", &[]).unwrap().unwrap();
+            assert_eq!(ours, theirs, "page size {page_size}, case {k}, {} bytes", wal.len());
+            seen.insert(ours);
+        }
+        assert!(seen.len() > 3, "{seen:?}");
+    }
+}
+
+#[test]
+fn libraries_of_the_first_format_still_open_and_get_an_identity() {
+    let t = temp("first-format");
+    let (closed, crashed) = (t.dir.join("closed.db"), t.dir.join("crashed.db"));
+    let db = old_library(&closed);
+    copy_live(&closed, &crashed);
+    assert_eq!(std::fs::read(&crashed).unwrap()[60..72], [0; 12], "only the -wal says whose it is");
+    drop(db);
+    for path in [&closed, &crashed] {
+        let (s, c) = Store::open(path, || {}).unwrap();
+        assert_eq!((c.created, c.settings["from"].as_str()), (false, "the first format"));
+        s.close().unwrap();
+        let id = id_of(path);
+        assert_eq!(id.len(), 32);
+        drop(open(path));
+        assert_eq!(id_of(path), id, "it keeps the identity");
+    }
+    assert_ne!(id_of(&closed), id_of(&crashed));
+    // Backed up before it was ever opened by a version that knows identities.
+    let path = t.dir.join("sub.db");
+    drop(old_library(&path));
+    assert_eq!(id_of(&daily_backup(&path).unwrap().unwrap()), id_of(&path));
+}
+
+#[test]
+fn a_new_library_says_that_it_is_new() {
+    let t = temp("new");
+    let created = |p: &Path| Store::open(p, || {}).unwrap().1.created;
+    assert!(created(&t));
+    assert!(!created(&t));
+    let empty = t.dir.join("empty.db");
+    std::fs::write(&empty, "").unwrap();
+    assert!(created(&empty));
+    // The library is gone, but its newest notes are not.
+    for main in [None, Some("")] {
+        let gone = t.dir.join("gone.db");
+        if let Some(m) = main {
+            std::fs::write(&gone, m).unwrap();
+        }
+        std::fs::write(plus(&gone, "-wal"), "precious").unwrap();
+        let names = names_in(&t.dir);
+        let e = Store::open(&gone, || {}).err().unwrap();
+        assert!(e.message.contains("may still hold notes"), "{e}");
+        assert!(daily_backup(&gone).is_err());
+        assert_eq!(names_in(&t.dir), names);
+        assert_eq!(std::fs::read(plus(&gone, "-wal")).unwrap(), b"precious");
+    }
+}
+
+#[test]
+fn a_missing_library_is_not_backed_up_and_costs_no_backup() {
+    let t = temp("missing");
+    let e = daily_backup(&t).unwrap_err();
+    assert!(e.contains("no library"), "{e}");
+    assert_eq!(names_in(&t.dir), [].into());
+    std::fs::write(&t, "").unwrap();
+    assert!(daily_backup(&t).is_err());
+    assert_eq!(names_in(&t.dir), ["notes.db".into()].into());
+    assert_eq!(std::fs::read(&t).unwrap(), b"");
+    std::fs::remove_file(&t).unwrap();
+
+    let first = write_one(&t, 1);
+    let old = nine_old_backups(&t);
+    std::fs::remove_file(&t).unwrap();
+    assert!(daily_backup(&t).is_err());
+    assert_eq!(backups_in(&t.dir), file_names(&old));
+    assert!(!t.exists());
+    // A new one under the same name is another library. However long it is used, it leaves the old one's alone.
+    write_one(&t, 2);
+    for _ in 0..9 {
+        let new = daily_backup(&t).unwrap().expect("the old library's do not count");
+        make_old(&new);
+    }
+    assert_eq!(backups_in(&t.dir).len(), old.len() + 7);
+    assert_eq!(read_all(&old[0]), [first]);
+}
+
+#[test]
+fn libraries_in_one_folder_have_their_own_backups() {
+    let t = temp("neighbours");
+    let (a, b, copy) = (t.library.clone(), t.dir.join("other.db"), t.dir.join("copy.db"));
+    let first = write_one(&a, 1);
+    let second = write_one(&b, 2);
+    let from_a = nine_old_backups(&a);
+    let new_a = daily_backup(&a).unwrap().unwrap();
+    let new_b = daily_backup(&b).unwrap().expect("the other library's do not count");
+    assert_eq!((read_all(&new_a), read_all(&new_b)), (vec![first.clone()], vec![second]));
+    assert_eq!(backups_in(&t.dir), file_names(from_a[3..].iter().chain([&new_a, &new_b])));
+
+    // A copy of the file is the same library in every way but its name. It counts as another one.
+    std::fs::copy(&a, &copy).unwrap();
+    assert_eq!(id_of(&a), id_of(&copy));
+    let new_copy = daily_backup(&copy).unwrap().expect("the original's do not count");
+    assert_eq!(read_all(&new_copy), [first]);
+    assert!(from_a[3].exists());
+    for l in [&b, &copy] {
+        make_old(&new_b);
+        make_old(&new_copy);
+        daily_backup(l).unwrap().unwrap();
+    }
+    assert!(from_a[3..].iter().chain([&new_b, &new_copy]).all(|p| p.exists()));
+}
+
+#[test]
+fn a_backup_that_is_open_is_never_deleted() {
+    let t = temp("in-use");
+    write_one(&t, 1);
+    let old = nine_old_backups(&t);
+    let (s, mut l) = open(&old[0]);
+    let (page, _) = (l.page_in(1).unwrap(), l.item_id());
+    let added = ink(5, &mut Rng(5), 9.0);
+    s.save(vec![put(page, &added)]);
+    assert!(s.flush());
+    make_old(&old[0]);
+    daily_backup(&t).unwrap().unwrap();
+    assert!(!old[1].exists(), "others do go");
+    s.close().unwrap();
+    make_old(&old[0]);
+    for _ in 0..3 {
+        make_old(&daily_backup(&t).unwrap().map_or(old[0].clone(), |p| p));
+    }
+    assert!(read_all(&old[0]).contains(&added), "nor after it was closed");
+}
+
+#[test]
+fn backups_at_the_same_moment_make_only_one() {
+    let Some(dir) = given_folder("backups_at_the_same_moment_make_only_one") else {
+        return alone("backups_at_the_same_moment_make_only_one", 60);
+    };
+    let path = dir.join("notes.db");
+    let first = write_one(&path, 1);
+    let runs: Vec<_> = (0..6).map(|_| path.clone()).map(|p| std::thread::spawn(move || daily_backup(&p))).collect();
+    let runs: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+    let made: Vec<PathBuf> = runs
+        .into_iter()
+        .filter_map(|r| r.unwrap_or_else(|e| { assert!(e.contains("try again") || e.contains("locked"), "{e}"); None }))
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert_eq!(backups_in(&dir), file_names(&made));
+    assert_eq!(read_all(&made[0]), [first]);
+}
+
+#[test]
+fn closing_hands_back_what_could_not_be_saved() {
+    let Some(dir) = given_folder("closing_hands_back_what_could_not_be_saved") else {
+        return alone("closing_hands_back_what_could_not_be_saved", 60);
+    };
+    let t = dir.join("notes.db");
+    let (s, mut l) = open(&t);
+    let (page, e) = l.starter();
+    s.save(ops_of(&e));
+    let one = ink(1, &mut Rng(1), 1.0);
+    s.save(vec![put(page, &one)]);
+    s.close().unwrap();
+    assert_eq!(read_all(&t), [one.clone()], "closing saves without a flush");
+
+    let other = Db::open(&t).unwrap();
+    let (s, _) = open(&t);
+    other.exec("BEGIN IMMEDIATE").unwrap();
+    let more: Vec<Item> = (2..=4).map(|id| ink(id, &mut Rng(id as u64), 1.0)).collect();
+    more.iter().for_each(|i| s.save(vec![put(page, i)]));
+    let left = s.close().unwrap_err();
+    assert!(left.refused.is_empty() && left.why.contains("locked"), "{}", left.why);
+    let ids: Vec<Id> = left.waiting.iter().map(|o| if let Op::PutItem { item, .. } = o { item.id } else { panic!("{o:?}") }).collect();
+    assert_eq!(ids, [2, 3, 4]);
+    // Just dropping it does not hang either.
+    let (s, _) = {
+        other.exec("ROLLBACK").unwrap();
+        open(&t)
+    };
+    other.exec("BEGIN IMMEDIATE").unwrap();
+    s.save(vec![put(page, &more[0])]);
+    drop(s);
+    other.exec("ROLLBACK").unwrap();
+    // What was handed back can be saved later.
+    let (s, _) = open(&t);
+    s.save(left.waiting);
+    s.close().unwrap();
+    assert_eq!(read_all(&t), [vec![one], more].concat());
+}
+
+#[test]
+fn a_refused_edit_costs_no_other_and_flush_never_hides_it() {
+    let t = temp("refused-edit");
+    let (s, mut l) = open(&t);
+    let (page, e) = l.starter();
+    s.save(ops_of(&e));
+    assert!(s.flush());
+    // Settings cannot be saved for now, for a reason that goes away again.
+    let other = Db::open(&t).unwrap();
+    other.exec("CREATE TRIGGER stop BEFORE INSERT ON setting BEGIN INSERT INTO not_there VALUES(1); END").unwrap();
+    let good = |id| put(page, &ink(id, &mut Rng(id as u64), 1.0));
+    let bad = |id| {
+        let mut i = ink(id, &mut Rng(id as u64), 1.0);
+        i.bounds.x0 = f32::NAN;
+        put(page, &i)
+    };
+    let set = |v: &str| Op::PutSetting { key: "k".into(), value: v.into() };
+    // The order matters: the last value must win, and item 1 must be gone in the end.
+    s.save(vec![good(1), bad(2), good(3), set("a"), good(4), bad(5), set("b"), Op::DeleteItem { id: 1 }]);
+    assert!(!s.flush());
+    let events: Vec<Event> = s.events.try_iter().collect();
+    assert!(matches!(&events[..], [Event::Refused(1, _), Event::SaveFailed(_)]), "{events:?}");
+    let ids = || s.read_page(page).unwrap().iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(ids(), [1], "nothing after the obstacle is saved before it");
+    assert!(!s.flush());
+
+    other.exec("CREATE TABLE not_there(a)").unwrap();
+    assert!(!s.flush(), "two edits were refused, and nobody has asked for them");
+    assert_eq!(ids(), [3, 4]);
+    assert_eq!(other.prepare("SELECT value FROM setting WHERE key='k'").map(|mut st| { st.next().unwrap(); st.text(0) }).unwrap(), "b");
+    let refused = s.take_refused();
+    assert!(refused.iter().all(|r| r.why.contains("NOT NULL")));
+    let ids: Vec<Id> = refused.iter().map(|r| if let Op::PutItem { item, .. } = &r.op { item.id } else { 0 }).collect();
+    assert_eq!(ids, [2, 5]);
+    assert!(s.flush());
+    assert!(s.take_refused().is_empty());
+    // A constraint error from a trigger is not the fault of the data, so the edit can still be saved.
+    other.exec("CREATE TRIGGER no BEFORE INSERT ON setting BEGIN SELECT RAISE(ABORT,'not now'); END").unwrap();
+    assert_eq!(s.waiting(), (0, 0));
+    s.save(vec![good(8), set("c"), good(7)]);
+    assert!(!s.flush());
+    let (edits, bytes) = s.waiting();
+    assert!(edits == 3 && bytes > 3 * size_of::<Op>(), "{bytes}");
+    s.save(vec![Op::PutAsset { id: 9, mime: String::new(), data: Arc::new(vec![0; 1_000_000]) }]);
+    assert!(s.waiting().0 == 4 && (1_000_000..1_010_000).contains(&(s.waiting().1 - bytes)));
+    other.exec("DROP TRIGGER no").unwrap();
+    assert!(s.flush());
+    assert_eq!(s.waiting(), (0, 0));
+    // One that nobody asks for comes back on closing.
+    s.save(vec![bad(6)]);
+    let left = s.close().unwrap_err();
+    assert_eq!((left.waiting.len(), left.refused.len()), (0, 1));
+}
+
+#[test]
+fn a_draft_that_cannot_be_restored_is_kept() {
+    let t = temp("drafts");
+    let one = write_one(&t, 1);
+    let page = open(&t).1.page_in(1).unwrap();
+    let data = encode_ink(one.stroke().unwrap());
+    for (n, (id, on, bytes, why)) in [(50, page, &b"\xffwhat is this"[..], "damaged"), (51, 777, &data, "no longer exists")].into_iter().enumerate() {
+        let db = Db::open(&t).unwrap();
+        db.run("INSERT INTO draft VALUES(?,?,?,?)", &[id.into(), on.into(), 9.into(), bytes.into()]).unwrap();
+        let (s, c) = Store::open(&t, || {}).unwrap();
+        assert!(!c.recovered_stroke && c.kept_draft.as_ref().is_some_and(|w| w.contains(why)), "{:?}", c.kept_draft);
+        // It is not in the way of a new one, which is restored as always.
+        let new = ink(100 + id, &mut Rng(id as u64), 5.0);
+        s.save(vec![Op::Draft { page, item: Arc::new(new.clone()) }]);
+        assert!(s.flush());
+        drop(s);
+        let (_s, c) = Store::open(&t, || {}).unwrap();
+        assert!(c.recovered_stroke && c.kept_draft.is_none(), "reported and restored once");
+        let mut st = db.prepare("SELECT id,page,z,data FROM kept_draft ORDER BY rowid").unwrap();
+        (0..=n).for_each(|_| assert!(st.next().unwrap()));
+        assert_eq!((st.int(0), st.int(1), st.int(2), st.blob(3)), (id, on, 9, bytes));
+        assert!(!st.next().unwrap());
+    }
+    let (_s, c) = Store::open(&t, || {}).unwrap();
+    assert!(!c.recovered_stroke && c.kept_draft.is_none());
+    assert_eq!(read_all(&t).iter().map(|i| i.id).collect::<Vec<_>>(), [1, 150, 151]);
+}
+
+#[test]
+fn a_draft_is_only_dropped_if_the_same_stroke_is_there() {
+    let t = temp("draft-clash");
+    let one = write_one(&t, 1);
+    let db = Db::open(&t).unwrap();
+    let page = open(&t).1.page_in(1).unwrap();
+    let section = db.int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap().unwrap();
+    let (same, other) = (encode_ink(one.stroke().unwrap()), encode_ink(ink(9, &mut Rng(9), 1.0).stroke().unwrap()));
+    let cases = [
+        (1, page, &same, None),
+        (1, page, &other, Some("something else")),
+        (1, section, &same, Some("something else")),
+        (60, section, &other, Some("no longer exists")),
+    ];
+    let mut kept = 0;
+    for (id, on, data, why) in cases {
+        db.run("INSERT INTO draft VALUES(?,?,9,?)", &[id.into(), on.into(), data.as_slice().into()]).unwrap();
+        let (_s, c) = Store::open(&t, || {}).unwrap();
+        assert!(!c.recovered_stroke);
+        assert_eq!(c.kept_draft.is_some(), why.is_some());
+        assert!(why.is_none_or(|w| c.kept_draft.unwrap().contains(w)));
+        kept += why.is_some() as i64;
+        assert_eq!(db.int("SELECT count(*) FROM kept_draft", &[]).unwrap(), Some(kept));
+        assert_eq!(db.int("SELECT count(*) FROM draft", &[]).unwrap(), Some(0));
+    }
+    assert_eq!(read_all(&t), [one]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_too_long_for_sqlite_is_called_that() {
+    let t = temp("long");
+    let deep = (0..6).fold(t.dir.clone(), |p, _| p.join("x".repeat(100))).join("notes.db");
+    let e = Store::open(&deep, || {}).err().unwrap();
+    assert!(e.message.contains("too long for SQLite"), "{e}");
+    // The library still fits, but its backups do not.
+    let room = 495 - t.dir.as_os_str().len();
+    let edge = t.dir.join("y".repeat(room / 2)).join("y".repeat(room - room / 2 - 2)).join("n.db");
+    write_one(&edge, 1);
+    let e = daily_backup(&edge).unwrap_err();
+    assert!(e.contains("too long for SQLite"), "{e}");
+    assert_eq!(backups_in(edge.parent().unwrap()), [].into());
 }
