@@ -7,7 +7,7 @@
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
 use crate::backup;
-use crate::lock::{try_lock, Lock};
+use crate::lock::{how_to_rescue, preserve_set, try_lock, Lock};
 use crate::model::*;
 use crate::sqlite::{exact_name, file_name, Arg, Db, Error, Result};
 use crate::wal;
@@ -34,7 +34,7 @@ const APP_ID: i64 = 0x4E49_4E4B; // "NINK"
 /// Anything else needs a new version, with a step in `STEPS`. A new column would be emptied by INSERT OR REPLACE.
 /// Above all, `item.asset` must be the only way in which anything uses an asset: on closing, every other asset is
 /// deleted. So a PDF page or a picture in a page style needs a new version too.
-const VERSION: i64 = 3;
+pub(crate) const VERSION: i64 = 3;
 /// What turns each version into the next one, starting with version 1.
 pub(crate) const STEPS: [&str; VERSION as usize - 1] = [
     // 1 to 2: the tables are the same. But programs of version 1 throw away what they cannot read in a page style, so
@@ -46,6 +46,8 @@ pub(crate) const STEPS: [&str; VERSION as usize - 1] = [
 ];
 /// `Error::code` when somebody has the library open already.
 pub const ALREADY_OPEN: i32 = -10;
+/// The library is from a newer version.
+const NEWER: i32 = -3;
 /// Not a stroke, so not something a draft can hold.
 const NOT_A_STROKE: i32 = -11;
 /// Items taller than this are looked up separately, so finding what is visible in a range of the page
@@ -73,7 +75,8 @@ CREATE TABLE setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE draft(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, z INTEGER NOT NULL, data BLOB NOT NULL);
 ";
 
-/// Added to version 1 later, so they may be missing there. Programs that do not know these tables ignore them.
+/// Added to version 1 later, so they may be missing there. Programs that do not know these tables ignore them. The same
+/// goes for the table `file_name`, which daily_backup adds.
 /// `origin` is empty in a library. In a backup it is the file name of the library it was made from.
 const ADDED: &str = "
 CREATE TABLE IF NOT EXISTS identity(id TEXT NOT NULL, origin BLOB);
@@ -200,7 +203,7 @@ fn make_folder_of(path: &Path) -> Result<()> {
 }
 
 /// The file that `path` leads to, whether or not it exists yet.
-fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn real_path(path: &Path) -> std::io::Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -210,26 +213,45 @@ fn real_path(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// An error if NightInk or SQLite gives such a name to files of its own. As a library, the file would block another
+/// library, or SQLite would take it for a part of one and overwrite or delete it. Upper and lower case count as the
+/// same, as they do on Windows. `file` is the real path.
+pub(crate) fn check_name(file: &Path) -> Result<()> {
+    let mut name = file.file_name().unwrap_or_default().as_encoded_bytes().to_ascii_lowercase();
+    // Windows leaves these out at the end of a name.
+    while cfg!(windows) && matches!(name.last(), Some(b'.' | b' ')) {
+        name.pop();
+    }
+    let part = ["-wal", "-shm", "-journal"].into_iter().find(|end| name.ends_with(end.as_bytes()));
+    if part.is_none() && name != backup::LOCK_FILE.as_bytes() && !name.ends_with(b"-editor") {
+        return Ok(());
+    }
+    // Without its "-wal" a library loses its newest notes, so this must not send anybody the wrong way. SQLite can tell a
+    // library from the "-wal" or "-journal" of another one. It must not even look at a "-shm", because that would drop
+    // the locks of the library that uses it, or at a file that could be one under a second name.
+    let library = || part != Some("-shm") && wal::plain(file).is_ok_and(|m| m.is_some()) && matches!(inspect(file), Ok(true) | Err(Error { code: NEWER, .. }));
+    let advice = match part {
+        _ if std::fs::symlink_metadata(file).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |m| m.is_file() && m.len() == 0) => "Choose another name".into(),
+        Some(end) if !library() => {
+            let name = file.file_name().unwrap_or_default().as_encoded_bytes();
+            let base = &name[..name.len() - end.len()];
+            // SAFETY: this is a slice of this platform's OsStr bytes on an ASCII suffix boundary.
+            let base = file.with_file_name(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(base) });
+            let primary = if name.len() == end.len() { String::new() } else { preserve_set(&base) };
+            format!("It is not certain what this file is: a library or a part of other notes. Preserve both possible \
+                sets together without overwriting anything. {primary} {}", preserve_set(file))
+        }
+        _ => how_to_rescue(file),
+    };
+    Err(Error { code: -7, message: format!("{file:?} cannot be opened as a library, because NightInk or its database uses such names for other files. {advice}") })
+}
+
 /// For as long as this lasts, `file` can have no other editor. Two would give out the same ids and overwrite each
 /// other's notes. `file` is the real path, so that it does not matter through which links somebody came. This is for
 /// disks of this computer. It does not promise anything for a network folder, or for one that is synced with other
 /// computers.
 fn lock_editor(file: &Path, lock: &Path) -> Result<Lock> {
     let failed = |message| Error { code: -7, message };
-    // SQLite keeps the newest notes next to the name it was given. Through another name it would miss them, and
-    // this lock would too. On Windows this goes unnoticed, because the standard library cannot count the names.
-    #[cfg(unix)]
-    if std::fs::metadata(file).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1) {
-        return Err(failed(format!(
-            "{file:?} has more than one name (hard links). The newest notes can be in a second file, next to only one of \
-             the names and ending in \"-wal\". Keep that name and that file, and remove only the other names. Do not \
-             copy the library without its \"-wal\" file."
-        )));
-    }
-    // Opening and closing a database that is in use would drop SQLite's own locks on it.
-    if std::fs::metadata(lock).is_ok_and(|m| m.len() > 0) {
-        return Err(failed(format!("{lock:?} is in the way: NightInk needs an empty file there; rename it")));
-    }
     let busy = || Error { code: ALREADY_OPEN, message: format!("{file:?} is already open in NightInk") };
     try_lock(lock).map_err(failed)?.ok_or_else(busy)
 }
@@ -243,7 +265,7 @@ fn check_owner(app: i64, version: i64) -> Result<()> {
         return Err(Error { code: -2, message: "this file says that it is a NightInk library, but not in which version of the format".into() });
     }
     if version > VERSION {
-        return Err(Error { code: -3, message: "these notes were saved by a newer version of NightInk".into() });
+        return Err(Error { code: NEWER, message: "these notes were saved by a newer version of NightInk".into() });
     }
     Ok(())
 }
@@ -253,19 +275,29 @@ fn check_owner(app: i64, version: i64) -> Result<()> {
 pub(crate) fn inspect(path: &Path) -> Result<bool> {
     file_name(path)?;
     let failed = |p: &Path, e: std::io::Error| Error { code: -7, message: format!("cannot look at {p:?}: {e}") };
-    let size = |p: &Path| match std::fs::metadata(p) {
-        Ok(m) => Ok(m.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(failed(p, e)),
-    };
-    // SQLite puts this file next to the real one, not next to a link.
-    let mut wal = std::fs::canonicalize(path).unwrap_or(path.into()).into_os_string();
-    wal.push("-wal");
-    let wal = PathBuf::from(wal);
-    if size(path)? == 0 {
-        if size(&wal)? > 0 {
-            // SQLite would delete it.
-            return Err(Error { code: -7, message: format!("{path:?} is missing or empty, but {wal:?} may still hold notes from it") });
+    let main = wal::plain(path).map_err(|e| Error { code: -7, message: format!("cannot look at {path:?}: {e}. {}", preserve_set(path)) })?;
+    let [wal, journal, shm] = ["-wal", "-journal", "-shm"].map(|end| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(end);
+        PathBuf::from(p)
+    });
+    // A library called "travel-journal" would be lost when "travel" is opened.
+    for p in [&wal, &journal] {
+        if wal::is_database(p).map_err(|e| failed(p, e))? {
+            return Err(Error { code: -7, message: format!("opening {path:?} would destroy {p:?}, which SQLite would take for a part of it. {}", how_to_rescue(p)) });
+        }
+    }
+    let wal_meta = wal::plain(&wal).map_err(|e| failed(&wal, e))?;
+    let wal_size = wal_meta.as_ref().map_or(0, |m| m.len());
+    // Metadata only: opening the SHM with std::fs would drop this process's SQLite locks. Without a real WAL
+    // to go with it, an SHM-named file is suspect. A single-link impostor next to a WAL cannot be identified
+    // by metadata alone; the live library must be kept in an app-owned, otherwise clean folder.
+    if wal::plain(&shm).map_err(|e| failed(&shm, e))?.is_some() && wal_meta.is_none() {
+        return Err(Error { code: -7, message: format!("cannot safely use {shm:?} without its WAL. {}", preserve_set(path)) });
+    }
+    if main.is_none_or(|m| m.len() == 0) {
+        if wal_size > 0 || wal::plain(&journal).map_err(|e| failed(&journal, e))?.is_some() {
+            return Err(Error { code: -7, message: format!("{path:?} is missing or empty, but {wal:?} or {journal:?} may still hold notes from it. {}", preserve_set(path)) });
         }
         return Ok(false);
     }
@@ -287,10 +319,7 @@ pub(crate) fn inspect(path: &Path) -> Result<bool> {
             return Err(Error {
                 code: -7,
                 message: format!(
-                    "{wal:?} is from an older format than {path:?}, so it belongs to another copy of these notes and would damage \
-                     this one. It may hold notes that are nowhere else. First close every NightInk. Then copy both files together to \
-                     another folder, and do not delete that copy. Only then move {wal:?} away, and open the notes again. Notes that \
-                     are only in this \"-wal\" file do not come back that way, so keep the copy"
+                    "{wal:?} is from an older format than {path:?} and may hold notes that are nowhere else. {}", preserve_set(path)
                 ),
             });
         }
@@ -302,7 +331,7 @@ pub(crate) fn inspect(path: &Path) -> Result<bool> {
     check_owner(app, version).map(|_| true)
 }
 
-fn owner(db: &Db) -> Result<(i64, i64)> {
+pub(crate) fn owner(db: &Db) -> Result<(i64, i64)> {
     Ok((db.int("PRAGMA application_id", &[])?.unwrap_or(0), db.int("PRAGMA user_version", &[])?.unwrap_or(0)))
 }
 
@@ -357,24 +386,33 @@ pub(crate) fn upgrade<L>(db: &Db, steps: &[&str], copy: impl FnOnce(i64) -> Resu
 }
 
 /// Whether there is a counter that can be read.
-fn has_counter(db: &Db) -> bool {
-    db.prepare("SELECT id FROM next_id").is_ok()
+fn number_counter(db: &Db) -> Result<Option<Id>> {
+    let mut columns = db.prepare("PRAGMA table_xinfo('next_id')")?;
+    let mut has_id = false;
+    while columns.next()? {
+        has_id |= columns.text(1).eq_ignore_ascii_case("id");
+    }
+    if !has_id { return Ok(None); }
+    // The durable marker can be above the last legal *start*, all the way through LAST_NUMBER. Do not wind back.
+    // As with earlier counters, take a plausible high-water mark even if an odd shape stored it as text.
+    db.int("SELECT max(n) FROM (SELECT CAST(id AS INTEGER) AS n FROM next_id) WHERE n BETWEEN 1 AND ?", &[LAST_NUMBER.into()])
 }
 
 /// The first of the numbers for this opening. None of them is in use, named by something, or below a counter that can
 /// be true. Normally that is just the counter. If the counter or a row is damaged, or there is no counter yet, it is
 /// the start of the longest stretch without any number that is still there.
 fn free_numbers(db: &Db) -> Result<Id> {
-    let last = LAST_NUMBER - NUMBERS_PER_OPENING;
-    let counter = if has_counter(db) {
-        db.int("SELECT max(id) FROM next_id WHERE typeof(id)='integer' AND id BETWEEN 1 AND ?", &[last.into()])?
-    } else {
-        None
-    };
-    let from = counter.unwrap_or(1);
+    let from = number_counter(db)?.unwrap_or(1);
+    if from > LAST_NUMBER - NUMBERS_PER_OPENING {
+        return Err(Error { code: -8, message: "these notes have exhausted the numbers for new notes; no new range can be reserved safely".into() });
+    }
     let mut used = vec![];
+    let without = without_kept_draft(db)?;
     // Also what a row names although it is gone itself: a new image must not appear in an old place.
     for (table, id) in [("node", "id"), ("node", "parent"), ("item", "id"), ("item", "page"), ("item", "asset"), ("asset", "id"), ("draft", "id"), ("draft", "page"), ("kept_draft", "id"), ("kept_draft", "page")] {
+        if without && table == "kept_draft" {
+            continue;
+        }
         let mut st = db.prepare(&format!("SELECT {id} FROM {table} WHERE {id}>=? AND {id}<?"))?;
         st.bind(&[from.into(), LAST_NUMBER.into()])?;
         while st.next()? {
@@ -389,6 +427,12 @@ fn free_numbers(db: &Db) -> Result<Id> {
         code: -8,
         message: "too many of the numbers in these notes are damaged, so that nothing new can be added safely. NightInk has changed nothing in them".into(),
     })
+}
+
+/// Whether this is a library of the first format, as it was before there was this table. Opening one adds it, but a copy
+/// from before an upgrade is left as it was.
+fn without_kept_draft(db: &Db) -> Result<bool> {
+    Ok(owner(db)?.1 == 1 && db.int("SELECT 1 FROM sqlite_master WHERE name='kept_draft'", &[])?.is_none())
 }
 
 /// The start and the length of the longest stretch in `from..to` without any of `used`, which are all in there.
@@ -408,10 +452,19 @@ fn longest_gap(from: Id, to: Id, mut used: Vec<Id>) -> Option<(Id, i64)> {
 fn take_numbers(db: &Db) -> Result<Id> {
     backup::step("numbers")?;
     let first = free_numbers(db)?;
-    if !has_counter(db) {
-        db.exec(&format!("DROP TABLE IF EXISTS next_id; {NUMBERS}"))?;
+    let next = first + NUMBERS_PER_OPENING;
+    // Always a new table: one of an odd shape could refuse the number, or keep it as something that does not count.
+    // Trying that out first is no way, because some errors end the whole transaction.
+    for kind in ["view", "index", "table"] {
+        if db.int("SELECT 1 FROM sqlite_master WHERE name='next_id' COLLATE NOCASE AND type=?", &[kind.into()])?.is_some() {
+            db.exec(&format!("DROP {kind} next_id"))?;
+        }
     }
-    db.exec(&format!("DELETE FROM next_id; INSERT INTO next_id VALUES({})", first + NUMBERS_PER_OPENING))?;
+    db.exec(&format!("{NUMBERS}; INSERT INTO next_id VALUES({next})"))?;
+    // The next opening starts there, so nothing is given out before it is certain to be found.
+    if db.int("SELECT id FROM next_id WHERE typeof(id)='integer'", &[])? != Some(next) {
+        return Err(Error { code: -8, message: "the numbers for new notes could not be saved".into() });
+    }
     Ok(first)
 }
 
@@ -468,11 +521,14 @@ pub(crate) fn identity(db: &Db) -> Result<String> {
 /// Whether everything that opening a library reads can be read. Together with SQLite's own check, which looks at
 /// every byte, this tells a usable copy from one that is not.
 ///
-/// A damaged counter does not make a copy worse, because opening repairs it. But there must be numbers left.
+/// An exhausted library must still be backed up. No new IDs are allocated or reserved by a backup.
 pub(crate) fn check_reads(db: &Db) -> Result<()> {
     read_contents(db)?;
-    free_numbers(db)?;
-    for sql in [READ_DRAFTS, READ_ITEMS, READ_ASSET, "SELECT id,page,z,data,why,kept FROM kept_draft"] {
+    if number_counter(db)?.is_none_or(|n| n <= LAST_NUMBER - NUMBERS_PER_OPENING) {
+        free_numbers(db)?;
+    }
+    let kept = if without_kept_draft(db)? { None } else { Some("SELECT id,page,z,data,why,kept FROM kept_draft") };
+    for sql in [READ_DRAFTS, READ_ITEMS, READ_ASSET].into_iter().chain(kept) {
         db.prepare(sql)?;
     }
     Ok(())
@@ -669,6 +725,9 @@ impl Store {
     /// itself and stays. Not noticed are other names of the file (hard links) on Windows, other computers that use
     /// the same network folder, and copies that a sync service keeps.
     ///
+    /// A library cannot have a name that NightInk or SQLite uses for other files. For one that has such a name already,
+    /// the error says how to rename it.
+    ///
     /// A library of an older format is copied and upgraded first, which takes as long as making and checking a backup.
     /// See `Contents::old_copy`.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Result<(Store, Contents)> {
@@ -680,18 +739,19 @@ impl Store {
         // Except on Windows: there `file` looks like \\?\C:\notes.db, and whether its SQLite takes that, also as a
         // file: address, has never been tried. It gets `path` as before, and could follow such a link elsewhere.
         let used = if cfg!(windows) { path } else { &file };
+        check_name(&file)?;
+        // Backup names are protected by their owning folder lock before any inspection.
+        let backup = backup::lock_to_open(&file)?;
         let mut editor = file.clone().into_os_string();
         editor.push("-editor");
         let editor = PathBuf::from(editor);
         if !editor.exists() {
             // First, so that nothing is made next to a file that is not ours. If the lock file is there, somebody may
             // be writing, and then only the lock can tell.
-            inspect(used)?;
+            inspect(&file)?;
         }
-        // Until it is no longer marked as a backup, a backup could be deleted as too old.
-        let backup = backup::lock_to_open(&file)?;
         let editor = lock_editor(&file, &editor)?;
-        let db = if inspect(used)? { Db::open_existing(used)? } else { Db::open(used)? };
+        let db = if inspect(&file)? { Db::open_existing(used)? } else { Db::open(used)? };
         // FULL makes every commit wait until the data is really on the disk.
         db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
         let old_copy = upgrade(&db, &STEPS, |version| backup::before_upgrade(&db, used, version))?;

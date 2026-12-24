@@ -5,6 +5,7 @@
 //! never locks the "-wal" file itself, so reading it here disturbs nobody.
 //! The format is described in https://www.sqlite.org/fileformat2.html#the_write_ahead_log.
 
+use std::fs::{File, Metadata};
 use std::io::{BufReader, Error, ErrorKind, Read, Result};
 use std::path::Path;
 
@@ -13,10 +14,8 @@ pub type Header = [u8; 100];
 /// The database header according to this "-wal" file. None if there is no such file, or if it holds no complete
 /// change to the header, so that the one in the database itself counts. An error if SQLite would not open it.
 pub fn header(wal: &Path) -> Result<Option<Header>> {
-    let mut f = match std::fs::File::open(wal) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        f => BufReader::new(f?),
-    };
+    let Some(f) = open(wal)? else { return Ok(None) };
+    let mut f = BufReader::new(f);
     let mut head = [0; 32];
     if !fill(&mut f, &mut head)? {
         return Ok(None);
@@ -52,6 +51,49 @@ pub fn header(wal: &Path) -> Result<Option<Header>> {
         }
     }
     Ok(committed)
+}
+
+/// How every SQLite database begins.
+pub(crate) const MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// A look at a file without opening it: None if it is not there, and an error if it is not a plain file with one name.
+/// Under a second name, a symbolic or a hard link, it can be part of a library that is in use. On Unix, closing it
+/// after reading would drop all locks that this program has on it. (On Windows that is not so, and the standard library
+/// cannot count the names.)
+pub(crate) fn plain(file: &Path) -> Result<Option<Metadata>> {
+    let m = match std::fs::symlink_metadata(file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        m => m?,
+    };
+    if !m.is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, "it is a link, a folder or something else that is not a plain file"));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&m) > 1 {
+        return Err(Error::new(ErrorKind::InvalidData, "it has more than one name (hard links)"));
+    }
+    Ok(Some(m))
+}
+
+/// None if it is not there, also if another program has just removed it.
+pub(crate) fn open(file: &Path) -> Result<Option<File>> {
+    if plain(file)?.is_none() {
+        return Ok(None);
+    }
+    match File::open(file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        f => f.map(Some),
+    }
+}
+
+/// Whether there is a whole database under the name of a "-wal" or "-journal" file. For no other file, because this
+/// does not use SQLite: with such a name `Store::open` refuses a library, so no Store has it open.
+pub fn is_database(file: &Path) -> Result<bool> {
+    let mut start = vec![];
+    if let Some(f) = open(file)? {
+        f.take(MAGIC.len() as u64).read_to_end(&mut start)?;
+    }
+    Ok(start == MAGIC)
 }
 
 fn word(b: &[u8], at: usize) -> u32 {

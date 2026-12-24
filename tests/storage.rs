@@ -1564,20 +1564,21 @@ fn opening_a_backup_removes_only_its_own_second_name() {
     let bytes = || others.each_ref().map(|f| std::fs::read(f).ok());
     let before = bytes();
     let elsewhere = t.dir.join("elsewhere.db");
-    for fails in [true, false] {
-        std::fs::hard_link(&backup, &second).unwrap();
-        if fails {
-            // A third name, which is not ours to remove.
-            std::fs::hard_link(&backup, &elsewhere).unwrap();
-            assert!(Store::open(&backup, || {}).err().unwrap().message.contains("more than one name"));
-            std::fs::remove_file(&elsewhere).unwrap();
-        } else {
-            assert_eq!(read_all(&backup), [first.clone()]);
-        }
-        assert!(!second.exists());
-        assert!(others[3].is_symlink());
-        assert!(bytes()[..3] == before[..3], "another unfinished file was removed or changed");
+    std::fs::hard_link(&backup, &second).unwrap();
+    // The pair is not ours to change if the stage has any sidecars, or the inode has a third name.
+    std::fs::hard_link(&backup, &elsewhere).unwrap();
+    for _ in 0..2 {
+        assert!(Store::open(&backup, || {}).err().unwrap().message.contains("more than one name"));
+        assert!(second.exists());
+        assert_eq!(bytes(), before);
+        if elsewhere.exists() { std::fs::remove_file(&elsewhere).unwrap(); }
     }
+    // This test created the unrelated journal; only after taking it away is the pair unambiguous.
+    std::fs::remove_file(&others[0]).unwrap();
+    assert_eq!(read_all(&backup), [first]);
+    assert!(!second.exists());
+    assert!(others[3].is_symlink());
+    assert_eq!(bytes()[1..3], before[1..3]);
 }
 
 /// A link that is switched while it is being opened. What is edited must be what is locked.
@@ -1632,12 +1633,24 @@ fn a_refused_editor_does_not_cost_the_first_its_locks() {
     let t = dir.join("notes.db");
     write_one(&t, 1);
     let _first = open(&t);
-    let file = format!(":{} ", std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&t).unwrap()));
-    let locks = || std::fs::read_to_string("/proc/locks").unwrap().lines().filter(|l| l.contains("POSIX") && l.contains(&file)).count();
+    let locks = || (locks_on(&t), locks_on(&plus(&t, "-shm")));
     let before = locks();
-    assert!(before > 0, "an open library is always locked");
+    assert!(before.0 > 0 && before.1 > 0, "an open library is always locked");
     assert!(Store::open(&t, || {}).is_err());
     assert_eq!(locks(), before);
+    // SQLite's own files, taken for a library by mistake.
+    for end in ["-shm", "-wal"] {
+        let e = Store::open(&plus(&t, end), || {}).err().unwrap().message;
+        assert_eq!(locks(), before, "{end}");
+        assert!(e.contains("not certain"), "{e}");
+    }
+}
+
+/// How many of the locks that SQLite uses there are on a file.
+#[cfg(target_os = "linux")]
+fn locks_on(file: &Path) -> usize {
+    let file = format!(":{} ", std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(file).unwrap()));
+    std::fs::read_to_string("/proc/locks").unwrap().lines().filter(|l| l.contains("POSIX") && l.contains(&file)).count()
 }
 
 #[test]
@@ -1654,6 +1667,36 @@ fn a_file_in_place_of_the_lock_is_left_alone() {
     assert!(Store::open(&t, || {}).is_err());
     std::fs::remove_dir(&lock).unwrap();
     assert_eq!(read_all(&t), [first]);
+}
+
+/// The lock for the backups can be an open library as well, made by an older program or by hand.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_in_place_of_the_backup_lock_keeps_its_locks() {
+    let t = temp("lock-library");
+    let first = write_one(&t, 1);
+    let backup = daily_backup(&t).unwrap().unwrap();
+    let old = t.dir.join("old.db");
+    drop(old_library(&old));
+    let lock = backup.with_file_name(LOCK_FILE);
+    std::fs::remove_file(&lock).unwrap();
+    let db = Db::open(&lock).unwrap();
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE x(a)").unwrap();
+    // Not `contents_of`: reading the file in here would drop its locks too.
+    let look = || (locks_on(&lock), std::fs::metadata(&lock).unwrap().len(), names_in(&t.dir.join("backups")));
+    let before = look();
+    assert!(before.0 > 0, "an open database is always locked");
+    // Everything that uses this lock: a backup, opening one, and an upgrade.
+    for e in [daily_backup(&t).err(), Store::open(&backup, || {}).err().map(|e| e.message), Store::open(&old, || {}).err().map(|e| e.message)] {
+        assert_eq!(look(), before, "{e:?}");
+        let e = e.expect("used as a lock");
+        assert!(e.contains("in the way") && e.contains(LOCK_FILE) && e.contains("-wal"), "{e}");
+    }
+    // As the message says.
+    drop(db);
+    std::fs::rename(&lock, t.dir.join("moved.db")).unwrap();
+    assert_eq!(read_all(&backup), [first]);
+    assert!(Store::open(&old, || {}).unwrap().1.old_copy.is_some());
 }
 
 #[test]
@@ -2011,10 +2054,15 @@ fn without_a_copy_there_is_no_upgrade() {
         assert_eq!([TABLES, ALL_ITEMS, ALL_NODES, ALL_SETTINGS, THE_REST].map(|q| rows(&t, q)), before);
     }
     std::fs::remove_file(t.dir.join("backups")).unwrap();
-    let copy = Store::open(&t, || {}).unwrap().1.old_copy.unwrap();
-    // Both have what a library needs now.
-    assert_eq!((id_of(&t).len(), id_of(&copy).len()), (32, 32));
-    assert_eq!(rows(&copy, ALL_ITEMS), before[1]);
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    let copy = c.old_copy.unwrap();
+    s.close().unwrap();
+    assert_eq!(rows(&t, "PRAGMA user_version"), ["3"]);
+    assert_eq!(id_of(&t).len(), 32);
+    // Before-upgrade copies preserve the old library, including the absence of the optional tables.
+    assert_eq!(rows(&copy, "PRAGMA user_version"), ["1"]);
+    assert_eq!([TABLES, ALL_ITEMS, ALL_NODES, ALL_SETTINGS, THE_REST].map(|q| rows(&copy, q)), before);
+    assert_eq!(rows(&copy, "PRAGMA integrity_check"), ["ok"]);
 }
 
 /// Somebody puts a newer copy in the place of a library that had crashed, and the -wal file of that is still there.
@@ -2035,7 +2083,7 @@ fn an_older_wal_file_is_never_mixed_into_a_newer_library() {
             std::fs::write(plus(&t, "-editor"), "").unwrap();
         }
         let e = Store::open(&t, || {}).err().expect("two libraries were mixed").message;
-        assert!(e.contains("-wal") && e.contains("another folder") && e.contains("do not delete"), "{e}");
+        assert!(e.contains("-wal") && e.contains("new empty folder") && e.contains("do not delete"), "{e}");
         assert!(daily_backup(&t).is_err());
         let mut now = contents_of(&t.dir);
         assert_eq!(now.remove(plus(Path::new("notes.db"), "-editor").as_os_str()).is_some(), lock_file);
@@ -2043,7 +2091,7 @@ fn an_older_wal_file_is_never_mixed_into_a_newer_library() {
     }
     // What the message says helps, in this order.
     let e = Store::open(&t, || {}).err().unwrap().message;
-    let at = ["close every NightInk", "copy both files together", "move ", "do not come back"].map(|what| e.find(what).expect(what));
+    let at = ["close every NightInk", "full named set together", "Keep the originals", "Do not open the main file alone"].map(|what| e.find(what).expect(what));
     assert!(at.is_sorted(), "{e}");
     std::fs::create_dir(t.dir.join("away")).unwrap();
     copy_live(&t, &t.dir.join("away/both.db"));
@@ -2229,6 +2277,578 @@ fn a_new_library_cannot_have_the_name_of_a_backup() {
             assert!(e.contains("no backup"), "{e}");
             assert_eq!(names_in(&t.dir), before);
         }
+    }
+}
+
+/// NightInk or SQLite gives these names to files of its own.
+fn taken_names() -> Vec<OsString> {
+    let mut names = [LOCK_FILE, "NightInk-Backup.LOCK", "notes.db-editor", "other.db-Editor", "-editor", "travel-wal", "travel-SHM", "travel-journal"].map(OsString::from).to_vec();
+    #[cfg(unix)]
+    names.push(std::os::unix::ffi::OsStringExt::from_vec(b"\xff-editor".to_vec()));
+    names
+}
+
+/// Opens `path`, also through a link, which must fail and change nothing. Says why.
+fn refused_as_taken(path: &Path) -> String {
+    let dir = path.parent().unwrap();
+    let look = || std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_file()).map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())).collect::<BTreeMap<_, _>>();
+    let before = look();
+    let e = Store::open(path, || {}).err().unwrap_or_else(|| panic!("{path:?} was opened")).message;
+    assert!(look() == before, "{path:?} or a file next to it was changed");
+    #[cfg(unix)]
+    if path.exists() {
+        let links = temp("links");
+        std::os::unix::fs::symlink(path, links.dir.join("notes.db")).unwrap();
+        assert_eq!(Store::open(&links, || {}).err().expect("opened through a link").message, e);
+        assert!(look() == before && names_in(&links.dir).len() == 1);
+    }
+    e
+}
+
+#[test]
+fn a_library_cannot_have_a_name_that_is_used_for_something_else() {
+    let t = temp("taken");
+    let first = write_one(&t, 1);
+    for name in taken_names() {
+        let path = t.dir.join(&name);
+        // Not there, empty, or empty because it is the lock of the library next to it.
+        for empty in [false, true] {
+            if empty {
+                std::fs::write(&path, "").unwrap();
+            }
+            let e = refused_as_taken(&path);
+            assert!(e.contains("another name") && e.contains(&format!("{name:?}").trim_matches('"')), "{e}");
+        }
+    }
+    assert_eq!(read_all(&t), [first]);
+    // Only the end counts, or the whole name.
+    for name in ["notes-editor.db", "my editor", "wal", "travel_journal", "nightink-backup.lock.db", "my nightink-backup.lock"] {
+        write_one(&t.dir.join(name), 1);
+    }
+}
+
+/// Not a test by itself: `crashed_library` runs it and kills it.
+#[test]
+fn child_that_is_killed() {
+    let Some(dir) = given_folder("child_that_is_killed") else { return };
+    let t = dir.join("notes.db");
+    write_one(&t, 1);
+    let (s, l) = open(&t);
+    s.save(vec![put(l.page_in(1).unwrap(), &ink(2, &mut Rng(2), 2.0))]);
+    assert!(s.flush());
+    println!("\nsaved");
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// A folder with a library as a killed program leaves it, with its newest notes in the -wal file. Copying one that is in
+/// use would drop the locks of the test itself.
+fn crashed_library(name: &str) -> (Temp, Vec<Item>) {
+    let t = temp(name);
+    let mut run = Running(child("child_that_is_killed", &t).stdout(std::process::Stdio::piped()).spawn().unwrap());
+    let mut said = BufReader::new(run.0.stdout.take().unwrap()).lines();
+    assert!(said.any(|l| l.unwrap() == "saved"));
+    drop(run);
+    let seen = t.dir.join("seen.db");
+    copy_live(&t, &seen);
+    let notes = read_all(&seen);
+    assert_eq!(notes.len(), 2);
+    assert!(plus(&t, "-shm").exists());
+    (t, notes)
+}
+
+/// Made by an older program, or by hand. Doing what the message says brings back everything, also what is only in the
+/// -wal file, and changes nothing else.
+#[test]
+fn a_library_that_has_such_a_name_already_can_be_rescued() {
+    let (t, notes) = crashed_library("taken-already");
+    for (k, name) in taken_names().into_iter().enumerate() {
+        // Also from a newer NightInk, which can open it after that.
+        for newer in [false, true] {
+            let path = t.dir.join(format!("{k}-{newer}")).join(&name);
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            copy_live(&t, &path);
+            if newer {
+                let db = Db::open(&path).unwrap();
+                db.exec("PRAGMA user_version=99").unwrap();
+                drop(db);
+                std::fs::write(plus(&path, "-wal"), "").unwrap();
+            }
+            let e = refused_as_taken(&path);
+            if name.to_string_lossy().ends_with("-SHM") {
+                // Nothing may look into such a file, so nobody can know.
+                assert!(e.contains("not certain") && e.contains("\"travel\""), "{e}");
+            } else {
+                let sides = ["-wal", "-journal"].map(|end| format!("{:?}", plus(Path::new(&name), end)));
+                assert!(e.contains("new empty folder") && sides.iter().all(|s| e.contains(s)) && e.contains("Keep the originals") && !e.contains("not certain"), "{e}");
+            }
+            if !newer {
+                let before = contents_of(path.parent().unwrap());
+                let copy = t.dir.join(format!("{k}-rescued")).join("notes.db");
+                std::fs::create_dir(copy.parent().unwrap()).unwrap();
+                copy_live(&path, &copy);
+                assert_eq!(read_all(&copy), notes);
+                assert!(contents_of(path.parent().unwrap()) == before);
+            }
+        }
+    }
+    // A journal is needed too, after a crash in a library that does not use a -wal file.
+    let e = refused_as_taken(&t.dir.join("0-false").join(LOCK_FILE));
+    assert!(e.contains("-journal") && e.contains("uncertain sidecar") && e.contains("Keep the originals"), "{e}");
+}
+
+/// SQLite would delete the second of these as soon as somebody opens, makes or backs up the first.
+#[test]
+fn a_library_is_not_opened_next_to_one_that_this_would_destroy() {
+    let (t, notes) = crashed_library("neighbours");
+    let whole = t.dir.join("whole.db");
+    Db::open(&t.dir.join("seen.db")).unwrap().copy_to(&whole).unwrap();
+    for end in ["-wal", "-journal", "-shm"] {
+        let dir = t.dir.join(format!("next{end}"));
+        std::fs::create_dir(&dir).unwrap();
+        let (travel, other) = (dir.join("travel"), dir.join(format!("travel{end}")));
+        std::fs::copy(&whole, &other).unwrap();
+        for new in [true, false] {
+            if !new {
+                std::fs::copy(&whole, &travel).unwrap();
+            }
+            let before = contents_of(&dir);
+            for e in [Store::open(&travel, || {}).err().map(|e| e.message), daily_backup(&travel).err()] {
+                let e = e.expect("opened");
+                assert!(e.contains("new empty folder") && e.contains("Do not open the main file alone"), "{e}");
+                if end == "-shm" {
+                    assert!(e.contains("without its WAL"), "{e}");
+                } else {
+                    assert!(e.contains("would destroy") && e.contains(&format!("travel{end}-wal")), "{e}");
+                }
+                assert!(contents_of(&dir) == before, "{end}, new: {new}");
+            }
+        }
+        std::fs::rename(&other, dir.join("moved.db")).unwrap();
+        for f in ["travel", "moved.db"] {
+            assert_eq!(read_all(&dir.join(f)), notes);
+        }
+    }
+}
+
+/// The message must not send anybody to the other library when that could cost this one, or the newest notes.
+#[test]
+fn an_uncertain_file_is_not_explained_wrongly() {
+    let (t, _) = crashed_library("uncertain");
+    let dir = t.dir.join("in");
+    std::fs::create_dir(&dir).unwrap();
+    let mut names: Vec<OsString> = vec!["notes.db".into()];
+    #[cfg(unix)]
+    names.push(std::os::unix::ffi::OsStringExt::from_vec(b"\xffnotes".to_vec()));
+    let careful = |path: &Path| {
+        let e = refused_as_taken(path);
+        assert!(e.contains("not certain") && e.contains("close every NightInk") && e.contains("full named set together") && e.contains("new empty folder") && e.contains("Keep the originals"), "{e}");
+        assert!(!["Open those", "open the notes", "open the other", "rename it"].iter().any(|w| e.contains(w)), "{e}");
+    };
+    for name in names {
+        let copy = dir.join(name);
+        copy_live(&t, &copy);
+        std::fs::copy(plus(&t, "-shm"), plus(&copy, "-shm")).unwrap();
+        // Real parts of a library, also when the library itself is gone.
+        for gone in [false, true] {
+            if gone {
+                std::fs::rename(&copy, dir.join("elsewhere")).unwrap();
+            }
+            for end in ["-wal", "-shm"] {
+                careful(&plus(&copy, end));
+            }
+            std::fs::write(plus(&copy, "-journal"), "what remains of a journal").unwrap();
+            careful(&plus(&copy, "-journal"));
+            std::fs::remove_file(plus(&copy, "-journal")).unwrap();
+        }
+        // Two real libraries.
+        std::fs::rename(dir.join("elsewhere"), &copy).unwrap();
+        std::fs::copy(&t, plus(&copy, "-shm")).unwrap();
+        careful(&plus(&copy, "-shm"));
+    }
+}
+
+/// A -wal, -journal or lock file that is really something else.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_in_place_of_a_side_file_costs_no_library_its_locks() {
+    // Alone, because reading a pipe can take for ever.
+    let Some(dir) = given_folder("a_link_in_place_of_a_side_file_costs_no_library_its_locks") else { return alone("a_link_in_place_of_a_side_file_costs_no_library_its_locks", 30) };
+    let live = dir.join("live.db");
+    write_one(&live, 1);
+    let _live = open(&live);
+    let locks = || (locks_on(&live), locks_on(&plus(&live, "-shm")));
+    let before = locks();
+    assert!(before.0 > 0 && before.1 > 0);
+    let t = dir.join("notes.db");
+    let first = write_one(&t, 1);
+    let backup = daily_backup(&t).unwrap().unwrap();
+    let make = |kind: &str, target: &Path, link: &Path| match kind {
+        "symbolic" => std::os::unix::fs::symlink(target, link).unwrap(),
+        "hard" => std::fs::hard_link(target, link).unwrap(),
+        "folder" => std::fs::create_dir(link).unwrap(),
+        _ => assert!(std::process::Command::new("mkfifo").arg(link).status().unwrap().success()),
+    };
+    for (kind, target) in [("symbolic", live.clone()), ("hard", live.clone()), ("symbolic", plus(&live, "-shm")), ("hard", plus(&live, "-shm")), ("pipe", live.clone()), ("folder", live.clone())] {
+        for library in [&t, &dir.join("new.db")] {
+            for end in ["-wal", "-journal"] {
+                let side = plus(library, end);
+                make(kind, &target, &side);
+                for e in [Store::open(library, || {}).err().map(|e| e.message), daily_backup(library).err()] {
+                    assert_eq!(locks(), before, "{kind} {end}: {e:?}");
+                    let e = e.unwrap_or_else(|| panic!("{kind} {end} was used"));
+                    assert!(e.contains("cannot look at") && e.contains(end), "{e}");
+                }
+                // Nor is it looked at when it is itself taken for a library.
+                assert!(Store::open(&side, || {}).is_err());
+                assert_eq!(locks(), before, "{kind} {end}");
+                if kind == "folder" { std::fs::remove_dir(side) } else { std::fs::remove_file(side) }.unwrap();
+            }
+        }
+        // The same for what is next to an unfinished backup.
+        let part = backup.with_file_name(format!("nightink-unfinished-{}.part", "0".repeat(32)));
+        std::fs::copy(&backup, &part).unwrap();
+        make(kind, &target, &plus(&part, "-journal"));
+        make_old(&backup);
+        for f in std::fs::read_dir(dir.join("backups")).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension() == Some("db".as_ref())) {
+            make_old(&f);
+        }
+        daily_backup(&t).unwrap().unwrap();
+        assert_eq!(locks(), before, "{kind} journal");
+        assert!(part.exists());
+        std::fs::remove_file(&part).unwrap();
+        if kind == "folder" { std::fs::remove_dir(plus(&part, "-journal")) } else { std::fs::remove_file(plus(&part, "-journal")) }.unwrap();
+    }
+    assert_eq!(read_all(&t), [first]);
+}
+
+/// No raw probe (including a size-matched comparison operand) may open an alias of a live main or SHM.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sweep_never_costs_a_live_main_or_shm_its_locks() {
+    const TEST: &str = "a_sweep_never_costs_a_live_main_or_shm_its_locks";
+    let Some(dir) = given_folder(TEST) else { return alone(TEST, 30) };
+    let source = dir.join("notes.db");
+    write_one(&source, 1);
+    let backup = daily_backup(&source).unwrap().unwrap();
+    let folder = backup.parent().unwrap();
+    let live = dir.join("live.db");
+    std::fs::copy(&backup, &live).unwrap();
+    let (active, _) = Store::open(&live, || {}).unwrap();
+    let shm = plus(&live, "-shm");
+    let locks = || [locks_on(&live), locks_on(&shm)];
+    let before = locks();
+    assert!(before.iter().all(|n| *n > 0), "expected real POSIX main and SHM locks: {before:?}");
+    let part = folder.join(format!("nightink-unfinished-{:032x}.part", 11));
+    let peer = folder.join("notes-00000000000199.db");
+    for (victim, name) in [(&shm, &part), (&live, &part), (&live, &peer), (&shm, &peer)] {
+        // Age only actual standalone daily snapshots, before any aliases are created.
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let p = entry.unwrap().path();
+            if p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"notes-")) { make_old(&p); }
+        }
+        std::fs::hard_link(victim, name).unwrap();
+        if name == &peer {
+            // Same length, so a tentative duplicate comparison would reach its raw opens.
+            std::fs::copy(&backup, &part).unwrap();
+            let f = std::fs::File::options().write(true).open(&part).unwrap();
+            f.set_len(victim.metadata().unwrap().len()).unwrap();
+            drop(f);
+            if victim == &live { assert_eq!(Db::open_unchanged(&part).unwrap().int("PRAGMA user_version", &[]).unwrap(), Some(3)); }
+        }
+        assert_eq!(locks(), before, "fixture setup touched a live inode");
+        assert!(daily_backup(&source).unwrap().is_some());
+        assert_eq!(locks(), before, "{victim:?} through {name:?}");
+        assert!(name.exists(), "untrusted alias was modified or removed");
+        std::fs::remove_file(name).unwrap();
+        if name == &peer && part.exists() { std::fs::remove_file(&part).unwrap(); }
+    }
+    active.close().unwrap();
+}
+
+/// The child exits without SQLite destructors, leaving genuine transaction evidence, never a system crash.
+#[test]
+fn child_storage_sidecar_fixture() {
+    let Some(dir) = given_folder("child_storage_sidecar_fixture") else { return };
+    let path = dir.join("notes.db");
+    let db = Db::open(&path).unwrap();
+    if dir.join("rollback-mode").exists() {
+        db.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA cache_size=3; \
+            BEGIN IMMEDIATE; UPDATE setting SET value='3' WHERE key='value'; UPDATE spill SET data=randomblob(3600);").unwrap();
+    } else {
+        db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
+            UPDATE setting SET value='2' WHERE key='value';").unwrap();
+    }
+    std::process::exit(0);
+}
+
+fn fixture_value(file: &Path, main_only: bool) -> String {
+    let db = if main_only { Db::open_unchanged(file) } else { Db::open_existing(file) }.unwrap();
+    let mut st = db.prepare("SELECT value FROM setting WHERE key='value'").unwrap();
+    assert!(st.next().unwrap());
+    st.text(0)
+}
+
+fn seed_fixture(file: &Path) {
+    write_one(file, 1);
+    Db::open_existing(file).unwrap().exec("INSERT INTO setting VALUES('value','1')").unwrap();
+}
+
+fn make_sidecar_fixture(t: &Temp) {
+    let out = child("child_storage_sidecar_fixture", t).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn daily_backup_refuses_a_wal_library_alias_and_direct_stage_without_changes() {
+    let t = temp("source-alias-wal");
+    seed_fixture(&t);
+    make_sidecar_fixture(&t);
+    assert_eq!(fixture_value(&t, true), "1");
+    let side = plus(&t, "-wal");
+    assert!(side.metadata().unwrap().len() > 0);
+    let a = t.dir.join("alias.db");
+    let stage = t.dir.join(format!("nightink-unfinished-{:032x}.part", 12));
+    std::fs::hard_link(&*t, &a).unwrap();
+    std::fs::copy(&*t, &stage).unwrap();
+    let before = contents_of(&t.dir);
+    assert!(daily_backup(&a).unwrap_err().contains("hard links"));
+    let e = daily_backup(&stage).unwrap_err();
+    assert!(e.contains("unfinished backup") && e.contains("full named set") && e.contains("VACUUM journal"), "{e}");
+    assert_eq!(contents_of(&t.dir), before);
+    let rescued = t.dir.join("validated.db");
+    copy_live(&t, &rescued);
+    assert_eq!(fixture_value(&rescued, false), "2");
+}
+
+#[test]
+fn daily_backup_obeys_the_published_sources_owning_folder_lock() {
+    let t = temp("nested-backup-lock");
+    seed_fixture(&t);
+    let backup = daily_backup(&t).unwrap().unwrap();
+    let parent = backup.parent().unwrap();
+    let held = std::fs::File::options().read(true).write(true).open(parent.join(LOCK_FILE)).unwrap();
+    held.try_lock().unwrap();
+    let before = contents_of(parent);
+    let e = daily_backup(&backup).unwrap_err();
+    assert!(e.contains("try again"), "{e}");
+    assert_eq!(contents_of(parent), before);
+    assert!(!parent.join("backups").exists());
+    held.unlock().unwrap();
+    let nested = daily_backup(&backup).unwrap().unwrap();
+    assert_eq!(fixture_value(&nested, true), "1");
+}
+
+#[test]
+fn sweeping_leaves_committed_wal_and_an_independent_journal_intact() {
+    let t = temp("stage-wal");
+    seed_fixture(&t);
+    let source = t.dir.join("source.db");
+    seed_fixture(&source);
+    let backup = daily_backup(&source).unwrap().unwrap();
+    // Use a marked snapshot so the stage would otherwise definitely be a candidate for recovered publication.
+    std::fs::copy(&backup, &*t).unwrap();
+    make_sidecar_fixture(&t);
+    let dir = backup.parent().unwrap();
+    let stage = dir.join(format!("nightink-unfinished-{:032x}.part", 13));
+    copy_live(&t, &stage);
+    std::fs::copy(plus(&t, "-shm"), plus(&stage, "-shm")).unwrap();
+    let empty = dir.join(format!("nightink-unfinished-{:032x}.part", 14));
+    std::fs::write(&empty, []).unwrap();
+    std::fs::copy(&backup, plus(&empty, "-journal")).unwrap();
+    let set = [&stage, &plus(&stage, "-wal"), &plus(&stage, "-shm"), &empty, &plus(&empty, "-journal")];
+    let before = set.map(|p| std::fs::read(p).unwrap());
+    assert_eq!(fixture_value(&stage, true), "1");
+    make_old(&backup);
+    assert!(daily_backup(&source).unwrap().is_some());
+    assert_eq!(set.map(|p| std::fs::read(p).unwrap()), before);
+    assert!(!names_in(dir).iter().any(|n| n.as_encoded_bytes().starts_with(b"recovered-")));
+    let rescued = t.dir.join("validated.db");
+    copy_live(&stage, &rescued);
+    assert_eq!(fixture_value(&rescued, false), "2");
+    assert_eq!(fixture_value(&plus(&empty, "-journal"), true), "1");
+}
+
+#[test]
+fn advice_preserves_the_hot_rollback_set_not_just_the_uncommitted_main() {
+    let t = temp("hot-stage-rollback");
+    seed_fixture(&t);
+    Db::open_existing(&t).unwrap().exec("PRAGMA journal_mode=DELETE; CREATE TABLE spill(data BLOB); \
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32) \
+        INSERT INTO spill SELECT randomblob(3600) FROM n;").unwrap();
+    std::fs::write(t.dir.join("rollback-mode"), []).unwrap();
+    make_sidecar_fixture(&t);
+    let journal = plus(&t, "-journal");
+    assert!(std::fs::read(&journal).unwrap().starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
+    assert_eq!(fixture_value(&t, true), "3", "the uncommitted value reached the main file");
+    let source = t.dir.join("source.db");
+    seed_fixture(&source);
+    let backup = daily_backup(&source).unwrap().unwrap();
+    let stage = backup.with_file_name(format!("nightink-unfinished-{:032x}.part", 15));
+    std::fs::copy(&*t, &stage).unwrap();
+    std::fs::copy(&journal, plus(&stage, "-journal")).unwrap();
+    let files = [&stage, &plus(&stage, "-journal")];
+    let before = files.map(|p| std::fs::read(p).unwrap());
+    let e = Store::open(&stage, || {}).err().unwrap().message;
+    for needed in ["close every NightInk", "full named set together", "matching names", "Keep the originals", "Do not open the main file alone", "uncertain"] {
+        assert!(e.contains(needed), "{e}");
+    }
+    make_old(&backup);
+    daily_backup(&source).unwrap().unwrap();
+    assert_eq!(files.map(|p| std::fs::read(p).unwrap()), before);
+    // In this fixture we know the journal belongs to this main file; test recovery only on a throwaway copy.
+    let validated = t.dir.join("validated.db");
+    std::fs::copy(&stage, &validated).unwrap();
+    std::fs::copy(plus(&stage, "-journal"), plus(&validated, "-journal")).unwrap();
+    assert_eq!(fixture_value(&validated, false), "1");
+    assert_eq!(files.map(|p| std::fs::read(p).unwrap()), before);
+}
+
+#[test]
+fn daily_backup_does_not_replace_unknown_file_name_metadata() {
+    for sql in ["CREATE TABLE file_name(extension BLOB); INSERT INTO file_name VALUES(x'ABCD');",
+        "CREATE VIEW file_name AS SELECT 'unknown' AS name;",
+        "CREATE TABLE file_name(name BLOB NOT NULL); INSERT INTO file_name VALUES('not a blob');",
+        "CREATE TABLE file_name(name BLOB NOT NULL); INSERT INTO file_name VALUES(x'01'),(x'02');",
+        "CREATE TABLE file_name(name BLOB NOT NULL); CREATE TRIGGER ext AFTER UPDATE ON file_name BEGIN DELETE FROM item; END;"]
+    {
+        let t = temp("unknown-file-name");
+        seed_fixture(&t);
+        Db::open_existing(&t).unwrap().exec(sql).unwrap();
+        let set = [&*t, &plus(&t, "-wal"), &plus(&t, "-shm"), &plus(&t, "-journal")];
+        let before = set.map(|p| std::fs::read(p).ok());
+        let e = daily_backup(&t).unwrap_err();
+        assert!(e.contains("unrecognized file_name metadata"), "{sql}: {e}");
+        assert_eq!(set.map(|p| std::fs::read(p).ok()), before, "{sql}");
+        assert!(backups_in(&t.dir).is_empty());
+    }
+}
+
+#[test]
+fn reserving_the_last_id_block_never_wraps_the_marker() {
+    const LIMIT: Id = 1 << 62;
+    const LAST_START: Id = LIMIT - (1 << 32);
+    let t = temp("last-id-block");
+    seed_fixture(&t);
+    assert_eq!(rows(&t, "SELECT id FROM next_id"), [(1u64 + (1 << 32)).to_string()]);
+    Db::open_existing(&t).unwrap().exec(&format!("UPDATE next_id SET id={LAST_START}")).unwrap();
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert_eq!(c.next_id, LAST_START);
+    assert_eq!(Library::new(c).item_id(), LAST_START);
+    s.close().unwrap();
+    for marker in [LIMIT, LAST_START + 1] {
+        Db::open_existing(&t).unwrap().exec(&format!("UPDATE next_id SET id={marker}")).unwrap();
+        let before = std::fs::read(&*t).unwrap();
+        for _ in 0..2 {
+            assert!(Store::open(&t, || {}).err().unwrap().message.contains("exhausted"));
+            assert_eq!(std::fs::read(&*t).unwrap(), before);
+            assert_eq!(rows(&t, "SELECT id FROM next_id"), [marker.to_string()]);
+        }
+    }
+    let backup = daily_backup(&t).unwrap().unwrap();
+    assert_eq!(rows(&backup, "SELECT id FROM next_id"), [(LAST_START + 1).to_string()]);
+    assert_eq!(fixture_value(&backup, true), "1");
+}
+
+/// A failed look is not the same as no file. A name that is too long fails at once, before anything else can.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_look_that_fails_is_reported() {
+    let t = temp("look");
+    let path = t.dir.join("n".repeat(250));
+    let e = Store::open(&path, || {}).err().unwrap().message;
+    assert!(e.contains("cannot look at") && e.contains("-journal"), "{e}");
+    assert!(names_in(&t.dir).is_empty());
+}
+
+#[test]
+fn a_backup_does_not_go_around_the_rule_for_names() {
+    let (t, _) = crashed_library("backup-name-rule");
+    for (k, name) in taken_names().into_iter().enumerate() {
+        let path = t.dir.join(k.to_string()).join(name);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        copy_live(&t, &path);
+        let mut paths = vec![path.clone()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&path, t.dir.join(format!("link{k}"))).unwrap();
+            paths.push(t.dir.join(format!("link{k}")));
+        }
+        let before = contents_of(path.parent().unwrap());
+        for p in paths {
+            let e = daily_backup(&p).expect_err("a backup of it");
+            assert!(e.contains("uses such names"), "{e}");
+            assert!(contents_of(path.parent().unwrap()) == before);
+        }
+    }
+}
+
+/// Not a test by itself: `a_backup_killed_at_any_moment_preserves_ambiguous_sets` kills it.
+#[test]
+fn child_backup() {
+    let Some(dir) = given_folder("child_backup") else { return };
+    println!("\nstarted");
+    daily_backup(&dir.join("notes.db")).unwrap();
+}
+
+#[test]
+fn a_backup_killed_at_any_moment_preserves_ambiguous_sets() {
+    let t = temp("killed-backup");
+    write_one(&t, 1);
+    let save = |k: i64| {
+        let (s, _) = open(&t);
+        // Large enough that the copy takes a while.
+        s.save(vec![Op::PutAsset { id: 1000, mime: String::new(), data: Arc::new((0..8_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect()) }, put(3, &Item::image(1000, 1, 1000, Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }))]);
+        s.save(vec![Op::PutSetting { key: "round".into(), value: k.to_string() }]);
+        s.close().unwrap();
+    };
+    save(0);
+    let kinds = |k: usize| {
+        // The first runs are killed before there is a folder.
+        let names = if t.dir.join("backups").exists() { names_in(&t.dir.join("backups")) } else { BTreeSet::new() };
+        let n = |start: &str, end: &str| names.iter().filter(|n| n.to_str().is_some_and(|n| n.starts_with(start) && n.ends_with(end))).count();
+        let found = (n("notes-", ".db"), n("recovered-", ".db"), n("nightink-unfinished-", ".part"));
+        assert!(found.1 <= 7, "{k}: {names:?}");
+        found
+    };
+    let mut left = 0;
+    for k in 0..40 {
+        save(k);
+        for f in std::fs::read_dir(t.dir.join("backups")).into_iter().flatten().map(|f| f.unwrap().path()) {
+            make_old(&f);
+        }
+        let mut run = Running(child("child_backup", &t).stdout(std::process::Stdio::piped()).spawn().unwrap());
+        let mut said = BufReader::new(run.0.stdout.take().unwrap()).lines();
+        assert!(said.any(|l| l.unwrap() == "started"));
+        std::thread::sleep(Duration::from_millis(2 * k as u64));
+        drop(run);
+        left += kinds(k as usize).2;
+    }
+    assert!(left > 3, "it was hardly ever killed in time");
+    for f in std::fs::read_dir(t.dir.join("backups")).unwrap().map(|f| f.unwrap().path()) {
+        make_old(&f);
+    }
+    let new = daily_backup(&t).unwrap().unwrap();
+    let dir = t.dir.join("backups");
+    let left_names = names_in(&dir);
+    for n in left_names.iter().filter(|n| n.as_encoded_bytes().ends_with(b".part")) {
+        let p = dir.join(n);
+        // A final sweep handles clean stages, not an ambiguous journal (including interrupted VACUUM).
+        #[cfg(unix)]
+        let two_names = std::os::unix::fs::MetadataExt::nlink(&p.symlink_metadata().unwrap()) > 1;
+        #[cfg(not(unix))]
+        let two_names = true; // std does not expose a link count on Windows.
+        assert!(plus(&p, "-journal").exists() || two_names, "unexpected clean stage {p:?}");
+    }
+    // All that have a name are complete.
+    let all: Vec<PathBuf> = std::fs::read_dir(t.dir.join("backups")).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension() == Some("db".as_ref())).collect();
+    assert!(all.contains(&new));
+    for p in all {
+        assert_eq!(rows(&p, "PRAGMA integrity_check"), ["ok"]);
+        assert_eq!(rows(&p, "SELECT count(*)||' '||(SELECT count(*) FROM identity WHERE origin IS NOT NULL) FROM item"), ["2 1"], "{p:?}");
+    }
+    for n in left_names.iter().filter_map(|n| n.to_str()?.strip_suffix("-journal")) {
+        assert!(dir.join(n).exists(), "orphaned rollback journal {n}");
     }
 }
 
@@ -2506,8 +3126,13 @@ fn a_damaged_counter_brings_no_number_back() {
         format!("UPDATE node SET style=replace(style,'keep=1+4','keep=1+4,7+{}')", LIMIT - 1),
         format!("DELETE FROM next_id; UPDATE node SET style=replace(style,'keep=1+4','keep=1+4,{}+x')", 1i64 << 40),
     ];
+    // Tables of another shape, which have the right number, but would not take or not keep the next one.
+    let shapes = ["id TEXT", "id REAL", "id INTEGER, other", "other, id", "id INTEGER, other NOT NULL DEFAULT 1", "id INTEGER CHECK(id<9000000000)"];
+    damages.extend(shapes.map(|s| format!("ALTER TABLE next_id RENAME TO was; CREATE TABLE next_id({s}); INSERT INTO next_id(id) SELECT id FROM was; DROP TABLE was")));
+    damages.extend(["INSERT ON next_id BEGIN SELECT RAISE(IGNORE); END", "DELETE ON next_id BEGIN SELECT RAISE(ABORT,'no'); END"].map(|s| format!("CREATE TRIGGER odd BEFORE {s}")));
+    damages.extend(["VIEW next_id AS SELECT 7 AS id", "INDEX next_id ON item(z)"].map(|s| format!("DROP TABLE next_id; CREATE {s}")));
     damages.extend(["-5", "0", "1", "4", "'x'"].map(|v| format!("UPDATE next_id SET id={v}")));
-    damages.extend([top - 1, top, top + 1, LIMIT, i64::MAX].map(|v| format!("UPDATE next_id SET id={v}")));
+    damages.push(format!("UPDATE next_id SET id={}", i64::MAX));
     for damage in &damages {
         let t = temp("counter");
         let (s, mut l) = open(&t);
@@ -2534,13 +3159,14 @@ fn a_damaged_counter_brings_no_number_back() {
             used.extend(in_groups(file));
             assert!(used.contains(&4));
             // What it says is used, if it can be true.
-            let counter = Db::open(file).unwrap().int("SELECT max(id) FROM next_id WHERE typeof(id)='integer'", &[]).ok().flatten();
+            let counter = Db::open(file).unwrap().int("SELECT max(CAST(id AS INTEGER)) FROM next_id", &[]).ok().flatten();
             let items = rows(file, "SELECT id FROM item").len();
             let (s, c) = Store::open(file, || {}).unwrap_or_else(|e| panic!("{damage}: {e}"));
             let from = c.next_id;
             assert!(from > 0 && from <= top, "{damage}: {from}");
             assert!(used.range(from..from + TAKEN).next().is_none(), "{damage}: {from} and {used:?}");
-            assert!(counter.is_none_or(|c| c > top || from >= c), "{damage}: {from} after {counter:?}");
+            assert!(counter.is_none_or(|c| c > LIMIT || from >= c), "{damage}: {from} after {counter:?}");
+            assert_eq!(rows(file, "SELECT typeof(id)||id FROM next_id"), [format!("integer{}", from + TAKEN)], "{damage}");
             let new = Library::new(c).item_id();
             // One is given out and never saved, so that only a repaired counter knows of it.
             let saved = round != 1;

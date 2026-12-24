@@ -18,6 +18,25 @@ A library in an older format is upgraded when it is opened. Before that, a compl
 upgraded library. After the upgrade NightInk never deletes it. Close any NightInk built before commit 3665607 first:
 it does not have the lock above, and could go on writing in the old format.
 
+Do not let a NightInk built from commit e4d8b65 or earlier share a `backups` folder with this one. Those builds delete
+unfinished backups, including complete ones. This one can publish a complete independent copy as `recovered-<number>.db`
+and keeps the newest seven attributable recovered copies besides its seven daily backups. An unmarked copy in an
+older format can look like a pre-upgrade copy, so it gets a `before-upgrade-from-<version>-…` name and is not pruned.
+A recent good daily backup can delay the sweep. If an unfinished copy has sidecars or ambiguous metadata, all its
+files are left alone rather than guessing what SQLite would recover.
+
+Use a local folder set aside for NightInk. Do not mix unrelated files with a library's SQLite sidecars; in particular,
+NightInk does not read a `-shm` file itself, and cannot distinguish an unrelated plain file under that name if a WAL is
+also present. A library cannot be called `nightink-backup.lock`, have an unfinished backup name, or end in `-editor`,
+`-wal`, `-shm` or `-journal`.
+
+When files may need recovery, close all NightInk instances and other database readers and writers. Copy the full named
+set (the database and any `-wal`, `-shm` and `-journal` siblings, with matching names) together to a new empty folder.
+Keep the originals intact. Do not open a lone main file, replay an uncertain journal (including a VACUUM journal) or
+discard any sidecar because of its name. Once the set is confirmed, use a separate working copy under a fresh library
+name with matching sidecar names; never restore over the old file. A library that has exhausted its ID space can still
+be backed up, but this build refuses to reserve another block instead of reusing IDs. Do not edit it in an older build.
+
 ## Build and test
 
 ```
