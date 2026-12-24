@@ -9,6 +9,7 @@ pub mod defaults;
 pub mod gate;
 pub mod ink;
 pub mod library;
+mod lock;
 pub mod model;
 pub mod optin;
 pub mod page;

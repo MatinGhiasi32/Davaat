@@ -390,8 +390,10 @@ fn purge_removes_contents_and_backup_is_complete() {
     assert_eq!(bs.read_page(page).unwrap(), vec![img]);
     s.save(vec![Op::Purge(vec![page])]);
     assert!(s.flush());
-    assert_eq!(s.read_asset(7), None);
     assert!(s.read_page(page).unwrap().is_empty());
+    // The image goes when the library is closed, because until then undo could need it.
+    s.close().unwrap();
+    assert_eq!(open(&path).0.read_asset(7), None);
 }
 
 #[test]
@@ -457,6 +459,11 @@ fn backups_in(dir: &Path) -> BTreeSet<OsString> {
     names
 }
 
+/// These libraries and the lock files next to them.
+fn with_locks(names: impl IntoIterator<Item = OsString>) -> BTreeSet<OsString> {
+    names.into_iter().flat_map(|n| [plus(Path::new(&n), "-editor").into(), n]).collect()
+}
+
 fn plus(path: &Path, end: &str) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(end);
@@ -472,7 +479,7 @@ fn make_old(file: &Path) {
 fn all_uses_keep_to(folder: &Path, file: &OsStr) {
     let path = folder.join(file);
     let first = write_one(&path, 1);
-    assert_eq!(names_in(folder), [file.to_owned()].into(), "exactly the file asked for");
+    assert_eq!(names_in(folder), with_locks([file.to_owned()]), "exactly the file asked for");
     assert_eq!(read_all(&path), [first.clone()]);
 
     // A crash leaves the newest edits in the -wal file next to the library.
@@ -536,7 +543,7 @@ fn names_that_differ_only_in_bytes_that_are_not_text_stay_apart() {
 
     let together = t.dir.join("together");
     let wrote: Vec<Item> = files.iter().zip(1..).map(|(f, id)| write_one(&together.join(f), id)).collect();
-    assert_eq!(names_in(&together), files.iter().map(|f| f.to_os_string()).collect());
+    assert_eq!(names_in(&together), with_locks(files.iter().map(|f| f.to_os_string())));
     for (f, i) in files.iter().zip(&wrote) {
         assert_eq!(read_all(&together.join(f)), [i.clone()], "{f:?}");
     }
@@ -571,7 +578,7 @@ fn child_special_names() {
     std::env::set_current_dir(dir).unwrap();
     let files = [":memory:", "file:a.db", "file:b.db?mode=memory", "file::memory:?cache=shared", ":new", "notes.db"];
     let wrote: Vec<Item> = files.iter().zip(1..).map(|(f, id)| write_one(Path::new(f), id)).collect();
-    assert_eq!(names_in(Path::new(".")), files.map(OsString::from).into());
+    assert_eq!(names_in(Path::new(".")), with_locks(files.map(OsString::from)));
     for (f, i) in files.iter().zip(&wrote) {
         assert_eq!(read_all(Path::new(f)), [i.clone()], "{f}");
         let copy = format!("{f}2");
@@ -596,7 +603,7 @@ fn paths_that_cannot_be_files_are_refused() {
         }
     }
     drop(db);
-    assert_eq!(names_in(&t.dir), ["notes.db".into()].into());
+    assert_eq!(names_in(&t.dir), with_locks(["notes.db".into()]));
     assert_eq!(read_all(&t), [first]);
 }
 
@@ -693,7 +700,7 @@ fn only_our_own_old_backups_are_deleted() {
     let bytes: Vec<_> = others.iter().map(|f| std::fs::read(f).unwrap()).collect();
     let new = daily_backup(&t).unwrap().expect("what is not ours does not count as today's backup");
     assert_eq!(read_all(&new), [first]);
-    assert_eq!(backups_in(&t.dir), file_names(ours[3..].iter().chain(&others).chain([&new])));
+    assert_eq!(backups_in(&t.dir), file_names(ours[3..].iter().chain(&others).chain([&new, &plus(&new, "-editor")])));
     assert!(others.iter().map(|f| std::fs::read(f).unwrap()).eq(bytes), "and is not changed");
 }
 
@@ -1239,7 +1246,7 @@ fn libraries_in_one_folder_have_their_own_backups() {
     let new_a = daily_backup(&a).unwrap().unwrap();
     let new_b = daily_backup(&b).unwrap().expect("the other library's do not count");
     assert_eq!((read_all(&new_a), read_all(&new_b)), (vec![first.clone()], vec![second]));
-    assert_eq!(backups_in(&t.dir), file_names(from_a[3..].iter().chain([&new_a, &new_b])));
+    assert_eq!(backups_in(&t.dir), file_names(from_a[3..].iter().chain([&new_a, &new_b, &plus(&new_a, "-editor"), &plus(&new_b, "-editor")])));
 
     // A copy of the file is the same library in every way but its name. It counts as another one.
     std::fs::copy(&a, &copy).unwrap();
@@ -1410,8 +1417,9 @@ fn a_draft_that_cannot_be_restored_is_kept() {
         assert_eq!((st.int(0), st.int(1), st.int(2), st.blob(3)), (id, on, 9, bytes));
         assert!(!st.next().unwrap());
     }
-    let (_s, c) = Store::open(&t, || {}).unwrap();
+    let (s, c) = Store::open(&t, || {}).unwrap();
     assert!(!c.recovered_stroke && c.kept_draft.is_none());
+    drop(s);
     assert_eq!(read_all(&t).iter().map(|i| i.id).collect::<Vec<_>>(), [1, 150, 151]);
 }
 
@@ -1457,4 +1465,437 @@ fn a_path_too_long_for_sqlite_is_called_that() {
     let e = daily_backup(&edge).unwrap_err();
     assert!(e.contains("too long for SQLite"), "{e}");
     assert_eq!(backups_in(edge.parent().unwrap()), [].into());
+}
+
+// ---- one editor at a time ------------------------------------------------------------------------
+
+/// Why a second Store on the library that `first` has open is refused. If it is not, shows what that costs.
+fn refused(first: &(Store, Library), path: &Path) -> String {
+    let (s, l) = first;
+    let (s2, c) = match Store::open(path, || {}) {
+        Err(e) => return e.message,
+        Ok(second) => second,
+    };
+    let (page, id) = (l.page_in(1).unwrap(), Library::new(c).item_id());
+    s.save(vec![put(page, &ink(id, &mut Rng(1), 1.0))]);
+    assert!(s.flush());
+    let mine = s.read_page(page).unwrap();
+    s2.save(vec![put(page, &ink(id, &mut Rng(2), 2.0))]);
+    assert!(s2.flush());
+    panic!("{path:?} was opened twice, and a stroke was overwritten: {}", s.read_page(page).unwrap() != mine);
+}
+
+#[test]
+fn a_library_has_one_editor_at_a_time() {
+    let Some(dir) = given_folder("a_library_has_one_editor_at_a_time") else { return alone("a_library_has_one_editor_at_a_time", 60) };
+    let t = dir.join("notes.db");
+    write_one(&t, 1);
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    let mut paths = vec![t.clone(), dir.join("folder/../notes.db")];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("notes.db", dir.join("alias.db")).unwrap();
+        symlink(&dir, dir.join("folder/up")).unwrap();
+        paths.extend(["alias.db", "folder/up/notes.db", "folder/up/alias.db"].map(|p| dir.join(p)));
+    }
+    let names = names_in(&dir);
+    // Whichever path came first.
+    for first in &paths {
+        let first = open(first);
+        for p in &paths {
+            let e = refused(&first, p);
+            assert!(e.contains("already open"), "{p:?}: {e}");
+        }
+        // The one that has it goes on as before, and it can be backed up.
+        let (s, l) = first;
+        s.save(vec![put(l.page_in(1).unwrap(), &ink(2, &mut Rng(2), 2.0))]);
+        assert!(s.flush());
+        for b in [daily_backup(&t).unwrap()].into_iter().flatten() {
+            assert_eq!(read_all(&b).len(), 2);
+        }
+        // Just dropping it, without closing, is enough to open it again.
+        drop(s);
+    }
+    assert!(names.is_subset(&names_in(&dir)));
+    assert_eq!(read_all(&t).len(), 2);
+    // Another library in the same folder is not concerned.
+    let _one = open(&t);
+    write_one(&dir.join("other.db"), 1);
+}
+
+/// SQLite keeps the newest notes next to the name it was given, so with two names it would lose or mix them.
+#[cfg(unix)]
+#[test]
+fn a_library_with_two_names_is_refused() {
+    let Some(dir) = given_folder("a_library_with_two_names_is_refused") else { return alone("a_library_with_two_names_is_refused", 60) };
+    let t = dir.join("notes.db");
+    let first = write_one(&t, 1);
+    let other = dir.join("folder/other.db");
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    let one = open(&t);
+    std::fs::hard_link(&t, &other).unwrap();
+    let e = refused(&one, &other);
+    assert!(e.contains("more than one name"), "{e}");
+    assert_eq!(names_in(&dir.join("folder")), ["other.db".into()].into());
+    drop(one);
+    assert!(Store::open(&t, || {}).is_err());
+    std::fs::remove_file(&other).unwrap();
+    assert_eq!(read_all(&t), [first]);
+}
+
+/// A run that died just before its end leaves its finished backup with two names. That one must open. One that died a
+/// little earlier leaves a complete copy, maybe the only new one, under a name that opening must not touch.
+#[cfg(unix)]
+#[test]
+fn opening_a_backup_removes_only_its_own_second_name() {
+    let t = temp("two-names");
+    let first = write_one(&t, 1);
+    let backup = daily_backup(&t).unwrap().unwrap();
+    let unfinished = |digit: &str, end: &str| backup.with_file_name(format!("nightink-unfinished-{}.part{end}", digit.repeat(32)));
+    let (second, second_journal) = (unfinished("a", ""), unfinished("a", "-journal"));
+    let others = [second_journal, unfinished("b", ""), unfinished("b", "-journal"), unfinished("c", "")];
+    std::fs::copy(&backup, &others[1]).unwrap();
+    for f in [&others[0], &others[2]] {
+        std::fs::write(f, "a journal").unwrap();
+    }
+    // A link is not a second name of the file it leads to.
+    std::os::unix::fs::symlink(&backup, &others[3]).unwrap();
+    let bytes = || others.each_ref().map(|f| std::fs::read(f).ok());
+    let before = bytes();
+    let elsewhere = t.dir.join("elsewhere.db");
+    for fails in [true, false] {
+        std::fs::hard_link(&backup, &second).unwrap();
+        if fails {
+            // A third name, which is not ours to remove.
+            std::fs::hard_link(&backup, &elsewhere).unwrap();
+            assert!(Store::open(&backup, || {}).err().unwrap().message.contains("more than one name"));
+            std::fs::remove_file(&elsewhere).unwrap();
+        } else {
+            assert_eq!(read_all(&backup), [first.clone()]);
+        }
+        assert!(!second.exists());
+        assert!(others[3].is_symlink());
+        assert!(bytes()[..3] == before[..3], "another unfinished file was removed or changed");
+    }
+}
+
+/// A link that is switched while it is being opened. What is edited must be what is locked.
+#[cfg(unix)]
+#[test]
+fn a_link_switched_during_opening_locks_what_is_edited() {
+    let Some(dir) = given_folder("a_link_switched_during_opening_locks_what_is_edited") else {
+        return alone("a_link_switched_during_opening_locks_what_is_edited", 120);
+    };
+    let files = ["a.db", "b.db"];
+    for f in files {
+        open(&dir.join(f)).0.save(vec![Op::PutSetting { key: "me".into(), value: f.into() }]);
+    }
+    let (link, next) = (dir.join("link.db"), dir.join("next"));
+    let switch = |to: &str| {
+        std::os::unix::fs::symlink(to, &next).unwrap();
+        std::fs::rename(&next, &link).unwrap();
+    };
+    switch(files[0]);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        s.spawn(|| (0..).take_while(|_| !stop.load(Ordering::Relaxed)).for_each(|k: usize| switch(files[k % 2])));
+        // No panic in here: the other thread would go on for ever.
+        let one = |_| {
+            let (_s, c) = match Store::open(&link, || {}) {
+                Ok(o) => o,
+                Err(e) => return Some(e.message),
+            };
+            let taken = |f: &&str| Store::open(&dir.join(f), || {}).is_err_and(|e| e.code == ALREADY_OPEN);
+            let locked: Vec<&str> = files.into_iter().filter(taken).collect();
+            let edited = c.settings.get("me").cloned().unwrap_or_default();
+            (locked != [edited.as_str()]).then(|| format!("edited {edited}, locked {locked:?}"))
+        };
+        let wrong = (0..200).filter_map(one).collect();
+        stop.store(true, Ordering::Relaxed);
+        wrong
+    });
+    assert!(wrong.is_empty(), "{} of 200, such as: {}", wrong.len(), wrong[0]);
+}
+
+/// On Unix, opening and closing the file of a database that is in use, other than through SQLite, drops its locks.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_editor_does_not_cost_the_first_its_locks() {
+    let Some(dir) = given_folder("a_refused_editor_does_not_cost_the_first_its_locks") else { return alone("a_refused_editor_does_not_cost_the_first_its_locks", 60) };
+    let t = dir.join("notes.db");
+    write_one(&t, 1);
+    let _first = open(&t);
+    let file = format!(":{} ", std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&t).unwrap()));
+    let locks = || std::fs::read_to_string("/proc/locks").unwrap().lines().filter(|l| l.contains("POSIX") && l.contains(&file)).count();
+    let before = locks();
+    assert!(before > 0, "an open library is always locked");
+    assert!(Store::open(&t, || {}).is_err());
+    assert_eq!(locks(), before);
+}
+
+#[test]
+fn a_file_in_place_of_the_lock_is_left_alone() {
+    let t = temp("in-the-way");
+    let first = write_one(&t, 1);
+    let lock = plus(&t, "-editor");
+    std::fs::write(&lock, "somebody's text").unwrap();
+    let e = Store::open(&t, || {}).err().unwrap().message;
+    assert!(e.contains("in the way"), "{e}");
+    assert_eq!(std::fs::read(&lock).unwrap(), b"somebody's text");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(Store::open(&t, || {}).is_err());
+    std::fs::remove_dir(&lock).unwrap();
+    assert_eq!(read_all(&t), [first]);
+}
+
+#[test]
+fn of_many_editors_starting_together_one_wins() {
+    let Some(dir) = given_folder("of_many_editors_starting_together_one_wins") else { return alone("of_many_editors_starting_together_one_wins", 60) };
+    for round in 0..20 {
+        // New ones too: nobody may use a library that another is still making.
+        let path = dir.join(format!("{}.db", round / 2));
+        let ready = std::sync::Barrier::new(6);
+        let opened: Vec<_> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..6).map(|_| s.spawn(|| { ready.wait(); Store::open(&path, || {}) })).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let errors: Vec<_> = opened.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(errors.len(), 5, "round {round}: {errors:?}");
+        assert!(errors.iter().all(|e| e.message.contains("already open")), "round {round}: {errors:?}");
+    }
+}
+
+/// Not a test by itself: the other program of `an_editor_in_another_program_counts_until_it_is_gone`.
+#[test]
+fn child_editor() {
+    let Some(dir) = given_folder("child_editor") else { return };
+    let (s, l) = open(&dir.join("notes.db"));
+    s.save(vec![put(l.page_in(1).unwrap(), &ink(2, &mut Rng(2), 2.0))]);
+    assert!(s.flush());
+    println!("it is open");
+    std::thread::sleep(Duration::from_secs(60));
+    panic!("nobody stopped this editor");
+}
+
+#[test]
+fn an_editor_in_another_program_counts_until_it_is_gone() {
+    let t = temp("two-programs");
+    write_one(&t, 1);
+    let mut other = Running(child("child_editor", &t).stdout(std::process::Stdio::piped()).spawn().unwrap());
+    let lines = BufReader::new(other.0.stdout.take().unwrap()).lines().map_while(|l| l.ok());
+    let (tx, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || lines.filter(|l| l.contains("it is open")).for_each(|_| { let _ = tx.send(()); }));
+    assert!(ready.recv_timeout(Duration::from_secs(30)).is_ok(), "the other program did not open it");
+    // If this waited for the lock, it would get it when the other program gives up, after a minute.
+    let e = Store::open(&t, || {}).err().expect("opened in two programs").message;
+    assert!(e.contains("already open"), "{e}");
+    assert_eq!(read_all(&daily_backup(&t).unwrap().unwrap()).len(), 2, "a backup can be made meanwhile");
+    // Killed, so it cannot tidy up anything.
+    drop(other);
+    assert_eq!(read_all(&t).len(), 2);
+}
+
+// ---- images --------------------------------------------------------------------------------------
+
+fn image(id: Id, asset: Id) -> (Op, Item) {
+    let data = Arc::new(vec![asset as u8; 3]);
+    (Op::PutAsset { id: asset, mime: "image/png".into(), data }, Item::image(id, id, asset, Rect { x0: 0.0, y0: 0.0, x1: 9.0, y1: 9.0 }))
+}
+
+#[test]
+fn undo_and_redo_of_an_image_bring_back_its_data_too() {
+    let t = temp("image-undo");
+    let (s, mut l) = open(&t);
+    let (page, e) = l.starter();
+    l.apply(&e);
+    s.save(ops_of(&e));
+    let (other, e) = l.create(Kind::Page, l.nodes[&page].parent, "other", 1);
+    l.apply(&e);
+    s.save(ops_of(&e));
+    let (mut p, mut h) = (nightink::page::Page::new(page), History::default());
+    let edit = |e: Edit, p: &mut nightink::page::Page| {
+        p.apply(&e);
+        s.save(ops_of(&e));
+    };
+    for (id, asset) in [(1, 7), (2, 8)] {
+        let (data, item) = image(id, asset);
+        s.save(vec![data]);
+        let e = vec![p.change(id, Some(Arc::new(item)))];
+        h.push(e.clone());
+        edit(e, &mut p);
+    }
+    let e = vec![p.change(1, None)];
+    h.push(e.clone());
+    edit(e, &mut p);
+    // Something else is deleted for good meanwhile.
+    s.save(vec![Op::Purge(vec![other])]);
+    let there = || { assert!(s.flush()); [7, 8].map(|a| s.read_asset(a)) };
+    let both = [7u8, 8].map(|a| Some(vec![a; 3]));
+    edit(h.undo().unwrap(), &mut p);
+    assert_eq!(there(), both, "undid a deletion");
+    edit(h.undo().unwrap(), &mut p);
+    s.save(vec![Op::Purge(vec![other])]);
+    edit(h.redo().unwrap(), &mut p);
+    assert_eq!(there(), both, "redid an insertion");
+    edit(h.redo().unwrap(), &mut p);
+    assert_eq!(s.read_page(page).unwrap().len(), 1);
+    // When it has been closed nothing can bring image 7 back, so its data goes. The other one is in use.
+    s.close().unwrap();
+    let (s, _) = open(&t);
+    assert_eq!([7, 8].map(|a| s.read_asset(a)), [None, both[1].clone()]);
+}
+
+#[test]
+fn an_image_that_could_not_be_saved_can_be_saved_after_opening_again() {
+    let t = temp("image-later");
+    write_one(&t, 1);
+    let (s, l) = open(&t);
+    let page = l.page_in(1).unwrap();
+    let (data, item) = image(2, 7);
+    s.save(vec![data]);
+    assert!(s.flush());
+    let db = Db::open(&t).unwrap();
+    db.exec("CREATE TRIGGER no BEFORE INSERT ON item BEGIN SELECT RAISE(ABORT,'not now'); END").unwrap();
+    s.save(vec![put(page, &item)]);
+    let left = s.close().unwrap_err().waiting;
+    assert_eq!(left.len(), 1);
+    db.exec("DROP TRIGGER no").unwrap();
+    let (s, _) = open(&t);
+    s.save(left);
+    assert!(s.flush());
+    s.close().unwrap();
+    assert_eq!(open(&t).0.read_asset(7), Some(vec![7; 3]));
+    assert!(read_all(&t).contains(&item));
+}
+
+#[test]
+fn an_image_that_was_refused_can_be_repaired_after_opening_again() {
+    let t = temp("image-repair");
+    write_one(&t, 1);
+    for (id, ask) in [(2, true), (3, false)] {
+        let (s, l) = open(&t);
+        let page = l.page_in(1).unwrap();
+        let (data, good) = image(id, 7 + id);
+        s.save(vec![data, image(9, 70 + id).0]);
+        assert!(s.flush());
+        let mut bad = good.clone();
+        bad.bounds.x0 = f32::NAN;
+        s.save(vec![put(page, &bad)]);
+        assert!(!s.flush());
+        // Whether the app asks for it at once or gets it on closing.
+        let refused = if ask {
+            let r = s.take_refused();
+            assert!(s.flush());
+            s.close().unwrap();
+            r
+        } else {
+            s.close().unwrap_err().refused
+        };
+        let [Refused { op: Op::PutItem { page, item }, .. }] = &refused[..] else { panic!("{refused:?}") };
+        let mut repaired = Item::clone(item);
+        repaired.bounds.x0 = good.bounds.x0;
+        let (s, _) = open(&t);
+        s.save(vec![put(*page, &repaired)]);
+        assert!(s.flush());
+        s.close().unwrap();
+        let (s, _) = open(&t);
+        assert!(s.read_page(*page).unwrap().contains(&good));
+        assert_eq!(s.read_asset(7 + id), Some(vec![7 + id as u8; 3]), "asked: {ask}");
+        assert_eq!(s.read_asset(70 + id), None, "the next session tidies up again");
+    }
+}
+
+#[test]
+fn what_a_newer_version_wrote_keeps_its_image() {
+    let t = temp("newer-item");
+    write_one(&t, 1);
+    let db = Db::open(&t).unwrap();
+    // A kind that does not exist yet, and an image in a format that does not exist yet.
+    db.exec(
+        "INSERT INTO asset VALUES(7,'image/new','seven'),(8,'image/new','eight'),(9,'image/new','unused');
+         INSERT INTO item SELECT 2,page,77,2,0,0,9,9,0,7,0,'future' FROM item WHERE id=1;
+         INSERT INTO item SELECT 3,page,2,3,0,0,9,9,0,8,0,x'0201' FROM item WHERE id=1;",
+    )
+    .unwrap();
+    let there = |s: &Store| [7, 8, 9].map(|a| s.read_asset(a).map(|d| String::from_utf8(d).unwrap()));
+    let links = || [2, 3].map(|id: Id| db.int("SELECT asset FROM item WHERE id=?", &[id.into()]).unwrap());
+    let (s, l) = open(&t);
+    let mut p = nightink::page::Page::new(l.page_in(1).unwrap());
+    p.load(s.read_page(p.id).unwrap());
+    // Moved, deleted, and the deletion undone.
+    let mut h = History::default();
+    let moved: Edit = [2, 3].map(|id| p.change(id, Some(Arc::new(p.items[&id].transformed(Xform::shift(5.0, 5.0)))))).into();
+    p.apply(&moved);
+    let gone: Edit = [2, 3].map(|id| p.change(id, None)).into();
+    p.apply(&gone);
+    h.push(gone.clone());
+    s.save(ops_of(&moved));
+    assert!(s.flush());
+    assert_eq!(links(), [Some(7), Some(8)], "moved");
+    s.save(ops_of(&gone));
+    s.save(ops_of(&h.undo().unwrap()));
+    s.close().unwrap();
+    for _ in 0..2 {
+        let (s, _) = open(&t);
+        assert_eq!(there(&s), [Some("seven".into()), Some("eight".into()), None]);
+        s.close().unwrap();
+    }
+    assert_eq!(links(), [Some(7), Some(8)]);
+    let mut st = db.prepare("SELECT kind,data,x0 FROM item WHERE id>1 ORDER BY id").unwrap();
+    for (kind, data) in [(77, &b"future"[..]), (2, &[2, 1])] {
+        assert!(st.next().unwrap());
+        assert_eq!((st.int(0), st.real(2)), (kind, 5.0));
+        assert_eq!(st.blob(1), data);
+    }
+}
+
+// ---- smaller things ------------------------------------------------------------------------------
+
+#[test]
+fn an_unfinished_backup_is_not_opened_as_a_library() {
+    let t = temp("unfinished");
+    let first = write_one(&t, 1);
+    let backup = daily_backup(&t).unwrap().unwrap();
+    let unfinished = backup.with_file_name(format!("nightink-unfinished-{}.part", "0123456789abcdef".repeat(2)));
+    std::fs::copy(&backup, &unfinished).unwrap();
+    let mut paths = vec![unfinished.clone()];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&unfinished, t.dir.join("alias.db")).unwrap();
+        paths.push(t.dir.join("alias.db"));
+    }
+    let before = contents_of(&t.dir.join("backups"));
+    for p in paths {
+        let e = Store::open(&p, || {}).err().expect("the next backup would delete it").message;
+        assert!(e.contains("unfinished backup"), "{e}");
+        assert!(contents_of(&t.dir.join("backups")) == before);
+    }
+    // As the message says, a copy under another name can be opened. Names that are only similar are fine too.
+    for name in ["rescued.db", "nightink-unfinished-1.part"] {
+        std::fs::copy(&unfinished, t.dir.join(name)).unwrap();
+        assert_eq!(read_all(&t.dir.join(name)), [first.clone()]);
+    }
+}
+
+#[test]
+fn a_draft_that_is_not_a_stroke_is_refused_and_not_forgotten() {
+    let t = temp("draft-image");
+    write_one(&t, 1);
+    let (s, l) = open(&t);
+    let page = l.page_in(1).unwrap();
+    let stroke = ink(2, &mut Rng(2), 2.0);
+    let draft = |i: &Item| Op::Draft { page, item: Arc::new(i.clone()) };
+    s.save(vec![draft(&stroke), draft(&image(3, 7).1), Op::PutSetting { key: "k".into(), value: "v".into() }]);
+    assert!(!s.flush(), "it was not saved");
+    assert!(s.events.try_iter().any(|e| matches!(e, Event::Refused(1, _))));
+    let refused = s.take_refused();
+    assert!(matches!(&refused[..], [Refused { op: Op::Draft { item, .. }, .. }] if item.id == 3), "{refused:?}");
+    assert!(refused[0].why.contains("only a stroke"), "{}", refused[0].why);
+    assert!(s.flush());
+    s.close().unwrap();
+    // The others were saved, and the draft before it is still there.
+    let (_s, c) = Store::open(&t, || {}).unwrap();
+    assert!(c.recovered_stroke && c.settings["k"] == "v");
 }

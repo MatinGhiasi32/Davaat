@@ -3,9 +3,10 @@
 //! A backup only ever counts, or is deleted, if it says itself that it was made from this library: it has the
 //! library's identity and file name in it. Everything else in the folder is left alone.
 
+use crate::lock::{try_lock, Lock};
 use crate::sqlite::{exact_name, Arg, Db, Error, Result};
 use crate::store::{check_reads, identity, inspect, unix_ms};
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -207,26 +208,39 @@ fn reserve(dir: &Path, db: &Db) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// While the file this returns is open, nobody else makes a backup in this folder or opens one that is in it. The
-/// system ends that when the program dies.
-fn lock(dir: &Path) -> Result<File> {
-    let path = dir.join(LOCK_FILE);
-    if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
-        return Err(error(format!("{path:?} is not a file")));
-    }
-    let f = File::options().read(true).write(true).create(true).truncate(false).open(&path).map_err(failed("open", &path))?;
-    match f.try_lock() {
-        Ok(()) => Ok(f),
-        Err(TryLockError::WouldBlock) => Err(error(format!("a backup is being made or opened in {dir:?}, try again in a moment"))),
-        Err(TryLockError::Error(e)) => Err(failed("lock", &path)(e)),
-    }
+/// While this lasts, nobody else makes a backup in this folder or opens one that is in it.
+fn lock(dir: &Path) -> Result<Lock> {
+    let busy = || error(format!("a backup is being made or opened in {dir:?}, try again in a moment"));
+    try_lock(&dir.join(LOCK_FILE)).map_err(error)?.ok_or_else(busy)
 }
 
-/// To be held while a library is opened. Only a file with the name of a backup is ever deleted, so any other needs
-/// nothing.
-pub(crate) fn lock_to_open(library: &Path) -> Result<Option<File>> {
-    let real = fs::canonicalize(library).unwrap_or(library.into());
-    has_backup_name(&real).then(|| lock(real.parent().unwrap_or(&real))).transpose()
+/// To be held while a library is opened. `file` is its real path, not a link. Only a file with the name of a backup
+/// is ever deleted, so any other needs no lock. An unfinished one can never be opened, only copied.
+pub(crate) fn lock_to_open(file: &Path) -> Result<Option<Lock>> {
+    if is_unfinished(file) {
+        return Err(error(format!("{file:?} is an unfinished backup, which will be deleted; to open it, first copy it to another name, together with any -wal or -journal file of its own")));
+    }
+    if !has_backup_name(file) {
+        return Ok(None);
+    }
+    let dir = file.parent().unwrap_or(file);
+    let lock = lock(dir)?;
+    #[cfg(unix)]
+    remove_second_name(dir, file)?;
+    Ok(Some(lock))
+}
+
+/// A run that died just before its end has left its backup `file` with an unfinished name too. This removes that name
+/// if it is certainly one of the same file. Any other unfinished file may be the only copy of the newest notes, so
+/// opening a backup never touches one. Only while `dir` is locked.
+#[cfg(unix)]
+fn remove_second_name(dir: &Path, file: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| p.symlink_metadata().map(|m| (m.dev(), m.ino()));
+    let this = id(file).map_err(failed("look at", file))?;
+    let second = |p: &&PathBuf| is_unfinished(p) && p.extension().is_some_and(|e| e == "part") && id(p).is_ok_and(|i| i == this);
+    files_in(dir)?.iter().filter(second).for_each(|p| drop(fs::remove_file(p)));
+    Ok(())
 }
 
 fn with_end(path: &Path, end: &str) -> PathBuf {

@@ -7,6 +7,7 @@
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
 use crate::backup;
+use crate::lock::{try_lock, Lock};
 use crate::model::*;
 use crate::sqlite::{exact_name, file_name, Arg, Db, Error, Result};
 use crate::wal;
@@ -20,13 +21,17 @@ use std::time::{Duration, Instant};
 
 const APP_ID: i64 = 0x4E49_4E4B; // "NINK"
 const VERSION: i64 = 1;
+/// `Error::code` when somebody has the library open already.
+pub const ALREADY_OPEN: i32 = -10;
+/// Not a stroke, so not something a draft can hold.
+const NOT_A_STROKE: i32 = -11;
 /// Items taller than this are looked up separately, so finding what is visible in a range of the page
 /// only needs to look this far above it.
 const TALL: f32 = 400.0;
 const CHUNK: i64 = 2000;
 
 const READ_DRAFTS: &str = "SELECT id,page,z,data FROM draft";
-const READ_ITEMS: &str = "SELECT id,z,x0,y0,x1,y1,kind,data FROM item";
+const READ_ITEMS: &str = "SELECT id,z,x0,y0,x1,y1,kind,data,asset FROM item";
 const READ_ASSET: &str = "SELECT data FROM asset WHERE id=?";
 
 const SCHEMA: &str = "
@@ -62,9 +67,10 @@ pub enum Op {
     DeleteNode { id: Id },
     PutSetting { key: String, value: String },
     PutAsset { id: Id, mime: String, data: Arc<Vec<u8>> },
-    /// The stroke being drawn right now, saved about once a second in case it is never finished.
+    /// The stroke being drawn right now, saved about once a second in case it is never finished. Anything but a
+    /// stroke is refused.
     Draft { page: Id, item: Arc<Item> },
-    /// Remove nodes and everything in them for good.
+    /// Remove nodes and everything in them for good. Their images stay until the library is closed.
     Purge(Vec<Id>),
 }
 
@@ -103,7 +109,8 @@ pub enum Event {
     ReadFailed(String),
 }
 
-/// An edit that the database will never accept.
+/// An edit that the database will never accept as it is. If it puts an image somewhere, the image's data is kept until
+/// a later session is closed with everything saved, so it can still be repaired in the next one.
 #[derive(Clone, Debug)]
 pub struct Refused {
     pub op: Op,
@@ -113,7 +120,9 @@ pub struct Refused {
 /// The edits that were not on disk when a library was closed.
 #[derive(Clone, Debug, Default)]
 pub struct Unsaved {
-    /// In order. These could still be saved, for instance after opening the library again.
+    /// In order. These could still be saved. Open the library again, save them before anything else, and then close
+    /// and open it once more: the ids that `Contents` gave out may be the ones used here. Closing with everything
+    /// saved also removes images that only these edits use.
     pub waiting: Vec<Op>,
     pub refused: Vec<Refused>,
     pub why: String,
@@ -152,6 +161,41 @@ fn make_folder_of(path: &Path) -> Result<()> {
         return Err(failed("it goes up from a folder that is not there".into()));
     }
     std::fs::create_dir_all(dir).map_err(|e| failed(e.to_string()))
+}
+
+/// The file that `path` leads to, whether or not it exists yet.
+fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Ok(std::fs::canonicalize(dir)?.join(path.file_name().ok_or(e)?))
+        }
+        r => r,
+    }
+}
+
+/// For as long as this lasts, `file` can have no other editor. Two would give out the same ids and overwrite each
+/// other's notes. `file` is the real path, so that it does not matter through which links somebody came. This is for
+/// disks of this computer. It does not promise anything for a network folder, or for one that is synced with other
+/// computers.
+fn lock_editor(file: &Path, lock: &Path) -> Result<Lock> {
+    let failed = |message| Error { code: -7, message };
+    // SQLite keeps the newest notes next to the name it was given. Through another name it would miss them, and
+    // this lock would too. On Windows this goes unnoticed, because the standard library cannot count the names.
+    #[cfg(unix)]
+    if std::fs::metadata(file).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1) {
+        return Err(failed(format!(
+            "{file:?} has more than one name (hard links). The newest notes can be in a second file, next to only one of \
+             the names and ending in \"-wal\". Keep that name and that file, and remove only the other names. Do not \
+             copy the library without its \"-wal\" file."
+        )));
+    }
+    // Opening and closing a database that is in use would drop SQLite's own locks on it.
+    if std::fs::metadata(lock).is_ok_and(|m| m.len() > 0) {
+        return Err(failed(format!("{lock:?} is in the way: NightInk needs an empty file there; rename it")));
+    }
+    let busy = || Error { code: ALREADY_OPEN, message: format!("{file:?} is already open in NightInk") };
+    try_lock(lock).map_err(failed)?.ok_or_else(busy)
 }
 
 fn check_owner(app: i64, version: i64) -> Result<()> {
@@ -333,7 +377,11 @@ pub fn unix_ms() -> i64 {
 
 fn put_item(db: &Db, page: Id, i: &Item) -> Result<()> {
     let (kind, data) = encode_body(&i.body);
-    let asset = if let Body::Image { asset, .. } = i.body { Some(asset) } else { None };
+    let asset = match i.body {
+        Body::Ink(_) => None,
+        Body::Image { asset, .. } => Some(asset),
+        Body::Unknown { asset, .. } => asset,
+    };
     let b = i.bounds;
     db.run(
         "INSERT OR REPLACE INTO item(id,page,kind,z,x0,y0,x1,y1,tall,asset,modified,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -367,7 +415,9 @@ fn save_one(db: &Db, op: &Op) -> Result<()> {
             db.run("INSERT OR REPLACE INTO asset(id,mime,data) VALUES(?,?,?)", &[(*id).into(), mime.as_str().into(), data.as_slice().into()])
         }
         Op::Draft { page, item } => {
-            let Some(s) = item.stroke() else { return Ok(()) };
+            let Some(s) = item.stroke() else {
+                return Err(Error { code: NOT_A_STROKE, message: "only a stroke can be a draft".into() });
+            };
             db.exec("DELETE FROM draft")?;
             db.run("INSERT INTO draft(id,page,z,data) VALUES(?,?,?,?)", &[item.id.into(), (*page).into(), item.z.into(), encode_ink(s).as_slice().into()])
         }
@@ -376,11 +426,14 @@ fn save_one(db: &Db, op: &Op) -> Result<()> {
                 db.run("DELETE FROM item WHERE page=?", &[(*id).into()])?;
                 db.run("DELETE FROM node WHERE id=?", &[(*id).into()])?;
             }
-            drop_unused_assets(db)
+            Ok(())
         }
     }
 }
 
+/// Only when a library is closed after a session in which every edit was saved. Before that, undo or redo could still
+/// bring back an item that needs its image. So could an edit that was not saved, or was refused, even after opening
+/// the library again. After a crash it waits for the next time.
 fn drop_unused_assets(db: &Db) -> Result<()> {
     db.exec("DELETE FROM asset WHERE NOT EXISTS (SELECT 1 FROM item WHERE item.asset=asset.id)")
 }
@@ -394,7 +447,7 @@ fn read_items(db: &Db, filter: &str, args: &[Arg]) -> Result<Vec<Item>> {
             id: st.int(0),
             z: st.int(1),
             bounds: Rect { x0: st.real(2) as f32, y0: st.real(3) as f32, x1: st.real(4) as f32, y1: st.real(5) as f32 },
-            body: decode_body(st.int(6), st.blob(7)),
+            body: decode_body(st.int(6), st.opt_int(8), st.blob(7)),
         });
     }
     Ok(out)
@@ -440,17 +493,35 @@ fn open_more(db: &Db, o: &mut Opening) -> Result<(Vec<Item>, bool)> {
 impl Store {
     /// `wake` is called from the background thread whenever there is a new event to collect. It must only pass that
     /// on and return at once: saving waits for it, and calling this Store from it could wait for ever.
+    ///
+    /// Fails with `ALREADY_OPEN` while there is another Store for the same file, in this program or another on this
+    /// computer. Next to the library is an empty file for that, with "-editor" after its name. It means nothing by
+    /// itself and stays. Not noticed are other names of the file (hard links) on Windows, other computers that use
+    /// the same network folder, and copies that a sync service keeps.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Result<(Store, Contents)> {
         exact_name(path)?;
         make_folder_of(path)?;
-        inspect(path)?;
+        file_name(path)?;
+        let file = real_path(path).map_err(|e| Error { code: -7, message: format!("cannot look up {path:?}: {e}") })?;
+        // From here on only the path that gets locked, so that a link which is switched meanwhile changes nothing.
+        // Except on Windows: there `file` looks like \\?\C:\notes.db, and whether its SQLite takes that, also as a
+        // file: address, has never been tried. It gets `path` as before, and could follow such a link elsewhere.
+        let used = if cfg!(windows) { path } else { &file };
+        let mut editor = file.clone().into_os_string();
+        editor.push("-editor");
+        let editor = PathBuf::from(editor);
+        if !editor.exists() {
+            // First, so that nothing is made next to a file that is not ours. If the lock file is there, somebody may
+            // be writing, and then only the lock can tell.
+            inspect(used)?;
+        }
         // Until it is no longer marked as a backup, a backup could be deleted as too old.
-        let lock = backup::lock_to_open(path)?;
-        let db = if inspect(path)? { Db::open_existing(path)? } else { Db::open(path)? };
+        let backup = backup::lock_to_open(&file)?;
+        let editor = lock_editor(&file, &editor)?;
+        let db = if inspect(used)? { Db::open_existing(used)? } else { Db::open(used)? };
         let created = setup(&db)?;
-        drop(lock);
+        drop(backup);
         let (recovered_stroke, kept_draft) = recover_draft(&db)?;
-        drop_unused_assets(&db)?;
         let contents = Contents { recovered_stroke, kept_draft, created, ..read_contents(&db)? };
         let (tx, rx) = channel();
         let (etx, events) = channel();
@@ -458,7 +529,12 @@ impl Store {
         let count = waiting.clone();
         let thread = std::thread::Builder::new()
             .name("notes-saver".into())
-            .spawn(move || worker(db, rx, etx, wake, &count))
+            .spawn(move || {
+                let left = worker(db, rx, etx, wake, &count);
+                // Not before the worker has closed the database.
+                drop(editor);
+                left
+            })
             .map_err(|e| Error { code: -4, message: e.to_string() })?;
         Ok((Store { tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: path.into() }, contents))
     }
@@ -477,6 +553,9 @@ impl Store {
     }
     /// How many edits are not on disk yet, and roughly how many bytes of memory they take. They are never dropped to
     /// save memory, so if saving keeps failing the app should warn while there is still room. Answers at once.
+    ///
+    /// Edits that were refused for good are not counted here, although they are not on disk either: see
+    /// `Event::Refused` and `take_refused`.
     pub fn waiting(&self) -> (usize, usize) {
         (self.waiting[0].load(Relaxed), self.waiting[1].load(Relaxed))
     }
@@ -539,9 +618,9 @@ impl Drop for Store {
 
 /// Whether SQLite's extended code says that the data itself is not acceptable, so that trying again cannot help:
 /// TOOBIG, MISMATCH, and of the broken constraints CHECK, NOTNULL and DATATYPE. The others, like UNIQUE or a
-/// trigger's, depend on what else is in the library.
+/// trigger's, depend on what else is in the library. The same goes for a draft that is not a stroke.
 fn is_final(code: i32) -> bool {
-    matches!(code, 18 | 20 | 275 | 1299 | 3091)
+    matches!(code, 18 | 20 | 275 | 1299 | 3091 | NOT_A_STROKE)
 }
 
 /// About how much memory an edit takes.
@@ -592,6 +671,7 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
     };
     let mut unsaved: Vec<Op> = vec![];
     let mut refused: Vec<Refused> = vec![];
+    let mut any_refused = false;
     let mut why = String::new();
     let mut failing = false;
     let mut last_try = Instant::now();
@@ -662,6 +742,7 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
             // Counted from the end: with a locked library, trying alone takes seconds.
             last_try = Instant::now();
             if refused.len() > before {
+                any_refused = true;
                 why = refused.last().map(|r| r.why.clone()).unwrap_or_default();
                 emit(Event::Refused(refused.len() - before, why.clone()));
             }
@@ -683,6 +764,10 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
             let _ = r.send(unsaved.is_empty() && refused.is_empty());
         }
         if closing {
+            if unsaved.is_empty() && !any_refused {
+                // If it fails, the next time does it.
+                let _ = drop_unused_assets(&db);
+            }
             return Unsaved { waiting: unsaved, refused, why };
         }
         if held.is_none() {

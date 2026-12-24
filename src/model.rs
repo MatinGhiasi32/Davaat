@@ -79,8 +79,8 @@ impl Xform {
 pub enum Body {
     Ink(Stroke),
     Image { asset: Id, rect: Rect },
-    /// Something a newer version wrote. Kept and moved around untouched, never drawn.
-    Unknown { kind: i64, data: Vec<u8> },
+    /// Something a newer version wrote. Kept and moved around untouched, never drawn. `asset` is the image it uses.
+    Unknown { kind: i64, asset: Option<Id>, data: Vec<u8> },
 }
 
 /// Anything placed on a page.
@@ -295,7 +295,8 @@ impl Change {
 
 pub type Edit = Vec<Change>;
 
-/// Undo and redo for the whole library.
+/// Undo and redo for the whole library. Belongs to one `Store`: closing that removes the images that nothing uses,
+/// so after opening a library start with a new one.
 #[derive(Default)]
 pub struct History {
     done: Vec<Edit>,
@@ -435,11 +436,12 @@ pub fn encode_body(b: &Body) -> (i64, Vec<u8>) {
             }
             (KIND_IMAGE, o)
         }
-        Body::Unknown { kind, data } => (*kind, data.clone()),
+        Body::Unknown { kind, data, .. } => (*kind, data.clone()),
     }
 }
 
-pub fn decode_body(kind: i64, d: &[u8]) -> Body {
+/// `asset` is what was stored next to the data, for items that this version cannot read.
+pub fn decode_body(kind: i64, asset: Option<Id>, d: &[u8]) -> Body {
     let known = match kind {
         KIND_INK => decode_ink(d).map(Body::Ink),
         KIND_IMAGE if d.len() >= 25 && d[0] == 1 => {
@@ -449,7 +451,7 @@ pub fn decode_body(kind: i64, d: &[u8]) -> Body {
         }
         _ => None,
     };
-    known.unwrap_or_else(|| Body::Unknown { kind, data: d.to_vec() })
+    known.unwrap_or_else(|| Body::Unknown { kind, asset, data: d.to_vec() })
 }
 
 #[cfg(test)]
@@ -476,12 +478,12 @@ mod tests {
     fn damaged_or_newer_data_is_kept_not_lost() {
         let mut d = encode_ink(&wavy(20));
         d[0] = 9;
-        assert_eq!(encode_body(&decode_body(KIND_INK, &d)), (KIND_INK, d.clone()));
+        assert_eq!(encode_body(&decode_body(KIND_INK, None, &d)), (KIND_INK, d.clone()));
         for cut in 0..d.len() {
             d[0] = INK_V1;
-            decode_body(KIND_INK, &d[..cut]);
+            decode_body(KIND_INK, None, &d[..cut]);
         }
-        assert_eq!(encode_body(&decode_body(77, b"future")), (77, b"future".to_vec()));
+        assert_eq!(encode_body(&decode_body(77, None, b"future")), (77, b"future".to_vec()));
     }
 
     #[test]
@@ -489,7 +491,7 @@ mod tests {
         let mut d = encode_ink(&wavy(20));
         d[9] = 10; // 5 points instead of 20
         assert!(decode_ink(&d).is_none());
-        assert_eq!(encode_body(&decode_body(KIND_INK, &d)).1, d);
+        assert_eq!(encode_body(&decode_body(KIND_INK, None, &d)).1, d);
     }
 
     #[test]

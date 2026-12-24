@@ -3,10 +3,15 @@
 A handwriting-first note-taking app for Windows 11, built for a Surface Pro 9 with a Slim Pen 2.
 
 - `src/ink.rs`, `tool.rs`, `gate.rs`, `model.rs`: ink geometry, pen buttons, palm rejection, notes and undo. No Windows code; unit tested.
-- `src/store.rs`, `backup.rs`, `sqlite.rs`, `wal.rs`: saving, crash recovery and daily backups. Uses winsqlite3 on Windows and the system sqlite3 elsewhere.
+- `src/store.rs`, `backup.rs`, `lock.rs`, `sqlite.rs`, `wal.rs`: saving, crash recovery and daily backups. Uses winsqlite3 on Windows and the system sqlite3 elsewhere.
 - `src/optin.rs`: the runtime permission for the two pen programs below.
 - `src/platform/`: pen and touch input (WM_POINTER), Direct3D 11 drawing, frame timing.
 - `src/bin/pen_prototype.rs`: the pen-input prototype. `src/bin/pen_check.rs` drives it with simulated input. **Both are off by default.**
+
+A library on a disk of this computer can be open only once at a time. The empty file with `-editor` after the
+library's name is the lock for that. It stays there and blocks nothing by itself. Do not delete it while NightInk is
+running. The lock does not cover network folders or folders that are synced between computers, and on Windows it does
+not notice a second name (hard link) of the same file.
 
 ## Build and test
 
