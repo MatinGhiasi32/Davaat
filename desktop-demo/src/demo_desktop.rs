@@ -3,10 +3,11 @@
 
 use crate::defaults::PAGE;
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
-use crate::demo_bitmap::{Bitmap, Error as BitmapError, Renderer, MAX_DIMENSION, MAX_FRAME_BYTES};
+use crate::demo_bitmap::{Bitmap, Error as BitmapError, GuideRows, Renderer, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Hold, Kind, Life, Loss, Missed, Notice, Owner, PaintProbe, PaintTag, PenDownVeto, PenFailure, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
 use crate::demo_view::{ViewSample, Viewport};
+use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
 use crate::demo_lifecycle::{PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{ControlList, ListReply};
 use nightink::demo_bridge::{LibraryResult, TryError};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, GetUpdateRect, InvalidateRect, ScreenToClient,
+    BeginPaint, DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, GetUpdateRect, InvalidateRect, ReleaseDC, ScreenToClient,
     SetBkMode, SetDCBrushColor, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
     StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DC_BRUSH, DIB_RGB_COLORS, GDI_ERROR,
     HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
@@ -259,11 +260,15 @@ pub enum RunExit<P: DesktopPort> {
 }
 
 #[derive(Clone, Copy)]
-struct Frame { tag: PaintTag, preview: bool, authoritative: bool, canvas: Box2, controls_only: bool }
+struct Frame {
+    tag: PaintTag, preview: bool, authoritative: bool, canvas: Box2, controls_only: bool,
+    guide_key: Option<GuideKey>,
+}
 #[derive(Default)]
 struct Callbacks {
     used: Cell<bool>,
     bitmap: RefCell<Renderer>,
+    guides: GuidePaint,
     front: Cell<Option<Frame>>,
     chrome: RefCell<Option<Chrome>>,
     chrome_painted: Cell<Option<PaintTag>>,
@@ -284,9 +289,14 @@ thread_local! { static CB: Callbacks = Callbacks::default(); }
 #[derive(Default)]
 struct Signals { close: bool, lost: bool, rebuild: bool, paint_failed: bool }
 fn take_signals() -> Signals {
-    CB.with(|cb| Signals {
-        close: cb.close.replace(false), lost: cb.loss.replace(false),
-        rebuild: cb.rebuild.replace(false), paint_failed: cb.paint_failed.replace(false),
+    CB.with(|cb| {
+        let signals = Signals {
+            close: cb.close.replace(false), lost: cb.loss.replace(false),
+            rebuild: cb.rebuild.replace(false), paint_failed: cb.paint_failed.replace(false),
+        };
+        // Consuming a signal must not re-enable a late row copy.
+        if signals.close || signals.lost() { cb.guides.defer(); }
+        signals
     })
 }
 impl Signals {
@@ -371,6 +381,11 @@ impl<P: DesktopPort> Shell<P> {
             if status == 0 { return End::Owner(ExitReason::LoopFailed, "Unexpected quit message"); }
             // TLS-only provisional veto state must precede every post-retrieval native query.
             self.arm_pen_down(hwnd, &msg);
+            // Do not let a reentrant paint first show new guide pixels after a retrieved Down.
+            // This veto touches no paint evidence and does not change how the Down is routed.
+            if msg.hwnd == hwnd && matches!(msg.message, WM_POINTERDOWN | WM_LBUTTONDOWN) {
+                CB.with(|cb| cb.guides.defer());
+            }
             // Capture message-local promotion metadata before other user32 operations.
             let promoted = matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL)
                 && demo_input::promoted_mouse();
@@ -416,7 +431,11 @@ impl<P: DesktopPort> Shell<P> {
             self.release_capture(hwnd, false);
             if library_synced { self.finish_wheel_and_list(hwnd); } else { self.scroll = 0.0; }
             self.sync_frame(hwnd);
-            if self.dirty && !self.life.bound_to_control() && self.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY) { self.refresh(hwnd); }
+            if self.dirty && !self.life.bound_to_control() && self.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY) {
+                self.refresh(hwnd);
+            } else if maintenance && !self.dirty {
+                self.refresh_late_guides(hwnd);
+            }
             // Close is evaluated only AFTER disposing of the retrieved event and observing losses.
             match self.life.close() {
                 Close::Clean => {
@@ -836,7 +855,10 @@ impl<P: DesktopPort> Shell<P> {
     fn controls_only(&self) -> bool { self.life.scope().is_none() || self.canvas_refusal.is_some() }
 
     fn hide(&self, hwnd: HWND) {
-        let had_frame = CB.with(|cb| { cb.painted.set(None); cb.chrome_painted.set(None); cb.controls_full_paint.set(None); cb.front.take().is_some() });
+        let had_frame = CB.with(|cb| {
+            cb.guides.withdraw();
+            cb.painted.set(None); cb.chrome_painted.set(None); cb.controls_full_paint.set(None); cb.front.take().is_some()
+        });
         // Clear a withdrawn image once. A failed paint on an already empty window must not
         // invalidate itself again and spin a persistent GDI failure.
         if had_frame { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
@@ -890,18 +912,31 @@ impl<P: DesktopPort> Shell<P> {
         let Some(generation) = self.life.desired() else { return };
         let Some(palette) = self.life.transport().library_version().map(|v| v.palette.clone()) else { return };
         let query = Visible { scope, generation, viewport: self.life.viewport(), width, height };
+        let busy = self.life.bound().is_some() || self.life.pending().is_some() || self.life.close() != Close::Open;
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
+            let shown = cb.guides.shown_rows(query);
             self.life.snapshot(|port, preview| {
+                let frozen = busy || preview.is_some() || port.has_unverified_ink();
+                let ready = if frozen { None } else { port.page_guides(query) };
+                let rows = if frozen {
+                    shown.clone()
+                } else {
+                    ready.map_or_else(GuideRows::default, |g| GuideRows::from_plan(g, query.viewport, height))
+                };
+                let awaiting = ready.is_none() && rows.is_empty();
                 let exact = port.try_snapshot(query, |actual, strokes| {
                     query.exact(actual, strokes, |current| {
-                        render_with_preview(&mut bitmap, query, current, preview)
-                            .map(|_| (preview.is_none(), preview.is_some(), false))
+                        // This is the ordinary A/B raster, once: the guides are background rows.
+                        bitmap.render_with_preview(width, height, query.viewport, current, preview, &rows)
+                            .map(|_| (preview.is_none(), preview.is_some(), false, rows, awaiting))
                     })
                 });
                 if !matches!(exact, Snapshot::Pending) { return exact; }
-                match port.try_unverified(query, preview, |base, overlay| render_with_preview(&mut bitmap, query, base, Some(overlay))) {
-                    Some(result) => Snapshot::Ready(Some(result.map(|_| (false, true, true)))),
+                match port.try_unverified(query, preview, |base, overlay| bitmap.render_with_preview(
+                    width, height, query.viewport, base, Some(overlay), &shown))
+                {
+                    Some(result) => Snapshot::Ready(Some(result.map(|_| (false, true, true, shown, false)))),
                     None => Snapshot::Pending,
                 }
             })
@@ -912,7 +947,7 @@ impl<P: DesktopPort> Shell<P> {
             Snapshot::Ready(Some(Err(BitmapError::WorkLimit | BitmapError::SampleLimit))) =>
                 self.refuse_canvas(hwnd, canvas, "Page exceeds the CPU drawing limit"),
             Snapshot::Ready(Some(Err(_))) => self.refuse_canvas(hwnd, canvas, "Canvas could not be drawn"),
-            Snapshot::Ready(Some(Ok((authoritative, preview, waiting_fresh)))) => {
+            Snapshot::Ready(Some(Ok((authoritative, preview, waiting_fresh, rows, awaiting)))) => {
                 let Some(raster) = self.raster.checked_add(1) else {
                     self.frame_failure(hwnd, "Paint raster sequence exhausted");
                     return;
@@ -926,13 +961,65 @@ impl<P: DesktopPort> Shell<P> {
                     cb.chrome_painted.set(None);
                     cb.controls_full_paint.set(None);
                     *cb.chrome.borrow_mut() = Some(self.browser.scene(Some(&palette), None));
-                    cb.front.set(Some(Frame { tag: PaintTag { generation, raster }, preview, authoritative, canvas, controls_only: false }));
+                    let tag = PaintTag { generation, raster };
+                    let guide_key = authoritative.then_some(GuideKey { view: query, tag });
+                    if let Some(key) = guide_key { cb.guides.stage(key, rows, awaiting); }
+                    else { cb.guides.withdraw(); }
+                    cb.front.set(Some(Frame { tag, preview, authoritative, canvas, controls_only: false, guide_key }));
                 });
                 if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() {
                     self.frame_failure(hwnd, "Cannot invalidate frame");
                 }
             }
         }
+    }
+
+    /// One tiny synchronous background-row presentation, never a WM_PAINT request. This does
+    /// not invalidate or regenerate the already-proved canvas and never touches an input receipt.
+    fn refresh_late_guides(&mut self, hwnd: HWND) {
+        if !self.life.idle_for_edit() || self.life.has_local_overlay() || self.life.accepted().next().is_some()
+            || self.life.transport().has_unverified_ink() { return; }
+        let Some(frame) = CB.with(|cb| cb.front.get()) else { return };
+        let Some(key) = frame.guide_key else { return };
+        if !frame.authoritative || frame.preview || frame.controls_only
+            || self.life.scope() != Some(key.view.scope) || self.life.desired() != Some(key.tag.generation)
+            || self.life.viewport() != key.view.viewport
+            || !CB.with(|cb| cb.guides.awaiting(key) && cb.chrome_painted.get() == Some(key.tag)) { return; }
+        let Some(plan) = self.life.transport().page_guides(key.view).cloned() else { return };
+        // Genuine damage stays with WM_PAINT. We neither create it nor bypass its input gates.
+        if unsafe { GetUpdateRect(hwnd, None, false) }.as_bool() { return; }
+        let still_exact = |cb: &Callbacks| cb.front.get().and_then(|f| f.guide_key) == Some(key)
+            && cb.chrome_painted.get() == Some(key.tag) && !cb.destroyed.get()
+            && !cb.loss.get() && !cb.rebuild.get() && !cb.close.get() && !cb.paint_failed.get();
+        let rows = GuideRows::from_plan(&plan, key.view.viewport, key.view.height);
+        let patch = CB.with(|cb| {
+            if !still_exact(cb) || !cb.guides.begin_late(key, true) { return None; }
+            cb.bitmap.try_borrow().ok()?.front()?.late_guide_patch(&rows)
+        });
+        let mut copied = GuideRows::default();
+        if let Some(patch) = patch.filter(|p| p.rows().next().is_some()) {
+            // No RefCell borrow crosses the native boundary. A sent message or genuine reentrant
+            // paint may veto the optional copy, without interfering with ordinary painting.
+            let continuing = || CB.with(|cb| still_exact(cb) && cb.guides.continuing(key));
+            if continuing() {
+                let hdc = unsafe { GetDC(Some(hwnd)) };
+                if !hdc.0.is_null() {
+                    if canvas_clip_covered(hdc, frame.canvas) {
+                        copied = copy_late_rows(patch.rows(), continuing,
+                            |y, bytes| present_guide_row(hdc, frame.canvas, y, bytes));
+                    }
+                    if unsafe { ReleaseDC(Some(hwnd), hdc) } != 1 { copied = GuideRows::default(); }
+                }
+            }
+        }
+        CB.with(|cb| {
+            let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { cb.guides.defer();
+                cb.guides.finish_late(key, GuideRows::default()); return };
+            if !still_exact(cb) { cb.guides.defer(); }
+            if cb.guides.finish_late(key, copied.clone()) {
+                bitmap.commit_late_guides(&copied);
+            }
+        });
     }
 
     fn refuse_canvas(&mut self, hwnd: HWND, canvas: Box2, why: &'static str) {
@@ -964,7 +1051,8 @@ impl<P: DesktopPort> Shell<P> {
             cb.chrome_painted.set(None);
             *cb.chrome.borrow_mut() = Some(self.browser.scene(None, unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
-            cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas, controls_only: true }));
+            cb.guides.withdraw();
+            cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas, controls_only: true, guide_key: None }));
         });
         if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() { self.frame_failure(hwnd, "Cannot invalidate library controls"); }
     }
@@ -1040,17 +1128,6 @@ impl<P: DesktopPort> Shell<P> {
     }
 }
 
-fn render_with_preview(renderer: &mut Renderer, query: Visible, base: &[&crate::ink::Stroke], preview: Option<&crate::ink::Stroke>) -> Result<(), BitmapError> {
-    if let Some(overlay) = preview {
-        if renderer.render(query.width, query.height, query.viewport, base, Some(overlay)).is_ok() {
-            return Ok(());
-        }
-    }
-    // An undrawable draft is not an undrawable page. The caller treats this as display-only
-    // whenever a preview was requested; the whole lift still needs exact admission on Up.
-    renderer.render(query.width, query.height, query.viewport, base, None)
-}
-
 fn retire_receipt(action: ReceiptAction) {
     if let ReceiptAction::Retire(tag) = action {
         CB.with(|cb| { if cb.painted.get() == Some(tag) { cb.painted.set(None); } });
@@ -1113,12 +1190,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_SIZE | WM_DPICHANGED => { let _ = CB.try_with(|cb| cb.rebuild.set(true)); },
         // A sent/nested event is not a queued sample. Keep existing bound loss, and let an
         // exact candidate Up/capture change separately veto admission before any binding exists.
-        WM_POINTERDOWN => { let _ = CB.try_with(|cb| cb.loss.set(true)); },
+        WM_POINTERDOWN => { let _ = CB.try_with(|cb| { cb.guides.defer(); cb.loss.set(true); }); },
         WM_POINTERUPDATE => record_pen_boundary(hwnd, wparam, SentPenKind::Update),
         WM_POINTERUP => record_pen_boundary(hwnd, wparam, SentPenKind::Up),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
             let _ = CB.try_with(|cb| {
                 // Sent messages do not have the pump's trustworthy per-packet promotion context.
+                if msg == WM_LBUTTONDOWN { cb.guides.defer(); }
                 if msg == WM_LBUTTONDOWN || cb.mouse_capture.get() { cb.loss.set(true); }
             });
         }
@@ -1129,6 +1207,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 
 fn paint(hwnd: HWND) {
     let _ = CB.try_with(|cb| {
+        cb.guides.defer(); // Any reentrant normal draw wins over an optional late row batch.
         if cb.painting.replace(true) { return; }
         // Controls-only scenes mint proof only on their initial whole-window invalidate.
         // A later repaint (including reentrant damage) retires the old hit map, even if its
@@ -1148,7 +1227,12 @@ fn paint(hwnd: HWND) {
         cb.painting.set(false);
         match (painted, ended) {
             (Ok(_), true) if controls.is_some_and(|frame| armed != Some(frame.tag)) => cb.rebuild.set(true),
-            (Ok(Some(tag)), true) => { cb.painted.set(Some(tag)); cb.chrome_painted.set(Some(tag)); }
+            (Ok(Some(tag)), true) => {
+                if let Some(key) = cb.front.get().filter(|f| f.tag == tag).and_then(|f| f.guide_key) {
+                    cb.guides.painted(key);
+                }
+                cb.painted.set(Some(tag)); cb.chrome_painted.set(Some(tag));
+            }
             (Ok(None), true) if controls.is_none() => {},
             _ => { cb.painted.set(None); cb.chrome_painted.set(None); cb.paint_failed.set(true); }
         }
@@ -1199,6 +1283,29 @@ fn draw_chrome(hdc: HDC, brush: HBRUSH, chrome: &Chrome, height: i32) -> Result<
         { return Err(()); }
     }
     Ok(())
+}
+
+// The late client DC must affirmatively cover the canvas; a complex bound can hide holes.
+// These brief row writes use the same client coordinates as ordinary present().
+fn canvas_clip_covered(hdc: HDC, canvas: Box2) -> bool {
+    let mut bounds = RECT::default();
+    let kind = unsafe { windows::Win32::Graphics::Gdi::GetClipBox(hdc, &mut bounds) };
+    let rect = |r: RECT| PaintRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    clip_covers_canvas(kind == windows::Win32::Graphics::Gdi::SIMPLEREGION,
+        rect(bounds), rect(canvas.rect()))
+}
+
+fn present_guide_row(hdc: HDC, canvas: Box2, row: usize, bytes: &[u8]) -> i32 {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: canvas.w, biHeight: -1,
+            biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, biSizeImage: bytes.len() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe { StretchDIBits(hdc, canvas.x, canvas.y + row as i32, canvas.w, 1, 0, 0, canvas.w, 1,
+        Some(bytes.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY) }
 }
 
 fn present(hdc: HDC, area: RECT, bitmap: &Bitmap, canvas: Box2) -> Result<bool, ()> {

@@ -327,6 +327,137 @@ fn native_reset_requires_independent_counter_and_wrap_stays_forward() {
 
 
 #[test]
+fn guide_ready_without_normal_refresh_keeps_the_proved_control_down_and_up() {
+    use crate::guide_paint::{GuideKey, GuidePaint};
+    use crate::demo_adapter::Visible;
+    use crate::demo_view::PageGuides;
+    use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+    use nightink::model::PageStyle;
+    let mut t = Trace::new();
+    t.paint();
+    let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
+    let view = Visible { scope: SCOPE, generation: tag.generation, viewport: t.life.viewport(), width: 16, height: 16 };
+    let key = GuideKey { tag, view };
+    let state = GuidePaint::default();
+    let output = plan(&ExportDocument::try_new(&[ExportPageInput {
+        page_id: SCOPE.page as i64, style: &PageStyle::default(), items: &[],
+    }]).unwrap(), ExportMode::A4).unwrap();
+    let _ready = PageGuides::from_plan(&output, SCOPE.page as i64).unwrap();
+    // No normal refresh: readiness is only data. There was no stage, raster swap, invalidate,
+    // or change to the already-proved panel hit map. A real existing damage gate is unchanged.
+    let probe = PaintProbe { receipt: None, front: Some(tag), damaged: false };
+    let hit = (!probe.damaged && probe.front == Some(tag)).then_some(PaintHit { tag, index: 4 });
+    assert!(state.shown_rows(view).is_empty());
+    assert!(!state.begin_late(key, true)); // no plan stage or ordinary receipt
+    state.defer(); // retrieved Down; only optional guide state is affected
+    t.life.pump_before(Before::default());
+    t.life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(hit));
+    assert!(t.life.bound_to_control());
+    t.life.pump_after(After::default());
+    t.life.pump_before(Before::default());
+    t.life.packet_on(mouse(Kind::Up, 2, 8.0, true), Surface::Controls(hit));
+    assert_eq!(t.life.finish_control((!probe.damaged).then_some(tag)), hit);
+    t.life.pump_after(After::default());
+    assert!(t.life.pending().is_none());
+    assert_eq!(t.life.transport().calls, 0);
+}
+
+fn guide_fixture(t: &mut Trace, initially_ready: bool) -> (crate::guide_paint::GuidePaint,
+    crate::guide_paint::GuideKey, crate::demo_bitmap::GuideRows)
+{
+    use crate::demo_adapter::Visible;
+    use crate::demo_bitmap::GuideRows;
+    use crate::demo_view::PageGuides;
+    use crate::guide_paint::{GuideKey, GuidePaint};
+    use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+    use nightink::model::PageStyle;
+    let viewport = Viewport::new(1.0, 800.0).unwrap();
+    assert!(t.life.set_viewport(viewport));
+    let generation = t.life.desired().unwrap();
+    let tag = PaintTag { generation, raster: 17 };
+    let view = Visible { scope: SCOPE, generation, viewport, width: 40, height: 90 };
+    let planned = plan(&ExportDocument::try_new(&[ExportPageInput {
+        page_id: SCOPE.page as i64, style: &PageStyle::default(), items: &[],
+    }]).unwrap(), ExportMode::A4).unwrap();
+    let guides = PageGuides::from_plan(&planned, SCOPE.page as i64).unwrap();
+    let rows = GuideRows::from_plan(&guides, viewport, view.height);
+    let chosen = if initially_ready { rows.clone() } else { GuideRows::default() };
+    let key = GuideKey { tag, view };
+    let display = GuidePaint::default();
+    t.renderer.render_with_preview(view.width, view.height, viewport, &[], None, &chosen).unwrap();
+    display.stage(key, chosen.clone(), !initially_ready);
+    display.painted(key); // headless model: the ordinary CPU raster was fully copied once
+    assert_eq!(display.shown_rows(view), chosen);
+    let probe = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
+    t.life.pump_before(Before::default());
+    t.life.presentation_before(probe);
+    assert_eq!(t.life.presentation_after(probe), ReceiptAction::Retire(tag));
+    t.life.pump_after(After::default());
+    (display, key, rows)
+}
+
+#[test]
+fn first_down_after_ordinary_proof_is_independent_of_guide_readiness() {
+    for (initially_ready, answers_during_contact) in [(true, false), (false, false), (false, true)] {
+        let mut t = Trace::new();
+        let (display, key, rows) = guide_fixture(&mut t, initially_ready);
+        let originally_shown = display.shown_rows(key.view);
+        assert_eq!(!originally_shown.is_empty(), initially_ready);
+        // First actual data packet after the ordinary clear-damage receipt, not another raster.
+        display.defer();
+        t.event(pen(Kind::Down, 1, 21, 100));
+        assert_eq!(t.life.bound(), Some(PEN));
+        assert_eq!(t.life.preview().unwrap().samples.len(), 1);
+        assert!(t.life.missed().is_none());
+        if answers_during_contact {
+            assert!(!rows.is_empty());
+            assert!(display.awaiting(key));
+            assert!(!display.begin_late(key, t.life.idle_for_edit()));
+            assert_eq!(display.shown_rows(key.view), originally_shown);
+        }
+        t.event(pen(Kind::Up, 2, 22, 101));
+        assert_eq!(t.life.transport().calls, 1);
+        assert!(t.life.pending().is_some());
+        assert!(!display.begin_late(key, t.life.idle_for_edit()));
+    }
+}
+
+#[test]
+fn delayed_plan_draws_once_in_place_and_neither_mints_nor_revokes_proof() {
+    use crate::guide_paint::copy_late_rows;
+    let mut t = Trace::new();
+    let (display, key, rows) = guide_fixture(&mut t, false);
+    let tag = key.tag;
+    let front = t.renderer.front().unwrap();
+    let mut screen = front.bytes().to_vec();
+    let stride = front.stride();
+    let mut redraws = 0;
+    for ready in [false, true, true, true] {
+        // Same route as the shell after a normal proof: no damage, paint receipt, or Life call.
+        if ready && display.begin_late(key, t.life.idle_for_edit()) {
+            redraws += 1;
+            let patch = t.renderer.front().unwrap().late_guide_patch(&rows).unwrap();
+            let copied = copy_late_rows(patch.rows(), || display.continuing(key), |y, bytes| {
+                screen[y*stride..(y+1)*stride].copy_from_slice(bytes);
+                1
+            });
+            assert!(display.finish_late(key, copied.clone()));
+            t.renderer.commit_late_guides(&copied);
+        }
+        assert_eq!(t.life.shown(), Some(tag.generation));
+        assert_eq!(t.life.desired(), Some(tag.generation));
+        assert!(!t.life.presentation_needs_recheck());
+    }
+    assert_eq!(redraws, 1);
+    assert_eq!(display.shown_rows(key.view), rows);
+    assert_eq!(t.renderer.front().unwrap().bytes(), screen);
+    assert_eq!(&screen[41*stride..41*stride+4], &[92, 75, 67, 0]);
+    t.event(pen(Kind::Down, 1, 21, 100));
+    assert_eq!(t.life.bound(), Some(PEN));
+    assert!(t.life.missed().is_none());
+}
+
+#[test]
 fn controls_require_the_same_proved_target_and_never_reserve_or_leave_ink() {
     let mut t = Trace::new();
     t.paint();

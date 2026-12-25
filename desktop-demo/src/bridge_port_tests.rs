@@ -304,6 +304,22 @@ fn exact_first_packet_survives_unpolled_reserve_and_reopens_identical_committed_
 }
 
 #[test]
+fn guide_metadata_cannot_retire_a_ready_frame() {
+    let temp = Temp::new();
+    let (mut life, supervisor, _) = open(&temp.path());
+    let (tag, _, _) = frame(&mut life);
+    paint(&mut life, tag, false);
+    let exact = query(&life);
+    assert!(life.is_current());
+    await_result(|| life.transport().page_guides(exact).cloned());
+    let stale = Visible { generation: exact.generation + 1, ..exact };
+    assert!(life.transport().page_guides(stale).is_none());
+    assert!(life.is_current());
+    assert_eq!(life.shown(), Some(tag.generation));
+    quit(life, supervisor);
+}
+
+#[test]
 fn provisional_or_stale_paint_cannot_reserve_and_same_event_loss_seals_without_ink() {
     let temp = Temp::new();
     let (mut life, supervisor, _) = open(&temp.path());

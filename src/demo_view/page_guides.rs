@@ -1,0 +1,563 @@
+//! A4 guides use the same validated page snapshot and plan as the dark PDF. This module owns only
+//! disposable display state; the worker's input contains no draft, database, or window handle.
+
+use super::Viewport;
+use crate::export_layout::{
+    plan, EndGuide, ExportDocument, ExportMode, ExportPageInput, ExportPlan, MAX_ITEMS,
+    MAX_SAMPLES_PER_STROKE, MAX_TOTAL_SAMPLES,
+};
+use crate::model::{Id, Item, PageStyle};
+use crate::page::Page;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+
+// A sparse HashMap may retain capacity after deletions; bounding len alone does not bound a scan.
+const MAX_INDEX_CAPACITY: usize = 4 * MAX_ITEMS;
+const MAX_STYLE_BYTES: usize = 256 * 1024;
+
+/// Written-coordinate end lines of one complete logical page in A4 mode, including the final
+/// sheet's current bottom. Keeping that final end is what gives a blank page its first guide.
+#[derive(Clone, Debug)]
+pub struct PageGuides(Arc<[EndGuide]>);
+
+impl PageGuides {
+    /// Extract existing A4 end guides for a logical page, without computing any new cuts.
+    pub fn from_plan(output: &ExportPlan, page_id: Id) -> Option<Self> {
+        if output.mode() != ExportMode::A4 {
+            return None;
+        }
+        let page = output.pages().iter().find(|p| p.page_id == page_id)?;
+        Some(Self(
+            output.end_guides().get(page.sheet_range.clone())?.into(),
+        ))
+    }
+
+    pub fn same_plan(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Sorted planner output; find only lines that fall inside this bitmap. A paint never scans
+    /// offscreen sheets or the page's items. Use exactly the same projection as the raster.
+    pub fn visible(&self, view: Viewport, height: u32) -> &[EndGuide] {
+        let y = |guide: &EndGuide| view.guide_y(guide.y_pt);
+        let first = self.0.partition_point(|g| y(g) < 0.0);
+        let count = self.0[first..].partition_point(|g| y(g) < f64::from(height));
+        &self.0[first..first + count]
+    }
+}
+
+/// A frame may be painted immediately without guides, even if planning has not finished or the
+/// planner declined the page. Unavailability never changes the frame's input/paint authority.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GuideTicket(Arc<OnceLock<PageGuides>>);
+
+impl GuideTicket {
+    pub(crate) fn ready(&self) -> Option<&PageGuides> {
+        self.0.get()
+    }
+}
+
+struct Input {
+    id: Id,
+    style: Arc<PageStyle>,
+    items: Vec<Arc<Item>>,
+}
+
+impl Input {
+    fn capture(page: &Page, style: Arc<PageStyle>) -> Option<Self> {
+        if page.items.len() > MAX_ITEMS || page.items.capacity() > MAX_INDEX_CAPACITY {
+            return None;
+        }
+        let mut items = Vec::new();
+        items.try_reserve_exact(page.items.len()).ok()?;
+        // Preflight lengths before any deep copy or retaining an unsupported body's payload.
+        let mut samples = 0;
+        for item in page.items.values() {
+            let count = item.stroke()?.samples.len();
+            if count > MAX_SAMPLES_PER_STROKE || count > MAX_TOTAL_SAMPLES - samples {
+                return None;
+            }
+            samples += count;
+            items.push(item.clone());
+        }
+        Some(Self {
+            id: page.id,
+            style,
+            items,
+        })
+    }
+
+    fn compute(self) -> Option<PageGuides> {
+        // The current C planner accepts contiguous Items. The bounded deep copy, validation and
+        // planning all happen off both the event and owner lanes. Use original IDs for keep hints.
+        let mut items = Vec::new();
+        items.try_reserve_exact(self.items.len()).ok()?;
+        items.extend(self.items.iter().map(|item| item.as_ref().clone()));
+        let doc = ExportDocument::try_new(&[ExportPageInput {
+            page_id: self.id,
+            style: &self.style,
+            items: &items,
+        }])
+        .ok()?;
+        let output = plan(&doc, ExportMode::A4).ok()?;
+        PageGuides::from_plan(&output, self.id)
+    }
+}
+
+struct Job(Input, GuideTicket);
+impl Job {
+    fn complete(self) {
+        let Self(input, ticket) = self;
+        if let Some(guides) = input.compute() {
+            let _ = ticket.0.set(guides);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    waiting: Option<Job>,
+    closed: bool,
+}
+
+type Mailbox = Arc<(Mutex<Slot>, Condvar)>;
+
+#[derive(Default)]
+pub(crate) struct GuidePlanner {
+    // Same page incarnation/content and encoded style share work across scroll/resize. The Arc
+    // marker survives while in this cache, so reload or an undo cannot reuse a stale identity.
+    last: Option<(Arc<()>, Arc<PageStyle>, GuideTicket)>,
+    mailbox: Option<Mailbox>,
+    spawn_refused: bool,
+}
+
+pub(crate) struct GuideRequest {
+    stamp: Arc<()>,
+    style: Arc<PageStyle>,
+    ticket: GuideTicket,
+}
+
+impl GuidePlanner {
+    /// Ticket creation does not scan or copy any items. The bridge sends the ordinary frame
+    /// first, then captures through `start` on the same owner turn. Neither waits for a plan.
+    pub(crate) fn prepare(
+        &mut self,
+        page: &Page,
+        style: &PageStyle,
+    ) -> (GuideTicket, Option<GuideRequest>) {
+        if let Some((stamp, old_style, ticket)) = &self.last {
+            if Arc::ptr_eq(stamp, &page.guide_stamp) && old_style.as_ref() == style {
+                return (ticket.clone(), None);
+            }
+        }
+        let ticket = GuideTicket::default();
+        if style.encoded_text().len() > MAX_STYLE_BYTES || self.spawn_refused {
+            self.last = None;
+            return (ticket, None);
+        }
+        let stamp = page.guide_stamp.clone();
+        let style = Arc::new(style.clone());
+        self.last = Some((stamp.clone(), style.clone(), ticket.clone()));
+        (
+            ticket.clone(),
+            Some(GuideRequest {
+                stamp,
+                style,
+                ticket,
+            }),
+        )
+    }
+
+    pub(crate) fn start(&mut self, page: &Page, request: GuideRequest) {
+        let GuideRequest {
+            stamp,
+            style,
+            ticket,
+        } = request;
+        if !Arc::ptr_eq(&stamp, &page.guide_stamp) {
+            return;
+        }
+        if let Some(input) = Input::capture(page, style) {
+            self.submit(Job(input, ticket));
+        }
+    }
+
+    #[cfg(test)]
+    fn for_page(&mut self, page: &Page, style: &PageStyle) -> GuideTicket {
+        let (ticket, request) = self.prepare(page, style);
+        if let Some(request) = request {
+            self.start(page, request);
+        }
+        ticket
+    }
+
+    fn submit(&mut self, job: Job) {
+        let mailbox = match &self.mailbox {
+            Some(mailbox) => mailbox,
+            None => {
+                let mailbox: Mailbox = Arc::default();
+                let read = mailbox.clone();
+                if thread::Builder::new()
+                    .name("nightink-page-guides".into())
+                    .spawn(move || drive(&read))
+                    .is_err()
+                {
+                    self.spawn_refused = true;
+                    return;
+                }
+                self.mailbox.insert(mailbox)
+            }
+        };
+        let (slot, wake) = mailbox.as_ref();
+        if let Ok(mut slot) = slot.lock() {
+            // Single latest pending snapshot plus one running. Neither the old job's destruction
+            // nor the worker's planning takes place under this lock.
+            let old = slot.waiting.replace(job);
+            drop(slot);
+            wake.notify_one();
+            drop(old);
+        }
+    }
+}
+
+impl Drop for GuidePlanner {
+    fn drop(&mut self) {
+        if let Some(mailbox) = &self.mailbox {
+            let (slot, wake) = mailbox.as_ref();
+            if let Ok(mut slot) = slot.lock() {
+                slot.closed = true;
+                let pending = slot.waiting.take();
+                drop(slot);
+                wake.notify_one();
+                drop(pending);
+            }
+        }
+        // Do not join the optional worker in the bridge's close/recovery path. It owns only the
+        // bounded immutable input for at most its current computation, then sees closed and exits.
+    }
+}
+
+fn drive(mailbox: &Mailbox) {
+    let (slot, wake) = mailbox.as_ref();
+    loop {
+        let Ok(slot) = slot.lock() else { return };
+        let Ok(mut ready) = wake.wait_while(slot, |s| s.waiting.is_none() && !s.closed) else {
+            return;
+        };
+        let Some(job) = ready.waiting.take() else {
+            return;
+        };
+        drop(ready);
+        job.complete();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ink::{Sample, Stroke};
+    use crate::model::{encode_body, Body};
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    fn ink(id: Id, ys: &[f32]) -> Item {
+        let stroke = Stroke {
+            color: [230, 210, 180],
+            width_pt: 2.0,
+            highlighter: false,
+            samples: ys
+                .iter()
+                .enumerate()
+                .map(|(i, &y)| Sample {
+                    x: 42.0 + i as f32,
+                    y,
+                    p: 0.75,
+                })
+                .collect(),
+        };
+        Item::ink(id, id, stroke)
+    }
+
+    fn wait(ticket: &GuideTicket) -> &PageGuides {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(guides) = ticket.ready() {
+                return guides;
+            }
+            assert!(Instant::now() < deadline, "guide worker did not publish");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn guide_ends_are_exact_a4_coordinates_and_retreat_from_handwriting() {
+        let items = vec![
+            ink(31, &[705.0]),
+            ink(32, &[824.0, 856.0]),
+            ink(33, &[1520.0]),
+        ];
+        let style = PageStyle::decode("size=letter;breaks=850;keep=32+32");
+        let doc = ExportDocument::try_new(&[ExportPageInput {
+            page_id: 17,
+            style: &style,
+            items: &items,
+        }])
+        .unwrap();
+        let a4 = plan(&doc, ExportMode::A4).unwrap();
+        let continuous = plan(&doc, ExportMode::Continuous).unwrap();
+        assert!(PageGuides::from_plan(&continuous, 17).is_none());
+        assert!(PageGuides::from_plan(&a4, 18).is_none());
+        let mut page = Page::new(17);
+        page.load(items.clone());
+        let guides = Input::capture(&page, Arc::new(style))
+            .unwrap()
+            .compute()
+            .unwrap();
+        assert_eq!(&*guides.0, a4.end_guides());
+        assert_eq!(
+            guides.0.iter().map(|g| g.y_pt).collect::<Vec<_>>(),
+            a4.sheets().map(|s| s.end_y_pt).collect::<Vec<_>>()
+        );
+        assert!(f64::from(items[0].bounds.y1) < guides.0[0].y_pt);
+        assert!(guides.0[0].y_pt < f64::from(items[1].bounds.y0));
+        assert!(guides.0[0].y_pt < 841.89); // do not run the ruler through the handwritten line
+        assert_eq!(
+            guides.visible(Viewport::new(1.0, 800.0).unwrap(), 90),
+            &guides.0[..1]
+        );
+    }
+
+    #[test]
+    fn optional_ticket_can_leave_the_owner_before_any_snapshot_capture() {
+        let mut planner = GuidePlanner::default();
+        let mut page = Page::new(1);
+        let (ticket, request) = planner.prepare(&page, &PageStyle::default());
+        assert!(planner.mailbox.is_none() && ticket.ready().is_none());
+        // If a future caller splits owner turns, an intervening item edit still cannot publish
+        // geometry from that different page version into the original exact-frame ticket.
+        page.load(vec![ink(2, &[820.0, 860.0])]);
+        planner.start(&page, request.unwrap());
+        assert!(planner.mailbox.is_none() && ticket.ready().is_none());
+        let fresh = planner.for_page(&page, &PageStyle::default());
+        assert!(wait(&fresh).0[0].y_pt < 820.0);
+        assert!(ticket.ready().is_none());
+    }
+
+    #[test]
+    fn oversized_band_and_multi_sheet_page_keep_local_written_y_cuts() {
+        let style = PageStyle::default();
+        let tall = vec![ink(31, &[32.0, 2048.0])];
+        let rows = vec![ink(41, &[155.0]), ink(42, &[910.0]), ink(43, &[1880.0])];
+        let a = ExportPageInput {
+            page_id: 17,
+            style: &style,
+            items: &tall,
+        };
+        let b = ExportPageInput {
+            page_id: 19,
+            style: &style,
+            items: &rows,
+        };
+        let combined = plan(&ExportDocument::try_new(&[a, b]).unwrap(), ExportMode::A4).unwrap();
+        let sheets: Vec<_> = combined.sheets().collect();
+        assert_eq!(combined.pages()[0].sheet_range, 0..1);
+        assert!(combined.pages()[1].sheet_range.len() >= 3);
+        assert!(sheets[0].scale < 1.0);
+        assert!(
+            sheets[0].end_y_pt > 2048.0,
+            "written coordinates, not scaled PDF points"
+        );
+        for (page_id, items) in [(17, tall), (19, rows)] {
+            let mut page = Page::new(page_id);
+            page.load(items);
+            let live = Input::capture(&page, Arc::new(style.clone()))
+                .unwrap()
+                .compute()
+                .unwrap();
+            let in_export = PageGuides::from_plan(&combined, page_id).unwrap();
+            let exported: Vec<_> = sheets
+                .iter()
+                .filter(|s| s.page_id == page_id)
+                .map(|s| s.end_y_pt)
+                .collect();
+            assert_eq!(
+                in_export.0.iter().map(|g| g.y_pt).collect::<Vec<_>>(),
+                exported
+            );
+            assert_eq!(live.0.iter().map(|g| g.y_pt).collect::<Vec<_>>(), exported);
+            for cut in exported {
+                let viewport = Viewport::new(1.7, cut - 5.0).unwrap();
+                assert_eq!(live.visible(viewport, 18)[0].y_pt, cut);
+                assert_eq!(viewport.guide_y(cut).floor(), 8.0);
+            }
+        }
+    }
+
+    #[test]
+    fn old_a1_job_finishing_after_b_and_a2_cannot_populate_a2_ticket() {
+        let mailbox: Mailbox = Arc::default();
+        let mut planner = GuidePlanner::default();
+        planner.mailbox = Some(mailbox.clone());
+        let style = PageStyle::default();
+        let a1 = planner.for_page(&Page::new(1), &style);
+        let in_flight = mailbox.0.lock().unwrap().waiting.take().unwrap();
+        let b = planner.for_page(&Page::new(2), &style);
+        let mut revisited = Page::new(1);
+        revisited.load(vec![ink(6, &[820.0, 860.0])]);
+        let a2 = planner.for_page(&revisited, &style);
+        in_flight.complete();
+        assert_eq!(a1.ready().unwrap().0[0].y_pt, 841.89);
+        assert!(b.ready().is_none() && a2.ready().is_none());
+        let latest = mailbox.0.lock().unwrap().waiting.take().unwrap();
+        latest.complete();
+        assert!(a2.ready().unwrap().0[0].y_pt < 820.0);
+        assert_eq!(a1.ready().unwrap().0[0].y_pt, 841.89);
+    }
+
+    #[test]
+    fn ticket_reuses_unchanged_content_and_never_switches_a_stale_snapshot() {
+        let mut worker = GuidePlanner::default();
+        let mut page = Page::new(1);
+        let style = PageStyle::default();
+        let first = worker.for_page(&page, &style);
+        let again = worker.for_page(&page, &style);
+        assert!(Arc::ptr_eq(&first.0, &again.0));
+        assert_eq!(wait(&first).0[0].y_pt, 841.89);
+
+        let mut second_style = style.clone();
+        second_style.set_lines(crate::model::Lines::Blank);
+        let changed_style = worker.for_page(&page, &second_style);
+        assert!(!Arc::ptr_eq(&first.0, &changed_style.0));
+        assert_eq!(wait(&changed_style).0[0].y_pt, 841.89);
+
+        let item = Arc::new(ink(11, &[824.0, 856.0]));
+        let edit = page.change(item.id, Some(item));
+        page.apply(&[edit]);
+        let moved = worker.for_page(&page, &style);
+        assert!(!Arc::ptr_eq(&first.0, &moved.0));
+        assert!(wait(&moved).0[0].y_pt < 824.0);
+        assert_eq!(wait(&first).0[0].y_pt, 841.89);
+        page.apply(&[page.change(11, None)]);
+        let undone = worker.for_page(&page, &style);
+        assert!(!Arc::ptr_eq(&moved.0, &undone.0));
+        assert_eq!(wait(&undone).0[0].y_pt, 841.89);
+        // A different Page for the same ID is not a cache hit (reload / revisit).
+        let revisited = worker.for_page(&Page::new(1), &style);
+        assert!(!Arc::ptr_eq(&undone.0, &revisited.0));
+    }
+
+    #[test]
+    fn one_waiting_job_is_replaced_and_close_discards_it() {
+        let mailbox: Mailbox = Arc::default();
+        let mut planner = GuidePlanner::default();
+        planner.mailbox = Some(mailbox.clone());
+        let style = PageStyle::default();
+        // Hold the worker out of this mailbox deterministically; the producer must never queue
+        // a second waiting snapshot or keep an older one in preference to a later exact frame.
+        let a = planner.for_page(&Page::new(1), &style);
+        let b = planner.for_page(&Page::new(2), &style);
+        let c = planner.for_page(&Page::new(3), &style);
+        {
+            let slot = mailbox.0.lock().unwrap();
+            let Job(input, ticket) = slot.waiting.as_ref().unwrap();
+            assert_eq!(input.id, 3);
+            assert!(Arc::ptr_eq(&ticket.0, &c.0));
+            assert!(!Arc::ptr_eq(&ticket.0, &a.0) && !Arc::ptr_eq(&ticket.0, &b.0));
+        }
+        drop(planner);
+        let slot = mailbox.0.lock().unwrap();
+        assert!(slot.closed && slot.waiting.is_none());
+    }
+
+    #[test]
+    fn capped_or_unsupported_source_is_not_partially_planned() {
+        let mut worker = GuidePlanner::default();
+        let mut page = Page::new(1);
+        let style = PageStyle::default();
+        let ys = vec![10.0; MAX_SAMPLES_PER_STROKE];
+        page.load((1..=17).map(|id| ink(id, &ys)).collect());
+        assert!(Input::capture(&page, Arc::new(style.clone())).is_none());
+        let ticket = worker.for_page(&page, &style);
+        assert!(ticket.ready().is_none() && worker.mailbox.is_none());
+        assert!(Arc::ptr_eq(&ticket.0, &worker.for_page(&page, &style).0));
+        // Len = 0 does not imply a cheap HashMap scan.
+        let mut sparse = Page::new(2);
+        sparse.items.reserve(MAX_INDEX_CAPACITY + 1);
+        assert!(Input::capture(&sparse, Arc::new(style.clone())).is_none());
+        let oversized = PageStyle::decode(&format!("unknown={}", "x".repeat(MAX_STYLE_BYTES)));
+        assert!(worker.for_page(&Page::new(1), &oversized).ready().is_none());
+        let mut invalid = Page::new(3);
+        let mut unknown = ink(1, &[10.0]);
+        unknown.body = Body::Unknown {
+            kind: 99,
+            asset: None,
+            data: Vec::new(),
+        };
+        invalid.load(vec![unknown]);
+        assert!(Input::capture(&invalid, Arc::new(style)).is_none());
+    }
+
+    #[test]
+    fn extracting_display_guides_does_not_change_style_ink_or_export_plan() {
+        let mut page = Page::new(4);
+        let items = vec![ink(5, &[824.0, 856.0])];
+        page.load(items.clone());
+        let style = PageStyle::default();
+        let stored_style = style.encode();
+        let store_bytes = encode_body(&page.items[&5].body);
+        let doc = ExportDocument::try_new(&[ExportPageInput {
+            page_id: 4,
+            style: &style,
+            items: &items,
+        }])
+        .unwrap();
+        let export = plan(&doc, ExportMode::A4).unwrap();
+        let without: Vec<_> = export.sheets().cloned().collect();
+        let mut worker = GuidePlanner::default();
+        let ticket = worker.for_page(&page, &style);
+        assert!(!wait(&ticket).0.is_empty());
+        assert_eq!(wait(&ticket).0.as_ref(), export.end_guides());
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(encode_body(&page.items[&5].body), store_bytes);
+        assert_eq!(style.encode(), stored_style);
+        assert_eq!(export.sheets().cloned().collect::<Vec<_>>(), without);
+    }
+
+    #[test]
+    #[ignore = "manual latency measurement; work limits are tested separately"]
+    fn measure_long_page_guides() {
+        let mut page = Page::new(1);
+        page.load(
+            (0..MAX_ITEMS)
+                .map(|i| {
+                    let y = 24.0 * i as f32 + 5.0;
+                    ink((i + 1) as Id, &[y; 8])
+                })
+                .collect(),
+        );
+        let style = Arc::new(PageStyle::default());
+        let mut captures = Vec::new();
+        let mut plans = Vec::new();
+        let mut guides = 0;
+        for _ in 0..15 {
+            let start = Instant::now();
+            let input = black_box(Input::capture(&page, style.clone()).unwrap());
+            captures.push(start.elapsed());
+            let start = Instant::now();
+            guides = black_box(input.compute().unwrap()).0.len();
+            plans.push(start.elapsed());
+        }
+        let mut worker = GuidePlanner::default();
+        let ticket = worker.for_page(&page, &style);
+        let _ = wait(&ticket);
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            let _ = black_box(worker.for_page(&page, &style));
+        }
+        let cache = start.elapsed() / 100_000;
+        captures.sort();
+        plans.sort();
+        println!("{} items, {} samples, {} A4 ends: capture median {:?}, max {:?}; plan median {:?}, max {:?}; cache {:?}/hit",
+            MAX_ITEMS, MAX_ITEMS * 8, guides, captures[7], captures[14], plans[7], plans[14], cache);
+    }
+}

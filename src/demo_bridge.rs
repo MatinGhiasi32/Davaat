@@ -10,6 +10,7 @@
 //! or Pending while the old frame remains valid for display. This is deliberately not the older
 //! desktop shell's promise to show adopted-but-unverified ink in a committed snapshot.
 
+use crate::demo_view::{GuidePlanner, GuideTicket, PageGuides};
 use crate::demo_view::{
     DemoView, Draft, Error as ViewError, Lift, Progress, ViewSample, Viewport, MAX_DRAFT_SAMPLES,
 };
@@ -101,8 +102,14 @@ pub struct Frame {
     pub ink: Vec<VisibleInk>,
     pub samples: usize,
     index_visits: usize,
+    guides: Option<GuideTicket>,
 }
 impl Frame {
+    /// Optional exact-page A4 display data. Pending/refused guides are not a frame error.
+    pub fn page_guides(&self) -> Option<&PageGuides> {
+        self.guides.as_ref()?.ready()
+    }
+
     /// A valid whole lift must also fit the next snapshot's pre-intersection index budget.
     #[doc(hidden)]
     pub fn lift_fits_index(&self, lift: &Stroke) -> bool {
@@ -1487,6 +1494,7 @@ fn owner_loop(
     before_work: &mut impl FnMut(),
 ) -> Stop {
     let mut serial = 0;
+    let mut guides = GuidePlanner::default();
     loop {
         let clock = signals.now.load(Ordering::Acquire).max(now);
         if signals.flush.swap(false, Ordering::AcqRel) {
@@ -1516,6 +1524,7 @@ fn owner_loop(
         serial = request.serial;
         now = now.max(request.now);
         before_work();
+        let mut guide_request = None;
         let result = match request.kind {
             Kind::Close => {
                 return Stop {
@@ -1531,7 +1540,14 @@ fn owner_loop(
                     now,
                 }
             }
-            Kind::Frame(tag) => ResultBody::Frame(live.frame(tag, now)),
+            Kind::Frame(tag) => ResultBody::Frame(live.frame(tag, now).map(|mut frame| {
+                if let (Some(page), Some(style)) = (live.editor.loaded_current_page(), live.editor.paper()) {
+                    let (ticket, request) = guides.prepare(page, style);
+                    frame.guides = Some(ticket);
+                    guide_request = request;
+                }
+                frame
+            })),
             Kind::Reserve(key) => ResultBody::Reserve(live.reserve(key, now)),
             Kind::Discard(key) => ResultBody::Discard(live.discard(key)),
             Kind::Adopt(key) => ResultBody::Adopt(live.adopt(key, now)),
@@ -1568,6 +1584,11 @@ fn owner_loop(
                     now,
                 }
             }
+        }
+        // The ordinary exact reply is already in its lane. Capturing a guide snapshot can
+        // never delay sending it, and there is no intervening editor work on this owner turn.
+        if let (Some(request), Some(page)) = (guide_request, live.editor.loaded_current_page()) {
+            guides.start(page, request);
         }
     }
 }
@@ -1934,7 +1955,7 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut out = Frame { tag, paper, ink: Vec::new(), samples: 0, index_visits: 0 };
+    let mut out = Frame { tag, paper, ink: Vec::new(), samples: 0, index_visits: 0, guides: None };
     // Overlay only the history entry's touched IDs, not the page. Unchanged items use the
     // original index; additions join its candidate stream according to their stored bounds.
     let base = page.view_candidates(rect).ok_or(FrameIssue::Unlocatable)?
@@ -2074,6 +2095,61 @@ mod tests {
         b.mark_presented(tag).unwrap();
         tag
     }
+    #[test]
+    fn a4_guides_use_offscreen_committed_ink_without_changing_proof_or_store() {
+        use crate::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        use crate::ink::Sample;
+        let t = Temp::new();
+        let mut editor = Editor::open(&t.file(), 0).unwrap();
+        let token = editor.reserve_contact(1, 0).unwrap();
+        editor.accept_stroke(token, Stroke {
+            color: [240, 240, 240], width_pt: 2.0, highlighter: false,
+            samples: vec![Sample { x: 25.0, y: 824.0, p: 0.75 }, Sample { x: 43.0, y: 856.0, p: 0.75 }],
+        }, 1).unwrap();
+        assert_eq!(editor.flush(2).contact.unwrap().phase, ContactPhase::Durable);
+        let page = editor.loaded_current_page().unwrap();
+        let id = page.id;
+        let stored = page.items.values().map(|item| item.as_ref().clone()).collect::<Vec<_>>();
+        let style = editor.paper().unwrap().clone();
+        let expected = plan(&ExportDocument::try_new(&[ExportPageInput {
+            page_id: id, style: &style, items: &stored,
+        }]).unwrap(), ExportMode::A4).unwrap();
+        assert!(matches!(editor.close(3), CloseOutcome::Closed(r) if r.clean()));
+
+        let (mut bridge, owner) = launch(t.file(), 4).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+        let tag = present(&mut bridge);
+        let frame = bridge.frame().unwrap();
+        assert!(frame.ink.is_empty(), "the cut-moving stroke must be offscreen");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let guides = loop {
+            if let Some(guides) = frame.page_guides() { break guides; }
+            assert!(Instant::now() < deadline, "guide worker did not publish");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(guides.visible(tag.spec.viewport, 3_000), expected.end_guides());
+        assert!(expected.end_guides()[0].y_pt < 824.0);
+        assert!(bridge.is_presented(tag), "guide completion must not retire paint proof");
+        bridge.try_close(5).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed {
+            cause: ExitCause::RequestedClose, recovery, contact: None,
+        } if recovery.clean()));
+
+        let editor = Editor::open(&t.file(), 6).unwrap();
+        assert_eq!(editor.paper(), Some(&style));
+        let page = editor.loaded_current_page().unwrap();
+        assert_eq!(page.id, id);
+        let reopened = page.items.values().map(|item| item.as_ref().clone()).collect::<Vec<_>>();
+        assert_eq!(reopened, stored);
+        let without_display = plan(&ExportDocument::try_new(&[ExportPageInput {
+            page_id: id, style: editor.paper().unwrap(), items: &reopened,
+        }]).unwrap(), ExportMode::A4).unwrap();
+        assert_eq!(without_display.end_guides(), expected.end_guides());
+        assert!(without_display.sheets().eq(expected.sheets()));
+        assert!(matches!(editor.close(7), CloseOutcome::Closed(r) if r.clean()));
+    }
+
     #[test]
     fn library_rejects_crossed_reply_class_or_wrong_proved_page() {
         for query_as_action in [true, false] {

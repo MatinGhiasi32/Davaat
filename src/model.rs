@@ -294,6 +294,10 @@ impl PageStyle {
     pub fn encode(&self) -> String {
         self.text.clone()
     }
+    /// Inspect the encoded style without allocating a copy.
+    pub(crate) fn encoded_text(&self) -> &str {
+        &self.text
+    }
     pub fn look(&self) -> &Look {
         &self.look
     }

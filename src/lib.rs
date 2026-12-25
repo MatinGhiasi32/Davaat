@@ -10,6 +10,7 @@ pub mod demo_bridge;
 pub mod demo_presets;
 pub mod demo_view;
 pub mod editor;
+pub mod export_layout;
 pub mod gate;
 pub mod ink;
 pub mod library;

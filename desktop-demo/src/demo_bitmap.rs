@@ -5,7 +5,7 @@
 //! Highlighters blend once per stroke and all go behind opaque ink, including the draft overlay.
 
 use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
-use crate::demo_view::{Viewport, MAX_DRAFT_SAMPLES};
+use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
 use nightink::model::{quantize, HIGHLIGHT_ALPHA};
 use std::ops::Range;
@@ -15,6 +15,9 @@ pub const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_VISIBLE_STROKES: usize = 4096;
 pub const MAX_FRAME_SAMPLES: usize = 131_072;
 const MAX_INK_WIDTH_PT: f32 = 256.0;
+const PDF_END_COLOR: [u8; 3] = [67, 75, 92];
+const PDF_DASH: usize = 8;
+const PDF_DASH_PERIOD: usize = 14;
 const MIN_PIXEL_RADIUS: f64 = 0.75;
 const MAX_INK_WORK: usize = 24 * 1024 * 1024; // candidate rows plus pixel tests
 
@@ -51,9 +54,64 @@ impl Layout {
     }
 }
 
+const ROW_WORDS: usize = (MAX_DIMENSION as usize).div_ceil(64);
+// One optional late refresh per exact view, at most 16 scanlines (256 KiB at maximum width).
+// Dense runs of nearer-than-usual ends use this prefix; the next normal paint can show all ends.
+const LATE_GUIDE_ROW_LIMIT: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GuideRows([u64; ROW_WORDS]);
+
+impl Default for GuideRows {
+    fn default() -> Self { Self([0; ROW_WORDS]) }
+}
+
+impl GuideRows {
+    pub(crate) fn from_plan(plan: &PageGuides, view: Viewport, height: u32) -> Self {
+        let mut rows = Self::default();
+        for guide in plan.visible(view, height.min(MAX_DIMENSION)) {
+            rows.insert(view.guide_y(guide.y_pt).floor() as usize);
+        }
+        rows
+    }
+
+    pub(crate) fn insert(&mut self, y: usize) {
+        self.0[y / 64] |= 1_u64 << (y % 64);
+    }
+
+    fn contains(&self, y: usize) -> bool {
+        self.0[y / 64] & (1_u64 << (y % 64)) != 0
+    }
+
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn is_empty(&self) -> bool { self.0.iter().all(|bits| *bits == 0) }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().filter(|(_, bits)| **bits != 0).flat_map(|(i, bits)| {
+            (0..64).filter(move |bit| bits & (1 << bit) != 0).map(move |bit| i * 64 + bit)
+        })
+    }
+}
+
+// Own the bytes across native calls; a reentrant ordinary paint can still borrow the live bitmap.
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+pub(crate) struct LateGuidePatch {
+    rows: GuideRows,
+    stride: usize,
+    bytes: Vec<u8>,
+}
+
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+impl LateGuidePatch {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.rows.iter().zip(self.bytes.chunks_exact(self.stride))
+    }
+}
+
 pub struct Bitmap {
     layout: Layout,
     bytes: Vec<u8>,
+    ink_rows: GuideRows,
 }
 
 impl Bitmap {
@@ -65,7 +123,7 @@ impl Bitmap {
     fn new(layout: Layout) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         overwrite_size(&mut bytes, layout.bytes)?;
-        Ok(Self { layout, bytes })
+        Ok(Self { layout, bytes, ink_rows: GuideRows::default() })
     }
 
     fn resize(&mut self, layout: Layout) -> Result<(), Error> {
@@ -75,6 +133,7 @@ impl Bitmap {
     }
 
     fn guides(&mut self, view: Viewport) {
+        self.ink_rows = GuideRows::default();
         let scale = view.scale();
         let spacing = f64::from(RULE_SPACING_PT);
         let step = spacing * scale;
@@ -99,6 +158,38 @@ impl Bitmap {
         }
     }
 
+    fn page_ends(&mut self, rows: &GuideRows) {
+        let stride = self.layout.stride;
+        let height = self.height() as usize;
+        for y in rows.iter().take_while(|y| *y < height) {
+            dash_row(&mut self.bytes[y * stride..(y + 1) * stride]);
+        }
+    }
+
+    /// Only completely ink-free raster rows are eligible, including for page-color strokes and
+    /// marker blends. A conservative candidate row may be skipped, but never overwritten.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn late_guide_patch(&self, desired: &GuideRows) -> Option<LateGuidePatch> {
+        let height = self.height() as usize;
+        let stride = self.stride();
+        let mut rows = GuideRows::default();
+        let mut n = 0;
+        for y in desired.iter().take_while(|y| *y < height)
+            .filter(|&y| !self.ink_rows.contains(y)).take(LATE_GUIDE_ROW_LIMIT)
+        {
+            rows.insert(y);
+            n += 1;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(n * stride).ok()?;
+        for y in rows.iter() {
+            let start = bytes.len();
+            bytes.extend_from_slice(&self.bytes[y * stride..(y + 1) * stride]);
+            dash_row(&mut bytes[start..]);
+        }
+        Some(LateGuidePatch { rows, stride, bytes })
+    }
+
     fn stroke(
         &mut self, view: Viewport, stroke: &Stroke, coverage: Option<(&mut [CoverageWord], usize)>, work: &mut usize,
     ) -> Result<(), Error> {
@@ -110,6 +201,9 @@ impl Bitmap {
         let (dx, dy, dr) = (b.x - a.x, b.y - a.y, b.r - a.r);
         let curve = dx * dx + dy * dy - dr * dr;
         segment_rows(self.layout, a, b, work, |y, cols| {
+            // The same charged row walker marks a conservative footprint, without touching
+            // ink geometry, blending, or spending a second pass over committed samples.
+            if !cols.is_empty() { self.ink_rows.insert(y); }
             let center_y = y as f64 + 0.5;
             let row = y * self.layout.stride;
             let py = center_y - a.y;
@@ -220,6 +314,14 @@ fn overwrite_size(bytes: &mut Vec<u8>, len: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn dash_row(row: &mut [u8]) {
+    let color = bgrx(PDF_END_COLOR);
+    for run in row.chunks_mut(PDF_DASH_PERIOD * 4) {
+        let len = run.len().min(PDF_DASH * 4);
+        for pixel in run[..len].chunks_exact_mut(4) { pixel.copy_from_slice(&color); }
+    }
+}
+
 fn bgrx([r, g, b]: [u8; 3]) -> [u8; 4] { [b, g, r, 0] }
 
 fn pixels(lo: f64, hi: f64, size: u32) -> Range<usize> {
@@ -316,6 +418,51 @@ impl Renderer {
     pub fn render(
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
     ) -> Result<(), Error> {
+        self.render_with_page_guides(width, height, view, committed, overlay, None)
+    }
+
+    /// Display only: redraw the background (including every old guide row), add the visible A4
+    /// ends, then composite markers and opaque ink over them. Damage paints read this same front.
+    pub fn render_with_page_guides(
+        &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
+        page_guides: Option<&PageGuides>,
+    ) -> Result<(), Error> {
+        let rows = page_guides.map_or_else(GuideRows::default, |g| GuideRows::from_plan(g, view, height));
+        self.render_with_rows(width, height, view, committed, overlay, &rows)
+    }
+
+    fn render_with_rows(
+        &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
+        rows: &GuideRows,
+    ) -> Result<(), Error> {
+        self.raster(width, height, view, committed, overlay, rows)?;
+        std::mem::swap(&mut self.front, &mut self.scratch);
+        Ok(())
+    }
+
+    /// Preserve A/B's drop-an-undrawable-preview fallback; it is unrelated to guides.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn render_with_preview(
+        &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], preview: Option<&Stroke>,
+        rows: &GuideRows,
+    ) -> Result<(), Error> {
+        if let Some(overlay) = preview {
+            if self.render_with_rows(width, height, view, committed, Some(overlay), rows).is_ok() { return Ok(()); }
+        }
+        self.render_with_rows(width, height, view, committed, None, rows)
+    }
+
+    /// Update the existing CPU front only after these exact scratch rows reached the display.
+    /// A frame/tag check is the caller's responsibility; never change any potential ink row.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn commit_late_guides(&mut self, rows: &GuideRows) {
+        if let Some(front) = self.front.as_mut() { front.page_ends(rows); }
+    }
+
+    fn raster(
+        &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
+        rows: &GuideRows,
+    ) -> Result<usize, Error> {
         let layout = Layout::checked(width, height)?;
         check_counts(committed, overlay, false)?;
         let strokes = || committed.iter().copied().chain(overlay);
@@ -324,6 +471,7 @@ impl Renderer {
             None => self.scratch.insert(Bitmap::new(layout)?),
         };
         target.guides(view);
+        target.page_ends(rows);
         let mut work = MAX_INK_WORK;
         let mut markers = strokes().filter(|s| s.highlighter).peekable();
         if markers.peek().is_some() {
@@ -341,8 +489,7 @@ impl Renderer {
         for stroke in strokes().filter(|s| !s.highlighter) {
             target.stroke(view, stroke, None, &mut work)?;
         }
-        std::mem::swap(&mut self.front, &mut self.scratch);
-        Ok(())
+        Ok(MAX_INK_WORK - work)
     }
 }
 
@@ -427,6 +574,152 @@ mod tests {
         let expected = frame.bytes().to_vec();
         r.render(43, 40, view(0.0), &[], None).unwrap();
         assert_eq!(r.front().unwrap().bytes(), expected);
+    }
+
+    fn a4_ends(strokes: &[Stroke]) -> PageGuides {
+        use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        use nightink::model::{Item, PageStyle};
+        let items: Vec<_> = strokes.iter().enumerate().map(|(i, s)| {
+            Item::ink(i as i64 + 1, i as i64, s.clone())
+        }).collect();
+        let doc = ExportDocument::try_new(&[ExportPageInput {
+            page_id: 1, style: &PageStyle::default(), items: &items,
+        }]).unwrap();
+        PageGuides::from_plan(&plan(&doc, ExportMode::A4).unwrap(), 1).unwrap()
+    }
+
+    #[test]
+    fn seven_wide_marker_passes_charge_the_same_near_limit_after_scroll_and_resize() {
+        // Scroll by 28 integral device pixels, preserving the near-limit fixture's subpixel row phase.
+        let v = Viewport::new(4.0 / 3.0, 21.0).unwrap();
+        let marks: Vec<_> = (0..100).map(|i| pt(150.0 + 3.0 * i as f32, 150.0, 0.5)).collect();
+        let pass = marker(&marks, crate::ink::mm_to_pt(50.0), INK);
+        let passes = [&pass; 7];
+        let plan = a4_ends(&vec![pass.clone(); 7]);
+        let no_rows = GuideRows::default();
+        let mut r = Renderer::default();
+        for (w, h) in [(800, 1160), (1000, 1250)] {
+            let rows = GuideRows::from_plan(&plan, v, h);
+            let y = rows.iter().next().expect("PDF end visible after scroll and after resize");
+            // Measure the actual renderer's charged loop, not an estimate or a second call
+            // to check_committed_frame. Each call is the one ordinary pass for its variant.
+            let plain = r.raster(w, h, v, &passes, None, &no_rows).unwrap();
+            let guided = r.raster(w, h, v, &passes, None, &rows).unwrap();
+            assert_eq!(guided, plain);
+            assert_eq!(plain, 25_144_812);
+            let rendered = r.scratch.as_ref().unwrap();
+            assert_eq!(&rendered.bytes()[y * rendered.stride()..y * rendered.stride() + 4], &bgrx(PDF_END_COLOR));
+        }
+    }
+
+    #[test]
+    fn bounded_late_rows_keep_even_invisible_ink_and_have_no_raster() {
+        let v = view(800.0);
+        let mut desired = GuideRows::default();
+        for y in 40..65 { desired.insert(y); }
+        // Paper-color ink must be protected too; comparing final colors would not prove it.
+        let invisible = Stroke { color: PAGE, ..pen(&[pt(5.5, 843.5, 0.75)], 2.0) };
+        let translucent = marker(&[pt(10.5, 846.5, 0.75)], 2.0, [180, 90, 30]);
+        let mut r = Renderer::default();
+        r.render(80, 90, v, &[&invisible, &translucent], None).unwrap();
+        let baseline = r.front().unwrap().bytes().to_vec();
+        let patch = r.front().unwrap().late_guide_patch(&desired).unwrap();
+        assert_eq!(patch.rows().count(), LATE_GUIDE_ROW_LIMIT);
+        let mut sent = GuideRows::default();
+        for (y, bytes) in patch.rows() {
+            assert_ne!(y, 43);
+            assert_ne!(y, 46);
+            assert_eq!(&bytes[..4], &bgrx(PDF_END_COLOR));
+            sent.insert(y);
+        }
+        r.commit_late_guides(&sent);
+        let updated = r.front().unwrap();
+        for y in 0..90 {
+            let row = y * updated.stride()..(y + 1) * updated.stride();
+            assert_eq!(updated.bytes()[row.clone()] == baseline[row], !sent.contains(y));
+        }
+    }
+
+    #[test]
+    fn dashed_a4_end_projects_to_exact_row_beneath_marker_and_opaque_draft() {
+        let mut r = Renderer::default();
+        let viewport = Viewport::new(1.7, 830.12).unwrap();
+        let guides = a4_ends(&[]);
+        let end = guides.visible(viewport, 60)[0].y_pt;
+        let row = viewport.guide_y(end).floor() as usize;
+        assert_eq!(end, 841.89);
+        r.render_with_page_guides(70, 60, viewport, &[], None, Some(&guides)).unwrap();
+        assert_eq!(pixel(&r, 4, row), bgrx(PDF_END_COLOR));
+        assert_ne!(pixel(&r, 10, row), bgrx(PDF_END_COLOR));
+        assert_ne!(pixel(&r, 4, row - 1), bgrx(PDF_END_COLOR));
+        assert_ne!(pixel(&r, 4, row + 1), bgrx(PDF_END_COLOR));
+
+        // The draft can write straight through the guide. It does not feed back into planning.
+        let y = end as f32;
+        let brush = marker(&[pt(2.6, y, 0.75)], 3.0, [180, 90, 30]);
+        r.render_with_page_guides(70, 60, viewport, &[&brush], None, Some(&guides)).unwrap();
+        let mut mixed = bgrx(PDF_END_COLOR);
+        for (dst, src) in mixed[..3].iter_mut().zip(bgrx(brush.color)) {
+            *dst = ((u16::from(*dst) * (100 - HIGHLIGHT_PERCENT) + u16::from(src) * HIGHLIGHT_PERCENT + 50) / 100) as u8;
+        }
+        assert_eq!(pixel(&r, 4, row), mixed);
+        let draft = pen(&[pt(2.6, y, 0.75)], 3.0);
+        r.render_with_page_guides(70, 60, viewport, &[&brush], Some(&draft), Some(&guides)).unwrap();
+        assert_eq!(pixel(&r, 4, row), bgrx(draft.color));
+        assert_eq!(guides.visible(viewport, 60)[0].y_pt, end);
+    }
+
+    #[test]
+    fn clipped_damage_copies_clear_reused_bitmap_rows_after_guide_moves_or_disappears() {
+        // Software equivalent of clipped presentation: update only the damaged rectangles from
+        // the newly published front; leave all other destination bytes untouched.
+        fn damage_row(screen: &mut [u8], front: &Bitmap, y: usize) {
+            for (x0, x1) in [(0, 7), (7, front.width() as usize)] {
+                let a = y * front.stride() + x0 * 4;
+                let b = y * front.stride() + x1 * 4;
+                screen[a..b].copy_from_slice(&front.bytes()[a..b]);
+            }
+        }
+        let viewport = view(800.0);
+        let old = a4_ends(&[]);
+        let moved = a4_ends(&[pen(&[pt(16.0, 824.0, 0.7), pt(21.0, 856.0, 0.7)], 2.0)]);
+        let y = |ends: &PageGuides| viewport.guide_y(ends.visible(viewport, 90)[0].y_pt).floor() as usize;
+        let (old_y, moved_y) = (y(&old), y(&moved));
+        assert!(moved_y < old_y);
+        let mut r = Renderer::default();
+        for _ in 0..2 {
+            r.render_with_page_guides(40, 90, viewport, &[], None, Some(&old)).unwrap();
+        }
+        let mut screen = r.front().unwrap().bytes().to_vec();
+        r.render_with_page_guides(40, 90, viewport, &[], None, Some(&moved)).unwrap();
+        let front = r.front().unwrap();
+        damage_row(&mut screen, front, old_y);
+        damage_row(&mut screen, front, moved_y);
+        assert_eq!(screen, front.bytes());
+        assert_ne!(pixel(&r, 3, old_y), bgrx(PDF_END_COLOR));
+        assert_eq!(pixel(&r, 3, moved_y), bgrx(PDF_END_COLOR));
+
+        r.render(40, 90, viewport, &[], None).unwrap();
+        let front = r.front().unwrap();
+        damage_row(&mut screen, front, moved_y);
+        assert_eq!(screen, front.bytes());
+        assert_ne!(pixel(&r, 3, moved_y), bgrx(PDF_END_COLOR));
+    }
+
+    #[test]
+    fn undrawable_preview_keeps_exact_committed_pixels_with_guides() {
+        let mut r = Renderer::default();
+        let v = view(800.0);
+        let guide = a4_ends(&[]);
+        let row = v.guide_y(guide.visible(v, 90)[0].y_pt).floor() as usize;
+        let stroke = pen(&[pt(4.5, 800.0 + row as f32 + 0.5, 0.75)], 2.0);
+        let bad = pen(&[pt(8.0, f32::NAN, 1.0)], 2.0);
+        r.render_with_page_guides(60, 90, v, &[&stroke], None, Some(&guide)).unwrap();
+        let baseline = r.front().unwrap().bytes().to_vec();
+        r.render_with_preview(60, 90, v, &[&stroke], Some(&bad), &GuideRows::from_plan(&guide, v, 90)).unwrap();
+        assert_eq!(r.front().unwrap().bytes(), baseline);
+        assert_eq!(pixel(&r, 4, row), bgrx(INK));
+        assert_eq!(pixel(&r, 15, row), bgrx(PDF_END_COLOR));
     }
 
     #[test]

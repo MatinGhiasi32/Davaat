@@ -19,6 +19,8 @@ mod demo_desktop;
 #[cfg(all(windows, feature = "nightink_demo"))]
 mod demo_input;
 pub mod demo_lifecycle;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod guide_paint;
 mod input_epoch;
 pub mod launch_args;
 #[cfg(all(windows, feature = "nightink_demo"))]

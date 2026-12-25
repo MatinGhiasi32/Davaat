@@ -10,10 +10,14 @@ use crate::ink::{mm_to_pt, Sample, Stroke};
 use crate::model::{Pen, PenKind};
 use crate::tool::{Contact, PenButtons, Step, Tool};
 
+mod page_guides;
+pub use page_guides::PageGuides;
+pub(crate) use page_guides::{GuidePlanner, GuideTicket};
+
 pub const MIN_SCALE: f64 = 1.0 / 64.0;
 pub const MAX_SCALE: f64 = 64.0;
 /// Numeric guard for f32 ink geometry and its downstream conversions, not a paper height.
-/// Page precision decreases at large offsets. There are no page breaks or edge clamping.
+/// Page precision decreases at large offsets. PDF guides never clamp the writing surface.
 pub const MAX_PAGE_POINT_PT: f64 = 16_777_216.0;
 pub const MAX_DRAFT_SAMPLES: usize = 4096;
 
@@ -53,6 +57,11 @@ impl Viewport {
 
     pub fn scale(self) -> f64 {
         self.scale
+    }
+
+    /// Project a planner-validated written-coordinate guide without rounding to f32.
+    pub fn guide_y(self, y_pt: f64) -> f64 {
+        (y_pt - self.scroll_y_pt) * self.scale
     }
 
     pub fn scroll_y_pt(self) -> f64 {

@@ -29,6 +29,8 @@ fn locatable(b: Rect) -> bool {
 pub struct Page {
     pub id: Id,
     pub items: HashMap<Id, Arc<Item>>,
+    /// A disposable, in-memory identity of this page instance and its current items.
+    pub(crate) guide_stamp: Arc<()>,
     bands: BTreeMap<i32, BTreeSet<(i64, Id)>>,
     unlocatable: usize,
     /// Every item met since the page was opened, so that background loading never brings back
@@ -60,6 +62,7 @@ impl Page {
                 self.insert(Arc::new(i));
             }
         }
+        if any { self.guide_stamp = Arc::new(()); }
         any
     }
 
@@ -85,9 +88,11 @@ impl Page {
     }
 
     pub fn apply(&mut self, e: &[Change]) {
+        let mut changed = false;
         for c in e {
             if let Change::Item { page, id, after, .. } = c {
                 if *page == self.id {
+                    changed = true;
                     self.seen.insert(*id);
                     self.remove(*id);
                     if let Some(i) = after {
@@ -96,6 +101,7 @@ impl Page {
                 }
             }
         }
+        if changed { self.guide_stamp = Arc::new(()); }
     }
 
     /// (z, id) of everything in a band, in stacking order.

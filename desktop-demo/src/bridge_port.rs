@@ -4,6 +4,7 @@ use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_lifecycle::{
     valid_stroke, Ack, Disposition, Edit, History, Port, Scope, Submit, Ticket, Token,
 };
+use crate::demo_view::PageGuides;
 use crate::ink::Stroke;
 use nightink::demo_bridge::{
     Bridge, ContactKey, Direction, FrameTag, HistoryKey, Quit, SavePhase, TryError, Update,
@@ -137,6 +138,11 @@ impl BridgePort {
             && self.presented == Some(actual)
             && matches!(self.work, Work::Idle))
         .then_some(actual)
+    }
+    fn ready_page_frame(&self, wanted: Visible) -> Option<&nightink::demo_bridge::Frame> {
+        let (actual, tag, FrameState::Ready) = self.frame? else { return None };
+        if self.failed || actual != wanted || self.scope != Some(wanted.scope) { return None; }
+        self.bridge.frame().filter(|frame| frame.tag == tag)
     }
     fn forget_frame(&mut self) {
         self.revoke_presentation();
@@ -664,6 +670,9 @@ impl DesktopPort for BridgePort {
                     }
         })?;
         with_strokes(frame, |strokes| consume(strokes, overlay))
+    }
+    fn page_guides(&self, wanted: Visible) -> Option<&PageGuides> {
+        self.ready_page_frame(wanted)?.page_guides()
     }
     fn try_snapshot<R>(
         &mut self,

@@ -1,7 +1,7 @@
 //! Window-to-transport interface; `BridgePort` is the production implementation.
 use crate::demo_bitmap::{MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
 use crate::demo_lifecycle::{Port, Scope};
-use crate::demo_view::Viewport;
+use crate::demo_view::{PageGuides, Viewport};
 use crate::ink::Stroke;
 use nightink::demo_bridge::{LibraryUpdate, LibraryVersion, RecoveryProof, TryError};
 use nightink::library::{LibraryAction, LibraryQuery};
@@ -51,6 +51,9 @@ pub trait DesktopPort: Port {
     /// Ready includes only committed, proved ink; volatile overlays are rendered separately.
     /// Unsupported visible content is Rejected, not silently omitted. Caller retains prior bitmap.
     fn try_snapshot<R>(&mut self, wanted: Visible, consume: impl FnOnce(Visible, &[&Stroke]) -> R) -> Snapshot<R>;
+    /// Optional display metadata for the exact authoritative frame. This lookup must not request
+    /// a frame, consume a paint receipt, or change contact admission.
+    fn page_guides(&self, _wanted: Visible) -> Option<&PageGuides> { None }
 
     /// Display only: an older proved base of the exact same geometry/scope plus a separate whole
     /// unverified overlay. A raster from this route must never produce a paint receipt.
