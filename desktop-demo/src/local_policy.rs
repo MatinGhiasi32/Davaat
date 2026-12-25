@@ -393,6 +393,45 @@ pub(crate) mod acl {
         PrivateFile,
     }
 
+    // Keep ownership distinct from ACE trustees: the servicing identity is never a Principal.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Owner {
+        Ordinary(Principal),
+        TrustedInstallerVolumeRoot,
+    }
+
+    pub(crate) fn is_trusted_installer_sid(sid: &[u8]) -> bool {
+        // Exact S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464.
+        // SID revision, count and big-endian NT authority, then six little-endian u32s.
+        const HEADER: [u8; 8] = [1, 6, 0, 0, 0, 0, 0, 5];
+        const SUBAUTHORITIES: [u32; 6] = [
+            80,
+            956_008_885,
+            3_418_522_649,
+            1_831_038_044,
+            1_853_292_631,
+            2_271_478_464,
+        ];
+        sid.len() == HEADER.len() + SUBAUTHORITIES.len() * 4
+            && sid.starts_with(&HEADER)
+            && sid[HEADER.len()..]
+                .chunks_exact(4)
+                .zip(SUBAUTHORITIES)
+                .all(|(bytes, authority)| bytes == authority.to_le_bytes())
+    }
+
+    // Called with the full validated descriptor owner's SID, never an ACE SID.
+    pub(crate) fn descriptor_owner(place: Place, ordinary: Principal, sid: &[u8]) -> Owner {
+        if place == Place::VolumeRootAfterPinnedUsers
+            && ordinary == Principal::Other
+            && is_trusted_installer_sid(sid)
+        {
+            Owner::TrustedInstallerVolumeRoot
+        } else {
+            Owner::Ordinary(ordinary)
+        }
+    }
+
     #[derive(Clone, Copy)]
     pub(crate) struct Rule {
         pub(crate) allow: bool,
@@ -427,7 +466,7 @@ pub(crate) mod acl {
 
     pub(crate) fn check(
         place: Place,
-        owner: Principal,
+        owner: Owner,
         protected: bool,
         rules: &[Rule],
     ) -> Result<(), &'static str> {
@@ -439,11 +478,19 @@ pub(crate) mod acl {
             _ => None,
         };
         // An untrusted owner could change the ACL even if there were no ordinary allow ACE.
-        if if ancestor_readable.is_some() {
-            owner == Principal::Other
-        } else {
-            owner != Principal::User
-        } {
+        let accepted_owner = match (place, owner) {
+            (Place::VolumeRootAfterPinnedUsers, Owner::TrustedInstallerVolumeRoot) => true,
+            (
+                Place::Ancestor | Place::VolumeRootAfterPinnedUsers,
+                Owner::Ordinary(Principal::User | Principal::System | Principal::Administrators),
+            ) => true,
+            (
+                Place::Root | Place::BackupDirectory | Place::PrivateFile,
+                Owner::Ordinary(Principal::User),
+            ) => true,
+            _ => false,
+        };
+        if !accepted_owner {
             return Err("Unsupported owner of demo storage or its ancestor");
         }
         if rules.is_empty() || rules.len() > 128 {
@@ -501,6 +548,15 @@ pub(crate) mod acl {
     mod tests {
         use super::*;
 
+        fn check(
+            place: Place,
+            owner: Principal,
+            protected: bool,
+            rules: &[Rule],
+        ) -> Result<(), &'static str> {
+            super::check(place, Owner::Ordinary(owner), protected, rules)
+        }
+
         fn rule(trustee: Principal, mask: u32, flags: u8) -> Rule {
             Rule {
                 allow: true,
@@ -516,6 +572,142 @@ pub(crate) mod acl {
                 Principal::Administrators,
             ]
             .map(|who| rule(who, FILE_ALL, flags))
+        }
+
+        // A complete, byte-encoded SID fixture, independent of the production field comparison.
+        const SERVICING_SID: [u8; 32] = [
+            0x01, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x50, 0x00, 0x00, 0x00, 0xb5, 0x89,
+            0xfb, 0x38, 0x19, 0x84, 0xc2, 0xcb, 0x5c, 0x6c, 0x23, 0x6d, 0x57, 0x00, 0x77, 0x6e,
+            0xc0, 0x02, 0x64, 0x87,
+        ];
+
+        #[test]
+        fn reported_acl_chain_accepts_trusted_installer_as_volume_owner_only() {
+            let root = Place::VolumeRootAfterPinnedUsers;
+            let actual_owner = descriptor_owner(root, Principal::Other, &SERVICING_SID);
+            let root_rules = [
+                rule(Principal::Other, 0x4, 0),
+                rule(Principal::Other, 0xe001_0000, TO_DESCENDANTS | INHERIT_ONLY),
+                rule(Principal::Other, 0x0012_00a9, 0),
+                rule(Principal::Other, 0x0010_00a1, 0),
+                rule(Principal::System, FILE_ALL, 0),
+                rule(Principal::Administrators, FILE_ALL, 0),
+            ];
+            assert_eq!(actual_owner, Owner::TrustedInstallerVolumeRoot);
+            assert!(super::check(root, actual_owner, true, &root_rules).is_ok());
+            assert!(check(root, Principal::Other, true, &root_rules).is_err());
+
+            let users = [
+                rule(Principal::Other, 0x0012_00a9, 0),
+                rule(Principal::Other, 0x0010_0021, 0),
+                rule(Principal::Other, 0xa000_0000, TO_DESCENDANTS | INHERIT_ONLY),
+                rule(Principal::System, FILE_ALL, 0),
+                rule(Principal::Administrators, FILE_ALL, 0),
+            ];
+            assert!(check(Place::Ancestor, Principal::System, true, &users).is_ok());
+            let profile = [
+                rule(Principal::Other, 0x0010_0020, 0),
+                rule(Principal::User, FILE_ALL, 0),
+                rule(Principal::System, FILE_ALL, 0),
+                rule(Principal::Administrators, FILE_ALL, 0),
+            ];
+            assert!(check(Place::Ancestor, Principal::System, true, &profile).is_ok());
+            for flags in [0, INHERITED] {
+                // AppData and Local, respectively
+                let lower = [
+                    rule(Principal::Other, 0x0012_00a9, flags),
+                    rule(Principal::User, FILE_ALL, flags),
+                    rule(Principal::System, FILE_ALL, flags),
+                    rule(Principal::Administrators, FILE_ALL, flags),
+                ];
+                assert!(check(Place::Ancestor, Principal::User, false, &lower).is_ok());
+            }
+        }
+
+        #[test]
+        fn servicing_owner_requires_complete_exact_sid_and_pinned_volume_role() {
+            let root = Place::VolumeRootAfterPinnedUsers;
+            let ordinary = Owner::Ordinary(Principal::Other);
+            for i in 0..SERVICING_SID.len() {
+                let mut near = SERVICING_SID;
+                near[i] ^= 1;
+                assert_eq!(
+                    descriptor_owner(root, Principal::Other, &near),
+                    ordinary,
+                    "byte {i}"
+                );
+            }
+            for i in 0..SERVICING_SID.len() {
+                assert_eq!(
+                    descriptor_owner(root, Principal::Other, &SERVICING_SID[..i]),
+                    ordinary
+                );
+            }
+            let mut extended = SERVICING_SID.to_vec();
+            extended.extend([0; 4]);
+            assert_eq!(
+                descriptor_owner(root, Principal::Other, &extended),
+                ordinary
+            );
+            for (place, protected, flags) in [
+                (Place::Ancestor, true, 0),
+                (Place::Root, true, TO_DESCENDANTS),
+                (Place::BackupDirectory, false, TO_DESCENDANTS | INHERITED),
+                (Place::PrivateFile, false, INHERITED),
+            ] {
+                let rules = private(flags);
+                assert!(check(place, Principal::User, protected, &rules).is_ok());
+                let owner = descriptor_owner(place, Principal::Other, &SERVICING_SID);
+                assert_eq!(owner, ordinary);
+                assert!(super::check(place, owner, protected, &rules).is_err());
+                assert!(
+                    super::check(place, Owner::TrustedInstallerVolumeRoot, protected, &rules)
+                        .is_err()
+                );
+            }
+        }
+
+        #[test]
+        fn servicing_owner_never_converts_its_foreign_ace_to_trusted_access() {
+            let root = Place::VolumeRootAfterPinnedUsers;
+            let owner = descriptor_owner(root, Principal::Other, &SERVICING_SID);
+            // SID classification for an ACE remains Other, even if its SID equals the owner.
+            let servicing_trustee = Principal::Other;
+            let trusted = rule(Principal::System, FILE_ALL, 0);
+            for mask in [
+                2,
+                0x10,
+                FILE_DELETE_CHILD,
+                0x100,
+                0x1_0000,
+                0x4_0000,
+                0x8_0000,
+                GENERIC_WRITE,
+                GENERIC_ALL,
+            ] {
+                let unsafe_allow = rule(servicing_trustee, mask | READ_ONLY, 0);
+                assert_eq!(
+                    super::check(root, owner, true, &[trusted, unsafe_allow]),
+                    Err("Another account or group can modify a demo storage ancestor")
+                );
+                let non_effective = Rule {
+                    flags: TO_DESCENDANTS | INHERIT_ONLY,
+                    ..unsafe_allow
+                };
+                assert!(super::check(root, owner, true, &[trusted, non_effective]).is_ok());
+            }
+            for (place, protected, flags) in [
+                (Place::Root, true, TO_DESCENDANTS),
+                (Place::BackupDirectory, false, TO_DESCENDANTS | INHERITED),
+                (Place::PrivateFile, false, INHERITED),
+            ] {
+                let mut rules = private(flags).to_vec();
+                rules.push(rule(servicing_trustee, READ_ONLY, flags));
+                assert_eq!(
+                    check(place, Principal::User, protected, &rules),
+                    Err("Private demo storage has an ACL entry for another account or group")
+                );
+            }
         }
 
         #[test]
@@ -760,7 +952,6 @@ fn adjacent_launcher_keeps_exact_arguments_and_process_status() {
             .any(|x| lower.contains(x))
     }));
 }
-
 
 #[cfg(test)]
 #[test]

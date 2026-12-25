@@ -189,6 +189,10 @@ impl Trustees {
         let bytes = unsafe { bounded_sid(sid, this.token.0.as_ptr(), size as usize) }?;
         // Save the SID alone (at the aligned buffer start) before moving this value.
         let offset = sid.0 as usize - this.token.0.as_ptr() as usize;
+        // The root-owner exception must not enter the ordinary trustee allowlist as User.
+        if acl::is_trusted_installer_sid(&this.token.0[offset..offset + bytes]) {
+            return Err("The Windows servicing identity cannot run the demo");
+        }
         this.token.0.copy_within(offset..offset + bytes, 0);
         for (kind, buffer) in [
             (WinLocalSystemSid, &mut this.system),
@@ -271,7 +275,10 @@ fn check_acl(file: &File, ids: &Trustees, place: acl::Place) -> Check<()> {
     {
         return Err("Invalid storage DACL bounds");
     }
-    unsafe { bounded_sid(owner, base, len) }?;
+    let owner_len = unsafe { bounded_sid(owner, base, len) }?;
+    // bounded_sid checked the complete SID and extent within the live descriptor.
+    let owner_bytes = unsafe { std::slice::from_raw_parts(owner.0.cast::<u8>(), owner_len) };
+    let owner = acl::descriptor_owner(place, ids.classify(owner), owner_bytes);
     let acl_size = usize::from(unsafe { (*dacl).AclSize });
     if !inside(base, len, dacl.cast(), acl_size) || !unsafe { IsValidAcl(dacl) }.as_bool() {
         return Err("Unsupported or invalid storage DACL");
@@ -317,12 +324,7 @@ fn check_acl(file: &File, ids: &Trustees, place: acl::Place) -> Check<()> {
             flags: head.AceFlags,
         });
     }
-    acl::check(
-        place,
-        ids.classify(owner),
-        control & SE_DACL_PROTECTED.0 != 0,
-        &rules,
-    )
+    acl::check(place, owner, control & SE_DACL_PROTECTED.0 != 0, &rules)
 }
 
 // SECURITY_DESCRIPTOR_REVISION (winnt.h). A stack-owned absolute descriptor and ACL are
