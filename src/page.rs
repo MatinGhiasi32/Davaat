@@ -21,11 +21,16 @@ pub fn bands_for(top: f32, bottom: f32) -> impl Iterator<Item = i32> {
     std::iter::once(TALL_BAND).chain(a..=b)
 }
 
+fn locatable(b: Rect) -> bool {
+    !b.is_empty() && [b.x0, b.y0, b.x1, b.y1].into_iter().all(f32::is_finite)
+}
+
 #[derive(Default)]
 pub struct Page {
     pub id: Id,
     pub items: HashMap<Id, Arc<Item>>,
     bands: BTreeMap<i32, BTreeSet<(i64, Id)>>,
+    unlocatable: usize,
     /// Every item met since the page was opened, so that background loading never brings back
     /// something edited or deleted meanwhile.
     seen: HashSet<Id>,
@@ -59,6 +64,7 @@ impl Page {
     }
 
     fn insert(&mut self, i: Arc<Item>) {
+        if !locatable(i.bounds) { self.unlocatable += 1; }
         let b = band_of(&i.bounds);
         self.bands.entry(b).or_default().insert((i.z, i.id));
         self.log.push((b, i.z, i.id, true));
@@ -69,6 +75,7 @@ impl Page {
 
     fn remove(&mut self, id: Id) {
         if let Some(i) = self.items.remove(&id) {
+            if !locatable(i.bounds) { self.unlocatable -= 1; }
             let b = band_of(&i.bounds);
             if let Some(s) = self.bands.get_mut(&b) {
                 s.remove(&(i.z, id));
@@ -94,6 +101,12 @@ impl Page {
     /// (z, id) of everything in a band, in stacking order.
     pub fn band(&self, b: i32) -> impl Iterator<Item = &Arc<Item>> {
         self.bands.get(&b).into_iter().flatten().map(|(_, id)| &self.items[id])
+    }
+
+    /// Index candidates without the intersection filter so a caller can bound work even
+    /// when a band is dense outside the requested x range. Invalid bounds have no safe region.
+    pub(crate) fn view_candidates(&self, r: Rect) -> Option<impl Iterator<Item = &Arc<Item>>> {
+        (self.unlocatable == 0).then(|| bands_for(r.y0, r.y1).flat_map(|b| self.band(b)))
     }
 
     /// Items whose bounds touch `r`.

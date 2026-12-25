@@ -33,8 +33,8 @@ const MAX_OUTSTANDING_BYTES: usize = 8 * 1024 * 1024;
 // One complete Held lift always fits once the earlier shadow has drained.
 const _: () = assert!(std::mem::size_of::<Op>() + std::mem::size_of::<Item>()
     + MAX_STROKE_SAMPLES * std::mem::size_of::<Sample>() <= MAX_OUTSTANDING_BYTES);
-const MAX_COORD: f32 = 1_000_000.0;
-const MAX_WIDTH: f32 = 512.0;
+pub(crate) const MAX_COORD: f32 = 1_000_000.0;
+pub(crate) const MAX_WIDTH: f32 = 512.0;
 
 /// Session generation binds the library/Store, not just its path or persisted identity. The item
 /// reservation also binds page, stacking position, and this occurrence of the caller's contact.
@@ -312,6 +312,9 @@ impl Editor {
 
     pub fn opened(&self) -> &OpenInfo { &self.opened }
     pub fn path(&self) -> &Path { &self.store.path }
+    pub(crate) fn opening_session(&self) -> u64 { self.session }
+    pub(crate) fn writer_available(&self) -> bool { !self.worker_lost }
+    pub(crate) fn loaded_current_page(&self) -> Option<&Page> { self.page.as_ref().filter(|p| p.loaded) }
     pub fn nodes(&self) -> impl Iterator<Item = &Node> { self.library.nodes.values() }
     pub fn page_id(&self) -> Option<Id> { self.page.as_ref().map(|p| p.id) }
     pub fn paper(&self) -> Option<&PageStyle> { self.library.nodes.get(&self.page_id()?).map(|n| &n.style) }
@@ -570,6 +573,22 @@ impl Editor {
         let result = daily_backup(&self.store.path);
         self.next_backup = self.now.saturating_add(if result.is_ok() { BACKUP_MS } else { BACKUP_ERROR_MS });
         match result { Ok(path) => BackupOutcome::Checked(path), Err(e) => BackupOutcome::Failed(e) }
+    }
+
+    /// Last exact ink intents for a custodian guarding a consuming close against unwinding.
+    /// A fallback is always nonclean and is never a replay authorization. The shadow is bounded.
+    pub(crate) fn ink_close_fallback(&self) -> Recovery {
+        let final_ink = final_ink_positions(self.submitted_start, &self.submitted);
+        let uncertain = self.submitted.iter().enumerate().filter_map(|(offset, op)| {
+            let index = self.submitted_start + offset as u64;
+            let id = ink_id(op)?;
+            (final_ink.get(&id) == Some(&index) && !self.verified_ink.contains(&index)
+                && !self.refused_positions.contains(&index)).then(|| op.clone())
+        }).collect();
+        let held = self.contact.as_ref().filter(|c| c.status.phase == ContactPhase::Held).and_then(ContactSlot::op);
+        let refused = self.refused.iter().filter(|r| ink_id(&r.refusal.op).is_some()).map(|r| r.refusal.clone()).collect();
+        Recovery { source: self.store.path.clone(), uncertain, held, refused, contact: self.contact_status(),
+            why: Some("owner failed while closing; final ink could not be verified".into()), ..Recovery::default() }
     }
 
     pub fn close(mut self, now: i64) -> CloseOutcome {

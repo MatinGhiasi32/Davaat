@@ -1,0 +1,504 @@
+//! Pure-data viewport and single pen contact for the continuous dark-page demo.
+//!
+//! The caller owns contact routing and the page. Draw a borrowed draft separately from committed
+//! ink. Only `Lift::Finished` is eligible for publication; a draft or cancelled stroke is not.
+
+pub use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
+use crate::defaults::PENS;
+use crate::ink::{mm_to_pt, Sample, Stroke};
+use crate::tool::{Contact, PenButtons, Step, Tool};
+
+pub const MIN_SCALE: f64 = 1.0 / 64.0;
+pub const MAX_SCALE: f64 = 64.0;
+/// Numeric guard for f32 ink geometry and its downstream conversions, not a paper height.
+/// Page precision decreases at large offsets. There are no page breaks or edge clamping.
+pub const MAX_PAGE_POINT_PT: f64 = 16_777_216.0;
+pub const MAX_DRAFT_SAMPLES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidScale,
+    InvalidScroll,
+    NonFinitePoint,
+    PointOutOfRange,
+    InvalidPressure,
+    InvalidTime,
+    ContactActive,
+    NoContact,
+    DraftFull,
+    DraftAllocation,
+}
+
+/// The view origin is `(0, scroll_y_pt)` on the page. Both axes retain their direction (y down).
+/// View units are supplied by the caller; scale is view units per page point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    scale: f64,
+    scroll_y_pt: f64,
+}
+
+impl Viewport {
+    pub fn new(scale: f64, scroll_y_pt: f64) -> Result<Self, Error> {
+        if !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
+            return Err(Error::InvalidScale);
+        }
+        if !(0.0..=MAX_PAGE_POINT_PT).contains(&scroll_y_pt) {
+            return Err(Error::InvalidScroll);
+        }
+        Ok(Self { scale, scroll_y_pt })
+    }
+
+    pub fn scale(self) -> f64 {
+        self.scale
+    }
+
+    pub fn scroll_y_pt(self) -> f64 {
+        self.scroll_y_pt
+    }
+
+    /// Out-of-view coordinates are allowed within the signed page-coordinate guard.
+    pub fn to_page(self, x: f64, y: f64) -> Result<(f32, f32), Error> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(Error::NonFinitePoint);
+        }
+        let (x, y) = (x / self.scale, self.scroll_y_pt + y / self.scale);
+        check_page_point(x, y)?;
+        Ok((x as f32, y as f32))
+    }
+
+    /// Inverse up to the precision of the supplied f32 page point.
+    pub fn to_view(self, x: f32, y: f32) -> Result<(f64, f64), Error> {
+        let (x, y) = (f64::from(x), f64::from(y));
+        if !x.is_finite() || !y.is_finite() {
+            return Err(Error::NonFinitePoint);
+        }
+        check_page_point(x, y)?;
+        Ok((x * self.scale, (y - self.scroll_y_pt) * self.scale))
+    }
+
+    fn sample(self, point: ViewSample) -> Result<Sample, Error> {
+        let (x, y) = self.to_page(point.x, point.y)?;
+        if !(0.0..=1.0).contains(&point.pressure) {
+            return Err(Error::InvalidPressure);
+        }
+        Ok(Sample { x, y, p: point.pressure })
+    }
+}
+
+fn check_page_point(x: f64, y: f64) -> Result<(), Error> {
+    let range = -MAX_PAGE_POINT_PT..=MAX_PAGE_POINT_PT;
+    if !(range.contains(&x) && range.contains(&y)) {
+        return Err(Error::PointOutOfRange);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewSample {
+    pub x: f64,
+    pub y: f64,
+    pub pressure: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsupported {
+    Lasso,
+    Eraser,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Draft,
+    Unsupported(Unsupported),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Lift {
+    Finished(Stroke),
+    Unsupported(Unsupported),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Cancelled {
+    /// Retained for inspection if there was a draft, even if it was blocked. Not a final stroke.
+    pub draft: Option<Stroke>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Draft<'a> {
+    pub stroke: &'a Stroke,
+    /// A blocked prefix stays visible for inspection, but cannot finish. Call `cancel` to clear it.
+    pub error: Option<Error>,
+}
+
+enum Phase {
+    Ink { stroke: Stroke, error: Option<Error> },
+    Unsupported(Unsupported),
+}
+
+struct Active {
+    contact: Contact,
+    last_ms: f64,
+    phase: Phase,
+}
+
+pub struct DemoView {
+    viewport: Viewport,
+    active: Option<Active>,
+}
+
+impl DemoView {
+    pub fn new(viewport: Viewport) -> Self {
+        Self { viewport, active: None }
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    /// Reject scroll and zoom until contact ends or is cancelled. Already recorded points are
+    /// never remapped. Schedule any deferred scroll in the caller, not here.
+    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), Error> {
+        if self.active.is_some() {
+            return Err(Error::ContactActive);
+        }
+        self.viewport = viewport;
+        Ok(())
+    }
+
+    pub fn draft(&self) -> Option<Draft<'_>> {
+        match &self.active.as_ref()?.phase {
+            Phase::Ink { stroke, error } => Some(Draft { stroke, error: *error }),
+            Phase::Unsupported(_) => None,
+        }
+    }
+
+    /// `now_ms` is caller-supplied, finite and nonnegative. It must not go backwards during
+    /// contact. Geometry is used only when drawing; unsupported gestures ignore it.
+    pub fn begin(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64) -> Result<Progress, Error> {
+        if self.active.is_some() {
+            return Err(Error::ContactActive);
+        }
+        if !now_ms.is_finite() || now_ms < 0.0 {
+            return Err(Error::InvalidTime);
+        }
+        let (contact, tool) = Contact::down(buttons, now_ms);
+        let (phase, progress) = match tool {
+            Tool::Draw => {
+                let sample = self.viewport.sample(point)?;
+                let mut samples = Vec::new();
+                push_sample(&mut samples, sample)?;
+                let pen = &PENS[0]; // First dark-mode pen: White.
+                let stroke = Stroke { samples, color: pen.color, width_pt: mm_to_pt(pen.width_mm), highlighter: false };
+                (Phase::Ink { stroke, error: None }, Progress::Draft)
+            }
+            Tool::Lasso => (Phase::Unsupported(Unsupported::Lasso), Progress::Unsupported(Unsupported::Lasso)),
+            Tool::Erase => (Phase::Unsupported(Unsupported::Eraser), Progress::Unsupported(Unsupported::Eraser)),
+        };
+        self.active = Some(Active { contact, last_ms: now_ms, phase });
+        Ok(progress)
+    }
+
+    pub fn update(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64) -> Result<Progress, Error> {
+        let viewport = self.viewport;
+        match self.advance(buttons, now_ms)? {
+            Phase::Ink { stroke, error } => {
+                let accepted = viewport.sample(point).and_then(|sample| push_sample(&mut stroke.samples, sample));
+                if let Err(cause) = accepted {
+                    *error = Some(cause);
+                    return Err(cause);
+                }
+                Ok(Progress::Draft)
+            }
+            Phase::Unsupported(kind) => Ok(Progress::Unsupported(*kind)),
+        }
+    }
+
+    /// Applies final tool state but does not append coordinates or lift pressure. Feed any last
+    /// valid in-contact geometry through `update` first. A down followed by lift is a one-point tap.
+    /// On a blocked draft the error is sticky and nothing moves out; the caller must cancel.
+    pub fn finish(&mut self, buttons: PenButtons, now_ms: f64) -> Result<Lift, Error> {
+        self.advance(buttons, now_ms)?;
+        match self.active.take().ok_or(Error::NoContact)?.phase {
+            Phase::Ink { stroke, .. } => Ok(Lift::Finished(stroke)),
+            Phase::Unsupported(kind) => Ok(Lift::Unsupported(kind)),
+        }
+    }
+
+    pub fn cancel(&mut self) -> Result<Cancelled, Error> {
+        let draft = match self.active.take().ok_or(Error::NoContact)?.phase {
+            Phase::Ink { stroke, .. } => Some(stroke),
+            Phase::Unsupported(_) => None,
+        };
+        Ok(Cancelled { draft })
+    }
+
+    fn advance(&mut self, buttons: PenButtons, now_ms: f64) -> Result<&mut Phase, Error> {
+        let active = self.active.as_mut().ok_or(Error::NoContact)?;
+        if let Phase::Ink { error: Some(cause), .. } = &active.phase {
+            return Err(*cause);
+        }
+        if !now_ms.is_finite() || now_ms < active.last_ms {
+            if let Phase::Ink { error, .. } = &mut active.phase {
+                *error = Some(Error::InvalidTime);
+            }
+            return Err(Error::InvalidTime);
+        }
+        active.last_ms = now_ms;
+        let step = active.contact.update(buttons, now_ms);
+        if matches!(active.phase, Phase::Ink { .. }) {
+            // Contact picks the button timing. Also suppress an eraser signal during a draw:
+            // Contact keeps its original tool in that case, but the demo must not draw with it.
+            let unsupported = if buttons.eraser {
+                Some(Unsupported::Eraser)
+            } else {
+                match step {
+                    Step::Use(Tool::Draw) => None,
+                    Step::Use(Tool::Erase) => Some(Unsupported::Eraser),
+                    Step::Use(Tool::Lasso) | Step::TurnIntoLasso | Step::FinishLasso | Step::Idle => {
+                        Some(Unsupported::Lasso)
+                    }
+                }
+            };
+            if let Some(kind) = unsupported {
+                // A tool conversion intentionally retracts the preview. Latch it through lift,
+                // even when Contact reports FinishLasso or Idle after button release.
+                active.phase = Phase::Unsupported(kind);
+            }
+        }
+        Ok(&mut active.phase)
+    }
+}
+
+fn push_sample(samples: &mut Vec<Sample>, point: Sample) -> Result<(), Error> {
+    if samples.len() >= MAX_DRAFT_SAMPLES {
+        return Err(Error::DraftFull);
+    }
+    samples.try_reserve(1).map_err(|_| Error::DraftAllocation)?;
+    samples.push(point);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIP: PenButtons = PenButtons { barrel: false, eraser: false };
+    const SIDE: PenButtons = PenButtons { barrel: true, eraser: false };
+    const BACK: PenButtons = PenButtons { barrel: false, eraser: true };
+
+    fn point(x: f64, y: f64, pressure: f32) -> ViewSample {
+        ViewSample { x, y, pressure }
+    }
+
+    fn demo() -> DemoView {
+        DemoView::new(Viewport::new(2.0, 100.0).unwrap())
+    }
+
+    fn finished(lift: Lift) -> Stroke {
+        let Lift::Finished(stroke) = lift else { panic!("expected a finished stroke") };
+        stroke
+    }
+
+    #[test]
+    fn defaults_match_the_project() {
+        assert_eq!((PAGE, RULE, MARGIN), (crate::defaults::PAGE, crate::defaults::RULE, crate::defaults::MARGIN));
+        assert_eq!(RULE_SPACING_PT, crate::defaults::RULE_SPACING_PT);
+        assert_eq!(RULE_WIDTH_PT, crate::defaults::RULE_WIDTH_PT);
+        assert_eq!(MARGIN_X_PT, crate::defaults::MARGIN_X_PT);
+    }
+
+    #[test]
+    fn viewport_maps_y_down_without_pagination() {
+        let view = Viewport::new(2.0, 10_000.0).unwrap();
+        assert_eq!(view.scale(), 2.0);
+        assert_eq!(view.scroll_y_pt(), 10_000.0);
+        assert_eq!(view.to_page(0.0, 0.0), Ok((0.0, 10_000.0)));
+        assert_eq!(view.to_page(-6.0, -4.0), Ok((-3.0, 9_998.0)));
+        assert_eq!(view.to_page(12.0, 1400.0), Ok((6.0, 10_700.0)));
+        assert_eq!(view.to_view(6.0, 10_700.0), Ok((12.0, 1400.0)));
+        let large = Viewport::new(0.5, 1_000_000.0).unwrap();
+        assert_eq!(large.to_view(-7.0, 1_000_001.0), Ok((-3.5, 0.5)));
+        assert_eq!(large.to_page(-3.5, 0.5), Ok((-7.0, 1_000_001.0)));
+    }
+
+    #[test]
+    fn invalid_scale_scroll_and_transform_overflow_are_explicit() {
+        for scale in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, MIN_SCALE / 2.0, MAX_SCALE * 2.0] {
+            assert_eq!(Viewport::new(scale, 0.0), Err(Error::InvalidScale));
+        }
+        for scroll in [f64::NAN, f64::INFINITY, -1.0, MAX_PAGE_POINT_PT + 1.0] {
+            assert_eq!(Viewport::new(1.0, scroll), Err(Error::InvalidScroll));
+        }
+        let view = Viewport::new(MIN_SCALE, MAX_PAGE_POINT_PT).unwrap();
+        assert_eq!(view.to_page(0.0, 0.0), Ok((0.0, MAX_PAGE_POINT_PT as f32)));
+        assert_eq!(view.to_page(0.0, f64::NAN), Err(Error::NonFinitePoint));
+        assert_eq!(view.to_page(f64::MAX, 0.0), Err(Error::PointOutOfRange));
+        assert_eq!(view.to_page(0.0, 1.0), Err(Error::PointOutOfRange));
+        assert_eq!(view.to_view(f32::INFINITY, 0.0), Err(Error::NonFinitePoint));
+        assert_eq!(view.to_view(-f32::MAX, 0.0), Err(Error::PointOutOfRange));
+        assert!(Viewport::new(MAX_SCALE, 0.0).is_ok());
+    }
+
+    #[test]
+    fn stroke_is_continuous_across_a_rejected_scroll_and_zoom() {
+        let mut d = demo();
+        assert_eq!(d.begin(point(2.0, 4.0, 0.0), TIP, 10.0), Ok(Progress::Draft));
+        let next = Viewport::new(4.0, 100_000.0).unwrap();
+        assert_eq!(d.set_viewport(next), Err(Error::ContactActive));
+        assert_eq!(d.viewport(), Viewport::new(2.0, 100.0).unwrap());
+        assert_eq!(d.update(point(6.0, 8.0, 1.0), TIP, 11.0), Ok(Progress::Draft));
+        let expected = [Sample { x: 1.0, y: 102.0, p: 0.0 }, Sample { x: 3.0, y: 104.0, p: 1.0 }];
+        let draft = d.draft().unwrap();
+        assert_eq!(draft.stroke.samples, expected);
+        assert_eq!(draft.error, None);
+        assert_eq!(finished(d.finish(TIP, 12.0).unwrap()).samples, expected);
+        assert!(d.draft().is_none());
+        assert_eq!(d.finish(TIP, 12.0), Err(Error::NoContact));
+        assert_eq!(d.set_viewport(next), Ok(()));
+        d.begin(point(4.0, 8.0, 0.5), TIP, 20.0).unwrap();
+        assert_eq!(d.draft().unwrap().stroke.samples, [Sample { x: 1.0, y: 100_002.0, p: 0.5 }]);
+    }
+
+    #[test]
+    fn tap_is_one_pressure_sample_and_uses_the_dark_pen() {
+        let mut d = demo();
+        d.begin(point(0.0, 0.0, 0.5), TIP, 1.0).unwrap();
+        let stroke = finished(d.finish(TIP, 1.0).unwrap());
+        assert_eq!(stroke.samples, [Sample { x: 0.0, y: 100.0, p: 0.5 }]);
+        assert_eq!(stroke.color, PENS[0].color);
+        assert_eq!(stroke.width_pt, mm_to_pt(PENS[0].width_mm));
+        assert!(!stroke.highlighter);
+    }
+
+    #[test]
+    fn cancel_returns_the_preview_but_does_not_finish_it() {
+        let mut d = demo();
+        d.begin(point(0.0, 0.0, 0.5), TIP, 1.0).unwrap();
+        let draft = d.draft().unwrap().stroke.clone();
+        assert_eq!(d.begin(point(2.0, 1.0, 0.9), TIP, 2.0), Err(Error::ContactActive));
+        assert_eq!(d.cancel(), Ok(Cancelled { draft: Some(draft) }));
+        assert!(d.draft().is_none());
+        assert_eq!(d.finish(TIP, 2.0), Err(Error::NoContact));
+        assert_eq!(d.cancel(), Err(Error::NoContact));
+        assert_eq!(d.begin(point(2.0, 1.0, 0.9), TIP, 3.0), Ok(Progress::Draft));
+    }
+
+    #[test]
+    fn initial_lasso_and_eraser_do_not_draw_after_releasing_buttons() {
+        let both = PenButtons { barrel: true, eraser: true };
+        for (buttons, kind) in [(SIDE, Unsupported::Lasso), (BACK, Unsupported::Eraser), (both, Unsupported::Eraser)] {
+            let mut d = demo();
+            assert_eq!(d.begin(point(f64::NAN, 0.0, f32::NAN), buttons, 1.0), Ok(Progress::Unsupported(kind)));
+            assert_eq!(d.update(point(3.0, 2.0, 0.5), TIP, 2.0), Ok(Progress::Unsupported(kind)));
+            assert_eq!(d.update(point(4.0, 2.0, 0.5), TIP, 3.0), Ok(Progress::Unsupported(kind)));
+            assert_eq!(d.set_viewport(Viewport::new(1.0, 0.0).unwrap()), Err(Error::ContactActive));
+            assert_eq!(d.finish(TIP, f64::NAN), Err(Error::InvalidTime));
+            assert!(d.draft().is_none());
+            assert_eq!(d.finish(TIP, 4.0), Ok(Lift::Unsupported(kind)));
+            d.begin(point(4.0, 2.0, 0.5), buttons, 5.0).unwrap();
+            assert_eq!(d.cancel(), Ok(Cancelled { draft: None }));
+            assert_eq!(d.begin(point(4.0, 2.0, 0.5), TIP, 6.0), Ok(Progress::Draft));
+        }
+    }
+
+    #[test]
+    fn late_button_conversion_retracts_draft_until_lift() {
+        let mut d = demo();
+        let p = point(2.0, 3.0, 0.5);
+        d.begin(p, TIP, 4.0).unwrap();
+        d.update(p, TIP, 23.0).unwrap();
+        assert_eq!(d.update(p, SIDE, 124.0), Ok(Progress::Unsupported(Unsupported::Lasso)));
+        assert!(d.draft().is_none());
+        assert_eq!(d.update(p, TIP, 125.0), Ok(Progress::Unsupported(Unsupported::Lasso)));
+        assert_eq!(d.update(p, TIP, 126.0), Ok(Progress::Unsupported(Unsupported::Lasso)));
+        assert_eq!(d.finish(TIP, 127.0), Ok(Lift::Unsupported(Unsupported::Lasso)));
+        d.begin(p, TIP, 130.0).unwrap();
+        assert_eq!(d.update(p, SIDE, 251.0), Ok(Progress::Draft)); // Outside Contact's grace period.
+        assert_eq!(finished(d.finish(TIP, 252.0).unwrap()).samples.len(), 2);
+    }
+
+    #[test]
+    fn tool_changes_during_draw_or_first_seen_on_lift_cannot_publish_ink() {
+        let mut d = demo();
+        let p = point(2.0, 3.0, 0.5);
+        d.begin(p, TIP, 3.0).unwrap();
+        assert_eq!(d.update(p, BACK, 300.0), Ok(Progress::Unsupported(Unsupported::Eraser)));
+        assert!(d.draft().is_none());
+        assert_eq!(d.update(p, TIP, 301.0), Ok(Progress::Unsupported(Unsupported::Eraser)));
+        assert_eq!(d.finish(TIP, 302.0), Ok(Lift::Unsupported(Unsupported::Eraser)));
+        for (buttons, kind) in [(SIDE, Unsupported::Lasso), (BACK, Unsupported::Eraser)] {
+            d.begin(p, TIP, 310.0).unwrap();
+            assert_eq!(d.finish(buttons, 320.0), Ok(Lift::Unsupported(kind)));
+            assert!(d.draft().is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_begin_does_not_create_contact() {
+        let mut d = demo();
+        assert_eq!(d.update(point(0.0, 0.0, 0.5), TIP, 0.0), Err(Error::NoContact));
+        assert_eq!(d.begin(point(0.0, 0.0, 1.01), TIP, 0.0), Err(Error::InvalidPressure));
+        assert_eq!(d.begin(point(f64::NAN, 0.0, 0.5), TIP, 0.0), Err(Error::NonFinitePoint));
+        assert_eq!(d.begin(point(0.0, 0.0, 0.5), TIP, f64::INFINITY), Err(Error::InvalidTime));
+        assert_eq!(d.begin(point(0.0, 0.0, 0.5), TIP, -1.0), Err(Error::InvalidTime));
+        assert!(d.draft().is_none());
+        assert_eq!(d.begin(point(0.0, 0.0, 0.5), TIP, 0.0), Ok(Progress::Draft));
+    }
+
+    #[test]
+    fn bad_draw_input_blocks_publication_and_keeps_all_prior_points() {
+        let valid = point(4.0, 2.0, 0.75);
+        for (bad, at, cause) in [
+            (point(f64::INFINITY, 0.0, 0.5), 6.0, Error::NonFinitePoint),
+            (point(0.0, f64::MAX, 0.5), 6.0, Error::PointOutOfRange),
+            (point(0.0, 0.0, f32::NAN), 6.0, Error::InvalidPressure),
+            (point(0.0, 0.0, -0.1), 6.0, Error::InvalidPressure),
+            (valid, 4.0, Error::InvalidTime),
+        ] {
+            let mut d = demo();
+            d.begin(point(0.0, 0.0, 0.5), TIP, 5.0).unwrap();
+            d.update(valid, TIP, 5.0).unwrap();
+            let prefix = d.draft().unwrap().stroke.clone();
+            assert_eq!(d.update(bad, TIP, at), Err(cause));
+            assert_eq!(d.update(valid, TIP, 7.0), Err(cause));
+            assert_eq!(d.finish(TIP, 8.0), Err(cause));
+            assert_eq!(d.draft(), Some(Draft { stroke: &prefix, error: Some(cause) }));
+            assert_eq!(d.cancel(), Ok(Cancelled { draft: Some(prefix) }));
+        }
+    }
+
+    #[test]
+    fn invalid_lift_keeps_the_draft_blocked() {
+        let mut d = demo();
+        d.begin(point(0.0, 0.0, 0.5), TIP, 5.0).unwrap();
+        assert_eq!(d.finish(TIP, f64::NEG_INFINITY), Err(Error::InvalidTime));
+        assert_eq!(d.finish(TIP, 6.0), Err(Error::InvalidTime));
+        assert_eq!(d.draft().unwrap().stroke.samples.len(), 1);
+        assert_eq!(d.draft().unwrap().error, Some(Error::InvalidTime));
+    }
+
+    #[test]
+    fn full_draft_finishes_at_limit_but_one_extra_point_blocks_it() {
+        for overflow in [false, true] {
+            let mut d = demo();
+            d.begin(point(0.0, 0.0, 0.5), TIP, 0.0).unwrap();
+            for i in 1..MAX_DRAFT_SAMPLES {
+                let x = i as f64;
+                d.update(point(x, x, 0.75), TIP, x).unwrap();
+            }
+            let prefix = d.draft().unwrap().stroke.clone();
+            assert_eq!(prefix.samples.len(), MAX_DRAFT_SAMPLES);
+            let end = MAX_DRAFT_SAMPLES as f64;
+            if overflow {
+                assert_eq!(d.update(point(end, end, 1.0), TIP, end), Err(Error::DraftFull));
+                assert_eq!(d.draft(), Some(Draft { stroke: &prefix, error: Some(Error::DraftFull) }));
+                assert_eq!(d.finish(TIP, end), Err(Error::DraftFull));
+                assert_eq!(d.cancel(), Ok(Cancelled { draft: Some(prefix) }));
+            } else {
+                assert_eq!(d.finish(TIP, end), Ok(Lift::Finished(prefix)));
+            }
+            assert!(d.draft().is_none());
+        }
+    }
+}
