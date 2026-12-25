@@ -7,8 +7,9 @@ use crate::demo_lifecycle::{
 use crate::ink::Stroke;
 use nightink::demo_bridge::{
     Bridge, ContactKey, Direction, FrameTag, HistoryKey, Quit, SavePhase, TryError, Update,
-    ViewSpec,
+    LibraryKey, LibraryResult, LibraryUpdate, LibraryVersion, RecoveryProof, ViewSpec,
 };
+use nightink::library::{LibraryAction, LibraryQuery};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,7 @@ enum Lease {
 #[derive(Clone, Copy)]
 enum Work {
     Idle,
+    Library { key: LibraryKey, action: bool },
     Ink {
         token: Token,
         key: ContactKey,
@@ -47,11 +49,14 @@ enum FrameState {
 
 pub struct BridgePort {
     bridge: Bridge,
-    scope: Scope,
+    scope: Option<Scope>,
+    recovery_scene: Option<(crate::demo_lifecycle::PaintTag, RecoveryProof)>,
+    recovery_presented: Option<(crate::demo_lifecycle::PaintTag, RecoveryProof)>,
     frame: Option<(Visible, FrameTag, FrameState)>,
     presented: Option<FrameTag>,
     work: Work,
     history_offer: Option<(Token, FrameTag)>,
+    library_reply: Option<LibraryUpdate>,
     failed: bool,
     save_warning: Option<&'static str>,
     #[cfg(test)]
@@ -64,22 +69,27 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+fn port_scope(s: nightink::demo_bridge::Scope) -> Option<Scope> {
+    Some(Scope { session: s.opening, library: s.opening, page: u64::try_from(s.page).ok()?, activation: s.activation })
+}
+
 impl BridgePort {
     /// Only after the launcher's exact successful Open reply, off the window event thread.
     pub fn opened(bridge: Bridge) -> Option<Self> {
-        let s = bridge.scope()?;
-        let scope = Scope {
-            session: s.opening,
-            library: s.opening,
-            page: u64::try_from(s.page).ok()?,
+        let scope = match bridge.scope() {
+            Some(s) => Some(port_scope(s)?),
+            None => { if bridge.library_version()?.scope.page.is_some() { return None; } None }
         };
         Some(Self {
             bridge,
             scope,
+            recovery_scene: None,
+            recovery_presented: None,
             frame: None,
             presented: None,
             work: Work::Idle,
             history_offer: None,
+            library_reply: None,
             failed: false,
             save_warning: None,
             #[cfg(test)]
@@ -104,6 +114,20 @@ impl BridgePort {
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
+    fn check_lift(&self, token: Token, stroke: &Stroke) -> Result<(), crate::demo_bitmap::Error> {
+        use crate::demo_bitmap::{check_committed_lift, Error};
+        let Work::Ink { token: reserved, key, lease: Lease::Asked(false) | Lease::Ready } = self.work else {
+            return Err(Error::InvalidStroke);
+        };
+        let Some((view, tag, FrameState::Ready)) = self.frame else { return Err(Error::InvalidStroke) };
+        if self.failed || reserved != token || tag != key.frame || Some(view.scope) != self.scope {
+            return Err(Error::InvalidStroke);
+        }
+        let frame = self.bridge.frame().filter(|f| f.tag == tag).ok_or(Error::InvalidStroke)?;
+        if !frame.lift_fits_index(stroke) { return Err(Error::SampleLimit); }
+        with_strokes(frame, |base| check_committed_lift(view.width, view.height, view.viewport, base, stroke))
+            .ok_or(Error::Allocation)?
+    }
     fn available(&self, generation: u64) -> Option<FrameTag> {
         let (visible, actual, FrameState::Ready) = self.frame? else {
             return None;
@@ -118,9 +142,25 @@ impl BridgePort {
         self.revoke_presentation();
         self.frame = None;
     }
+    fn sync_library_scope(&mut self) -> bool {
+        let next = match self.bridge.scope() {
+            Some(scope) => match port_scope(scope) { Some(s) => Some(s), None => { self.failed = true; return false } },
+            None if self.scope.is_none() && self.bridge.library_version().is_some_and(|v| v.scope.page.is_none()) => None,
+            None => { self.failed = true; return false },
+        };
+        if next != self.scope { self.scope = next; self.forget_frame(); }
+        true
+    }
     fn settle_reply(&mut self, reply: Update) -> Option<Ack> {
         match (self.work, reply) {
             (_, Update::Idle | Update::StaleFrame(_)) => None,
+            (Work::Library { key, action }, Update::Library(reply)) if key == reply.key => {
+                self.failed |= matches!(&reply.result, LibraryResult::Uncertain);
+                if !self.sync_library_scope() || self.library_reply.is_some() { self.failed = true; }
+                self.library_reply = Some(reply);
+                if !self.failed { self.work = Work::Idle; }
+                if action { self.forget_frame(); Some(Ack::FrameRetired) } else { None }
+            }
             (_, Update::FrameReady(key)) => {
                 if let Some((_, actual, state)) = &mut self.frame {
                     if *actual == key {
@@ -226,7 +266,23 @@ impl BridgePort {
                         self.work = Work::Idle;
                         Some(Ack::NoChange(ticket))
                     }
-                    // Do not assume a failed write was a harmless no-op. Retain the intent and owner.
+                    Err(nightink::demo_bridge::Reject::HistoryNeedsTargetPage) => {
+                        self.save_warning = Some("Open the original page to restore ink; nothing changed");
+                        self.work = Work::Idle;
+                        Some(Ack::NoChange(ticket))
+                    }
+                    Err(nightink::demo_bridge::Reject::HistoryNotDrawable) => {
+                        self.save_warning = Some("Undo or redo would exceed this view's drawing limits; nothing changed");
+                        self.work = Work::Idle;
+                        Some(Ack::NoChange(ticket))
+                    }
+                    Err(nightink::demo_bridge::Reject::Editor(nightink::editor::EditError::UnsupportedPage)) => {
+                        // Editor's history preflight proved no write for an inaccessible target.
+                        self.save_warning = Some("Undo or redo target is unavailable; recover its page to try again");
+                        self.work = Work::Idle;
+                        Some(Ack::NoChange(ticket))
+                    }
+                    // Do not assume any other failure was a harmless no-op. Retain the intent and owner.
                     Err(_) => {
                         self.failed = true;
                         Some(Ack::Offer(ticket, Disposition::Uncertain))
@@ -252,11 +308,10 @@ impl BridgePort {
                     adopted: true,
                 },
                 Update::Status(s),
-            ) => self.canonical(
-                ticket,
-                s.history.filter(|a| a.key == key).map(|a| a.phase),
-                s.save.blocked.is_some(),
-            ),
+            ) => {
+                self.sync_library_scope();
+                self.canonical(ticket, s.history.filter(|a| a.key == key).map(|a| a.phase), s.save.blocked.is_some())
+            }
             (_, _) => {
                 self.failed = true;
                 match self.work {
@@ -315,7 +370,7 @@ impl BridgePort {
 
 impl Port for BridgePort {
     fn try_begin_contact(&mut self, token: Token, generation: u64) -> bool {
-        if token.scope != self.scope {
+        if Some(token.scope) != self.scope {
             return false;
         }
         let Some(frame) = self.available(generation) else {
@@ -361,7 +416,7 @@ impl Port for BridgePort {
         }
     }
     fn stage_history(&mut self, token: Token, generation: u64) -> bool {
-        if token.scope != self.scope || self.history_offer.is_some() {
+        if Some(token.scope) != self.scope || self.history_offer.is_some() {
             return false;
         }
         let Some(frame) = self.available(generation) else {
@@ -375,11 +430,16 @@ impl Port for BridgePort {
             self.history_offer = None;
         }
     }
-    fn commit_presentation(&mut self, generation: u64) -> bool {
+    fn commit_presentation(&mut self, painted: crate::demo_lifecycle::PaintTag) -> bool {
+        if let Some((tag, proof)) = self.recovery_scene {
+            if self.failed || tag != painted || !matches!(self.work, Work::Idle) || self.bridge.mark_recovery_presented(proof).is_err() { return false; }
+            self.recovery_presented = Some((tag, proof));
+            return true;
+        }
         let Some((visible, tag, FrameState::Ready)) = self.frame else {
             return false;
         };
-        if self.failed || visible.generation != generation {
+        if self.failed || visible.generation != painted.generation {
             return false;
         }
         if self.bridge.mark_presented(tag).is_err() {
@@ -389,6 +449,8 @@ impl Port for BridgePort {
         true
     }
     fn revoke_presentation(&mut self) {
+        self.recovery_scene = None;
+        self.recovery_presented = None;
         self.presented = None;
         self.history_offer = None;
         self.bridge.revoke_presentation();
@@ -398,7 +460,7 @@ impl Port for BridgePort {
     }
 
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit {
-        if ticket.token.scope != self.scope {
+        if Some(ticket.token.scope) != self.scope {
             return Submit::Rejected;
         }
         match (edit, self.work) {
@@ -424,6 +486,10 @@ impl Port for BridgePort {
                         return Submit::Rejected;
                     }
                     Lease::Ready => {
+                        if let Err(why) = self.check_lift(token, stroke) {
+                            self.retire_contact(token);
+                            return Submit::InkNotDrawable(why);
+                        }
                         if self
                             .bridge
                             .publish_captured_lift(key, Arc::new(stroke.clone()))
@@ -466,7 +532,7 @@ impl Port for BridgePort {
                     History::Undo => Direction::Undo,
                     History::Redo => Direction::Redo,
                 };
-                match self.bridge.try_history(dir, self.now()) {
+                match self.bridge.try_history_checked(dir, self.now(), admit_history_frame) {
                     Ok(key) => {
                         self.work = Work::History {
                             ticket,
@@ -531,9 +597,41 @@ impl Port for BridgePort {
 }
 
 impl DesktopPort for BridgePort {
-    fn scope(&self) -> Scope {
+    fn scope(&self) -> Option<Scope> {
         self.scope
     }
+    fn stage_recovery_presentation(&mut self, tag: crate::demo_lifecycle::PaintTag, proof: RecoveryProof) -> bool {
+        if self.failed || !matches!(self.work, Work::Idle) || self.library_reply.is_some() { return false; }
+        self.forget_frame(); // A control-only scene never inherits any earlier ink/history proof.
+        self.recovery_scene = Some((tag, proof));
+        true
+    }
+    fn try_recovery_action(&mut self, tag: crate::demo_lifecycle::PaintTag, proof: RecoveryProof, action: LibraryAction) -> Result<(), TryError> {
+        if self.failed || !matches!(self.work, Work::Idle) || self.library_reply.is_some()
+            || self.recovery_presented != Some((tag, proof)) { return Err(TryError::Stale); }
+        let result = self.bridge.try_recovery_action(proof, action, self.now());
+        self.forget_frame();
+        let key = result?;
+        self.work = Work::Library { key, action: true };
+        Ok(())
+    }
+    fn library_version(&self) -> Option<&LibraryVersion> { self.bridge.library_version() }
+    fn try_library_query(&mut self, revision: u64, query: LibraryQuery) -> Result<(), TryError> {
+        if self.failed || !matches!(self.work, Work::Idle) || self.library_reply.is_some() { return Err(TryError::Busy); }
+        let key = self.bridge.try_library_query(revision, query, self.now())?;
+        if self.recovery_scene.is_some() || self.scope.is_none() { self.forget_frame(); }
+        self.work = Work::Library { key, action: false };
+        Ok(())
+    }
+    fn try_library_action(&mut self, revision: u64, generation: u64, action: LibraryAction) -> Result<(), TryError> {
+        if self.library_reply.is_some() { return Err(TryError::Busy); }
+        let tag = self.available(generation).ok_or(TryError::NotReady)?;
+        let key = self.bridge.try_library_action(revision, tag, action, self.now())?;
+        self.work = Work::Library { key, action: true };
+        self.forget_frame();
+        Ok(())
+    }
+    fn take_library_reply(&mut self) -> Option<LibraryUpdate> { self.library_reply.take() }
     fn has_unverified_ink(&self) -> bool {
         self.bridge.held_ink().is_some()
     }
@@ -549,7 +647,7 @@ impl DesktopPort for BridgePort {
         lift: Option<&Stroke>,
         consume: impl FnOnce(&[&Stroke], &Stroke) -> R,
     ) -> Option<R> {
-        if self.failed || wanted.scope != self.scope {
+        if self.failed || Some(wanted.scope) != self.scope {
             return None;
         }
         let overlay = lift
@@ -572,7 +670,7 @@ impl DesktopPort for BridgePort {
         wanted: Visible,
         consume: impl FnOnce(Visible, &[&Stroke]) -> R,
     ) -> Snapshot<R> {
-        if self.failed || wanted.scope != self.scope {
+        if self.failed || Some(wanted.scope) != self.scope {
             self.revoke_presentation();
             return Snapshot::Rejected;
         }
@@ -623,6 +721,12 @@ impl DesktopPort for BridgePort {
             }
         }
     }
+}
+
+fn admit_history_frame(frame: &nightink::demo_bridge::Frame) -> bool {
+    let spec = frame.tag.spec;
+    with_strokes(frame, |strokes| crate::demo_bitmap::check_committed_frame(spec.width, spec.height, spec.viewport, strokes))
+        .is_some_and(|result| result.is_ok())
 }
 
 fn with_strokes<R>(
@@ -765,3 +869,251 @@ mod custody {
 
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 pub(crate) use custody::FrontCustody;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::demo_bitmap::Renderer;
+    use crate::demo_lifecycle::PaintTag;
+    use crate::demo_view::Viewport;
+    use crate::ink::{mm_to_pt, Sample};
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::sqlite::Db;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!("nightink-admission-{}-{}",
+                std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn path(&self) -> PathBuf { self.0.join("demo.db") }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn wait<T>(mut step: impl FnMut() -> Option<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(result) = step() { return result; }
+            assert!(Instant::now() < until, "admission fixture transport deadline");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn open(path: &Path) -> (BridgePort, nightink::demo_bridge::Supervisor) {
+        let (mut bridge, owner) = nightink::demo_bridge::launch(path.to_owned(), 0).unwrap();
+        assert!(matches!(wait(|| match bridge.poll() { Update::Idle => None, update => Some(update) }), Update::Open(Ok(_))));
+        let mut port = BridgePort::opened(bridge).unwrap();
+        port.set_test_time(1);
+        (port, owner)
+    }
+    fn close(port: BridgePort, owner: nightink::demo_bridge::Supervisor) {
+        let mut bridge = port.into_bridge();
+        bridge.try_close(12_000).unwrap();
+        assert!(matches!(wait(|| match bridge.poll() { Update::Idle => None, update => Some(update) }), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), nightink::demo_bridge::OwnerExit::Closed { recovery, contact: None, .. } if recovery.clean()));
+    }
+    fn mark(xs: impl IntoIterator<Item = f32>) -> Stroke {
+        Stroke { highlighter: true, color: [250, 230, 15], width_pt: mm_to_pt(50.0),
+            samples: xs.into_iter().map(|x| Sample { x, y: 150.0, p: 0.5 }).collect() }
+    }
+    fn ticket(port: &BridgePort, serial: u64) -> Ticket {
+        Ticket { token: Token { scope: port.scope().unwrap(), serial }, attempt: 1 }
+    }
+    fn ack(port: &mut BridgePort) -> Ack {
+        wait(|| { port.try_drain(); port.try_ack() })
+    }
+    fn frame(port: &mut BridgePort, generation: u64, width: u32) -> (PaintTag, usize, Vec<u8>) {
+        let visible = Visible { scope: port.scope().unwrap(), generation,
+            viewport: Viewport::new(4.0 / 3.0, 0.0).unwrap(), width, height: 400 };
+        let (count, pixels) = wait(|| {
+            port.try_ack();
+            match port.try_snapshot(visible, |v, ink| {
+                let mut renderer = Renderer::default();
+                renderer.render(v.width, v.height, v.viewport, ink, None).unwrap();
+                (ink.len(), renderer.front().unwrap().bytes().to_vec())
+            }) {
+                Snapshot::Ready(result) => Some(result), Snapshot::Pending => None,
+                Snapshot::Rejected => panic!("expected drawable base"),
+            }
+        });
+        (PaintTag { generation, raster: generation }, count, pixels)
+    }
+    fn offer_history(port: &mut BridgePort, paint: PaintTag, ticket: Ticket, direction: History) -> Ack {
+        assert!(port.stage_history(ticket.token, paint.generation));
+        assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Queued);
+        assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Rejected);
+        ack(port)
+    }
+
+    #[test]
+    fn dense_off_right_band_refuses_the_extra_lift_before_publication() {
+        use nightink::model::{encode_ink, Item};
+        let tmp = Temp::new(); let path = tmp.path();
+        let editor = Editor::open(&path, 0).unwrap();
+        let page = editor.page_id().unwrap();
+        assert!(matches!(editor.close(0), CloseOutcome::Closed(r) if r.clean()));
+        let db = Db::open_existing(&path).unwrap();
+        let off_right = Item::ink(10, 0, mark([10_000.0]));
+        let b = off_right.bounds;
+        let data = encode_ink(off_right.stroke().unwrap());
+        db.run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<32767) \
+            INSERT INTO item SELECT i+10,?,1,i,?,?,?,?,0,NULL,0,? FROM n", &[
+            page.into(), f64::from(b.x0).into(), f64::from(b.y0).into(),
+            f64::from(b.x1).into(), f64::from(b.y1).into(), data.as_slice().into(),
+        ]).unwrap();
+        drop(db);
+        let (mut port, owner) = open(&path);
+        let first = frame(&mut port, 1, 800);
+        assert_eq!(first.1, 0);
+        assert!(port.commit_presentation(first.0));
+        let accepted = ticket(&port, 10);
+        assert!(port.try_begin_contact(accepted.token, first.0.generation));
+        wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
+        assert_eq!(port.try_submit(accepted, &Edit::Ink(mark([150.0]))), Submit::Queued);
+        assert_eq!(ack(&mut port), Ack::Offer(accepted, Disposition::Adopted));
+        port.set_test_time(1_000);
+        assert_eq!(ack(&mut port), Ack::Durable(accepted));
+        let full = frame(&mut port, 2, 800);
+        assert_eq!(full.1, 1);
+        assert!(port.commit_presentation(full.0));
+        let refused = ticket(&port, 11);
+        assert!(port.try_begin_contact(refused.token, full.0.generation));
+        wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
+        assert_eq!(port.try_submit(refused, &Edit::Ink(mark([160.0]))),
+            Submit::InkNotDrawable(crate::demo_bitmap::Error::SampleLimit));
+        assert!(!port.has_unverified_ink());
+        wait(|| { port.try_drain(); port.try_ack(); (!port.owner_needs_settlement()).then_some(()) });
+        let (_, count, same_pixels) = frame(&mut port, 3, 800);
+        assert_eq!(count, 1);
+        assert_eq!(same_pixels, full.2);
+        close(port, owner);
+        let db = Db::open_existing(&path).unwrap();
+        assert_eq!(db.int("SELECT count(*) FROM item", &[]).unwrap(), Some(32_768));
+        assert_eq!(db.int("SELECT count(*) FROM draft", &[]).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn marker_redo_requires_original_page_and_a_drawable_painted_view() {
+        use nightink::library::{LibraryAction as A, LibraryKind as K, LibraryReceipt, Placement};
+        use nightink::model::Id;
+        let tmp = Temp::new(); let path = tmp.path();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let a = editor.page_id().unwrap();
+        let pass = mark((0..100).map(|i| 150.0 + 3.0 * i as f32));
+        for i in 1..=7 {
+            let token = editor.reserve_contact(i as u64, i * 1_000).unwrap();
+            editor.accept_stroke(token, pass.clone(), i * 1_000 + 1).unwrap();
+            assert!(editor.flush(i * 1_000 + 700).waiting_ops == 0);
+        }
+        assert!(matches!(editor.close(8_000), CloseOutcome::Closed(r) if r.clean()));
+        let section = Db::open_existing(&path).unwrap().int("SELECT parent FROM node WHERE id=?", &[a.into()]).unwrap();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let b = editor.apply_library_action(A::Create { kind: K::Page, parent: section,
+            name: "Other page".into(), placement: Placement::End }, 2).unwrap().created.unwrap();
+        editor.select_page(b, 3).unwrap();
+        let token = editor.reserve_contact(8, 4).unwrap();
+        let unrelated = Stroke { width_pt: 1.0, highlighter: false, ..mark([200.0]) };
+        editor.accept_stroke(token, unrelated, 5).unwrap();
+        assert_eq!(editor.flush(700).waiting_ops, 0);
+        editor.select_page(a, 701).unwrap();
+        assert!(matches!(editor.close(702), CloseOutcome::Closed(r) if r.clean()));
+
+        let rows = |page: Id| {
+            let db = Db::open_existing(&path).unwrap();
+            let mut query = db.prepare("SELECT id,z,data FROM item WHERE page=? ORDER BY id").unwrap();
+            query.bind(&[page.into()]).unwrap();
+            let mut items = Vec::new();
+            while query.next().unwrap() { items.push((query.int(0), query.int(1), query.blob(2).to_vec())); }
+            items
+        };
+        let select = |port: &mut BridgePort, tag: PaintTag, id: Id| -> LibraryReceipt {
+            assert!(port.commit_presentation(tag));
+            let rev = port.library_version().unwrap().revision;
+            port.try_library_action(rev, tag.generation, A::SelectPage { id }).unwrap();
+            let reply = wait(|| { port.try_ack(); port.take_library_reply() });
+            let LibraryResult::Action(Ok(receipt)) = reply.result else { panic!("expected verified page selection") };
+            assert_eq!(receipt.page, Some(id));
+            receipt
+        };
+        let before_b = rows(b);
+        assert_eq!(before_b.len(), 1);
+        let (mut port, owner) = open(&path);
+        assert_eq!(port.scope().unwrap().page, a as u64);
+        let (first, count, _) = frame(&mut port, 1, 800);
+        assert_eq!(count, 7);
+        assert!(port.commit_presentation(first));
+        let tap = ticket(&port, 10);
+        assert!(port.try_begin_contact(tap.token, first.generation));
+        wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
+        // Client x=799 at 4/3 scale, close enough to the right clip to fit at 800 px.
+        assert_eq!(port.try_submit(tap, &Edit::Ink(mark([599.25]))), Submit::Queued);
+        assert_eq!(ack(&mut port), Ack::Offer(tap, Disposition::Adopted));
+        port.set_test_time(1_000);
+        assert_eq!(ack(&mut port), Ack::Durable(tap));
+        let original = rows(a);
+        assert_eq!(original.len(), 8);
+
+        let (narrow, count, durable_pixels) = frame(&mut port, 2, 800);
+        assert_eq!(count, 8);
+        assert!(port.commit_presentation(narrow));
+        let undo = ticket(&port, 11);
+        assert_eq!(offer_history(&mut port, narrow, undo, History::Undo), Ack::Offer(undo, Disposition::Adopted));
+        port.set_test_time(2_000);
+        assert_eq!(ack(&mut port), Ack::Durable(undo));
+        let without_tap = rows(a);
+        assert_eq!(without_tap.as_slice(), &original[..7]);
+
+        let (leave_a, _, _) = frame(&mut port, 3, 800);
+        select(&mut port, leave_a, b);
+        let (other, count, b_pixels) = frame(&mut port, 4, 1000);
+        assert_eq!(count, 1);
+        assert!(port.commit_presentation(other));
+        let wrong_page = ticket(&port, 12);
+        assert_eq!(offer_history(&mut port, other, wrong_page, History::Redo), Ack::NoChange(wrong_page));
+        assert_eq!(rows(a), without_tap);
+        assert_eq!(rows(b), before_b);
+        assert_eq!(port.scope().unwrap().page, b as u64);
+        assert!(!port.failed() && !port.owner_needs_settlement() && !port.has_unverified_ink());
+        assert_eq!(port.save_warning(), Some("Open the original page to restore ink; nothing changed"));
+        assert!(!port.commit_presentation(other));
+        assert!(!port.stage_history(wrong_page.token, other.generation));
+        let (leave_b, _, identical_b) = frame(&mut port, 5, 1000);
+        assert_eq!(identical_b, b_pixels);
+        select(&mut port, leave_b, a);
+
+        let (wide, count, pixels) = frame(&mut port, 6, 1000);
+        assert_eq!(count, 7);
+        assert!(port.commit_presentation(wide));
+        let redo = ticket(&port, 13);
+        assert_eq!(offer_history(&mut port, wide, redo, History::Redo), Ack::NoChange(redo));
+        assert_eq!(rows(a), without_tap);
+        assert_eq!(rows(b), before_b);
+        assert!(!port.failed() && !port.owner_needs_settlement() && !port.has_unverified_ink());
+        assert!(port.save_warning().unwrap().contains("drawing limits"));
+        assert!(!port.commit_presentation(wide));
+        assert!(!port.stage_history(redo.token, wide.generation));
+        let (_, count, same_pixels) = frame(&mut port, 7, 1000);
+        assert_eq!(count, 7);
+        assert_eq!(same_pixels, pixels);
+
+        let (fresh, _, _) = frame(&mut port, 8, 800);
+        assert!(port.commit_presentation(fresh));
+        let retry = ticket(&port, 14);
+        assert_eq!(offer_history(&mut port, fresh, retry, History::Redo), Ack::Offer(retry, Disposition::Adopted));
+        port.set_test_time(3_000);
+        assert_eq!(ack(&mut port), Ack::Durable(retry));
+        let (_, count, redone_pixels) = frame(&mut port, 9, 800);
+        assert_eq!(count, 8);
+        assert_eq!(redone_pixels, durable_pixels);
+        close(port, owner);
+        assert_eq!(rows(a), original);
+        assert_eq!(rows(b), before_b);
+    }
+}

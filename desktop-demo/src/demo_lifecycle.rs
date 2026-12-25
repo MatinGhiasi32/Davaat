@@ -7,14 +7,14 @@ use crate::paint_receipt::Provisional;
 use crate::tool::PenButtons;
 
 pub const DEMO_COORD_PT: f32 = 1_000_000.0;
-const MAX_DEMO_WIDTH_PT: f32 = 256.0;
+use nightink::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT;
 pub(crate) const MAX_ACCEPTED: usize = 4;
 const ACKS_PER_TURN: usize = 8;
 
 /// Supplied by the live bridge, unique to this opening, not a path hash. The bridge validates the
 /// same library and page on every command and maps Token once to any eventual editor reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Scope { pub session: u64, pub library: u64, pub page: u64 }
+pub struct Scope { pub session: u64, pub library: u64, pub page: u64, pub activation: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token { pub scope: Scope, pub serial: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub enum History { Undo, Redo }
 #[derive(Debug, PartialEq)]
 pub enum Edit { Ink(Stroke), History(History) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Submit { Queued, Full, Rejected }
+pub enum Submit { Queued, Full, Rejected, InkNotDrawable(crate::demo_bitmap::Error) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition { Adopted, Backpressure, Rejected, Uncertain }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub enum Ack {
 /// UI side only. All methods are bounded, nonblocking try-operations: no DB, locks that wait,
 /// synchronous barriers, channel waits, calls back into UI, or nested window dispatch. A queued
 /// offer holds a bounded copy independently of the UI original. Full/Rejected mean NO enqueue.
+/// `InkNotDrawable` is a local refusal before ink publication; the port retires the empty lease.
 /// Backpressure/Rejected prove no adoption and no live editor reservation (none or discard ack).
 /// Adopted means the editor owns the entire edit, not that it is proved or in a committed frame.
 /// Durable follows adoption for the same ticket and cannot mean queued, failed, or ambiguous.
@@ -57,7 +58,7 @@ pub trait Port {
     fn stage_history(&mut self, _token: Token, _generation: u64) -> bool { true }
     fn cancel_history(&mut self, _token: Token) {}
     /// Called only on the exact successful *final* paint recheck, never for a provisional probe.
-    fn commit_presentation(&mut self, _generation: u64) -> bool { true }
+    fn commit_presentation(&mut self, _tag: PaintTag) -> bool { true }
     fn revoke_presentation(&mut self) {}
     /// Volatile bridge discard may still be in flight after Life has no active contact.
     fn owner_needs_settlement(&self) -> bool { false }
@@ -97,9 +98,19 @@ pub struct Packet {
     pub captured_mouse: bool, // Checked against the window during this retrieved event.
 }
 
+/// Identity of a target in the exact successfully painted native scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaintHit { pub tag: PaintTag, pub index: usize }
+
+/// The controls region consumes input even when its pixels, target, or owner are not ready.
+#[derive(Clone, Copy)]
+pub(crate) enum Surface { Canvas, Controls(Option<PaintHit>) }
+
+#[derive(Clone, Copy)]
+enum Binding { Canvas(Token), Control(PaintHit) }
 #[derive(Clone, Copy)]
 struct Bound {
-    token: Token, start: Packet, last: Packet, last_turn: u64,
+    binding: Binding, start: Packet, last: Packet, last_turn: u64,
     occurrence_counter: u64, // Admitted Down / accepted Move only; zero means absent proof.
 }
 
@@ -128,7 +139,7 @@ impl PenDownVeto {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, LiftHeld, HandoffBlocked }
+pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, RasterLimit, RasterUnverified, LiftHeld, HandoffBlocked }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missed { FrameNotReady, EditorBusy, Closing, CaptureUnverified, ClockUnverified, PenUnreadable(PenFailure) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +158,8 @@ pub enum ExitReason { RequestedHandoff, LoopFailed, WindowDestroyed }
 
 pub struct Life<P: Port> {
     port: P,
-    scope: Scope,
+    scope: Option<Scope>,
+    recovery_opening: Option<(u64,u64)>,
     seq: u64,
     view: DemoView,
     contact: Option<Bound>,
@@ -161,6 +173,7 @@ pub struct Life<P: Port> {
     discard_retrieved: bool,
     lift_in_dispatch: Option<Device>,
     history_in_dispatch: bool,
+    control_in_dispatch: Option<(Device, PaintHit)>,
     closing: bool,
     loss: Option<Loss>,
     incomplete_cancelled: bool,
@@ -177,23 +190,37 @@ pub struct Life<P: Port> {
 
 impl<P: Port> Life<P> {
     pub fn new(scope: Scope, viewport: Viewport, port: P) -> Self {
+        Self::new_inner(Some(scope), None, viewport, port)
+    }
+    pub(crate) fn new_unadmitted(viewport: Viewport, port: P) -> Self {
+        Self::new_inner(None, None, viewport, port)
+    }
+    pub(crate) fn new_recovery(opening: u64, activation: u64, viewport: Viewport, port: P) -> Self {
+        Self::new_inner(None, Some((opening, activation)), viewport, port)
+    }
+    fn new_inner(scope: Option<Scope>, recovery_opening: Option<(u64,u64)>, viewport: Viewport, port: P) -> Self {
         Self {
-            port, scope, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
+            port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
-            discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false,
+            discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, incomplete_cancelled: false,
             handoff: false, pending: None, accepted: [None; MAX_ACCEPTED], wanted: Some(1),
             shown: None, provisional: None, save_failed: false, notice: Notice::NotReady, missed: None,
         }
     }
 
-    pub fn scope(&self) -> Scope { self.scope }
+    pub fn scope(&self) -> Option<Scope> { self.scope }
     pub fn viewport(&self) -> Viewport { self.view.viewport() }
     pub fn bound(&self) -> Option<Device> { self.contact.map(|b| b.start.device) }
+    pub(crate) fn control_needs_recheck(&self) -> bool { self.control_in_dispatch.is_some() }
+    pub(crate) fn set_pen(&mut self, pen: nightink::model::Pen) -> bool {
+        self.scope.is_some() && !self.dispatching && self.contact.is_none() && self.view.set_pen(pen).is_ok()
+    }
+    pub(crate) fn bound_to_control(&self) -> bool { self.contact.is_some_and(|b| matches!(b.binding, Binding::Control(_))) }
     /// Keep a just-staged lift visible to callback loss until its dispatch settles. Clearing at
     /// packet completion would prevent a matching sent loss from vetoing this unoffered edit.
     pub fn callback_pen_id(&self) -> Option<u32> {
-        match self.bound().or(self.lift_in_dispatch) {
+        match self.bound().or(self.lift_in_dispatch).or(self.control_in_dispatch.map(|(device, _)| device)) {
             Some(Device::Pen { id, .. }) => Some(id),
             _ => None,
         }
@@ -211,8 +238,17 @@ impl<P: Port> Life<P> {
     pub fn pending(&self) -> Option<&Pending> { self.pending.as_ref() }
     pub fn accepted(&self) -> impl Iterator<Item = Ticket> + '_ { self.accepted.iter().flatten().copied() }
     pub fn idle_for_edit(&self) -> bool {
-        !self.closing && self.contact.is_none() && self.pending.is_none()
-            && self.accepted.iter().any(Option::is_none) && self.is_current()
+        self.scope.is_some() && self.idle_for_gesture() && self.accepted.iter().any(Option::is_none)
+    }
+    fn idle_for_gesture(&self) -> bool {
+        !self.closing && self.contact.is_none() && self.pending.is_none() && self.is_current()
+    }
+    pub(crate) fn idle_for_capture(&self, surface: Surface) -> bool {
+        match surface {
+            Surface::Canvas => self.idle_for_edit(),
+            Surface::Controls(Some(_)) => self.idle_for_library(),
+            Surface::Controls(None) => false,
+        }
     }
 
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
@@ -224,6 +260,36 @@ impl<P: Port> Life<P> {
     }
     pub fn has_local_overlay(&self) -> bool { self.preview().is_some() || completed_overlay(self.pending.as_ref()).is_some() }
     pub fn preview(&self) -> Option<&Stroke> { self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke) }
+    /// Only a settled owner transition may replace the page scope; native clocks and fences live on.
+    pub(crate) fn change_scope(&mut self, next: Scope, viewport: Viewport) -> bool {
+        if Some(next) == self.scope { return true; }
+        let same_opening = if let Some(old) = self.scope {
+            next.session == old.session && next.library == old.library && Some(next.activation) == old.activation.checked_add(1)
+        } else {
+            self.recovery_opening.is_some_and(|(opening, activation)| next.session == opening && next.library == opening
+                && Some(next.activation) == activation.checked_add(1))
+        };
+        if !same_opening || self.dispatching || self.contact.is_some() || self.pending.is_some() || self.accepted().next().is_some() {
+            return false;
+        }
+        self.scope = Some(next);
+        self.recovery_opening = None;
+        self.view = DemoView::new(viewport);
+        self.invalidate();
+        true
+    }
+
+    pub(crate) fn idle_for_library(&self) -> bool {
+        self.idle_for_gesture() && self.accepted().next().is_none() && !self.port.owner_needs_settlement()
+            && self.loss.is_none() && !self.discard_retrieved && !self.save_failed
+    }
+
+    /// Called only following the final native paint/loss recheck. The staged Up is single use.
+    pub(crate) fn finish_control(&mut self, exact: Option<PaintTag>) -> Option<PaintHit> {
+        let (_, hit) = self.control_in_dispatch.take()?;
+        (self.dispatching && self.idle_for_library() && exact == Some(hit.tag)).then_some(hit)
+    }
+
     pub fn invalidate(&mut self) {
         self.port.revoke_presentation();
         self.wanted = self.wanted.and_then(|n| n.checked_add(1));
@@ -237,9 +303,25 @@ impl<P: Port> Life<P> {
         self.invalidate();
     }
     pub fn set_viewport(&mut self, viewport: Viewport) -> bool {
-        if self.closing || self.view.set_viewport(viewport).is_err() { return false; }
+        if self.scope.is_none() || self.closing || self.view.set_viewport(viewport).is_err() { return false; }
         self.invalidate();
         true
+    }
+
+    /// Wheel escape needs a settled page, but deliberately does not require paint authority.
+    /// A controls-only scene, or no scene yet, must not trap a dense page at this scroll origin.
+    pub(crate) fn can_scroll_page(&self) -> bool {
+        self.scope.is_some() && !self.closing && self.contact.is_none() && self.pending.is_none()
+            && self.accepted().next().is_none() && !self.port.owner_needs_settlement()
+            && self.loss.is_none() && !self.discard_retrieved && !self.save_failed
+    }
+
+    pub(crate) fn scroll_page(&mut self, delta_pt: f64) -> bool {
+        if self.dispatching || !self.can_scroll_page() || !delta_pt.is_finite() { return false; }
+        let old = self.viewport();
+        let max_y = f64::from(DEMO_COORD_PT) - f64::from(crate::demo_bitmap::MAX_DIMENSION) / old.scale();
+        let y = (old.scroll_y_pt() + delta_pt).clamp(0.0, max_y);
+        y != old.scroll_y_pt() && Viewport::new(old.scale(), y).is_ok_and(|view| self.set_viewport(view))
     }
 
     /// One bounded preflight per actually retrieved event, including queued input. A ready A ack
@@ -273,7 +355,7 @@ impl<P: Port> Life<P> {
     pub fn presentation_after(&mut self, probe: PaintProbe) -> ReceiptAction {
         let Some(stage) = self.provisional.take() else { return ReceiptAction::Keep };
         let matches = probe.matches(stage.tag, self.wanted);
-        if !matches || self.discard_retrieved || !self.port.commit_presentation(stage.tag.generation) {
+        if !matches || self.discard_retrieved || !self.port.commit_presentation(stage.tag) {
             self.rollback_presentation(stage);
             if !matches && stage.previously_shown != Some(stage.tag.generation) {
                 self.during_dispatch(false, true);
@@ -311,6 +393,7 @@ impl<P: Port> Life<P> {
         self.packet_used = false;
         self.lift_in_dispatch = None;
         self.history_in_dispatch = false;
+        self.control_in_dispatch = None;
         self.discard_retrieved = lost || next.is_none();
         self.signals(close, self.discard_retrieved);
     }
@@ -326,9 +409,11 @@ impl<P: Port> Life<P> {
         self.discard_retrieved = false;
         self.lift_in_dispatch = None;
         self.history_in_dispatch = false;
+        self.control_in_dispatch = None;
     }
     fn signals(&mut self, close: bool, lost: bool) {
         self.closing |= close;
+        if lost || self.closing { self.control_in_dispatch = None; }
         if lost {
             if let Some(stage) = self.provisional { self.rollback_presentation(stage); }
             self.lose_contact();
@@ -372,6 +457,10 @@ impl<P: Port> Life<P> {
     /// Veto-only candidate state from exact-window sent notifications, after native decode and
     /// ordinary loss signals were folded. Still preserve typed non-pen and unreadable outcomes.
     pub fn pen_retrieved_candidate(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto) {
+        self.pen_retrieved_surface(message, outcome, candidate, Surface::Canvas);
+    }
+
+    pub(crate) fn pen_retrieved_surface(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto, surface: Surface) {
         if !self.dispatching || self.packet_used { return; }
         let bound = self.contact.filter(|b| matches!(b.start.device, Device::Pen { id, .. } if id == message.id));
         let outcome = match outcome {
@@ -396,7 +485,7 @@ impl<P: Port> Life<P> {
         match outcome {
             PenRead::Decoded(p) => {
                 // Proven unbound hover is not an edit or native evidence for a held contact.
-                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() { self.packet(p); }
+                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() { self.packet_on(p, surface); }
             }
             PenRead::KnownNonPen => {
                 if bound.is_some_and(|b| !older(message.queued_ms, b.start.queued_ms)) {
@@ -427,7 +516,9 @@ impl<P: Port> Life<P> {
         }
     }
 
-    pub fn packet(&mut self, p: Packet) {
+    pub fn packet(&mut self, p: Packet) { self.packet_on(p, Surface::Canvas); }
+
+    pub(crate) fn packet_on(&mut self, p: Packet, surface: Surface) {
         if !self.dispatching || self.packet_used { return; }
         self.packet_used = true;
         let prior_floor = self.fence;
@@ -462,7 +553,7 @@ impl<P: Port> Life<P> {
                 }
                 return;
             }
-            self.start(p);
+            self.start(p, surface);
             return;
         }
         let Some(bound) = self.contact else {
@@ -491,6 +582,25 @@ impl<P: Port> Life<P> {
             return;
         }
         self.observe_queue(p.queued_ms);
+        if let Binding::Control(control) = bound.binding {
+            if !matches!(surface, Surface::Controls(Some(hit)) if hit == control)
+                || p.buttons.barrel || p.buttons.eraser || self.closing
+            {
+                self.lose_contact();
+                return;
+            }
+            self.epochs.record_tail(p);
+            if p.kind == Kind::Up {
+                self.contact = None;
+                self.control_in_dispatch = Some((p.device, control));
+                self.notice = Notice::Idle;
+            } else {
+                let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
+                self.contact = Some(Bound { last: p, last_turn: self.turn, occurrence_counter, ..bound });
+            }
+            return;
+        }
+        let Binding::Canvas(token) = bound.binding else { return };
         if let Some(point) = p.point {
             if !same_sample(p, bound.last) {
                 match self.view.update(point, p.buttons, f64::from(age)) {
@@ -512,13 +622,13 @@ impl<P: Port> Life<P> {
                 self.lift_in_dispatch = Some(p.device);
                 let valid = valid_stroke(&stroke);
                 self.pending = Some(Pending {
-                    ticket: Ticket { token: bound.token, attempt: 0 }, edit: Edit::Ink(stroke),
+                    ticket: Ticket { token: token, attempt: 0 }, edit: Edit::Ink(stroke),
                     hold: if valid { Hold::Retryable } else { Hold::Rejected },
                 });
-                if !valid { self.port.retire_contact(bound.token); }
+                if !valid { self.port.retire_contact(token); }
                 self.notice = if valid { Notice::LiftHeld } else { Notice::Invalid };
             }
-            Ok(Lift::Unsupported(_)) => { self.epochs.record_tail(p); self.contact = None; self.port.retire_contact(bound.token); self.notice = Notice::Unsupported; }
+            Ok(Lift::Unsupported(_)) => { self.epochs.record_tail(p); self.contact = None; self.port.retire_contact(token); self.notice = Notice::Unsupported; }
             Err(_) => { self.lose_contact(); self.notice = Notice::Invalid; }
         }
     }
@@ -543,7 +653,7 @@ impl<P: Port> Life<P> {
     fn observe_queue(&mut self, time: u32) {
         if self.fence.is_none_or(|last| strictly_after(time, last)) { self.fence = Some(time); }
     }
-    fn start(&mut self, p: Packet) {
+    fn start(&mut self, p: Packet, surface: Surface) {
         let Some(point) = p.point.filter(|_| p.verified_start) else {
             self.miss(Missed::CaptureUnverified, Notice::NotReady); return;
         };
@@ -555,9 +665,20 @@ impl<P: Port> Life<P> {
         let pen_admission = if p.device == Device::Mouse { self.epochs.admit(admission); None } else { Some(admission) };
         if self.closing { self.miss(Missed::Closing, Notice::Closing); return; }
         if !self.is_current() { self.miss(Missed::FrameNotReady, Notice::NotReady); return; }
-        if !self.idle_for_edit() { self.miss(Missed::EditorBusy, Notice::Busy); return; }
+        if !self.idle_for_capture(surface) {
+            if matches!(surface, Surface::Canvas) && self.scope.is_some() { self.miss(Missed::EditorBusy, Notice::Busy); }
+            return;
+        }
         if p.device == Device::Mouse && !p.captured_mouse {
             self.miss(Missed::CaptureUnverified, Notice::NotReady); return;
+        }
+        if let Surface::Controls(hit) = surface {
+            let Some(control) = hit.filter(|hit| Some(hit.tag.generation) == self.shown) else { return };
+            if self.provisional.is_some() || !self.idle_for_library() || p.buttons.barrel || p.buttons.eraser { return; }
+            if let Some(admission) = pen_admission { self.epochs.admit(admission); }
+            self.contact = Some(Bound { binding: Binding::Control(control), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.missed = None;
+            return;
         }
         let Some(token) = self.next_token() else { self.miss(Missed::EditorBusy, Notice::Busy); return };
         match self.view.begin(point, p.buttons, 0.0) {
@@ -568,7 +689,7 @@ impl<P: Port> Life<P> {
                     return;
                 }
                 if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-                self.contact = Some(Bound { token, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+                self.contact = Some(Bound { binding: Binding::Canvas(token), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
                 self.missed = None;
                 self.progress(progress);
             }
@@ -580,8 +701,9 @@ impl<P: Port> Life<P> {
         self.notice = notice;
     }
     fn next_token(&mut self) -> Option<Token> {
+        let scope = self.scope?;
         self.seq = self.seq.checked_add(1)?;
-        Some(Token { scope: self.scope, serial: self.seq })
+        Some(Token { scope, serial: self.seq })
     }
     fn progress(&mut self, p: Progress) {
         self.notice = match p { Progress::Draft => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
@@ -589,12 +711,12 @@ impl<P: Port> Life<P> {
     fn lose_contact(&mut self) { self.lose_with(Loss::Contact); }
     fn lose_with(&mut self, reason: Loss) {
         let preview = self.contact.take();
-        if let Some(contact) = preview {
+        let lost_preview = if let Some(Binding::Canvas(token)) = preview.map(|contact| contact.binding) {
             self.incomplete_cancelled = true;
             let _ = self.view.cancel();
-            self.port.retire_contact(contact.token);
-        }
-        let lost_preview = preview.is_some();
+            self.port.retire_contact(token);
+            true
+        } else { false };
         // A lift is not eligible until its retrieved event is disposed. Loss inside that event
         // still vetoes it, but never touches an older completed or in-flight stroke.
         let lost_lift = self.dispatching && self.lift_in_dispatch.take().is_some();
@@ -656,6 +778,17 @@ impl<P: Port> Life<P> {
             Submit::Queued => { p.ticket = next; p.hold = Hold::InFlight; }
             Submit::Full => {}
             Submit::Rejected => self.reject(),
+            Submit::InkNotDrawable(why) if matches!(p.edit, Edit::Ink(_)) => {
+                // The exact reservation is being discarded empty; there is no offered edit
+                // to retain or replay. Leave the prior committed page and history intact.
+                use crate::demo_bitmap::Error;
+                self.pending = None;
+                self.notice = match why {
+                    Error::SampleLimit | Error::WorkLimit => Notice::RasterLimit,
+                    _ => Notice::RasterUnverified,
+                };
+            }
+            Submit::InkNotDrawable(_) => self.reject(),
         }
     }
     fn ack(&mut self, ack: Ack) {
@@ -752,8 +885,115 @@ fn completed_overlay(pending: Option<&Pending>) -> Option<&Stroke> {
     match &pending?.edit { Edit::Ink(stroke) if valid_stroke(stroke) => Some(stroke), _ => None }
 }
 pub(crate) fn valid_stroke(s: &Stroke) -> bool {
-    !s.highlighter && s.width_pt > 0.0 && s.width_pt <= MAX_DEMO_WIDTH_PT
+    s.width_pt > 0.0 && s.width_pt <= MAX_DEMO_STROKE_WIDTH_PT
         && !s.samples.is_empty() && s.samples.len() <= MAX_DRAFT_SAMPLES
         && s.samples.iter().all(|p| p.x.abs() <= DEMO_COORD_PT && p.y.abs() <= DEMO_COORD_PT
             && (0.0..=1.0).contains(&p.p))
+}
+
+
+// Platform-independent state of the owner-proved list shown by the Windows browser.
+pub(crate) mod control_list {
+    use super::{Close, Life};
+    use crate::demo_adapter::DesktopPort;
+    use nightink::demo_bridge::{LibraryResult, LibraryUpdate, RecoveryProof};
+    use nightink::library::{LibraryError, LibraryKind, LibraryQuery, LibrarySnapshot};
+    use nightink::model::Id;
+
+    #[derive(Default)]
+    enum QueryState {
+        #[default]
+        Idle,
+        Current(LibraryQuery),
+        Retired, // Still drain the exact reply before asking again, even for the same query.
+    }
+
+    #[derive(Default)]
+    pub(crate) struct ControlList {
+        proved: Option<(LibraryQuery, LibrarySnapshot, RecoveryProof)>,
+        querying: QueryState,
+        failed: bool,
+    }
+
+    pub(crate) enum ListReply {
+        Action(LibraryResult),
+        Refreshed,
+        Retired,
+        Failed(LibraryError),
+        Stale,
+    }
+
+    impl ControlList {
+        pub(crate) fn snapshot(&self) -> Option<&LibrarySnapshot> { self.proved.as_ref().map(|(_, rows, _)| rows) }
+        pub(crate) fn proof(&self) -> Option<RecoveryProof> { self.proved.as_ref().map(|(_, _, proof)| *proof) }
+        pub(crate) fn awaiting_reply(&self) -> bool { !matches!(self.querying, QueryState::Idle) }
+        pub(crate) fn needs_query(&self) -> bool { self.proved.is_none() && !self.awaiting_reply() && !self.failed }
+        pub(crate) fn requested(&mut self, query: LibraryQuery) { self.querying = QueryState::Current(query); }
+
+        pub(crate) fn retire(&mut self) {
+            self.proved = None;
+            if self.awaiting_reply() { self.querying = QueryState::Retired; }
+            self.failed = false;
+        }
+
+        /// After processing scope changes and outstanding replies, consume this dispatch's
+        /// wheel before competing for the idle owner lane. A real scroll retires the list;
+        /// leave its replacement to the next idle turn so consecutive wheel steps can advance.
+        pub(crate) fn finish_dispatch<P: DesktopPort>(
+            &mut self, life: &mut Life<P>, wheel: &mut f64, query: LibraryQuery, revision: u64,
+            form_open: bool, action_pending: bool,
+        ) -> bool {
+            let delta = std::mem::take(wheel);
+            if !form_open && !action_pending && life.scroll_page(delta) {
+                self.retire();
+                return true;
+            }
+            // No movement (including a clamped wheel) must not delay an idle list refresh.
+            if self.needs_query() && !action_pending && life.close() == Close::Open && life.bound().is_none()
+                && life.transport().try_library_query(revision, query).is_ok()
+            {
+                self.requested(query);
+            }
+            false
+        }
+
+        pub(crate) fn receive(&mut self, wanted: LibraryQuery, revision: u64, reply: LibraryUpdate) -> ListReply {
+            let query = std::mem::take(&mut self.querying);
+            let uncertain = matches!(&reply.result, LibraryResult::Uncertain);
+            if matches!(query, QueryState::Idle) || uncertain {
+                // A library action consumes the last query proof, even for a no-op with the
+                // same revision. An uncertain owner must not be queried again automatically.
+                self.retire();
+                self.failed = uncertain;
+                return ListReply::Action(reply.result);
+            }
+            if matches!(query, QueryState::Retired) { return ListReply::Retired; }
+            match (query, reply.result, reply.recovery) {
+                (QueryState::Current(query), LibraryResult::Snapshot(Ok(rows)), Some(proof))
+                    if query == wanted && reply.key.revision == revision => {
+                    self.proved = Some((query, rows, proof));
+                    ListReply::Refreshed
+                }
+                (_, LibraryResult::Snapshot(Err(error)), _) => { self.failed = true; ListReply::Failed(error) }
+                _ => { self.failed = true; ListReply::Stale }
+            }
+        }
+
+        /// Typed New target for controls-only paint. Active-page creation requires the
+        /// owner's global-refusal hint for this exact list and page, not just a local draw error.
+        pub(crate) fn controls_create(&self, wanted: LibraryQuery, kind: LibraryKind, current: Option<Id>) -> Option<(LibraryKind, Id)> {
+            let Some(current) = current else { return self.empty_create(wanted, kind) };
+            if kind != LibraryKind::Page || self.snapshot()?.page != Some(current) { return None; }
+            self.proof()?.unavailable_sibling_parent(wanted, current).map(|parent| (kind, parent))
+        }
+
+        /// The shell calls this only for page-less controls. Its open chain selects the typed
+        /// destination; the owner independently checks parent kind and the exact list grant.
+        pub(crate) fn empty_create(&self, wanted: LibraryQuery, kind: LibraryKind) -> Option<(LibraryKind, Id)> {
+            let (query, rows, _) = self.proved.as_ref()?;
+            let LibraryQuery::Children { parent: Some(parent), offset: 0, .. } = wanted else { return None };
+            (*query == wanted && matches!(kind, LibraryKind::Section | LibraryKind::Page) && rows.page.is_none()
+                && rows.rows.is_empty() && rows.next_offset.is_none() && !rows.truncated).then_some((kind, parent))
+        }
+    }
 }

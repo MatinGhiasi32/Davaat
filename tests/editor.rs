@@ -887,3 +887,716 @@ fn backup_due_uses_the_caller_clock_without_replacing_retention_policy() {
     assert_eq!(editor.backup_if_due(10 + BACKUP_MS), BackupOutcome::Checked(None));
     assert!(close(editor, 10 + BACKUP_MS).clean());
 }
+
+mod library_action {
+    use super::*;
+    use nightink::demo_presets::{PenPalette, PEN_PALETTE_KEY};
+    use nightink::library::{LibraryAction as A, LibraryError as E, LibraryKind as K, LibraryQuery as Q, Placement as P, MAX_LIBRARY_NAME_BYTES, MAX_LIBRARY_ROWS};
+    use nightink::model::{Pen, PenKind};
+
+    const ROOT: Q = Q::Children { parent: None, offset: 0, limit: 64 };
+    const TRASH: Q = Q::Trash { offset: 0, limit: 64 };
+    const ACTIVE: &str = "nightink.active_page.v1";
+    fn nodes(e: &Editor, parent: Option<Id>) -> Vec<Id> {
+        e.library_snapshot(Q::Children { parent, offset: 0, limit: 64 }).unwrap().rows.into_iter().map(|n| n.id).collect()
+    }
+    fn create(e: &mut Editor, kind: K, parent: Option<Id>, name: &str, placement: P) -> Id {
+        e.apply_library_action(A::Create { kind, parent, name: name.into(), placement }, 5).unwrap().created.unwrap()
+    }
+    fn starter(e: &Editor) -> (Id, Id, Id) {
+        let b = nodes(e, None)[0];
+        let s = nodes(e, Some(b))[0];
+        (b, s, e.page_id().unwrap())
+    }
+
+    fn seed_ink(path: &Path, page: Id, item: Id) -> Vec<u8> {
+        let bytes = nightink::model::encode_ink(&payload(35.0));
+        Db::open_existing(path).unwrap().run(
+            "INSERT INTO item VALUES(?,?,1,7,30,95,50,110,0,NULL,9,?)",
+            &[item.into(), page.into(), bytes.as_slice().into()]).unwrap();
+        bytes
+    }
+
+    fn assert_legacy_ink(e: &Editor, page: Id, item: Id, bytes: &[u8]) {
+        assert_eq!(e.page_id(), Some(page));
+        let v = e.ink();
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].id, v[0].z), (item, 7));
+        assert_eq!(nightink::model::encode_ink(v[0].stroke), bytes);
+    }
+
+    #[test]
+    fn explicit_first_page_in_a_living_section_with_empty_trash() {
+        first_page_in_a_living_section(false);
+    }
+
+    #[test]
+    fn explicit_first_page_does_not_replace_a_recoverable_page() {
+        first_page_in_a_living_section(true);
+    }
+
+    fn first_page_in_a_living_section(keep_trash: bool) {
+        let t = Temp::new();
+        let path = t.path();
+        let e = Editor::open(&path, 0).unwrap();
+        let (book, section, old) = starter(&e);
+        assert!(close(e, 1).clean());
+        let item = 50_000;
+        let original = if keep_trash {
+            exec(&path, &format!("UPDATE node SET deleted=200 WHERE id={old}"));
+            Some(seed_ink(&path, old, item))
+        } else {
+            exec(&path, &format!("DELETE FROM node WHERE id={old}"));
+            None
+        };
+        let mut e = Editor::open(&path, 2).unwrap();
+        assert!(!e.opened().created && !e.opened().starter_created);
+        assert_eq!(e.page_id(), None);
+        assert_eq!(e.library_snapshot(ROOT).unwrap().page, None);
+        assert_eq!(nodes(&e, None), [book]);
+        assert_eq!(nodes(&e, Some(book)), [section]);
+        assert!(nodes(&e, Some(section)).is_empty());
+        let trash = e.library_snapshot(TRASH).unwrap();
+        assert_eq!(trash.rows.len(), usize::from(keep_trash));
+        assert_eq!(val(&path, "SELECT count(*) FROM node WHERE kind=3 AND deleted IS NULL"), 0);
+        let add = |parent| A::Create { kind: K::Page, parent, name: "My first page".into(), placement: P::End };
+        assert_eq!(e.apply_library_action(add(Some(book)), 3), Err(E::InvalidParent));
+        assert_eq!(e.page_id(), None);
+        let receipt = e.apply_library_action(add(Some(section)), 4).unwrap();
+        let page = receipt.created.unwrap();
+        assert_ne!(page, old);
+        assert!(receipt.changed);
+        assert_eq!((receipt.page, receipt.affected), (Some(page), vec![page]));
+        assert_eq!(e.page_id(), Some(page));
+        assert!(e.paper().is_some() && e.ink().is_empty());
+        assert_eq!(e.library_snapshot(TRASH).unwrap().rows, trash.rows);
+        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{ACTIVE}'")), page.to_string());
+        let new_ink = stroke(&mut e, 71.0, 5);
+        assert!(close(e, 6).clean());
+        let mut e = Editor::open(&path, 7).unwrap();
+        assert_eq!(e.page_id(), Some(page));
+        assert_eq!(e.ink()[0].id, new_ink);
+        if let Some(original) = original {
+            assert_eq!(val(&path, &format!("SELECT deleted FROM node WHERE id={old}")), 200);
+            assert_eq!(e.apply_library_action(A::Restore { id: old }, 8).unwrap().page, Some(page));
+            e.select_page(old, 9).unwrap();
+            assert_legacy_ink(&e, old, item, &original);
+        }
+        assert!(close(e, 10).clean());
+    }
+
+    #[test]
+    fn page_above_the_old_item_cap_switches_back_completely_and_reopens() {
+        const FIRST_OPAQUE: Id = 100_000;
+        const COUNT: i64 = 65_536;
+        const INK: Id = FIRST_OPAQUE + COUNT;
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (_, section, large) = starter(&e);
+        let other = create(&mut e, K::Page, Some(section), "Other", P::End);
+        assert!(close(e, 1).clean());
+        exec(&path, &format!("WITH RECURSIVE seq(id) AS (SELECT {FIRST_OPAQUE} UNION ALL SELECT id+1 FROM seq WHERE id<{INK}-1)
+            INSERT INTO item SELECT id,{large},99,id,0,0,1,1,0,NULL,9,X'FAAB' FROM seq"));
+        let original = seed_ink(&path, large, INK);
+        let expected = (FIRST_OPAQUE..INK).collect::<Vec<_>>();
+        let check = |e: &Editor| {
+            assert_legacy_ink(e, large, INK, &original);
+            assert_eq!(e.undisplayable_items(), expected);
+        };
+        let mut e = Editor::open(&path, 2).unwrap();
+        check(&e);
+        e.select_page(other, 3).unwrap();
+        assert_eq!(e.page_id(), Some(other));
+        assert!(e.ink().is_empty() && e.undisplayable_items().is_empty());
+        e.select_page(large, 4).unwrap();
+        check(&e);
+        assert!(close(e, 5).clean());
+        let e = Editor::open(&path, 6).unwrap();
+        check(&e);
+        assert!(close(e, 7).clean());
+    }
+
+    #[test]
+    fn sole_page_above_the_old_byte_cap_restores_its_ink_and_reopens() {
+        const OPAQUE: Id = 50_000;
+        const INK: Id = OPAQUE + 1;
+        const BYTES: i64 = 64 * 1024 * 1024 + 1;
+        let t = Temp::new();
+        let path = t.path();
+        let e = Editor::open(&path, 0).unwrap();
+        let (_, section, large) = starter(&e);
+        assert!(close(e, 1).clean());
+        exec(&path, &format!("UPDATE node SET deleted=200 WHERE id={large};
+            INSERT INTO item VALUES({OPAQUE},{large},99,5,0,0,1,1,0,NULL,9,zeroblob({BYTES}))"));
+        let original = seed_ink(&path, large, INK);
+        let mut e = Editor::open(&path, 2).unwrap();
+        assert_eq!(e.page_id(), None);
+        assert_eq!(e.library_snapshot(TRASH).unwrap().rows[0].id, large);
+        let restored = e.apply_library_action(A::Restore { id: large }, 3).unwrap();
+        assert_eq!((restored.page, restored.affected), (Some(large), vec![large]));
+        assert_legacy_ink(&e, large, INK, &original);
+        assert_eq!(e.undisplayable_items(), [OPAQUE]);
+        let other = create(&mut e, K::Page, Some(section), "Other", P::End);
+        e.select_page(other, 6).unwrap();
+        assert!(e.ink().is_empty() && e.undisplayable_items().is_empty());
+        e.select_page(large, 7).unwrap();
+        assert_legacy_ink(&e, large, INK, &original);
+        assert_eq!(e.undisplayable_items(), [OPAQUE]);
+        assert!(close(e, 8).clean());
+        let e = Editor::open(&path, 9).unwrap();
+        assert_legacy_ink(&e, large, INK, &original);
+        assert_eq!(e.undisplayable_items(), [OPAQUE]);
+        assert_eq!(val(&path, &format!("SELECT length(data) FROM item WHERE id={OPAQUE}")), BYTES);
+        assert!(close(e, 10).clean());
+    }
+
+    #[test]
+    fn child_first_recovery_can_restore_parent_without_adoption() {
+        recover_parent_and_child(true, false);
+    }
+
+    #[test]
+    fn parent_first_recovery_preserves_original_subpage_group() {
+        recover_parent_and_child(false, false);
+    }
+
+    #[test]
+    fn nested_child_first_recovery_does_not_attach_parent_to_unrelated_page() {
+        recover_parent_and_child(true, true);
+    }
+
+    #[test]
+    fn nested_parent_first_recovery_keeps_original_position_and_group() {
+        recover_parent_and_child(false, true);
+    }
+
+    fn recover_parent_and_child(child_first: bool, nested: bool) {
+        const A_PAGE: Id = 13;
+        const PARENT: Id = 14;
+        const CHILD: Id = 15;
+        const SECTION: Id = 12;
+        const DEST: Id = 16;
+        const TAIL: Id = 17;
+        const P_INK: Id = 81;
+        const C_INK: Id = 82;
+        let t = Temp::new();
+        let path = t.path();
+        let (store, _) = Store::open(&path, || {}).unwrap();
+        store.close().unwrap();
+        exec(&path, "INSERT INTO node VALUES
+            (11,NULL,1,'Book',0,0,'AABBCC',101,111,NULL,''),
+            (12,11,2,'Section',0,0,'AABBCC',102,112,NULL,''),
+            (13,12,3,'A',0,0,'aabbcc',103,113,NULL,''),
+            (14,12,3,'Parent',2,0,'abCDef',104,114,200,CAST(X'6675747572653D00FF' AS TEXT)),
+            (15,12,3,'Child',4,1,'AbcDEf',105,115,200,''),
+            (16,11,2,'Destination',1,0,'AABBCC',106,116,NULL,''),
+            (17,12,3,'Tail',1.0e300,0,'aAbBcC',107,117,NULL,'')");
+        if nested { exec(&path, "UPDATE node SET level=level+1, deleted=NULL WHERE id IN (14,15)"); }
+        let parent_ink = seed_ink(&path, PARENT, P_INK);
+        let child_ink = seed_ink(&path, CHILD, C_INK);
+        let raw_node = |id| text(&path, &format!("SELECT quote(id)||','||quote(parent)||','||quote(kind)||','||hex(name)||','||
+            quote(pos)||','||quote(level)||','||hex(color)||','||quote(created)||','||quote(modified)||','||quote(deleted)||','||hex(style)
+            FROM node WHERE id={id}"));
+        let raw_ink = |id| text(&path, &format!("SELECT quote(id)||','||quote(page)||','||quote(kind)||','||quote(z)||','||
+            quote(x0)||','||quote(y0)||','||quote(x1)||','||quote(y1)||','||quote(tall)||','||quote(asset)||','||quote(modified)||','||hex(data)
+            FROM item WHERE id={id}"));
+        let original_parent_ink = raw_ink(P_INK);
+        let original_child_ink = raw_ink(C_INK);
+        let original_a = raw_node(A_PAGE);
+        let original_tail = raw_node(TAIL);
+        let parent_identity = || text(&path, "SELECT id||','||parent||','||kind||','||hex(name)||','||level||','||
+            hex(color)||','||created||','||hex(style) FROM node WHERE id=14");
+        let original_parent = parent_identity();
+        let mut e = Editor::open(&path, 0).unwrap();
+        assert_eq!(e.page_id(), Some(A_PAGE));
+        if nested {
+            let removed = e.apply_library_action(A::SoftDelete { id: PARENT }, 0).unwrap();
+            assert_eq!(removed.affected, [PARENT, CHILD]);
+        }
+        let [first, second] = if child_first { [CHILD, PARENT] } else { [PARENT, CHILD] };
+        let disk_before = raw_node(second);
+        let recovered = e.apply_library_action(A::Restore { id: first }, 1).unwrap();
+        assert!(recovered.changed && recovered.created.is_none());
+        assert_eq!((recovered.affected, recovered.page), (vec![first], Some(A_PAGE)));
+        assert_eq!(raw_node(second), disk_before);
+        let first_after_recovery = raw_node(first);
+        if child_first {
+            // Same-count, non-anchor drift after the editor observed the child. Even if the
+            // planned append would still appear safe, its order/level witness must be exact.
+            exec(&path, "UPDATE node SET level=level+1 WHERE id=15");
+            assert!(matches!(e.apply_library_action(A::Restore { id: second }, 2), Err(E::Rejected(_))));
+            assert_eq!(raw_node(second), disk_before);
+            exec(&path, "UPDATE node SET level=level-1 WHERE id=15");
+            assert_eq!(raw_node(first), first_after_recovery);
+        }
+        let recovered = e.apply_library_action(A::Restore { id: second }, 2).unwrap();
+        assert!(recovered.changed && recovered.created.is_none());
+        assert_eq!((recovered.affected, recovered.page), (vec![second], Some(A_PAGE)));
+        assert_eq!(raw_node(first), first_after_recovery, "second recovery left the first row byte-for-byte unchanged");
+        assert_eq!(raw_node(A_PAGE), original_a);
+        assert_eq!(raw_node(TAIL), original_tail);
+        assert_eq!(parent_identity(), original_parent);
+        assert_eq!(raw_ink(P_INK), original_parent_ink);
+        assert_eq!(raw_ink(C_INK), original_child_ink);
+        let order = if child_first { [A_PAGE, CHILD, PARENT, TAIL] } else { [A_PAGE, PARENT, CHILD, TAIL] };
+        let before_close = nodes(&e, Some(SECTION));
+        assert_eq!(text(&path, "SELECT pos=2 FROM node WHERE id=14"), if child_first { "0" } else { "1" });
+        assert!(e.library_snapshot(TRASH).unwrap().rows.is_empty());
+        let recovered_rows = (raw_node(PARENT), raw_node(CHILD));
+        e.select_page(PARENT, 3).unwrap();
+        assert_legacy_ink(&e, PARENT, P_INK, &parent_ink);
+        e.select_page(CHILD, 4).unwrap();
+        assert_legacy_ink(&e, CHILD, C_INK, &child_ink);
+        assert!(close(e, 5).clean());
+        let mut e = Editor::open(&path, 6).unwrap();
+        let after_reopen = nodes(&e, Some(SECTION));
+        assert_legacy_ink(&e, CHILD, C_INK, &child_ink);
+        assert_eq!((raw_node(PARENT), raw_node(CHILD)), recovered_rows);
+        assert_eq!((raw_ink(P_INK), raw_ink(C_INK)), (original_parent_ink, original_child_ink));
+        // A later explicit move of the unrelated root B must not move either recovered page.
+        let moved = e.apply_library_action(A::Move { id: TAIL, parent: Some(DEST), placement: P::End }, 7).unwrap();
+        assert_eq!(moved.affected, [TAIL]);
+        assert_eq!(before_close, order);
+        assert_eq!(after_reopen, order);
+        // A second explicit move proves C stayed under A in child-first and under P in parent-first.
+        // A nested P also must stay under A in child-first (a level-0 P has no inferred owner).
+        let owner = if child_first { A_PAGE } else { PARENT };
+        let moved = e.apply_library_action(A::Move { id: owner, parent: Some(DEST), placement: P::End }, 8).unwrap();
+        if child_first && nested {
+            assert_eq!(moved.affected, [A_PAGE, PARENT, CHILD]);
+            assert_eq!(nodes(&e, Some(DEST)), [TAIL, A_PAGE, CHILD, PARENT]);
+        } else {
+            assert_eq!(moved.affected, [owner, CHILD]);
+            assert_eq!(nodes(&e, Some(DEST)), [TAIL, owner, CHILD]);
+        }
+        assert_legacy_ink(&e, CHILD, C_INK, &child_ink);
+        assert!(close(e, 8).clean());
+    }
+
+    #[test]
+    fn move_create_and_restore_cannot_adopt_a_stationary_subpage() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (book, section, a) = starter(&e);
+        let other = create(&mut e, K::Section, Some(book), "Destination", P::End);
+        assert!(close(e, 1).clean());
+        let (c, grandchild, x, r, ink) = (1000, 1001, 1002, 1003, 1004);
+        exec(&path, &format!("UPDATE node SET pos=0 WHERE id={a}; INSERT INTO node VALUES
+            ({c},{section},3,'C',4,1,'AABBCC',1,1,NULL,''),
+            ({grandchild},{section},3,'Grandchild',5,3,'AABBCC',1,1,NULL,''),
+            ({x},{section},3,'X',7,0,'AABBCC',1,1,NULL,''),
+            ({r},{section},3,'Recover',2,0,'AABBCC',1,1,200,'')"));
+        let original = seed_ink(&path, c, ink);
+        let mut e = Editor::open(&path, 2).unwrap();
+        for action in [
+            A::Move { id: x, parent: Some(section), placement: P::Before(c) },
+            A::Create { kind: K::Page, parent: Some(section), name: "No adoption".into(), placement: P::Before(c) },
+            A::Create { kind: K::Page, parent: Some(section), name: "No nested adoption".into(), placement: P::Before(grandchild) },
+        ] {
+            assert_eq!(e.apply_library_action(action, 3), Err(E::InvalidPosition));
+            assert_eq!(nodes(&e, Some(section)), [a, c, grandchild, x]);
+        }
+        assert_eq!(val(&path, &format!("SELECT deleted FROM node WHERE id={r}")), 200);
+        assert_eq!(val(&path, &format!("SELECT count(*) FROM node WHERE parent={section}")), 5);
+        let restored = e.apply_library_action(A::Restore { id: r }, 3).unwrap();
+        assert_eq!(restored.affected, [r]);
+        assert_eq!(nodes(&e, Some(section)), [a, c, grandchild, r, x]);
+        let moved = e.apply_library_action(A::Move { id: x, parent: Some(other), placement: P::End }, 4).unwrap();
+        assert_eq!(moved.affected, [x]);
+        // The same constraint holds on the destination of a cross-section move.
+        assert_eq!(e.apply_library_action(A::Move { id: x, parent: Some(section), placement: P::Before(c) }, 5), Err(E::InvalidPosition));
+        let moved = e.apply_library_action(A::Move { id: a, parent: Some(other), placement: P::End }, 6).unwrap();
+        let mut expected = vec![a, c, grandchild];
+        expected.sort_unstable();
+        assert_eq!(moved.affected, expected);
+        assert_eq!(nodes(&e, Some(other)), [x, a, c, grandchild]);
+        e.select_page(c, 7).unwrap();
+        assert_legacy_ink(&e, c, ink, &original);
+        assert!(close(e, 8).clean());
+    }
+
+    #[test]
+    fn stale_non_anchor_subpage_levels_cannot_split_a_moving_group() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (book, section, first) = starter(&e);
+        let x = create(&mut e, K::Page, Some(section), "X", P::End);
+        let c = create(&mut e, K::Page, Some(section), "C", P::End);
+        let other = create(&mut e, K::Section, Some(book), "Destination", P::End);
+        let attempt = || A::Move { id: x, parent: Some(other), placement: P::End };
+        // A noncooperating writer leaves the sibling count, active page and destination unchanged.
+        // The reader's X-only group is stale; moving it now would detach C.
+        exec(&path, &format!("UPDATE node SET level=1 WHERE id={c}"));
+        assert!(matches!(e.apply_library_action(attempt(), 6), Err(E::Rejected(_))));
+        assert_eq!(val(&path, &format!("SELECT parent FROM node WHERE id={x}")), section);
+        assert_eq!(nodes(&e, Some(section)), [first, x, c]);
+        assert!(close(e, 7).clean());
+        let mut e = Editor::open(&path, 8).unwrap();
+        assert_eq!(e.apply_library_action(attempt(), 9).unwrap().affected, [x, c]);
+        assert_eq!(nodes(&e, Some(other)), [x, c]);
+        assert!(close(e, 10).clean());
+    }
+
+    #[test]
+    fn palette_only_uses_the_same_proved_lane_and_reopens_exactly() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        assert_eq!(e.flush(1).waiting_ops, 0);
+        let p = e.page_id().unwrap();
+        let preset = |kind, color, bits| Pen { kind, color, width_mm: f32::from_bits(bits) };
+        let palette = PenPalette::new(vec![preset(PenKind::Highlighter, [230, 5, 177], 0x40b12345), preset(PenKind::Pen, [4, 17, 81], 0x3f123456)], 1).unwrap();
+        assert_eq!(e.library_snapshot(ROOT).unwrap().pens, PenPalette::default());
+        assert_eq!(e.apply_library_action(A::SelectPen { slot: 900 }, 2), Err(E::InvalidPens));
+        let first = e.apply_library_action(A::SetPens { pens: palette.clone() }, 2).unwrap();
+        assert!(first.changed && first.affected.is_empty() && first.created.is_none());
+        assert_eq!(first.page, Some(p));
+        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{PEN_PALETTE_KEY}'")), palette.encode());
+        assert!(!e.apply_library_action(A::SelectPen { slot: 1 }, 3).unwrap().changed);
+        assert!(e.apply_library_action(A::SelectPen { slot: 0 }, 3).unwrap().changed);
+        assert_eq!(val(&path, &format!("SELECT count(*) FROM setting WHERE key='{ACTIVE}'")), 0);
+        let mut wanted = palette;
+        assert!(wanted.select(0));
+        assert!(close(e, 4).clean());
+        let e = Editor::open(&path, 5).unwrap();
+        assert_eq!(e.page_id(), Some(p));
+        assert_eq!(e.library_snapshot(ROOT).unwrap().pens, wanted);
+        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{PEN_PALETTE_KEY}'")), wanted.encode());
+        assert!(close(e, 6).clean());
+    }
+
+    #[test]
+    fn hierarchy_paging_and_fallback_are_scoped_ordered_and_durable() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (original, section, first) = starter(&e);
+        let second = create(&mut e, K::Page, Some(section), "Second", P::End);
+        let new_book = create(&mut e, K::Notebook, None, "Research", P::Before(original));
+        let new_section = create(&mut e, K::Section, Some(new_book), "Empty is allowed", P::End);
+        let third = create(&mut e, K::Page, Some(new_section), "Third", P::End);
+        let root_at = |offset| Q::Children { parent: None, offset, limit: 1 };
+        let first_rows = e.library_snapshot(root_at(0)).unwrap();
+        assert_eq!(first_rows.next_offset, Some(1));
+        assert_eq!(first_rows.rows[0].id, new_book);
+        assert_eq!(e.library_snapshot(root_at(1)).unwrap().rows[0].id, original);
+        assert!(e.library_snapshot(root_at(2)).unwrap().rows.is_empty());
+        assert_eq!(e.library_snapshot(Q::Trash { offset: 0, limit: MAX_LIBRARY_ROWS + 1 }), Err(E::Budget));
+        assert_eq!(e.library_snapshot(Q::Trash { offset: usize::MAX, limit: 1 }), Err(E::Budget));
+        assert_eq!(e.apply_library_action(A::Move { id: original, parent: Some(section), placement: P::End }, 6), Err(E::InvalidParent));
+        assert_eq!(e.apply_library_action(A::Move { id: second, parent: Some(section), placement: P::Before(third) }, 6), Err(E::InvalidPosition));
+        assert_eq!(e.apply_library_action(A::Rename { id: i64::MAX, name: "Missing".into() }, 6), Err(E::StaleNode));
+        assert_eq!(e.apply_library_action(A::Rename { id: second, name: "x".repeat(MAX_LIBRARY_NAME_BYTES + 1) }, 6), Err(E::InvalidName));
+        assert!(!e.apply_library_action(A::Rename { id: second, name: "Second".into() }, 6).unwrap().changed);
+        assert!(!e.apply_library_action(A::Move { id: second, parent: Some(section), placement: P::End }, 6).unwrap().changed);
+        assert!(e.apply_library_action(A::SelectPage { id: first }, 7).unwrap().changed, "persisted selection was absent");
+        assert!(!e.apply_library_action(A::SelectPage { id: first }, 7).unwrap().changed);
+        let lost = stroke(&mut e, 70.0, 7);
+        let gone = e.apply_library_action(A::SoftDelete { id: first }, 8).unwrap();
+        assert_eq!((gone.affected, gone.page, e.page_id()), (vec![first], Some(third), Some(third)));
+        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{ACTIVE}'")), third.to_string());
+        assert_eq!(e.library_snapshot(TRASH).unwrap().rows[0].id, first);
+        assert_eq!(val(&path, &format!("SELECT page FROM item WHERE id={lost}")), first);
+        assert!(e.apply_library_action(A::SoftDelete { id: new_book }, 9).unwrap().changed);
+        assert_eq!(e.page_id(), Some(second));
+        assert_eq!(e.apply_library_action(A::SoftDelete { id: original }, 10), Err(E::LastPage));
+        assert!(e.apply_library_action(A::Restore { id: new_book }, 11).unwrap().changed);
+        assert!(e.apply_library_action(A::Restore { id: first }, 11).unwrap().changed);
+        assert_eq!(nodes(&e, Some(section)), [first, second]);
+        assert!(close(e, 12).clean());
+        let e = Editor::open(&path, 13).unwrap();
+        assert_eq!(e.page_id(), Some(second), "persisted selection wins over the newly first page");
+        assert!(close(e, 14).clean());
+        exec(&path, &format!("UPDATE setting SET value='not a page' WHERE key='{ACTIVE}'"));
+        let mut e = Editor::open(&path, 15).unwrap();
+        assert_eq!(e.page_id(), Some(third));
+        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{ACTIVE}'")), "not a page");
+        assert!(e.apply_library_action(A::SelectPage { id: third }, 16).unwrap().changed);
+        assert!(close(e, 17).clean());
+    }
+
+    #[test]
+    fn restore_keeps_a_page_in_its_original_book_when_an_empty_home_is_available() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (original, section, first) = starter(&e);
+        let empty = create(&mut e, K::Section, Some(original), "Empty", P::End);
+        let alternate = create(&mut e, K::Notebook, None, "Other book", P::End);
+        let outside = create(&mut e, K::Section, Some(alternate), "Other section", P::End);
+        let remaining = create(&mut e, K::Page, Some(outside), "Elsewhere", P::End);
+        let ink = stroke(&mut e, 8.0, 5);
+        assert_eq!(e.apply_library_action(A::SoftDelete { id: first }, 6).unwrap().page, Some(remaining));
+        e.apply_library_action(A::SoftDelete { id: section }, 7).unwrap();
+        assert_eq!(e.apply_library_action(A::Restore { id: first }, 8).unwrap().page, Some(remaining));
+        let trash = e.library_snapshot(TRASH).unwrap();
+        assert_eq!(trash.rows.iter().map(|n| n.id).collect::<Vec<_>>(), [section]);
+        assert_eq!(nodes(&e, Some(empty)), [first]);
+        e.select_page(first, 9).unwrap();
+        assert_eq!(e.ink()[0].id, ink);
+        assert!(close(e, 10).clean());
+    }
+
+    #[test]
+    fn bounded_renumbering_refuses_large_tie_groups_and_clips_only_display_names() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (original, section, current) = starter(&e);
+        let second = create(&mut e, K::Page, Some(section), "Second", P::End);
+        assert!(close(e, 5).clean());
+        let db = Db::open_existing(&path).unwrap();
+        let long = format!("{}érest", "x".repeat(MAX_LIBRARY_NAME_BYTES - 1));
+        db.run("UPDATE node SET name=? WHERE id=?", &[long.as_str().into(), original.into()]).unwrap();
+        db.run("UPDATE node SET pos=0 WHERE parent=?", &[section.into()]).unwrap();
+        db.exec("WITH RECURSIVE seq(id) AS (SELECT 4000 UNION ALL SELECT id+1 FROM seq WHERE id<4064)
+            INSERT INTO node SELECT id,NULL,1,'tie',0,0,'aabbcc',50,50,NULL,'' FROM seq").unwrap();
+        db.run("UPDATE node SET pos=0 WHERE id=?", &[original.into()]).unwrap();
+        let mut e = Editor::open(&path, 6).unwrap();
+        let root = e.library_snapshot(ROOT).unwrap();
+        assert_eq!(root.rows.len(), MAX_LIBRARY_ROWS);
+        assert_eq!(root.next_offset, Some(MAX_LIBRARY_ROWS));
+        assert_eq!(root.rows[0].id, original);
+        assert!(root.rows[0].name_truncated);
+        assert_eq!(root.rows[0].name.len(), MAX_LIBRARY_NAME_BYTES - 1);
+        assert_eq!(e.apply_library_action(A::Create { kind: K::Notebook, parent: None,
+            name: "Can't make room".into(), placement: P::Before(4000) }, 7), Err(E::Budget));
+        assert_eq!(e.library_snapshot(ROOT).unwrap(), root);
+        let insert = create(&mut e, K::Page, Some(section), "Fits", P::Before(second));
+        assert_eq!(nodes(&e, Some(section)), [current, insert, second]);
+        assert_eq!(text(&path, &format!("SELECT name FROM node WHERE id={original}")), long);
+        assert!(close(e, 8).clean());
+    }
+
+    #[test]
+    fn v4_restore_of_separately_deleted_ancestors_and_page_keeps_original_ink() {
+        let t = Temp::new();
+        let path = t.path();
+        // Make a synthetic V4-style library with only the old schema and old-format writes.
+        let (store, _) = Store::open(&path, || {}).unwrap();
+        store.close().unwrap();
+        let db = Db::open_existing(&path).unwrap();
+        db.exec("INSERT INTO node VALUES
+            (11,NULL,1,'Original book',0,0,'AABBCC',101,111,701,'book=untouched'),
+            (12,11,2,'Original section',0,0,'AABBCC',102,112,702,'section=untouched'),
+            (13,12,3,'Original page',0,0,'AABBCC',103,113,703,'later=opaque');
+            INSERT INTO setting VALUES('legacy_setting','preserve')").unwrap();
+        let bytes = nightink::model::encode_ink(&payload(7.5));
+        db.run("INSERT INTO item VALUES(71,13,1,7,0,0,100,150,0,NULL,200,?)", &[bytes.as_slice().into()]).unwrap();
+        let check_raw = || {
+            let mut r = db.prepare("SELECT id,page,z,modified,data FROM item").unwrap();
+            assert!(r.next().unwrap());
+            assert_eq!((r.int(0), r.int(1), r.int(2), r.int(3)), (71, 13, 7, 200));
+            assert_eq!(r.blob(4), bytes);
+            assert!(!r.next().unwrap());
+        };
+        let no_active = || assert_eq!(db.int("SELECT count(*) FROM setting WHERE key=?", &[ACTIVE.into()]).unwrap(), Some(0));
+        let e = Editor::open(&path, 0).unwrap();
+        assert_eq!(e.page_id(), None);
+        assert!(!e.opened().starter_created);
+        assert_eq!(e.library_snapshot(TRASH).unwrap().rows.iter().map(|n| n.id).collect::<Vec<_>>(), [13, 12, 11]);
+        no_active();
+        assert!(close(e, 1).clean());
+        let mut e = Editor::open(&path, 2).unwrap();
+        let book = e.apply_library_action(A::Restore { id: 11 }, 3).unwrap();
+        assert_eq!((book.changed, book.affected, book.page), (true, vec![11], None));
+        no_active();
+        let created = create(&mut e, K::Section, Some(11), "Another empty section", P::End);
+        assert_ne!(created, 12);
+        assert_eq!(e.page_id(), None);
+        no_active();
+        let section = e.apply_library_action(A::Restore { id: 12 }, 4).unwrap();
+        assert_eq!((section.affected, section.page), (vec![12], None));
+        no_active();
+        assert!(e.ink().is_empty());
+        let page = e.apply_library_action(A::Restore { id: 13 }, 5).unwrap();
+        assert_eq!((page.affected, page.page, e.page_id()), (vec![13], Some(13), Some(13)));
+        assert_eq!(e.ink().iter().map(|i| (i.id, i.z)).collect::<Vec<_>>(), [(71, 7)]);
+        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{ACTIVE}'")), "13");
+        assert_eq!(e.apply_library_action(A::SoftDelete { id: 11 }, 6), Err(E::LastPage));
+        check_raw();
+        assert_eq!(text(&path, "SELECT style FROM node WHERE id=13"), "later=opaque");
+        assert_eq!(text(&path, "SELECT value FROM setting WHERE key='legacy_setting'"), "preserve");
+        assert!(close(e, 7).clean());
+        let e = Editor::open(&path, 8).unwrap();
+        assert_eq!(e.page_id(), Some(13));
+        assert_eq!(e.ink()[0].id, 71);
+        check_raw();
+        assert!(close(e, 9).clean());
+    }
+
+    #[test]
+    fn stale_pageless_view_cannot_authorize_a_recovery_step() {
+        let t = Temp::new();
+        let path = t.path();
+        let e = Editor::open(&path, 0).unwrap();
+        let (_, _, first) = starter(&e);
+        assert!(close(e, 1).clean());
+        exec(&path, &format!("UPDATE node SET deleted=200 WHERE id={first}"));
+        let mut e = Editor::open(&path, 2).unwrap();
+        assert_eq!(e.page_id(), None);
+        // A noncooperating fixture restores a living page behind the in-memory view.
+        exec(&path, &format!("UPDATE node SET deleted=NULL WHERE id={first}"));
+        let attempt = e.apply_library_action(A::Create { kind: K::Notebook, parent: None,
+            name: "Stale precondition".into(), placement: P::End }, 3);
+        assert!(matches!(attempt, Err(E::Rejected(_))));
+        assert_eq!(e.page_id(), None);
+        assert_eq!(val(&path, "SELECT count(*) FROM node"), 3);
+        assert_eq!(val(&path, &format!("SELECT count(*) FROM setting WHERE key='{ACTIVE}'")), 0);
+        assert!(close(e, 4).clean());
+    }
+
+    #[test]
+    fn growth_never_strands_a_scope_at_the_sibling_cap() {
+        const CAP: i64 = 4096;
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (book, target, first) = starter(&e);
+        let from = create(&mut e, K::Section, Some(book), "Move from", P::End);
+        let dead_home = create(&mut e, K::Section, Some(book), "Dead home", P::End);
+        assert!(close(e, 1).clean());
+        let db = Db::open_existing(&path).unwrap();
+        let seed = |id: Id, parent: Id, pos: f64, level: i64, deleted: Option<i64>| db.run(
+            "INSERT INTO node VALUES(?,?,3,'fixture',?,?,'AABBCC',1,1,?,'')",
+            &[id.into(), parent.into(), pos.into(), level.into(), deleted.into()]).unwrap();
+        const LOW: Id = 20_000;
+        db.run("WITH RECURSIVE seq(id) AS (SELECT ? UNION ALL SELECT id+1 FROM seq WHERE id<?)
+            INSERT INTO node SELECT id,?,3,'fixture',id,0,'aabbcc',50,50,NULL,'' FROM seq",
+            &[LOW.into(), (LOW+CAP-3).into(), target.into()]).unwrap();
+        seed(4000, target, 40_000.0, 0, Some(45));
+        seed(4001, dead_home, 40_001.0, 0, Some(46));
+        seed(4002, from, 40_002.0, 0, None);
+        seed(4003, from, 40_003.0, 1, None);
+        db.run("UPDATE node SET deleted=60 WHERE id=?", &[dead_home.into()]).unwrap();
+        let mut e = Editor::open(&path, 2).unwrap();
+        let count = || db.int("SELECT count(*) FROM node WHERE parent=? AND deleted IS NULL", &[target.into()]).unwrap().unwrap();
+        let row = |id: Id| {
+            let mut q = db.prepare("SELECT parent,deleted,pos,modified FROM node WHERE id=?").unwrap();
+            q.bind(&[id.into()]).unwrap();
+            assert!(q.next().unwrap());
+            (q.int(0), q.opt_int(1), q.real(2), q.int(3))
+        };
+        let create_action = || A::Create { kind: K::Page, parent: Some(target), name: "At cap".into(), placement: P::End };
+        let cross = || A::Move { id: 4002, parent: Some(target), placement: P::End };
+        assert_eq!(count(), CAP-1);
+        let moving = [row(4002), row(4003)];
+        assert_eq!(e.apply_library_action(cross(), 3), Err(E::Budget));
+        assert_eq!([row(4002), row(4003)], moving);
+        // Before the write, the Store also checks the actual group's count, not just the snapshot.
+        seed(5000, target, 50_000.0, 0, None);
+        assert!(matches!(e.apply_library_action(create_action(), 3), Err(E::Rejected(_))));
+        assert_eq!(count(), CAP);
+        db.exec("DELETE FROM node WHERE id=5000").unwrap();
+        let created = e.apply_library_action(create_action(), 4).unwrap().created.unwrap();
+        assert_eq!(count(), CAP);
+        let old = [row(4000), row(4001), row(4002), row(4003)];
+        assert_eq!(e.apply_library_action(create_action(), 5), Err(E::Budget));
+        assert_eq!(e.apply_library_action(cross(), 5), Err(E::Budget));
+        for id in [4000, 4001] { assert_eq!(e.apply_library_action(A::Restore { id }, 5), Err(E::Budget)); }
+        assert_eq!([row(4000), row(4001), row(4002), row(4003)], old);
+        assert_eq!(count(), CAP);
+        assert!(e.apply_library_action(A::Move { id: first, parent: Some(target), placement: P::End }, 6).unwrap().changed);
+        assert_eq!(count(), CAP);
+        for (remove, revive) in [(created, 4000), (LOW, 4001)] {
+            assert!(e.apply_library_action(A::SoftDelete { id: remove }, 7).unwrap().changed);
+            assert_eq!(count(), CAP-1);
+            assert!(e.apply_library_action(A::Restore { id: revive }, 8).unwrap().changed);
+            assert_eq!(count(), CAP);
+            assert_eq!(row(revive).0, target);
+        }
+        for id in [LOW+1, LOW+2] { e.apply_library_action(A::SoftDelete { id }, 9).unwrap(); }
+        assert_eq!(count(), CAP-2);
+        let moved = e.apply_library_action(cross(), 10).unwrap();
+        assert_eq!(moved.affected, [4002, 4003]);
+        assert_eq!([row(4002).0, row(4003).0], [target, target]);
+        assert_eq!(count(), CAP);
+        assert!(close(e, 11).clean());
+        seed(5001, target, 50_001.0, 0, None);
+        let mut e = Editor::open(&path, 12).unwrap();
+        assert_eq!(count(), CAP+1);
+        assert_eq!(e.apply_library_action(create_action(), 13), Err(E::Budget));
+        assert_eq!(e.apply_library_action(A::Move { id: first, parent: Some(target), placement: P::End }, 13), Err(E::Budget));
+        assert_eq!(e.apply_library_action(A::SoftDelete { id: first }, 13), Err(E::Budget));
+        assert_eq!(count(), CAP+1);
+        assert!(close(e, 14).clean());
+    }
+
+    #[test]
+    fn metadata_keeps_original_ink_history_and_rebases_paper_only() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (_, section, first) = starter(&e);
+        let second = create(&mut e, K::Page, Some(section), "Second", P::End);
+        let id = stroke(&mut e, 32.0, 5);
+        let old_style = e.paper().unwrap().encode();
+        let replacement = if old_style.contains("lines=grid") { Lines::Blank } else { Lines::Grid };
+        assert!(e.set_lines(replacement, 6).unwrap());
+        let new_style = e.paper().unwrap().encode();
+        e.apply_library_action(A::Rename { id: first, name: "Renamed".into() }, 7).unwrap();
+        e.apply_library_action(A::Move { id: first, parent: Some(section), placement: P::End }, 7).unwrap();
+        assert_eq!(nodes(&e, Some(section)), [second, first]);
+        assert!(e.undo(8).unwrap());
+        assert_eq!(e.paper().unwrap().encode(), old_style);
+        assert!(e.redo(8).unwrap());
+        assert_eq!(e.paper().unwrap().encode(), new_style);
+        assert!(e.undo(8).unwrap());
+        e.apply_library_action(A::SelectPage { id: second }, 9).unwrap();
+        assert!(e.undo(9).unwrap());
+        assert_eq!(e.flush(9).unverified_ink, 0);
+        assert!(e.ink().is_empty());
+        assert_eq!(val(&path, &format!("SELECT count(*) FROM item WHERE id={id}")), 0);
+        assert!(e.redo(10).unwrap());
+        assert_eq!(e.flush(10).unverified_ink, 0);
+        assert_eq!(val(&path, &format!("SELECT page FROM item WHERE id={id}")), first);
+        e.apply_library_action(A::SoftDelete { id: first }, 11).unwrap();
+        assert!(!e.can_undo() && !e.can_redo());
+        assert_eq!(e.undo(12), Err(EditError::UnsupportedPage));
+        assert_eq!(e.redo(12), Err(EditError::UnsupportedPage));
+        assert_eq!(val(&path, &format!("SELECT page FROM item WHERE id={id}")), first);
+        e.apply_library_action(A::Restore { id: first }, 13).unwrap();
+        assert!(e.can_undo() && e.can_redo());
+        assert!(e.redo(14).unwrap());
+        assert_eq!(e.flush(14).waiting_ops, 0);
+        assert_eq!(nodes(&e, Some(section)), [second, first]);
+        assert_eq!(text(&path, &format!("SELECT name FROM node WHERE id={first}")), "Renamed");
+        assert_eq!(text(&path, &format!("SELECT style FROM node WHERE id={first}")), new_style);
+        e.apply_library_action(A::SelectPage { id: first }, 15).unwrap();
+        assert_eq!(e.ink()[0].id, id);
+        assert!(close(e, 16).clean());
+    }
+
+    #[test]
+    fn refusal_and_busy_never_publish_or_requeue_a_compound_action() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (_, section, first) = starter(&e);
+        let next = create(&mut e, K::Page, Some(section), "Next", P::End);
+        let verified = stroke(&mut e, 71.0, 5);
+        // Force failure after the tombstone but before the matching active setting write.
+        exec(&path, &format!("CREATE TRIGGER reject_active BEFORE INSERT ON setting WHEN NEW.key='{ACTIVE}' \
+            BEGIN SELECT RAISE(FAIL,'synthetic active write refusal'); END"));
+        let try_remove = |e: &mut Editor| e.apply_library_action(A::SoftDelete { id: first }, 6);
+        assert!(matches!(try_remove(&mut e), Err(E::Rejected(_))));
+        assert_eq!(val(&path, &format!("SELECT deleted IS NULL FROM node WHERE id={first}")), 1);
+        assert_eq!(e.page_id(), Some(first));
+        assert_eq!(e.ink()[0].id, verified);
+        assert!(e.library_snapshot(TRASH).unwrap().rows.is_empty());
+        assert_eq!(e.reconcile_library_action(), Err(E::NoUncertainAction));
+        exec(&path, "DROP TRIGGER reject_active");
+        let lock = Db::open_existing(&path).unwrap();
+        lock.exec("BEGIN IMMEDIATE").unwrap();
+        assert!(matches!(try_remove(&mut e), Err(E::Busy(_))));
+        assert_eq!(e.page_id(), Some(first));
+        lock.exec("ROLLBACK").unwrap();
+        assert_eq!(e.flush(10).waiting_ops, 0);
+        assert_eq!(val(&path, &format!("SELECT deleted IS NULL FROM node WHERE id={first}")), 1);
+        assert_eq!(try_remove(&mut e).unwrap().page, Some(next));
+        assert!(close(e, 11).clean());
+    }
+}

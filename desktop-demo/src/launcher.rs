@@ -38,12 +38,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     let start = Instant::now();
     let opened = loop {
         match bridge.poll() {
-            Update::Open(Ok(opened)) => break Some(opened),
+            Update::Open(Ok(opened)) => break Some((opened.recovered_stroke, opened.kept_draft)),
+            Update::RecoveryOpen(opened) => break Some((opened.recovered_stroke, opened.kept_draft)),
             Update::Idle if start.elapsed() < LIMIT => thread::sleep(WAIT),
             _ => break None,
         }
     };
-    let Some(opened) = opened else {
+    let Some((recovered_stroke, kept_draft)) = opened else {
         drop(bridge);
         let collected = supervisor.join().ok();
         if matches!(collected, Some(OwnerExit::OpenFailed(_))) {
@@ -57,7 +58,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             "Editor startup did not settle cleanly",
         );
     };
-    if opened.recovered_stroke || opened.kept_draft {
+    if recovered_stroke || kept_draft {
         notice("Storage recovered or kept older draft material; preserve the complete database set. This demo does not write live drafts.");
     }
     let mut slot = BridgePort::opened(bridge);

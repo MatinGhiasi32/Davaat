@@ -7,6 +7,7 @@ compile_error!("the pen-prototype and pen-injection features work only on Window
 pub mod backup;
 pub mod defaults;
 pub mod demo_bridge;
+pub mod demo_presets;
 pub mod demo_view;
 pub mod editor;
 pub mod gate;

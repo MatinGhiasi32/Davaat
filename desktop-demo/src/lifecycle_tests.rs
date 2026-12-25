@@ -4,7 +4,7 @@ use crate::demo_view::{ViewSample, Viewport};
 use crate::tool::PenButtons;
 use std::collections::VecDeque;
 
-const SCOPE: Scope = Scope { session: 11, library: 22, page: 33 };
+const SCOPE: Scope = Scope { session: 11, library: 22, page: 33, activation: 1 };
 const PEN: Device = Device::Pen { id: 8, native_device: 90 };
 const TIP: PenButtons = PenButtons { barrel: false, eraser: false };
 

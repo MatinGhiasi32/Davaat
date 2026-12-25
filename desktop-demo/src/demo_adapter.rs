@@ -3,6 +3,8 @@ use crate::demo_bitmap::{MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
 use crate::demo_lifecycle::{Port, Scope};
 use crate::demo_view::Viewport;
 use crate::ink::Stroke;
+use nightink::demo_bridge::{LibraryUpdate, LibraryVersion, RecoveryProof, TryError};
+use nightink::library::{LibraryAction, LibraryQuery};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Visible {
@@ -28,7 +30,19 @@ pub enum Snapshot<R> { Pending, Rejected, Ready(R) }
 pub trait DesktopPort: Port {
     /// A ready, single-writer, app-owned library/page session. The launcher must check the actual
     /// local volume and pre-open off the event thread; no synchronous open/flush/close here.
-    fn scope(&self) -> Scope;
+    fn scope(&self) -> Option<Scope>;
+
+    fn stage_recovery_presentation(&mut self, _tag: crate::demo_lifecycle::PaintTag, _proof: RecoveryProof) -> bool { false }
+    fn try_recovery_action(&mut self, _tag: crate::demo_lifecycle::PaintTag, _proof: RecoveryProof, _action: LibraryAction) -> Result<(), TryError> {
+        Err(TryError::NotReady)
+    }
+
+    fn library_version(&self) -> Option<&LibraryVersion> { None }
+    fn try_library_query(&mut self, _revision: u64, _query: LibraryQuery) -> Result<(), TryError> { Err(TryError::NotReady) }
+    fn try_library_action(&mut self, _revision: u64, _generation: u64, _action: LibraryAction) -> Result<(), TryError> {
+        Err(TryError::NotReady)
+    }
+    fn take_library_reply(&mut self) -> Option<LibraryUpdate> { None }
 
     /// Try to obtain exactly this tagged, bounded, z-ordered visible snapshot, with index padding.
     /// No waiting, disk access, lock contention, unrelated generation use or window calls. The

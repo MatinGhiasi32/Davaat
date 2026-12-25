@@ -3187,3 +3187,74 @@ fn a_damaged_counter_brings_no_number_back() {
 fn in_groups(file: &Path) -> Vec<Id> {
     rows(file, "SELECT style FROM node").iter().flat_map(|s| s.split(';')).filter_map(|p| p.strip_prefix("keep=")).flat_map(|v| v.split([',', '+'])).filter_map(|id| id.parse().ok()).collect()
 }
+
+#[test]
+fn library_action_keeps_the_v4_schema_original_ids_and_opaque_bytes() {
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryQuery as Q, Placement as P};
+    let t = temp("library-action-v4");
+    let (store, _) = Store::open(&t, || {}).unwrap();
+    store.close().unwrap();
+    let db = Db::open_existing(&t).unwrap();
+    db.exec("INSERT INTO node VALUES
+       (10,NULL,1,'Book',2.0,0,'AABBCC',101,111,NULL,'case=unchanged'),
+       (11,10,2,'Section',4.0,0,'AB12EF',102,112,NULL,''),
+       (12,11,3,'Original',4.0,0,'AbcDEF',103,113,NULL,CAST(X'20637265617465203D2031200A6E657765723D00FF' AS TEXT)),
+       (13,11,3,'Next',8.0,0,'111122',104,114,NULL,''),
+       (14,11,991,'Opaque kind',12.0,0,'EFABCD',105,115,NULL,'unknown-kind-data'),
+       (15,14,3,'Invalid ancestry',0.0,0,'AABBCC',106,116,NULL,'opaque-child');
+       INSERT INTO setting VALUES('unrelated',CAST(X'00FF756E6B6E6F776E' AS TEXT));
+       INSERT INTO asset VALUES(720,'image/unknown',X'00F0EEDD');
+       INSERT INTO item VALUES(721,12,99,2,-0.5,0.125,2.25,3000.75,1,720,605,X'76A99100F00F');").unwrap();
+    let original_ink = ink(722, &mut Rng(8), 13.0);
+    db.run("INSERT INTO item VALUES(722,12,1,1,0,0,150,150,0,NULL,606,?)", &[encode_ink(original_ink.stroke().unwrap()).as_slice().into()]).unwrap();
+    let schema = || {
+        let mut s = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").unwrap();
+        let mut definitions = vec![];
+        while s.next().unwrap() { definitions.push((s.text(0), s.text(1), s.text(2), s.text(3))); }
+        (db.int("PRAGMA application_id", &[]).unwrap(), db.int("PRAGMA user_version", &[]).unwrap(), definitions)
+    };
+    let exact = || {
+        let values = |sql: &str| {
+            let mut s = db.prepare(sql).unwrap();
+            let mut v = vec![];
+            while s.next().unwrap() { v.push(s.text(0)); }
+            v
+        };
+        let mut s = db.prepare("SELECT id,page,kind,z,x0,y0,x1,y1,tall,asset,modified,data,typeof(data) FROM item ORDER BY id").unwrap();
+        let mut items = vec![];
+        while s.next().unwrap() {
+            let bounds = [s.real(4).to_bits(), s.real(5).to_bits(), s.real(6).to_bits(), s.real(7).to_bits()];
+            items.push((s.int(0), s.int(1), s.int(2), s.int(3), bounds, s.int(8), s.opt_int(9), s.int(10),
+                s.text(12), s.blob(11).to_vec()));
+        }
+        (items, [values("SELECT printf('%d,%s,%d,%d,%s',id,hex(color),created,level,hex(style)) FROM node ORDER BY id"),
+                 values("SELECT printf('%d,%s,%s',id,hex(mime),hex(data)) FROM asset"),
+                 values("SELECT hex(value) FROM setting WHERE key='unrelated'")])
+    };
+    let original_schema = schema();
+    assert_eq!((original_schema.0, original_schema.1), (Some(0x4E49_4E4B), Some(3)));
+    let original = exact();
+    let mut editor = Editor::open(&t, 0).unwrap();
+    assert!(!editor.opened().created && !editor.opened().starter_created && editor.opened().old_copy.is_none());
+    assert_eq!(editor.page_id(), Some(12));
+    assert_eq!(editor.ink().iter().map(|x| x.id).collect::<Vec<_>>(), [722]);
+    assert_eq!(editor.undisplayable_items(), [721]);
+    assert_eq!(editor.undisplayable_nodes(), [14, 15]);
+    assert_eq!(editor.library_snapshot(Q::Children { parent: Some(11), offset: 0, limit: 3 }).unwrap().rows.iter().map(|x| x.id).collect::<Vec<_>>(), [12, 13]);
+    editor.apply_library_action(A::Rename { id: 12, name: "Renamed safely".into() }, 1).unwrap();
+    editor.apply_library_action(A::Move { id: 12, parent: Some(11), placement: P::End }, 2).unwrap();
+    assert_eq!(editor.apply_library_action(A::SoftDelete { id: 12 }, 3).unwrap().page, Some(13));
+    editor.apply_library_action(A::Restore { id: 12 }, 4).unwrap();
+    assert_eq!(exact(), original);
+    assert_eq!(schema(), original_schema);
+    assert!(matches!(editor.close(5), CloseOutcome::Closed(r) if r.clean()));
+    let mut reopened = Editor::open(&t, 6).unwrap();
+    assert_eq!(reopened.page_id(), Some(13));
+    reopened.select_page(12, 7).unwrap();
+    assert_eq!(reopened.ink()[0].id, 722);
+    assert_eq!(reopened.undisplayable_items(), [721]);
+    assert_eq!(exact(), original);
+    assert_eq!(schema(), original_schema);
+    assert!(matches!(reopened.close(8), CloseOutcome::Closed(r) if r.clean()));
+}

@@ -16,10 +16,14 @@ use crate::demo_view::{
 use crate::editor::{
     BackupOutcome, CloseOutcome, ContactPhase, ContactToken, EditError, Editor, Recovery, SaveStatus, MAX_COORD,
 };
-use crate::ink::Stroke;
-use crate::model::{ink_bounds, Id, Item, Look, Rect};
+use crate::demo_presets::PenPalette;
+use crate::ink::{radius, Stroke};
+use crate::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryReceipt, LibrarySnapshot, Placement};
+use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Look, Rect};
+use crate::page::{band_of, bands_for, Page, TALL_BAND};
 use crate::sqlite;
 use crate::tool::PenButtons;
+use std::collections::BTreeMap;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -35,6 +39,7 @@ pub const MAX_VISIBLE_STROKE_SAMPLES: usize = MAX_DRAFT_SAMPLES;
 pub const MAX_VIEW_SIDE: u32 = 8192;
 const MAX_INDEX_VISITS: usize = 32_768;
 const PAD_VIEW_UNITS: f64 = 2.0;
+pub const MAX_DEMO_STROKE_WIDTH_PT: f32 = 256.0;
 const MAILBOX: usize = 1;
 const OWNER_IDLE: Duration = Duration::from_millis(10);
 
@@ -43,6 +48,8 @@ const OWNER_IDLE: Duration = Duration::from_millis(10);
 pub struct Scope {
     pub opening: u64,
     pub page: Id,
+    /// A page revisited during the same opening has a new activation.
+    pub activation: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewSpec {
@@ -93,6 +100,22 @@ pub struct Frame {
     pub paper: Look,
     pub ink: Vec<VisibleInk>,
     pub samples: usize,
+    index_visits: usize,
+}
+impl Frame {
+    /// A valid whole lift must also fit the next snapshot's pre-intersection index budget.
+    #[doc(hidden)]
+    pub fn lift_fits_index(&self, lift: &Stroke) -> bool {
+        if self.index_visits < MAX_INDEX_VISITS { return true; }
+        if lift.samples.is_empty() || lift.samples.len() > MAX_VISIBLE_STROKE_SAMPLES { return false; }
+        // Match Item::ink's stored bounds without copying or modifying the custody payload.
+        let bounds = lift.samples.iter().copied().fold(Rect::EMPTY, |bounds, mut p| {
+            quantize(&mut p);
+            let r = radius(lift, p.p);
+            bounds.union(&Rect { x0: p.x - r, y0: p.y - r, x1: p.x + r, y1: p.y + r })
+        });
+        visible_rect(self.tag.spec).is_ok_and(|rect| !indexed_in(rect, bounds))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameIssue {
@@ -134,6 +157,10 @@ pub enum Reject {
     Stale,
     Busy,
     Editor(EditError),
+    /// No history write was attempted: the exact painted view could not admit the result.
+    HistoryNotDrawable,
+    /// No history write was attempted: adding ink needs the original page's painted proof.
+    HistoryNeedsTargetPage,
     Protocol,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +182,81 @@ pub struct HistoryReceipt {
     pub key: HistoryKey,
     pub phase: SavePhase,
 }
+/// Session/activation identity for the library browser, including an opening with no canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibraryScope { pub opening: u64, pub activation: u64, pub page: Option<Id> }
+impl LibraryScope {
+    fn page_scope(self) -> Option<Scope> {
+        Some(Scope { opening: self.opening, activation: self.activation, page: self.page? })
+    }
+}
+impl From<Scope> for LibraryScope {
+    fn from(s: Scope) -> Self { Self { opening: s.opening, activation: s.activation, page: Some(s.page) } }
+}
+
+/// One returned owner snapshot. This is not a FrameTag and cannot reserve ink or history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryProof {
+    scope: LibraryScope,
+    revision: u64,
+    serial: u64,
+    query: LibraryQuery,
+    unavailable_sibling_parent: Option<Id>,
+}
+
+impl RecoveryProof {
+    /// A controls-only hint from the owner, not a canvas or a write authorization on its own.
+    pub fn unavailable_sibling_parent(self, query: LibraryQuery, current: Id) -> Option<Id> {
+        if self.query != query || self.scope.page != Some(current) { return None; }
+        self.unavailable_sibling_parent
+    }
+}
+
+fn sole_page_parent(scope: LibraryScope, query: LibraryQuery, snapshot: &LibrarySnapshot) -> Option<Id> {
+    let current = scope.page?;
+    let LibraryQuery::Children { parent: Some(parent), offset: 0, .. } = query else { return None };
+    let [row] = snapshot.rows.as_slice() else { return None };
+    (snapshot.page == Some(current) && snapshot.next_offset.is_none() && !snapshot.truncated
+        && row.id == current && row.kind == LibraryKind::Page && row.parent == Some(parent)
+        && row.deleted.is_none()).then_some(parent)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LibraryIntent { Query(LibraryQuery), Page(FrameTag), Recovery(RecoveryProof) }
+
+#[derive(Clone, Debug)]
+pub struct LibraryVersion {
+    pub scope: LibraryScope,
+    pub revision: u64,
+    pub palette: PenPalette,
+}
+
+/// There is still one mailbox. A library intent is never retried once this key was issued.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LibraryKey {
+    pub id: u64,
+    pub scope: LibraryScope,
+    pub revision: u64,
+    intent: LibraryIntent,
+}
+
+#[derive(Debug)]
+pub enum LibraryResult {
+    Snapshot(Result<LibrarySnapshot, LibraryError>),
+    Action(Result<LibraryReceipt, LibraryError>),
+    Rejected(Reject),
+    /// A mutation may have happened. The original owner must be retained, never replayed.
+    Uncertain,
+}
+
+#[derive(Debug)]
+pub struct LibraryUpdate {
+    pub key: LibraryKey,
+    pub result: LibraryResult,
+    pub recovery: Option<RecoveryProof>,
+    version: LibraryVersion,
+}
+
 #[derive(Debug)]
 pub struct Status {
     pub save: SaveStatus,
@@ -170,10 +272,17 @@ pub struct Opened {
     pub recovered_stroke: bool,
     pub kept_draft: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryOpened {
+    pub scope: LibraryScope,
+    pub recovered_stroke: bool,
+    pub kept_draft: bool,
+}
 #[derive(Debug)]
 pub enum OpenIssue {
     File(sqlite::Error),
     NoPage,
+    Library(LibraryError),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quit {
@@ -184,6 +293,7 @@ pub enum Quit {
 pub enum Update {
     Idle,
     Open(Result<Opened, OpenIssue>),
+    RecoveryOpen(RecoveryOpened),
     FrameReady(FrameTag),
     FrameRejected(FrameTag, FrameIssue),
     StaleFrame(FrameTag),
@@ -192,6 +302,7 @@ pub enum Update {
     Ink(InkReceipt),
     History(HistoryKey, Result<bool, Reject>),
     Status(Status),
+    Library(LibraryUpdate),
     Backup(BackupOutcome),
     Quit(Quit),
     Disconnected,
@@ -258,6 +369,7 @@ enum Kind {
     Discard(ContactKey),
     Adopt(ContactKey),
     History(HistoryKey),
+    Library(LibraryKey),
     Status,
     Backup,
     Close,
@@ -269,6 +381,9 @@ struct Request {
     kind: Kind,
     now: i64,
 }
+enum LibraryPayload { Query(LibraryQuery), Action(LibraryAction) }
+enum Payload { Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool) }
+struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
     Frame(Result<Frame, FrameIssue>),
     Reserve(Result<Reservation, Reject>),
@@ -276,11 +391,13 @@ enum ResultBody {
     Adopt(SavePhase),
     History(Result<bool, Reject>),
     Status(Status),
+    Library(LibraryUpdate),
     Backup(BackupOutcome),
     Quit(Quit),
 }
 enum Reply {
-    Open(Result<Opened, OpenIssue>),
+    Open(Result<Opened, OpenIssue>, Option<LibraryVersion>),
+    RecoveryOpen(RecoveryOpened, LibraryVersion),
     Answer(Request, ResultBody),
 }
 
@@ -309,13 +426,17 @@ struct FrontContact {
 /// Event-side handle. Preserve the last frame on a pending, rejected, or stale response.
 #[must_use = "keep the event handle or hand it off to the supervisor"]
 pub struct Bridge {
-    tx: SyncSender<Request>,
+    tx: SyncSender<Envelope>,
     rx: Receiver<Reply>,
     signals: Arc<Signals>,
     opening: bool,
     failed: bool,
     quitting: bool,
     scope: Option<Scope>,
+    library: Option<LibraryVersion>,
+    library_uncertain: bool,
+    recovery: Option<RecoveryProof>,
+    recovery_presented: Option<RecoveryProof>,
     next: u64,
     generation: u64,
     pending: Option<Request>,
@@ -356,6 +477,10 @@ fn launch_with(
             failed: false,
             quitting: false,
             scope: None,
+            library: None,
+            library_uncertain: false,
+            recovery: None,
+            recovery_presented: None,
             next: 1,
             generation: 0,
             pending: None,
@@ -375,6 +500,58 @@ impl Bridge {
     pub fn scope(&self) -> Option<Scope> {
         self.scope
     }
+    pub fn library_version(&self) -> Option<&LibraryVersion> { self.library.as_ref() }
+
+    pub fn try_library_query(&mut self, revision: u64, query: LibraryQuery, now: i64) -> Result<LibraryKey, TryError> {
+        let sent = self.send_library(revision, LibraryIntent::Query(query), LibraryPayload::Query(query), now)?;
+        self.retire_recovery();
+        Ok(sent)
+    }
+
+    pub fn try_library_action(&mut self, revision: u64, frame: FrameTag, action: LibraryAction, now: i64) -> Result<LibraryKey, TryError> {
+        if !self.is_presented(frame) { return Err(TryError::Stale); }
+        let key = self.send_library(revision, LibraryIntent::Page(frame), LibraryPayload::Action(action), now)?;
+        self.invalidate_view();
+        Ok(key)
+    }
+
+    /// Called only after the current control-only scene was completely painted and rechecked.
+    /// A successful control paint cannot provide or retain any canvas editing authority.
+    pub fn mark_recovery_presented(&mut self, proof: RecoveryProof) -> Result<(), TryError> {
+        let scope = self.ready_session()?;
+        if proof.scope != scope || self.recovery != Some(proof) || self.pending.is_some() || self.library_uncertain
+            || self.contact.is_some() || self.history.is_some()
+        {
+            return Err(TryError::Stale);
+        }
+        self.invalidate_view();
+        self.recovery_presented = Some(proof);
+        Ok(())
+    }
+
+    pub fn try_recovery_action(&mut self, proof: RecoveryProof, action: LibraryAction, now: i64) -> Result<LibraryKey, TryError> {
+        if self.recovery_presented != Some(proof) || self.recovery != Some(proof) {
+            return Err(TryError::Stale);
+        }
+        let result = self.send_library(proof.revision, LibraryIntent::Recovery(proof), LibraryPayload::Action(action), now);
+        self.retire_recovery(); // No retry against the old paint or returned row list, even on refusal.
+        result
+    }
+
+    fn retire_recovery(&mut self) {
+        self.recovery = None;
+        self.recovery_presented = None;
+    }
+
+    fn send_library(&mut self, revision: u64, intent: LibraryIntent, payload: LibraryPayload, now: i64) -> Result<LibraryKey, TryError> {
+        let scope = self.ready_session()?;
+        if self.library_uncertain || self.contact.is_some() || self.history.is_some() { return Err(TryError::Busy); }
+        if self.library.as_ref().map(|version| version.revision) != Some(revision) { return Err(TryError::Stale); }
+        let key = LibraryKey { id: self.next, scope, revision, intent };
+        self.send_with(Kind::Library(key), Some(Payload::Library(payload)), now)?;
+        Ok(key)
+    }
+
     pub fn frame(&self) -> Option<&Frame> {
         self.frame.as_ref()
     }
@@ -412,7 +589,7 @@ impl Bridge {
         if self.contact.is_some() || self.pending.is_some_and(|r| matches!(r.kind, Kind::Reserve(_))) {
             return Err(TryError::ContactActive);
         }
-        if self.pending.is_some_and(|r| matches!(r.kind, Kind::History(_))) {
+        if self.library_uncertain || self.pending.is_some_and(|r| matches!(r.kind, Kind::History(_) | Kind::Library(_))) {
             return Err(TryError::Busy);
         }
         self.invalidate_view();
@@ -424,7 +601,10 @@ impl Bridge {
             generation: self.generation,
             spec,
         };
-        self.view = Some(DemoView::new(spec.viewport));
+        let pen = self.library.as_ref().ok_or(TryError::NotReady)?.palette.active_pen().clone();
+        let mut view = DemoView::new(spec.viewport);
+        view.set_pen(pen).map_err(|_| TryError::NotReady)?;
+        self.view = Some(view);
         self.wanted = Some(tag);
         Ok(tag)
     }
@@ -449,6 +629,7 @@ impl Bridge {
         if !self.is_ready_frame(tag) {
             return Err(TryError::Stale);
         }
+        self.recovery_presented = None;
         self.presented = Some(tag);
         Ok(())
     }
@@ -592,6 +773,7 @@ impl Bridge {
     /// custody of an existing contact. A desktop paint dispatcher uses this on geometry loss.
     pub fn revoke_presentation(&mut self) {
         self.presented = None;
+        self.recovery_presented = None;
     }
 
     /// Transfer the whole output of a trusted external DemoView that routed this exact live
@@ -608,10 +790,9 @@ impl Bridge {
         if c.phase != FrontPhase::Ready {
             return Err(InputError::State(TryError::WrongPhase));
         }
-        if stroke.highlighter
-            || stroke.samples.is_empty()
+        if stroke.samples.is_empty()
             || stroke.samples.len() > MAX_DRAFT_SAMPLES
-            || !(stroke.width_pt > 0.0 && stroke.width_pt <= crate::editor::MAX_WIDTH)
+            || !(stroke.width_pt > 0.0 && stroke.width_pt <= MAX_DEMO_STROKE_WIDTH_PT)
             || !stroke.samples.iter().all(|p| {
                 p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD && (0.0..=1.0).contains(&p.p)
             })
@@ -643,6 +824,20 @@ impl Bridge {
     }
 
     pub fn try_history(&mut self, direction: Direction, now: i64) -> Result<HistoryKey, TryError> {
+        self.send_history(direction, now, None)
+    }
+
+    /// Checked desktop history requires the original page's painted proof before adding ink.
+    /// The owner runs the pure, bounded renderer check on its prospective frame, before any
+    /// history or Store mutation. An off-page removal does not need a different painted proof.
+    #[doc(hidden)]
+    pub fn try_history_checked(
+        &mut self, direction: Direction, now: i64, admit: fn(&Frame) -> bool,
+    ) -> Result<HistoryKey, TryError> {
+        self.send_history(direction, now, Some(Payload::HistoryAdmission(admit)))
+    }
+
+    fn send_history(&mut self, direction: Direction, now: i64, payload: Option<Payload>) -> Result<HistoryKey, TryError> {
         self.ready()?;
         if self.contact.is_some() || self.history.is_some() {
             return Err(TryError::Busy);
@@ -656,7 +851,7 @@ impl Bridge {
             serial: self.next,
             direction,
         };
-        self.send(Kind::History(key), now)?;
+        self.send_with(Kind::History(key), payload, now)?;
         self.history = Some(key);
         self.invalidate_view();
         Ok(key)
@@ -668,6 +863,7 @@ impl Bridge {
         self.send(Kind::Status, now)
     }
     pub fn try_backup(&mut self, now: i64) -> Result<(), TryError> {
+        self.ready()?;
         self.send(Kind::Backup, now)
     }
     pub fn try_close(&mut self, now: i64) -> Result<(), TryError> {
@@ -702,10 +898,20 @@ impl Bridge {
                 self.failed = true;
                 Update::Disconnected
             }
-            Ok(Reply::Open(result)) if self.opening => {
+            Ok(Reply::Open(result, version)) if self.opening => {
+                if result.as_ref().ok().map(|o| LibraryScope::from(o.scope)) != version.as_ref().map(|v| v.scope) { return self.protocol(); }
+                self.library = version;
                 self.opening = false;
                 self.scope = result.as_ref().ok().map(|o| o.scope);
                 Update::Open(result)
+            }
+            Ok(Reply::RecoveryOpen(opened, version)) if self.opening => {
+                if opened.scope != version.scope || version.scope.page.is_some() || version.scope.activation != 1 || version.revision != 1 {
+                    return self.protocol();
+                }
+                self.opening = false;
+                self.library = Some(version);
+                Update::RecoveryOpen(opened)
             }
             Ok(Reply::Answer(request, body)) if self.pending == Some(request) => {
                 self.pending = None;
@@ -790,6 +996,36 @@ impl Bridge {
                 }
                 Update::History(key, result)
             }
+            (Kind::Library(key), ResultBody::Library(reply)) if key == reply.key => {
+                let page = reply.version.scope.page;
+                let (coherent, expected_proof) = match (&reply.result, key.intent) {
+                    (LibraryResult::Snapshot(Ok(snapshot)), LibraryIntent::Query(query)) => {
+                        let unavailable_sibling_parent = reply.recovery.and_then(|proof| proof.unavailable_sibling_parent);
+                        let valid_hint = unavailable_sibling_parent.is_none()
+                            || unavailable_sibling_parent == sole_page_parent(key.scope, query, snapshot);
+                        let proof = RecoveryProof { scope: key.scope, revision: key.revision, serial: key.id, query, unavailable_sibling_parent };
+                        (snapshot.page == page && snapshot.pens == reply.version.palette && valid_hint, Some(proof))
+                    }
+                    (LibraryResult::Action(Ok(receipt)), LibraryIntent::Page(_) | LibraryIntent::Recovery(_)) => (receipt.page == page, None),
+                    (LibraryResult::Snapshot(Err(error)), LibraryIntent::Query(_))
+                    | (LibraryResult::Action(Err(error)), LibraryIntent::Page(_) | LibraryIntent::Recovery(_)) => (!error.is_uncertain(), None),
+                    (LibraryResult::Rejected(_) | LibraryResult::Uncertain, _) => (true, None),
+                    _ => (false, None),
+                };
+                let changed = matches!(&reply.result, LibraryResult::Action(Ok(receipt)) if receipt.changed);
+                let expected = if changed { key.revision.checked_add(1) } else { Some(key.revision) };
+                if !coherent || reply.recovery != expected_proof || expected != Some(reply.version.revision)
+                    || !self.accept_version(&reply.version) { return self.protocol(); }
+                self.recovery = reply.recovery;
+                self.recovery_presented = None;
+                if matches!(&reply.result, LibraryResult::Uncertain) {
+                    self.library_uncertain = true;
+                    self.invalidate_view();
+                    self.frame = None;
+                    self.view = None;
+                }
+                Update::Library(reply)
+            }
             (Kind::Status, ResultBody::Status(mut status)) => {
                 // An old terminal receipt can stay in the owner until the next reservation. It
                 // never becomes a receipt for a new contact or history command.
@@ -838,6 +1074,24 @@ impl Bridge {
         }
     }
 
+    fn accept_version(&mut self, version: &LibraryVersion) -> bool {
+        let Some(old) = &self.library else { return false };
+        let same_scope = old.scope == version.scope;
+        let next_scope = old.scope.opening == version.scope.opening && version.scope.page.is_some() && old.scope.page != version.scope.page
+            && Some(version.scope.activation) == old.scope.activation.checked_add(1);
+        let same_version = old.revision == version.revision && same_scope && old.palette == version.palette;
+        if !(same_scope || next_scope) || !(same_version || Some(version.revision) == old.revision.checked_add(1))
+            || (old.scope.page.is_none() && version.palette != old.palette) { return false; }
+        if old.revision != version.revision {
+            self.invalidate_view();
+            self.frame = None;
+            self.view = None;
+        }
+        self.scope = version.scope.page_scope();
+        self.library = Some(version.clone());
+        true
+    }
+
     fn protocol(&mut self) -> Update {
         self.failed = true;
         Update::Protocol
@@ -856,14 +1110,17 @@ impl Bridge {
         self.ready_frame = None;
         self.presented = None;
     }
-    fn ready(&self) -> Result<Scope, TryError> {
-        if self.failed || self.quitting {
-            return Err(TryError::Disconnected);
-        }
-        self.scope.ok_or(TryError::NotReady)
+    fn ready_session(&self) -> Result<LibraryScope, TryError> {
+        if self.failed || self.quitting { return Err(TryError::Disconnected); }
+        self.library.as_ref().map(|v| v.scope).ok_or(TryError::NotReady)
     }
-    fn send(&mut self, kind: Kind, now: i64) -> Result<(), TryError> {
-        self.ready()?;
+    fn ready(&self) -> Result<Scope, TryError> {
+        self.ready_session()?.page_scope().ok_or(TryError::NotReady)
+    }
+    fn send(&mut self, kind: Kind, now: i64) -> Result<(), TryError> { self.send_with(kind, None, now) }
+
+    fn send_with(&mut self, kind: Kind, payload: Option<Payload>, now: i64) -> Result<(), TryError> {
+        self.ready_session()?;
         if self.pending.is_some() {
             return Err(TryError::Full);
         }
@@ -873,7 +1130,7 @@ impl Bridge {
             kind,
             now,
         };
-        match self.tx.try_send(request) {
+        match self.tx.try_send(Envelope { request, payload }) {
             Ok(()) => {
                 self.pending = Some(request);
                 self.next = next;
@@ -993,12 +1250,69 @@ impl Lease {
         }
     }
 }
+struct RecoveryGrant {
+    proof: RecoveryProof,
+    restore_ids: Vec<Id>,
+    select_ids: Vec<Id>,
+    empty_child_list: Option<(Id, LibraryKind)>,
+}
+
+impl RecoveryGrant {
+    fn from_snapshot(proof: RecoveryProof, snapshot: &LibrarySnapshot, editor: &Editor) -> Self {
+        let mut grant = Self { proof: RecoveryProof { unavailable_sibling_parent: None, ..proof },
+            restore_ids: Vec::new(), select_ids: Vec::new(), empty_child_list: None };
+        match (proof.scope.page, proof.query) {
+            (None, LibraryQuery::Trash { .. }) => {
+                grant.restore_ids = snapshot.rows.iter().filter(|r| r.deleted.is_some()).map(|r| r.id).collect();
+            }
+            (None, LibraryQuery::Children { parent: Some(parent), offset: 0, .. })
+                if snapshot.page.is_none() && snapshot.rows.is_empty() && snapshot.next_offset.is_none() && !snapshot.truncated => {
+                // A Children query is typed by its checked living parent. Keep that type in
+                // the grant: an empty Pages list cannot authorize a Section, or vice versa.
+                grant.empty_child_list = editor.node_by_id(parent).filter(|node| node.deleted.is_none()).and_then(|node| match node.kind {
+                    NodeKind::Notebook if node.parent.is_none() => Some((parent, LibraryKind::Section)),
+                    NodeKind::Section => Some((parent, LibraryKind::Page)),
+                    _ => None,
+                });
+            }
+            (Some(current), LibraryQuery::Children { .. }) => {
+                grant.select_ids = snapshot.rows.iter().filter(|r| r.kind == LibraryKind::Page
+                    && r.deleted.is_none() && r.id != current).map(|r| r.id).collect();
+                // The tall band is visited before intersection filtering in every view. A
+                // local density, size, or raster refusal alone never grants sibling creation.
+                grant.proof.unavailable_sibling_parent = sole_page_parent(proof.scope, proof.query, snapshot)
+                    .filter(|&parent| editor.node_by_id(parent).is_some_and(|node|
+                        node.kind == NodeKind::Section && node.deleted.is_none()))
+                    .filter(|_| editor.loaded_current_page().is_some_and(|page|
+                        page.id == current && page.band(TALL_BAND).nth(MAX_INDEX_VISITS).is_some()));
+            }
+            _ => {}
+        }
+        grant
+    }
+
+    fn allows(&self, action: &LibraryAction) -> bool {
+        match action {
+            LibraryAction::Restore { id } => self.restore_ids.contains(id),
+            LibraryAction::SelectPage { id } => self.select_ids.contains(id),
+            LibraryAction::Create { kind, parent: Some(parent), placement: Placement::End, .. } =>
+                self.empty_child_list == Some((*parent, *kind))
+                    || (*kind == LibraryKind::Page && self.proof.unavailable_sibling_parent == Some(*parent)),
+            _ => false,
+        }
+    }
+}
+
 struct Live {
     editor: Editor,
-    scope: Scope,
+    scope: LibraryScope,
+    recovery_grant: Option<RecoveryGrant>,
     current_frame: Option<FrameTag>,
     lease: Option<Lease>,
     history: Option<HistoryReceipt>,
+    revision: u64,
+    palette: PenPalette,
+    library_uncertain: bool,
 }
 struct Stop {
     cause: ExitCause,
@@ -1009,7 +1323,7 @@ struct Stop {
 fn run_owner(
     path: PathBuf,
     now: i64,
-    rx: Receiver<Request>,
+    rx: Receiver<Envelope>,
     tx: SyncSender<Reply>,
     signals: &Signals,
     mut before_work: impl FnMut(),
@@ -1017,38 +1331,37 @@ fn run_owner(
     let mut editor = match Editor::open(&path, now) {
         Ok(editor) => editor,
         Err(error) => {
-            let _ = tx.try_send(Reply::Open(Err(OpenIssue::File(error.clone()))));
+            let _ = tx.try_send(Reply::Open(Err(OpenIssue::File(error.clone())), None));
             return OwnerExit::OpenFailed(OpenIssue::File(error));
         }
     };
-    let Some(page) = editor.page_id() else {
-        let _ = tx.try_send(Reply::Open(Err(OpenIssue::NoPage)));
-        return OwnerExit::Live {
-            cause: ExitCause::Protocol,
-            editor: Box::new(editor),
-            contact: None,
-        };
-    };
-    editor.flush(now); // make the starter a real page before the first frame; never on the event side
-    let scope = Scope {
-        opening: editor.opening_session(),
-        page,
+    let status = editor.flush(now); // Starter and an absent page both require a settled original owner.
+    let scope = LibraryScope { opening: editor.opening_session(), page: editor.page_id(), activation: 1 };
+    let snapshot = match editor.library_snapshot(root_library_query()) {
+        Ok(s) if s.page == scope.page && (scope.page.is_some() || verified_save(&status)) => s,
+        Ok(_) => {
+            let _ = tx.try_send(Reply::Open(Err(OpenIssue::NoPage), None));
+            return OwnerExit::Live { cause: ExitCause::Protocol, editor: Box::new(editor), contact: None };
+        }
+        Err(error) => {
+            let _ = tx.try_send(Reply::Open(Err(OpenIssue::Library(error)), None));
+            return OwnerExit::Live { cause: ExitCause::Protocol, editor: Box::new(editor), contact: None };
+        }
     };
     let opened = editor.opened();
-    let info = Opened {
-        scope,
-        created: opened.created,
-        recovered_stroke: opened.recovered_stroke,
-        kept_draft: opened.kept_draft.is_some(),
-    };
+    let created = opened.created;
+    let recovered_stroke = opened.recovered_stroke;
+    let kept_draft = opened.kept_draft.is_some();
     let mut live = Live {
-        editor,
-        scope,
-        current_frame: None,
-        lease: None,
-        history: None,
+        editor, scope, recovery_grant: None, current_frame: None, lease: None, history: None,
+        revision: 1, palette: snapshot.pens, library_uncertain: false,
     };
-    let stop = match tx.try_send(Reply::Open(Ok(info))) {
+    let version = live.library_version();
+    let response = match scope.page_scope() {
+        Some(scope) => Reply::Open(Ok(Opened { scope, created, recovered_stroke, kept_draft }), Some(version)),
+        None => Reply::RecoveryOpen(RecoveryOpened { scope, recovered_stroke, kept_draft }, version),
+    };
+    let stop = match tx.try_send(response) {
         Ok(()) => catch_unwind(AssertUnwindSafe(|| {
             owner_loop(&mut live, now, &rx, &tx, signals, &mut before_work)
         }))
@@ -1063,6 +1376,10 @@ fn run_owner(
             now,
         },
     };
+    finish_live(live, stop, &tx)
+}
+
+fn finish_live(live: Live, stop: Stop, tx: &SyncSender<Reply>) -> OwnerExit {
     let Live { editor, lease, .. } = live;
     let contact = lease.map(|l| l.recover(stop.cause == ExitCause::OwnerPanicked));
     if stop.cause != ExitCause::RequestedClose {
@@ -1164,7 +1481,7 @@ fn recovery_accounts_for(recovery: &Recovery, contact: &RecoveryContact) -> bool
 fn owner_loop(
     live: &mut Live,
     mut now: i64,
-    rx: &Receiver<Request>,
+    rx: &Receiver<Envelope>,
     tx: &SyncSender<Reply>,
     signals: &Signals,
     before_work: &mut impl FnMut(),
@@ -1178,7 +1495,7 @@ fn owner_loop(
             live.editor.tick(clock);
         }
         now = clock;
-        let request = match rx.recv_timeout(OWNER_IDLE) {
+        let Envelope { request, payload } = match rx.recv_timeout(OWNER_IDLE) {
             Ok(request) => request,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
@@ -1202,7 +1519,7 @@ fn owner_loop(
         let result = match request.kind {
             Kind::Close => {
                 return Stop {
-                    cause: ExitCause::RequestedClose,
+                    cause: if live.library_uncertain { ExitCause::Handoff } else { ExitCause::RequestedClose },
                     request: Some(request),
                     now,
                 }
@@ -1218,9 +1535,22 @@ fn owner_loop(
             Kind::Reserve(key) => ResultBody::Reserve(live.reserve(key, now)),
             Kind::Discard(key) => ResultBody::Discard(live.discard(key)),
             Kind::Adopt(key) => ResultBody::Adopt(live.adopt(key, now)),
-            Kind::History(key) => ResultBody::History(live.history(key, now)),
+            Kind::History(key) => {
+                let admit = match payload {
+                    None => None,
+                    Some(Payload::HistoryAdmission(admit)) => Some(admit),
+                    _ => return Stop { cause: ExitCause::Protocol, request: None, now },
+                };
+                ResultBody::History(live.history(key, now, admit))
+            }
+            Kind::Library(key) => {
+                if key.id != request.serial { return Stop { cause: ExitCause::Protocol, request: None, now }; }
+                let Some(Payload::Library(payload)) = payload else { return Stop { cause: ExitCause::Protocol, request: None, now } };
+                ResultBody::Library(live.library(key, payload, now))
+            }
             Kind::Status => ResultBody::Status(live.status(now)),
-            Kind::Backup => ResultBody::Backup(live.editor.backup_if_due(now)),
+            Kind::Backup if live.scope.page.is_some() => ResultBody::Backup(live.editor.backup_if_due(now)),
+            Kind::Backup => return Stop { cause: ExitCause::Protocol, request: None, now },
         };
         match tx.try_send(Reply::Answer(request, result)) {
             Ok(()) => {}
@@ -1242,9 +1572,109 @@ fn owner_loop(
     }
 }
 
+fn root_library_query() -> LibraryQuery { LibraryQuery::Children { parent: None, offset: 0, limit: 1 } }
+
 impl Live {
+    fn library_version(&self) -> LibraryVersion {
+        LibraryVersion { scope: self.scope, revision: self.revision, palette: self.palette.clone() }
+    }
+
+    // Called only after an exact settled mutation. No mute demotion from a live page.
+    fn advance_library(&mut self) -> bool {
+        let Some(revision) = self.revision.checked_add(1) else { return false };
+        let page = self.editor.page_id();
+        if self.scope.page.is_some() && page.is_none() { return false; }
+        let Ok(snapshot) = self.editor.library_snapshot(root_library_query()) else { return false };
+        if snapshot.page != page || (self.scope.page.is_none() && snapshot.pens != self.palette) { return false; }
+        if page != self.scope.page {
+            let Some(activation) = self.scope.activation.checked_add(1) else { return false };
+            self.scope = LibraryScope { page, activation, ..self.scope };
+        }
+        self.palette = snapshot.pens;
+        self.revision = revision;
+        true
+    }
+
+    fn library(&mut self, key: LibraryKey, payload: LibraryPayload, now: i64) -> LibraryUpdate {
+        // Clear any retained authorization before interpreting the next request. Only an exact
+        // current query may mint one, and any recovery request consumes the previous one.
+        let grant = self.recovery_grant.take();
+        let mut recovery = None;
+        let result = if self.library_uncertain {
+            LibraryResult::Uncertain
+        } else if key.revision != self.revision || key.scope != self.scope || self.editor.page_id() != self.scope.page {
+            LibraryResult::Rejected(Reject::Stale)
+        } else {
+            match (key.intent, payload) {
+                (LibraryIntent::Query(expected), LibraryPayload::Query(query)) if expected == query => {
+                    let snapshot = self.editor.library_snapshot(query);
+                    if snapshot.as_ref().is_err_and(LibraryError::is_uncertain) {
+                        self.library_uncertain = true;
+                        LibraryResult::Uncertain
+                    } else {
+                        if let Ok(ref rows) = snapshot {
+                            if rows.page == self.scope.page {
+                                let proof = RecoveryProof { scope: self.scope, revision: self.revision, serial: key.id, query, unavailable_sibling_parent: None };
+                                let grant = RecoveryGrant::from_snapshot(proof, rows, &self.editor);
+                                recovery = Some(grant.proof);
+                                self.recovery_grant = Some(grant);
+                            }
+                        }
+                        LibraryResult::Snapshot(snapshot)
+                    }
+                }
+                (LibraryIntent::Page(frame), LibraryPayload::Action(action))
+                    if self.same_scope(frame.scope) && self.current_frame == Some(frame) => self.apply_library(action, now, None),
+                (LibraryIntent::Recovery(proof), LibraryPayload::Action(action))
+                    if (self.scope.page.is_some() || (self.current_frame.is_none() && self.lease.is_none() && self.history.is_none()))
+                        && grant.is_some_and(|g| g.proof == proof && g.allows(&action)) => self.apply_library(action, now, Some(proof)),
+                _ => LibraryResult::Rejected(Reject::Stale),
+            }
+        };
+        LibraryUpdate { key, result, recovery, version: self.library_version() }
+    }
+
+    fn apply_library(&mut self, action: LibraryAction, now: i64, recovery: Option<RecoveryProof>) -> LibraryResult {
+        let status = self.status(now);
+        if self.editor.page_id() != self.scope.page { return LibraryResult::Rejected(Reject::Stale); }
+        if status.ink.is_some_and(|r| r.phase != SavePhase::Durable)
+            || self.lease.as_ref().is_some_and(|l| l.state == LeaseState::Reserved)
+            || status.history.is_some_and(|r| r.phase != SavePhase::Durable) || !verified_save(&status.save)
+        { return LibraryResult::Rejected(Reject::Busy); }
+        if self.revision == u64::MAX || self.scope.activation == u64::MAX {
+            return LibraryResult::Rejected(Reject::Protocol);
+        }
+        if let Some(proof) = recovery.filter(|_| matches!(&action, LibraryAction::Create { .. })) {
+            // Recheck after draining, including the sole active row and the global visit
+            // refusal for a sibling escape. The refreshed check must still describe the proof.
+            match self.editor.library_snapshot(proof.query) {
+                Ok(rows) => {
+                    let grant = RecoveryGrant::from_snapshot(proof, &rows, &self.editor);
+                    if grant.proof != proof || !grant.allows(&action) { return LibraryResult::Rejected(Reject::Stale); }
+                }
+                Err(error) if error.is_uncertain() => {
+                    self.library_uncertain = true;
+                    return LibraryResult::Uncertain;
+                }
+                _ => return LibraryResult::Rejected(Reject::Stale),
+            }
+        }
+        self.current_frame = None;
+        let applied = self.editor.apply_library_action(action, now);
+        self.finish_library_action(applied)
+    }
+
+    fn finish_library_action(&mut self, applied: Result<LibraryReceipt, LibraryError>) -> LibraryResult {
+        let coherent = match &applied {
+            Ok(r) => r.page == self.editor.page_id() && if r.changed { self.advance_library() } else { r.page == self.scope.page },
+            Err(e) => !e.is_uncertain() && self.editor.page_id() == self.scope.page,
+        };
+        if coherent { LibraryResult::Action(applied) }
+        else { self.library_uncertain = true; LibraryResult::Uncertain }
+    }
+
     fn same_scope(&self, scope: Scope) -> bool {
-        scope == self.scope && self.editor.page_id() == Some(scope.page)
+        self.scope.page_scope() == Some(scope) && self.editor.page_id() == Some(scope.page)
     }
     fn frame(&mut self, tag: FrameTag, now: i64) -> Result<Frame, FrameIssue> {
         if self
@@ -1256,7 +1686,7 @@ impl Live {
         }
         self.current_frame = None;
         let status = self.editor.tick(now);
-        if !self.same_scope(tag.scope) {
+        if self.library_uncertain || !self.same_scope(tag.scope) {
             return Err(FrameIssue::Scope);
         }
         if status.repair_required || status.blocked.is_some() || status.read_error.is_some() {
@@ -1355,7 +1785,7 @@ impl Live {
             SavePhase::Rejected(rejected)
         }
     }
-    fn history(&mut self, key: HistoryKey, now: i64) -> Result<bool, Reject> {
+    fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         if !self.same_scope(key.frame.scope) || self.current_frame != Some(key.frame) {
             return Err(Reject::Stale);
         }
@@ -1372,7 +1802,13 @@ impl Live {
         {
             return Err(Reject::Busy);
         }
-        self.current_frame = None;
+        self.current_frame = None; // Even a refused operation requires a fresh painted proof.
+        if admit.is_some() && history_adds_ink_off_page(&self.editor, key) {
+            return Err(Reject::HistoryNeedsTargetPage);
+        }
+        if let Some(frame) = history_frame(&self.editor, key).map_err(|_| Reject::HistoryNotDrawable)? {
+            if admit.is_some_and(|check| !check(&frame)) { return Err(Reject::HistoryNotDrawable); }
+        }
         let applied = match key.direction {
             Direction::Undo => self.editor.undo(now),
             Direction::Redo => self.editor.redo(now),
@@ -1410,7 +1846,7 @@ impl Live {
             } else if save.read_error.is_some() || !self.editor.writer_available() {
                 history.phase = SavePhase::Uncertain;
             } else if verified_save(&save) {
-                history.phase = SavePhase::Durable;
+                history.phase = SavePhase::Durable; // Editor history cannot change the active page or Library DTOs.
             }
         }
         let settled = verified_save(&save)
@@ -1454,24 +1890,62 @@ fn visible_rect(spec: ViewSpec) -> Result<Rect, FrameIssue> {
     Ok(Rect::new(a, b).grow(1.0))
 }
 
-fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
-    let rect = visible_rect(tag.spec)?;
+fn indexed_in(rect: Rect, bounds: Rect) -> bool {
+    let band = band_of(&bounds);
+    bands_for(rect.y0, rect.y1).any(|b| b == band)
+}
+
+type ItemDelta<'a> = BTreeMap<Id, Option<&'a Arc<Item>>>;
+
+fn history_adds_ink_off_page(editor: &Editor, key: HistoryKey) -> bool {
+    let undo = key.direction == Direction::Undo;
+    editor.history_head(undo).is_some_and(|head| head.iter().any(|change| {
+        matches!(change, Change::Item { page, before, after, .. }
+            if *page != key.frame.scope.page
+                && (if undo { before } else { after }).as_ref().is_some_and(|item| item.stroke().is_some()))
+    }))
+}
+
+fn history_frame(editor: &Editor, key: HistoryKey) -> Result<Option<Frame>, FrameIssue> {
+    let undo = key.direction == Direction::Undo;
+    let Some(head) = editor.history_head(undo) else { return Ok(None) };
+    let current = key.frame.scope.page;
+    let target = |change: &Change| matches!(change, Change::Item { page, before, after, .. }
+        if *page == current && (if undo { before } else { after }).is_some());
+    if !head.iter().any(target) { return Ok(None); } // Removals, paper and other pages are unaffected.
+    if head.len() > MAX_INDEX_VISITS { return Err(FrameIssue::Density); }
+    let mut delta = ItemDelta::new();
+    for i in 0..head.len() {
+        let change = &head[if undo { head.len() - 1 - i } else { i }];
+        if let Change::Item { page, id, before, after } = change {
+            if *page == current { delta.insert(*id, (if undo { before } else { after }).as_ref()); }
+        }
+    }
     let page = editor.loaded_current_page().ok_or(FrameIssue::Pending)?;
     let paper = *editor.paper().ok_or(FrameIssue::Scope)?.look();
-    let mut out = Frame {
-        tag,
-        paper,
-        ink: Vec::new(),
-        samples: 0,
-    };
-    for (index, item) in page
-        .view_candidates(rect)
-        .ok_or(FrameIssue::Unlocatable)?
-        .enumerate()
-    {
-        if index == MAX_INDEX_VISITS {
-            return Err(FrameIssue::Density);
-        }
+    query_indexed_frame(page, paper, key.frame, &delta).map(Some)
+}
+
+fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
+    let page = editor.loaded_current_page().ok_or(FrameIssue::Pending)?;
+    let paper = *editor.paper().ok_or(FrameIssue::Scope)?.look();
+    query_indexed_frame(page, paper, tag, &ItemDelta::new())
+}
+
+fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
+    let rect = visible_rect(tag.spec)?;
+    let mut out = Frame { tag, paper, ink: Vec::new(), samples: 0, index_visits: 0 };
+    // Overlay only the history entry's touched IDs, not the page. Unchanged items use the
+    // original index; additions join its candidate stream according to their stored bounds.
+    let base = page.view_candidates(rect).ok_or(FrameIssue::Unlocatable)?
+        .filter(|item| !delta.contains_key(&item.id));
+    let added = delta.values().filter_map(|&item| item);
+    if added.clone().any(|item| item.bounds.is_empty()
+        || ![item.bounds.x0, item.bounds.x1, item.bounds.y0, item.bounds.y1].into_iter().all(f32::is_finite))
+    { return Err(FrameIssue::Unlocatable); }
+    for item in base.chain(added.filter(|item| indexed_in(rect, item.bounds))) {
+        if out.index_visits == MAX_INDEX_VISITS { return Err(FrameIssue::Density); }
+        out.index_visits += 1;
         if !item.bounds.intersects(&rect) {
             continue;
         }
@@ -1482,7 +1956,7 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
         {
             return Err(FrameIssue::Density);
         }
-        if !(stroke.width_pt > 0.0 && stroke.width_pt <= crate::editor::MAX_WIDTH)
+        if !(stroke.width_pt > 0.0 && stroke.width_pt <= MAX_DEMO_STROKE_WIDTH_PT)
             || stroke.samples.is_empty()
             || !stroke
                 .samples
@@ -1526,6 +2000,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn lift_index_admission_counts_off_right_candidates_before_intersection() {
+        use crate::ink::Sample;
+        let mut page = Page::new(1);
+        let stroke = |x, y| Stroke { samples: vec![Sample { x, y, p: 0.5 }],
+            color: [250, 230, 15], width_pt: 2.0, highlighter: true };
+        let tag = FrameTag { scope: Scope { opening: 1, page: 1, activation: 1 }, generation: 1,
+            spec: ViewSpec { viewport: Viewport::new(1.0, 0.0).unwrap(), width: 100, height: 100 } };
+        let out = stroke(500.0, 20.0);
+        assert!(page.load((0..MAX_INDEX_VISITS - 1).map(|id|
+            Item::ink(id as Id + 1, id as i64, out.clone())).collect()));
+        let tap = stroke(20.0, 20.0);
+        let with_spare = query_indexed_frame(&page, Look::default(), tag, &ItemDelta::new()).unwrap();
+        assert_eq!(with_spare.index_visits, MAX_INDEX_VISITS - 1);
+        assert!(with_spare.ink.is_empty() && with_spare.lift_fits_index(&tap));
+        assert!(page.load(vec![Item::ink(MAX_INDEX_VISITS as Id, MAX_INDEX_VISITS as i64, out)]));
+        let full = query_indexed_frame(&page, Look::default(), tag, &ItemDelta::new()).unwrap();
+        assert_eq!(full.index_visits, MAX_INDEX_VISITS);
+        assert!(full.ink.is_empty() && !full.lift_fits_index(&tap));
+        assert!(full.lift_fits_index(&stroke(20.0, 1_000.0))); // Another band adds no visit.
+        let added = Arc::new(Item::ink(MAX_INDEX_VISITS as Id + 1, MAX_INDEX_VISITS as i64 + 1, tap));
+        let prospective = ItemDelta::from([(added.id, Some(&added))]);
+        assert!(matches!(query_indexed_frame(&page, Look::default(), tag, &prospective), Err(FrameIssue::Density)));
+        assert!(page.load(vec![(*added).clone()]));
+        assert!(matches!(query_indexed_frame(&page, Look::default(), tag, &ItemDelta::new()), Err(FrameIssue::Density)));
     }
 
     type Gate = (Bridge, Supervisor, Receiver<()>, mpsc::Sender<()>);
@@ -1573,6 +2074,71 @@ mod tests {
         b.mark_presented(tag).unwrap();
         tag
     }
+    #[test]
+    fn library_rejects_crossed_reply_class_or_wrong_proved_page() {
+        for query_as_action in [true, false] {
+            let t = Temp::new();
+            let (mut bridge, owner) = launch(t.file(), 0).unwrap();
+            assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+            let version = bridge.library_version().unwrap().clone();
+            let frame = if query_as_action { None } else { Some(present(&mut bridge)) };
+            let intent = frame.map_or(LibraryIntent::Query(root_library_query()), LibraryIntent::Page);
+            let key = LibraryKey { id: bridge.next, scope: version.scope, revision: version.revision, intent };
+            let result = LibraryResult::Action(Ok(LibraryReceipt {
+                changed: false,
+                affected: vec![],
+                created: None,
+                page: if query_as_action { version.scope.page } else { None },
+            }));
+            assert!(matches!(bridge.apply_reply(Kind::Library(key), ResultBody::Library(LibraryUpdate {
+                key, result, recovery: None, version,
+            })), Update::Protocol));
+            assert_eq!(bridge.try_close(1), Err(TryError::Disconnected));
+            drop(bridge);
+            let OwnerExit::Live { cause: ExitCause::EndpointLost, editor, contact: None } = owner.join().unwrap()
+                else { panic!("the original owner must be retained") };
+            assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+        }
+    }
+
+    #[test]
+    fn recovery_uncertain_boundary_retains_original_editor_and_refuses_replay() {
+        use crate::sqlite::Db;
+        let t = Temp::new();
+        let path = t.file();
+        let initial = Editor::open(&path, 0).unwrap();
+        let page = initial.page_id().unwrap();
+        assert!(matches!(initial.close(0), CloseOutcome::Closed(r) if r.clean()));
+        Db::open_existing(&path).unwrap().run("UPDATE node SET deleted=10 WHERE id=?", &[page.into()]).unwrap();
+        let mut editor = Editor::open(&path, 1).unwrap();
+        assert!(editor.page_id().is_none() && verified_save(&editor.flush(1)));
+        let scope = LibraryScope { opening: editor.opening_session(), activation: 1, page: None };
+        let palette = editor.library_snapshot(root_library_query()).unwrap().pens;
+        let mut live = Live { editor, scope, recovery_grant: None, current_frame: None, lease: None, history: None,
+            revision: 1, palette, library_uncertain: false };
+        let query = LibraryQuery::Trash { offset: 0, limit: 1 };
+        let lookup = LibraryKey { id: 1, scope, revision: 1, intent: LibraryIntent::Query(query) };
+        let proof = live.library(lookup, LibraryPayload::Query(query), 1).recovery.unwrap();
+        let action = LibraryKey { id: 2, scope, revision: 1, intent: LibraryIntent::Recovery(proof) };
+        // Inject only at I's typed result boundary. This tests I's no-replay/owner custody
+        // response, not whether B can reach a committed-but-unreadable Restore.
+        assert!(matches!(live.finish_library_action(Err(LibraryError::Uncertain("synthetic result".into()))), LibraryResult::Uncertain));
+        let (requests, rx) = mpsc::sync_channel(MAILBOX);
+        let (tx, replies) = mpsc::sync_channel(MAILBOX);
+        let close = Request { serial: 3, kind: Kind::Close, now: 3 };
+        requests.try_send(Envelope { request: close, payload: None }).ok().unwrap();
+        assert!(matches!(live.library(action, LibraryPayload::Action(LibraryAction::Restore { id: page }), 2).result, LibraryResult::Uncertain));
+        assert!(live.recovery_grant.is_none());
+        let stop = owner_loop(&mut live, 2, &rx, &tx, &Signals::default(), &mut || {});
+        let OwnerExit::Live { cause: ExitCause::Handoff, editor, contact: None } = finish_live(live, stop, &tx)
+            else { panic!("the same page-less owner must survive an uncertain close") };
+        assert!(matches!(replies.try_recv(), Ok(Reply::Answer(request, ResultBody::Quit(Quit::NeedsOwner))) if request == close));
+        assert_eq!(editor.opening_session(), scope.opening);
+        assert!(editor.page_id().is_none());
+        assert_eq!(Db::open_existing(&path).unwrap().int("SELECT deleted FROM node WHERE id=?", &[page.into()]).unwrap(), Some(10));
+        assert!(matches!(editor.close(4), CloseOutcome::Closed(r) if r.clean())); // no actual B fault was injected
+    }
+
     fn offer(b: &mut Bridge) -> (ContactKey, Stroke) {
         let tag = present(b);
         let key = b.try_reserve(tag, 23, 1).unwrap();
@@ -2161,6 +2727,7 @@ mod tests {
         let scope = Scope {
             opening: editor.opening_session(),
             page: token.page(),
+            activation: 1,
         };
         let valid = FrameTag {
             scope,
@@ -2169,10 +2736,14 @@ mod tests {
         };
         let mut live = Live {
             editor,
-            scope,
+            scope: scope.into(),
+            recovery_grant: None,
             current_frame: None,
             lease: None,
             history: None,
+            revision: 1,
+            palette: PenPalette::default(),
+            library_uncertain: false,
         };
         assert!(live.frame(valid, 2).is_ok());
         let mut key = HistoryKey {
@@ -2183,7 +2754,7 @@ mod tests {
             serial: 3,
             direction: Direction::Undo,
         };
-        assert_eq!(live.history(key, 3), Err(Reject::Stale));
+        assert_eq!(live.history(key, 3, None), Err(Reject::Stale));
         key.frame = FrameTag {
             scope: Scope {
                 opening: scope.opening + 1,
@@ -2191,7 +2762,7 @@ mod tests {
             },
             ..valid
         };
-        assert_eq!(live.history(key, 4), Err(Reject::Stale));
+        assert_eq!(live.history(key, 4, None), Err(Reject::Stale));
         let bad = FrameTag {
             generation: 2,
             spec: ViewSpec {
@@ -2202,7 +2773,7 @@ mod tests {
         };
         assert!(matches!(live.frame(bad, 5), Err(FrameIssue::Size)));
         key.frame = valid;
-        assert_eq!(live.history(key, 5), Err(Reject::Stale));
+        assert_eq!(live.history(key, 5, None), Err(Reject::Stale));
         let db = sqlite::Db::open_existing(&path).unwrap();
         assert_eq!(db.int("SELECT count(*) FROM item", &[]).unwrap(), Some(1));
         let fresh = FrameTag {
@@ -2211,7 +2782,7 @@ mod tests {
         };
         assert!(live.frame(fresh, 6).is_ok());
         key.frame = fresh;
-        assert_eq!(live.history(key, 7), Ok(true));
+        assert_eq!(live.history(key, 7, None), Ok(true));
         assert_eq!(live.editor.flush(8).unverified_ink, 0);
         assert_eq!(db.int("SELECT count(*) FROM item", &[]).unwrap(), Some(0));
         assert!(matches!(live.editor.close(9), CloseOutcome::Closed(r) if r.clean()));

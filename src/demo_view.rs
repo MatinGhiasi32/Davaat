@@ -5,7 +5,9 @@
 
 pub use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
 use crate::defaults::PENS;
+use crate::demo_presets::valid_width;
 use crate::ink::{mm_to_pt, Sample, Stroke};
+use crate::model::{Pen, PenKind};
 use crate::tool::{Contact, PenButtons, Step, Tool};
 
 pub const MIN_SCALE: f64 = 1.0 / 64.0;
@@ -22,6 +24,7 @@ pub enum Error {
     NonFinitePoint,
     PointOutOfRange,
     InvalidPressure,
+    InvalidPen,
     InvalidTime,
     ContactActive,
     NoContact,
@@ -145,11 +148,27 @@ struct Active {
 pub struct DemoView {
     viewport: Viewport,
     active: Option<Active>,
+    pen: Pen,
 }
 
 impl DemoView {
     pub fn new(viewport: Viewport) -> Self {
-        Self { viewport, active: None }
+        let white = &PENS[0];
+        let pen = Pen { kind: PenKind::Pen, color: white.color, width_mm: white.width_mm };
+        Self { viewport, active: None, pen }
+    }
+
+    /// Selects the pen for the next Down. An active contact of any kind prevents changes;
+    /// the draw draft already owns the color, width, and highlighter flag captured at Down.
+    pub fn set_pen(&mut self, pen: Pen) -> Result<(), Error> {
+        if self.active.is_some() {
+            return Err(Error::ContactActive);
+        }
+        if !valid_width(pen.width_mm) {
+            return Err(Error::InvalidPen);
+        }
+        self.pen = pen;
+        Ok(())
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -188,8 +207,13 @@ impl DemoView {
                 let sample = self.viewport.sample(point)?;
                 let mut samples = Vec::new();
                 push_sample(&mut samples, sample)?;
-                let pen = &PENS[0]; // First dark-mode pen: White.
-                let stroke = Stroke { samples, color: pen.color, width_pt: mm_to_pt(pen.width_mm), highlighter: false };
+                let pen = &self.pen;
+                let stroke = Stroke {
+                    samples,
+                    color: pen.color,
+                    width_pt: mm_to_pt(pen.width_mm),
+                    highlighter: pen.kind == PenKind::Highlighter,
+                };
                 (Phase::Ink { stroke, error: None }, Progress::Draft)
             }
             Tool::Lasso => (Phase::Unsupported(Unsupported::Lasso), Progress::Unsupported(Unsupported::Lasso)),
@@ -369,6 +393,47 @@ mod tests {
         assert_eq!(stroke.color, PENS[0].color);
         assert_eq!(stroke.width_pt, mm_to_pt(PENS[0].width_mm));
         assert!(!stroke.highlighter);
+    }
+
+    #[test]
+    fn selected_style_is_captured_at_down_and_does_not_change_old_ink() {
+        let mut d = demo();
+        let p = point(2.0, 4.0, 0.0);
+        let marker = Pen { kind: PenKind::Highlighter, color: [10, 20, 230], width_mm: 6.0 };
+        let pen = Pen { kind: PenKind::Pen, color: [230, 10, 20], width_mm: 0.5 };
+        d.set_pen(marker.clone()).unwrap();
+        d.begin(p, TIP, 1.0).unwrap();
+        assert_eq!(d.set_pen(pen.clone()), Err(Error::ContactActive));
+        let draft = d.draft().unwrap().stroke;
+        assert_eq!((draft.color, draft.width_pt, draft.highlighter), (marker.color, mm_to_pt(marker.width_mm), true));
+        d.update(point(6.0, 8.0, 1.0), TIP, 2.0).unwrap();
+        let written_marker = finished(d.finish(TIP, 3.0).unwrap());
+        d.set_pen(pen.clone()).unwrap();
+        d.begin(p, TIP, 4.0).unwrap();
+        let written_pen = finished(d.finish(TIP, 5.0).unwrap());
+        assert_eq!((written_pen.color, written_pen.width_pt, written_pen.highlighter), (pen.color, mm_to_pt(pen.width_mm), false));
+        assert_eq!((written_marker.color, written_marker.width_pt, written_marker.highlighter), (marker.color, mm_to_pt(marker.width_mm), true));
+        assert_eq!([written_marker.samples[0].p, written_marker.samples[1].p], [0.0, 1.0]);
+    }
+
+    #[test]
+    fn invalid_or_busy_pen_changes_do_not_replace_the_last_accepted_pen() {
+        let mut d = demo();
+        let p = point(0.0, 0.0, 0.5);
+        let good = Pen { kind: PenKind::Pen, color: [20, 210, 80], width_mm: 0.55 };
+        d.set_pen(good.clone()).unwrap();
+        for width_mm in [f32::NAN, f32::INFINITY, -0.5, 0.0, 50.01] {
+            let bad = Pen { kind: PenKind::Highlighter, color: [0; 3], width_mm };
+            assert_eq!(d.set_pen(bad), Err(Error::InvalidPen));
+        }
+        d.begin(p, BACK, 1.0).unwrap();
+        let other = Pen { kind: PenKind::Highlighter, color: [0; 3], width_mm: 3.0 };
+        assert_eq!(d.set_pen(other.clone()), Err(Error::ContactActive));
+        d.cancel().unwrap();
+        d.begin(p, TIP, 2.0).unwrap();
+        let stroke = finished(d.finish(TIP, 3.0).unwrap());
+        assert_eq!((stroke.color, stroke.width_pt, stroke.highlighter), (good.color, mm_to_pt(good.width_mm), false));
+        assert_eq!(d.set_pen(other), Ok(()));
     }
 
     #[test]

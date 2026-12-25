@@ -554,23 +554,59 @@ fn a_density_failure_can_come_from_index_work_even_with_no_visible_ink() {
 }
 
 #[test]
-fn unlocatable_existing_data_rejects_the_frame_instead_of_disappearing() {
+fn unlocatable_existing_data_rejects_the_frame_but_a_proved_healthy_page_is_reachable() {
+    use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery as Q, Placement};
     let t = Temp::new();
     let path = t.file();
     let page = empty_fixture(&path);
-    Db::open_existing(&path)
-        .unwrap()
-        .exec(&format!(
-            "INSERT INTO item VALUES(95,{page},89,6,40,29,30,22,0,NULL,0,x'FF');"
-        ))
-        .unwrap();
+    let section = Db::open_existing(&path).unwrap().int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap();
+    let mut editor = Editor::open(&path, 0).unwrap();
+    let healthy = editor.apply_library_action(A::Create { kind: LibraryKind::Page, parent: section,
+        name: "Healthy".into(), placement: Placement::End }, 1).unwrap().created.unwrap();
+    assert!(matches!(editor.close(2), CloseOutcome::Closed(r) if r.clean()));
+    let db = Db::open_existing(&path).unwrap();
+    db.exec(&format!("INSERT INTO item VALUES(95,{page},89,6,40,29,30,22,0,NULL,0,x'FF');")).unwrap();
+    fixture_item(&db, healthy, 96, 1, (20.0, 25.0), 2);
+    drop(db);
+
     let (mut bridge, owner, _) = start(&path);
     let tag = bridge.want_view(spec(0.0)).unwrap();
     bridge.try_snapshot(0).unwrap();
     assert!(matches!(next(&mut bridge), Update::FrameRejected(t, FrameIssue::Unlocatable) if t == tag));
     assert!(bridge.frame().is_none());
-    clean_close(bridge, owner, 1);
-    assert_eq!(count(&path, "item"), 1);
+
+    let children = Q::Children { parent: section, offset: 0, limit: 4 };
+    let (rows, first) = control_query(&mut bridge, children);
+    assert_eq!(rows.page, Some(page));
+    assert!(rows.rows.iter().any(|r| r.id == healthy));
+    let select = || A::SelectPage { id: healthy };
+    assert_eq!(bridge.try_recovery_action(first, select(), 2), Err(TryError::Stale));
+    bridge.mark_recovery_presented(first).unwrap();
+    assert_eq!(bridge.try_reserve(tag, 1, 2), Err(TryError::Stale));
+    assert!(bridge.try_history(Direction::Undo, 2).is_err());
+    let key = bridge.try_recovery_action(first, A::SelectPage { id: healthy + 500 }, 2).unwrap();
+    assert!(matches!(next(&mut bridge), Update::Library(r) if r.key == key && matches!(r.result, LibraryResult::Rejected(Reject::Stale))));
+    assert_eq!(bridge.mark_recovery_presented(first), Err(TryError::Stale));
+
+    let (_, proof) = control_query(&mut bridge, children);
+    bridge.mark_recovery_presented(proof).unwrap();
+    let key = bridge.try_recovery_action(proof, select(), 3).unwrap();
+    assert!(matches!(next(&mut bridge), Update::Library(r) if r.key == key
+        && matches!(&r.result, LibraryResult::Action(Ok(a)) if a.changed && a.page == Some(healthy))));
+    assert_eq!(bridge.scope().unwrap().page, healthy);
+    assert!(bridge.try_history(Direction::Undo, 4).is_err());
+    let fresh = bridge.want_view(spec(0.0)).unwrap();
+    bridge.try_snapshot(4).unwrap();
+    assert!(matches!(next(&mut bridge), Update::FrameReady(t) if t == fresh));
+    assert_eq!(bridge.frame().unwrap().ink[0].id(), 96);
+    assert_eq!(bridge.try_reserve(fresh, 2, 4), Err(TryError::Stale));
+    bridge.mark_presented(fresh).unwrap();
+    let key = bridge.try_history(Direction::Undo, 5).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(false)) if k == key));
+    clean_close(bridge, owner, 607);
+    assert_eq!(count(&path, "item"), 2);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(db.int("SELECT COUNT(*) FROM item WHERE id=95 AND data=x'FF'", &[]).unwrap(), Some(1));
 }
 
 #[test]
@@ -845,4 +881,536 @@ fn review_rejected_density_frame_also_blocks_history_without_affecting_close() {
     assert_eq!(bridge.try_history(Direction::Undo, 605), Err(TryError::Stale));
     clean_close(bridge, owner, 606);
     assert_eq!(count(&path, "item"), 4098);
+}
+
+
+fn library_rows(bridge: &mut Bridge, query: nightink::library::LibraryQuery, now: i64) -> nightink::library::LibrarySnapshot {
+    let rev = bridge.library_version().unwrap().revision;
+    let key = bridge.try_library_query(rev, query, now).unwrap();
+    let Update::Library(reply) = next(bridge) else { panic!("library query reply") };
+    assert_eq!(reply.key, key);
+    assert_eq!(bridge.library_version().unwrap().revision, rev);
+    let LibraryResult::Snapshot(Ok(snapshot)) = reply.result else { panic!("proved library snapshot") };
+    snapshot
+}
+
+fn library_act(bridge: &mut Bridge, tag: FrameTag, action: nightink::library::LibraryAction, now: i64) -> nightink::library::LibraryReceipt {
+    let rev = bridge.library_version().unwrap().revision;
+    let key = bridge.try_library_action(rev, tag, action, now).unwrap();
+    let Update::Library(reply) = next(bridge) else { panic!("library action reply") };
+    assert_eq!(reply.key, key);
+    let LibraryResult::Action(Ok(receipt)) = reply.result else { panic!("proved library action: {:?}", reply.result) };
+    assert_eq!(bridge.library_version().unwrap().revision, rev + if receipt.changed { 1 } else { 0 });
+    receipt
+}
+
+#[test]
+fn actual_library_page_activations_and_pen_palette_preserve_v4_ink() {
+    use nightink::demo_presets::PenPalette;
+    use nightink::library::{LibraryAction as A, LibraryKind as K, LibraryQuery as Q, Placement};
+    use nightink::model::{Pen, PenKind};
+    let t = Temp::new(); let path = t.file();
+    // V4-shaped schema/rows: starter and original ordinary White lift, no palette or selection.
+    let (mut bridge, owner, opened) = start(&path);
+    let a = opened.scope.page;
+    let first = frame(&mut bridge, 0.0, 1);
+    let key = reserve(&mut bridge, first, 2);
+    let old = lift(&mut bridge, key, 18.0);
+    adopt(&mut bridge, key, 4);
+    bridge.drive(650, true);
+    expect_ink(&mut bridge, key, SavePhase::Durable, 650);
+    clean_close(bridge, owner, 651);
+    let (mut bridge, owner, reopened) = start(&path);
+    assert_eq!(reopened.scope.page, a);
+    assert_eq!(bridge.library_version().unwrap().palette, PenPalette::default());
+    let root = library_rows(&mut bridge, Q::Children { parent: None, offset: 0, limit: 1 }, 652);
+    let section = library_rows(&mut bridge, Q::Children { parent: Some(root.rows[0].id), offset: 0, limit: 1 }, 653).rows[0].id;
+    let same_page = frame(&mut bridge, 0.0, 654);
+    assert!(library_act(&mut bridge, same_page, A::SelectPage { id: a }, 654).changed);
+    assert_eq!(bridge.scope(), Some(reopened.scope));
+    let initial = frame(&mut bridge, 0.0, 654);
+    let old_revision = bridge.library_version().unwrap().revision;
+    let b = library_act(&mut bridge, initial, A::Create { kind: K::Page, parent: Some(section), name: "Second".into(), placement: Placement::End }, 655).created.unwrap();
+    let before_b = frame(&mut bridge, 0.0, 656);
+    assert_eq!(bridge.try_library_action(old_revision, before_b, A::SelectPage { id: b }, 656), Err(TryError::Stale));
+    library_act(&mut bridge, before_b, A::SelectPage { id: b }, 657);
+    let first_b = bridge.scope().unwrap();
+    assert_eq!(first_b.page, b);
+    let old_a = reopened.scope;
+    assert!(first_b.activation > old_a.activation);
+    assert_eq!(bridge.mark_presented(before_b), Err(TryError::Stale));
+    assert_eq!(bridge.try_reserve(before_b, 55, 657), Err(TryError::Stale));
+    let shown_b = frame(&mut bridge, 0.0, 658);
+    library_act(&mut bridge, shown_b, A::SelectPage { id: a }, 659);
+    let new_a = bridge.scope().unwrap();
+    assert_eq!(new_a.page, old_a.page);
+    assert!(new_a.activation > first_b.activation);
+    let shown_a = frame(&mut bridge, 0.0, 660);
+    assert_eq!(bridge.frame().unwrap().ink[0].stroke(), &nightink::model::decode_ink(&encode_ink(&old)).unwrap());
+    let unchanged = library_act(&mut bridge, shown_a, A::SelectPage { id: a }, 661);
+    assert!(!unchanged.changed);
+    assert_eq!(bridge.scope(), Some(new_a));
+    let marker = Pen { kind: PenKind::Highlighter, color: [107,210,75], width_mm: 6.5 };
+    let palette = PenPalette::new(vec![PenPalette::default().active_pen().clone(), marker.clone()], 1).unwrap();
+    let shown_a = frame(&mut bridge, 0.0, 662);
+    library_act(&mut bridge, shown_a, A::SetPens { pens: palette.clone() }, 663);
+    assert_eq!(bridge.scope(), Some(new_a));
+    let shown_a = frame(&mut bridge, 0.0, 664);
+    library_act(&mut bridge, shown_a, A::SelectPage { id: b }, 665);
+    let shown_b = frame(&mut bridge, 0.0, 666);
+    let token = reserve(&mut bridge, shown_b, 667);
+    assert_eq!(bridge.try_library_action(bridge.library_version().unwrap().revision, shown_b, A::SelectPage { id: a }, 668), Err(TryError::Busy));
+    let stroke = lift(&mut bridge, token, 25.0);
+    assert!(stroke.highlighter);
+    assert_eq!(stroke.color, marker.color);
+    adopt(&mut bridge, token, 670);
+    bridge.drive(1_300, true);
+    expect_ink(&mut bridge, token, SavePhase::Durable, 1_300);
+    frame(&mut bridge, 0.0, 1_301);
+    history(&mut bridge, Direction::Undo, 1_302);
+    frame(&mut bridge, 0.0, 1_903);
+    assert!(bridge.frame().unwrap().ink.is_empty());
+    history(&mut bridge, Direction::Redo, 1_904);
+    clean_close(bridge, owner, 2_505);
+    let (mut bridge, owner, opened) = start(&path);
+    assert_eq!(opened.scope.page, b);
+    assert_eq!(bridge.library_version().unwrap().palette, palette);
+    frame(&mut bridge, 0.0, 2_506);
+    assert!(bridge.frame().unwrap().ink[0].stroke().highlighter);
+    clean_close(bridge, owner, 2_507);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(db.int("PRAGMA user_version", &[]).unwrap(), Some(3));
+    assert_eq!(db.int("SELECT count(*) FROM item WHERE page=?", &[a.into()]).unwrap(), Some(1));
+    assert_eq!(db.int("SELECT count(*) FROM item WHERE page=?", &[b.into()]).unwrap(), Some(1));
+}
+
+
+#[test]
+fn a_refused_library_write_keeps_scope_retires_old_paint_and_does_not_replay() {
+    use nightink::library::{LibraryAction as A, LibraryError, LibraryKind as K, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.file();
+    let (bridge, owner, _) = start(&path);
+    clean_close(bridge, owner, 1);
+    Db::open_existing(&path).unwrap().exec("CREATE TRIGGER reject_test_title BEFORE INSERT ON node WHEN NEW.name='Bad title' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+    let (mut bridge, owner, opened) = start(&path);
+    let rev = bridge.library_version().unwrap().revision;
+    let tag = frame(&mut bridge, 0.0, 3);
+    let key = bridge.try_library_action(rev, tag, A::Create {
+        kind: K::Notebook, parent: None, name: "Bad title".into(), placement: Placement::End,
+    }, 4).unwrap();
+    assert_eq!(bridge.try_close(5), Err(TryError::Full));
+    let Update::Library(reply) = next(&mut bridge) else { panic!("expected exact refusal") };
+    assert_eq!(reply.key, key);
+    assert!(matches!(reply.result, LibraryResult::Action(Err(LibraryError::Rejected(_)))));
+    assert_eq!(bridge.scope(), Some(opened.scope));
+    assert_eq!(bridge.library_version().unwrap().revision, rev);
+    assert_eq!(bridge.mark_presented(tag), Err(TryError::Stale));
+    let snapshot = library_rows(&mut bridge, Q::Children { parent: None, offset: 0, limit: 5 }, 6);
+    assert_eq!(snapshot.rows.len(), 1);
+    frame(&mut bridge, 0.0, 7);
+    clean_close(bridge, owner, 8);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(db.int("SELECT count(*) FROM node WHERE name='Bad title'", &[]).unwrap(), Some(0));
+}
+
+
+// A v3 library with original durable ink but no living page. Do not generate this state
+// through the new commands: it must exist before the first A+B recovery opening.
+fn legacy_trash(path: &Path, ancestors: bool) -> (Id, Id, Id) {
+    let page = empty_fixture(path);
+    let db = Db::open_existing(path).unwrap();
+    let parent = |id: Id| db.int("SELECT parent FROM node WHERE id=?", &[id.into()]).unwrap().unwrap();
+    let section = parent(page);
+    let book = parent(section);
+    fixture_item(&db, page, 90, 1, (20.0, 25.0), 2);
+    if ancestors { db.exec("UPDATE node SET deleted=123 WHERE kind IN (1,2)").unwrap(); }
+    db.run("UPDATE node SET deleted=123 WHERE id=?", &[page.into()]).unwrap();
+    (book, section, page)
+}
+
+fn open_recovery(path: &Path) -> (Bridge, Supervisor, RecoveryOpened) {
+    let (mut bridge, owner) = launch(path.to_owned(), 0).unwrap();
+    let Update::RecoveryOpen(opened) = next(&mut bridge) else { panic!("expected a settled, page-less opening") };
+    assert!(bridge.scope().is_none() && bridge.frame().is_none());
+    assert_eq!(opened.scope, bridge.library_version().unwrap().scope);
+    assert!(opened.scope.page.is_none());
+    (bridge, owner, opened)
+}
+
+fn control_query(bridge: &mut Bridge, query: nightink::library::LibraryQuery) -> (nightink::library::LibrarySnapshot, RecoveryProof) {
+    let revision = bridge.library_version().unwrap().revision;
+    let key = bridge.try_library_query(revision, query, 1).unwrap();
+    let Update::Library(reply) = next(bridge) else { panic!("expected exact query") };
+    assert_eq!(key, reply.key);
+    assert_eq!(revision, bridge.library_version().unwrap().revision);
+    let LibraryResult::Snapshot(Ok(snapshot)) = reply.result else { panic!("expected exact snapshot") };
+    assert_eq!(snapshot.page, bridge.library_version().unwrap().scope.page);
+    (snapshot, reply.recovery.expect("query serial bound to current control snapshot"))
+}
+
+fn recovery_query(bridge: &mut Bridge, query: nightink::library::LibraryQuery) -> (nightink::library::LibrarySnapshot, RecoveryProof) {
+    let (snapshot, proof) = control_query(bridge, query);
+    assert_eq!(snapshot.page, None);
+    (snapshot, proof)
+}
+
+fn recovery_restore(bridge: &mut Bridge, proof: RecoveryProof, id: Id) -> LibraryResult {
+    bridge.mark_recovery_presented(proof).unwrap();
+    let key = bridge.try_recovery_action(proof, nightink::library::LibraryAction::Restore { id }, 2).unwrap();
+    let Update::Library(reply) = next(bridge) else { panic!("expected exact recovery reply") };
+    assert_eq!(reply.key, key);
+    assert!(reply.recovery.is_none());
+    assert_eq!(bridge.mark_recovery_presented(proof), Err(TryError::Stale));
+    reply.result
+}
+
+#[test]
+fn recovery_restores_original_ancestors_then_activates_original_page_and_ink() {
+    use nightink::library::{LibraryAction as A, LibraryQuery as Q};
+    let t = Temp::new(); let path = t.file();
+    let (book, section, page) = legacy_trash(&path, true);
+    let original_ink = |db: &Db| {
+        let mut stmt = db.prepare("SELECT data FROM item WHERE id=90 AND page=?").unwrap();
+        stmt.bind(&[page.into()]).unwrap();
+        assert!(stmt.next().unwrap());
+        stmt.blob(0).to_vec()
+    };
+    let db = Db::open_existing(&path).unwrap();
+    let blob = original_ink(&db);
+    let before_settings = db.int("SELECT count(*) FROM setting", &[]).unwrap();
+    drop(db);
+    let (mut bridge, owner, opened) = open_recovery(&path);
+    let root = Q::Children { parent: None, offset: 0, limit: 6 };
+    let trash = Q::Trash { offset: 0, limit: 6 };
+    assert!(recovery_query(&mut bridge, root).0.rows.is_empty());
+    assert_eq!(recovery_query(&mut bridge, trash).0.rows.len(), 3);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(db.int("SELECT count(*) FROM node WHERE deleted=123", &[]).unwrap(), Some(3));
+    assert_eq!(db.int("SELECT count(*) FROM setting", &[]).unwrap(), before_settings);
+    assert_eq!(original_ink(&db), blob);
+    drop(db);
+    let initial = bridge.library_version().unwrap().revision;
+    for (i, id) in [book, section, page].into_iter().enumerate() {
+        let (snapshot, proof) = recovery_query(&mut bridge, trash);
+        assert!(snapshot.rows.iter().any(|r| r.id == id && r.deleted == Some(123)));
+        assert_eq!(bridge.try_recovery_action(proof, A::Restore { id }, 2), Err(TryError::Stale));
+        let LibraryResult::Action(Ok(receipt)) = recovery_restore(&mut bridge, proof, id) else { panic!("expected original row restoration {id}") };
+        assert!(receipt.changed && receipt.created.is_none());
+        assert_eq!(receipt.affected, [id]);
+        let version = bridge.library_version().unwrap();
+        assert_eq!(version.revision, initial + i as u64 + 1);
+        if id != page {
+            assert_eq!(version.scope, opened.scope);
+            assert_eq!(receipt.page, None);
+        } else {
+            assert_eq!(receipt.page, Some(page));
+            assert_eq!(version.scope.page, Some(page));
+            assert_eq!(version.scope.opening, opened.scope.opening);
+            assert_eq!(version.scope.activation, opened.scope.activation + 1);
+        }
+        assert!(bridge.frame().is_none());
+    }
+    let tag = frame(&mut bridge, 0.0, 3);
+    assert_eq!(tag.scope.page, page);
+    let ink = &bridge.frame().unwrap().ink[0];
+    assert_eq!(ink.id(), 90);
+    assert_eq!(encode_ink(ink.stroke()), blob);
+    clean_close(bridge, owner, 4);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(db.int("SELECT count(*) FROM node", &[]).unwrap(), Some(3));
+    assert_eq!(db.int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap(), Some(section));
+    assert_eq!(db.int("SELECT parent FROM node WHERE id=?", &[section.into()]).unwrap(), Some(book));
+    assert_eq!(original_ink(&db), blob);
+}
+
+#[test]
+fn recovery_requires_fresh_query_after_mismatch_damage_or_proved_refusal() {
+    use nightink::library::{LibraryAction as A, LibraryError, LibraryQuery as Q};
+    let t = Temp::new(); let path = t.file();
+    let (_, _, page) = legacy_trash(&path, false);
+    Db::open_existing(&path).unwrap().exec("CREATE TRIGGER stop_restore BEFORE UPDATE OF deleted ON node WHEN NEW.deleted IS NULL BEGIN SELECT RAISE(ABORT,'test refusal'); END;").unwrap();
+    let (mut b, owner, opened) = open_recovery(&path);
+    let rev = b.library_version().unwrap().revision;
+    let trash = Q::Trash { offset: 0, limit: 4 };
+    let root = Q::Children { parent: None, offset: 0, limit: 4 };
+    let (_, first) = recovery_query(&mut b, trash);
+    assert_eq!(b.try_library_query(rev + 1, trash, 2), Err(TryError::Stale));
+    let (_, not_trash) = recovery_query(&mut b, root);
+    assert_eq!(b.mark_recovery_presented(first), Err(TryError::Stale));
+    assert!(matches!(recovery_restore(&mut b, not_trash, page), LibraryResult::Rejected(Reject::Stale)));
+    let (_, scoped) = recovery_query(&mut b, trash);
+    assert!(matches!(recovery_restore(&mut b, scoped, page + 1), LibraryResult::Rejected(Reject::Stale)));
+    let (_, no_pens) = recovery_query(&mut b, trash);
+    b.mark_recovery_presented(no_pens).unwrap();
+    let key = b.try_recovery_action(no_pens, A::SelectPen { slot: 1 }, 2).unwrap();
+    assert!(matches!(next(&mut b), Update::Library(reply) if reply.key == key && matches!(reply.result, LibraryResult::Rejected(Reject::Stale))));
+    assert_eq!(b.library_version().unwrap().palette, nightink::demo_presets::PenPalette::default());
+    let (_, current) = recovery_query(&mut b, trash);
+    b.mark_recovery_presented(current).unwrap();
+    b.revoke_presentation();
+    assert_eq!(b.try_recovery_action(current, A::Restore { id: page }, 2), Err(TryError::Stale));
+    assert!(matches!(recovery_restore(&mut b, current, page), LibraryResult::Action(Err(LibraryError::Rejected(_)))));
+    assert_eq!(b.try_recovery_action(current, A::Restore { id: page }, 3), Err(TryError::Stale));
+    let (rows, renewed) = recovery_query(&mut b, trash);
+    assert_ne!(renewed, current);
+    assert_eq!(rows.rows[0].id, page);
+    assert_eq!(rows.rows[0].deleted, Some(123));
+    assert_eq!(b.try_recovery_action(renewed, A::Restore { id: page }, 4), Err(TryError::Stale));
+    assert_eq!(b.library_version().unwrap().scope, opened.scope);
+    assert_eq!(b.library_version().unwrap().revision, rev);
+    clean_close(b, owner, 5);
+}
+
+#[test]
+fn recovery_open_distinguishes_refused_file_clean_close_and_endpoint_loss() {
+    let t = Temp::new(); let path = t.file();
+    let wrong = t.0.join("not-a-db-directory");
+    std::fs::create_dir(&wrong).unwrap();
+    let (mut refused, refused_owner) = launch(wrong, 0).unwrap();
+    assert!(matches!(next(&mut refused), Update::Open(Err(OpenIssue::File(_)))));
+    assert!(matches!(refused_owner.join().unwrap(), OwnerExit::OpenFailed(OpenIssue::File(_))));
+    legacy_trash(&path, false);
+    let (mut b, owner, _) = open_recovery(&path);
+    assert_eq!(b.want_view(spec(0.0)), Err(TryError::NotReady));
+    assert_eq!(b.try_history(Direction::Undo, 1), Err(TryError::NotReady));
+    assert_eq!(b.try_backup(1), Err(TryError::NotReady));
+    let latest = status(&mut b, 1);
+    assert!(!latest.can_undo && !latest.can_redo);
+    clean_close(b, owner, 2);
+    let (mut b, owner, _) = open_recovery(&path);
+    let (_, proof) = recovery_query(&mut b, nightink::library::LibraryQuery::Trash { offset: 0, limit: 4 });
+    b.mark_recovery_presented(proof).unwrap();
+    drop(b);
+    let OwnerExit::Live { cause: ExitCause::EndpointLost, editor, contact: None } = owner.join().unwrap() else { panic!("retain original editor after loss") };
+    assert!(editor.page_id().is_none());
+    assert!(matches!(editor.close(3), CloseOutcome::Closed(r) if r.clean()));
+}
+
+#[test]
+fn recovery_rolls_back_trigger_modified_rows_and_does_not_replay() {
+    use nightink::library::{LibraryAction as A, LibraryError, LibraryQuery as Q};
+    let t = Temp::new(); let path = t.file();
+    let (_, _, page) = legacy_trash(&path, false);
+    // SQLite runs this inside the action transaction. B must refuse and roll back both writes;
+    // this is not a way to inject a committed-but-unreadable result.
+    Db::open_existing(&path).unwrap().exec("CREATE TRIGGER alter_restore AFTER UPDATE OF deleted ON node WHEN OLD.deleted IS NOT NULL AND NEW.deleted IS NULL BEGIN UPDATE node SET name='mismatched proof' WHERE id=NEW.id; END;").unwrap();
+    let (mut b, owner, _) = open_recovery(&path);
+    let trash = Q::Trash { offset: 0, limit: 5 };
+    let (_, proof) = recovery_query(&mut b, trash);
+    assert!(matches!(recovery_restore(&mut b, proof, page), LibraryResult::Action(Err(LibraryError::Rejected(_)))));
+    assert!(b.scope().is_none() && b.frame().is_none());
+    assert_eq!(b.try_recovery_action(proof, A::Restore { id: page }, 3), Err(TryError::Stale));
+    clean_close(b, owner, 4);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(db.int("SELECT deleted FROM node WHERE id=? AND name<>'mismatched proof'", &[page.into()]).unwrap(), Some(123));
+}
+
+
+#[test]
+fn recovery_of_page_in_living_ancestors_reads_original_ink_before_fresh_input() {
+    use nightink::library::LibraryQuery;
+    let t = Temp::new(); let path = t.file();
+    let (_, _, page) = legacy_trash(&path, false);
+    let (mut bridge, owner, opened) = open_recovery(&path);
+    let (_, proof) = recovery_query(&mut bridge, LibraryQuery::Trash { offset: 0, limit: 1 });
+    let LibraryResult::Action(Ok(receipt)) = recovery_restore(&mut bridge, proof, page)
+        else { panic!("the original page should be activated") };
+    assert!(receipt.changed && receipt.created.is_none());
+    assert_eq!(receipt.page, Some(page));
+    let scope = bridge.scope().unwrap();
+    assert_eq!(scope.opening, opened.scope.opening);
+    assert_eq!(scope.activation, opened.scope.activation + 1);
+    assert!(bridge.frame().is_none());
+    let tag = bridge.want_view(spec(0.0)).unwrap();
+    bridge.try_snapshot(3).unwrap();
+    assert!(matches!(next(&mut bridge), Update::FrameReady(got) if got == tag));
+    assert_eq!(bridge.try_reserve(tag, 1, 3), Err(TryError::Stale));
+    let frame = bridge.frame().unwrap();
+    assert_eq!(frame.ink.len(), 1);
+    assert_eq!(frame.ink[0].id(), 90);
+    assert_eq!(frame.ink[0].stroke().color, [210, 220, 230]);
+    assert_eq!(frame.ink[0].stroke().samples.len(), 2);
+    bridge.mark_presented(tag).unwrap();
+    let key = reserve(&mut bridge, tag, 4);
+    bridge.try_cancel(5).unwrap();
+    assert!(matches!(next(&mut bridge), Update::Discarded(got, Ok(())) if got == key));
+    clean_close(bridge, owner, 6);
+    assert_eq!(count(&path, "item"), 1);
+}
+
+fn recovery_create(bridge: &mut Bridge, proof: RecoveryProof, action: nightink::library::LibraryAction) -> LibraryResult {
+    bridge.mark_recovery_presented(proof).unwrap();
+    let key = bridge.try_recovery_action(proof, action, 2).unwrap();
+    let Update::Library(reply) = next(bridge) else { panic!("expected recovery create receipt") };
+    assert_eq!(reply.key, key);
+    assert!(reply.recovery.is_none());
+    assert_eq!(bridge.mark_recovery_presented(proof), Err(TryError::Stale));
+    reply.result
+}
+
+#[test]
+fn empty_notebook_recovery_requires_typed_complete_list_and_reopens() {
+    use nightink::library::{LibraryAction as A, LibraryError, LibraryKind as K, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.file();
+    empty_fixture(&path);
+    let db = Db::open_existing(&path).unwrap();
+    let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+    db.exec("DELETE FROM node WHERE kind IN (2,3); CREATE TRIGGER reject_test_section BEFORE INSERT ON node WHEN NEW.name='Refuse' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+    drop(db);
+    let (mut bridge, owner, _) = open_recovery(&path);
+    let children = |parent, offset| Q::Children { parent, offset, limit: 6 };
+    let add = |kind, parent, placement, name: &str| A::Create { kind, parent: Some(parent), placement, name: name.into() };
+    let section_action = || add(K::Section, book, Placement::End, "First section");
+    let (trash, wrong) = recovery_query(&mut bridge, Q::Trash { offset: 0, limit: 6 });
+    assert!(trash.rows.is_empty());
+    assert_eq!(bridge.try_recovery_action(wrong, section_action(), 2), Err(TryError::Stale));
+    assert!(matches!(recovery_create(&mut bridge, wrong, section_action()), LibraryResult::Rejected(Reject::Stale)));
+    let (_, root) = recovery_query(&mut bridge, children(None, 0));
+    assert!(matches!(recovery_create(&mut bridge, root, section_action()), LibraryResult::Rejected(Reject::Stale)));
+    let (skipped, offset) = recovery_query(&mut bridge, children(Some(book), 1));
+    assert!(skipped.rows.is_empty());
+    assert!(matches!(recovery_create(&mut bridge, offset, section_action()), LibraryResult::Rejected(Reject::Stale)));
+    for wrong in [add(K::Page, book, Placement::End, "Wrong kind"),
+        add(K::Section, book+1, Placement::End, "Wrong parent"),
+        add(K::Section, book, Placement::Before(book), "Wrong placement")] {
+        let (_, proof) = recovery_query(&mut bridge, children(Some(book), 0));
+        assert!(matches!(recovery_create(&mut bridge, proof, wrong), LibraryResult::Rejected(Reject::Stale)));
+    }
+    let (_, old) = recovery_query(&mut bridge, children(Some(book), 0));
+    let (empty, latest) = recovery_query(&mut bridge, children(Some(book), 0));
+    assert!(empty.rows.is_empty() && empty.next_offset.is_none() && !empty.truncated);
+    assert_eq!(bridge.mark_recovery_presented(old), Err(TryError::Stale));
+    assert!(matches!(recovery_create(&mut bridge, latest, add(K::Section, book, Placement::End, "Refuse")),
+        LibraryResult::Action(Err(LibraryError::Rejected(_)))));
+    assert_eq!(count(&path, "node"), 1);
+    let (_, confirmed) = recovery_query(&mut bridge, children(Some(book), 0));
+    let LibraryResult::Action(Ok(receipt)) = recovery_create(&mut bridge, confirmed, section_action()) else { panic!("verified explicit section") };
+    let section = receipt.created.unwrap();
+    assert!(receipt.changed && receipt.page.is_none() && bridge.scope().is_none());
+    assert_eq!(receipt.affected, [section]);
+    let (sections, nonempty) = recovery_query(&mut bridge, children(Some(book), 0));
+    assert_eq!(sections.rows.first().unwrap().id, section);
+    assert!(matches!(recovery_create(&mut bridge, nonempty, section_action()), LibraryResult::Rejected(Reject::Stale)));
+    clean_close(bridge, owner, 3);
+
+    let (mut bridge, owner, _) = open_recovery(&path);
+    assert_eq!(bridge.mark_recovery_presented(confirmed), Err(TryError::Stale));
+    let (pages, section_list) = recovery_query(&mut bridge, children(Some(section), 0));
+    assert!(pages.rows.is_empty());
+    assert!(matches!(recovery_create(&mut bridge, section_list, add(K::Section, section, Placement::End, "Wrong type")), LibraryResult::Rejected(Reject::Stale)));
+    let (_, fresh) = recovery_query(&mut bridge, children(Some(section), 0));
+    let LibraryResult::Action(Ok(first)) = recovery_create(&mut bridge, fresh, add(K::Page, section, Placement::End, "First page")) else { panic!("verified explicit page") };
+    let page = first.created.unwrap();
+    assert_eq!(first.page, Some(page));
+    assert!(bridge.frame().is_none());
+    clean_close(bridge, owner, 4);
+    let (mut bridge, owner, opened) = start(&path);
+    assert_eq!(opened.scope.page, page);
+    frame(&mut bridge, 0.0, 5);
+    assert!(bridge.frame().unwrap().ink.is_empty());
+    clean_close(bridge, owner, 6);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(db.int("SELECT count(*) FROM node", &[]).unwrap(), Some(3));
+    assert_eq!(db.int("SELECT count(*) FROM node WHERE deleted IS NOT NULL", &[]).unwrap(), Some(0));
+    assert_eq!(db.int("SELECT parent FROM node WHERE id=?", &[section.into()]).unwrap(), Some(book));
+    assert_eq!(db.int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap(), Some(section));
+}
+
+#[test]
+fn portable_history_keeps_original_page_target_without_using_other_pages_frame_budget() {
+    use nightink::library::{LibraryAction as A, LibraryKind as K, Placement};
+    let t = Temp::new(); let path = t.file();
+    let a = empty_fixture(&path);
+    let section = Db::open_existing(&path).unwrap().int("SELECT parent FROM node WHERE id=?", &[a.into()]).unwrap();
+    let (mut bridge, owner, _) = start(&path);
+    let shown = frame(&mut bridge, 0.0, 1);
+    let b = library_act(&mut bridge, shown, A::Create { kind: K::Page, parent: section,
+        name: "Other page".into(), placement: Placement::End }, 2).created.unwrap();
+    let shown = frame(&mut bridge, 0.0, 3);
+    let token = reserve(&mut bridge, shown, 4);
+    let original = lift(&mut bridge, token, 25.0);
+    adopt(&mut bridge, token, 5);
+    bridge.drive(700, true);
+    expect_ink(&mut bridge, token, SavePhase::Durable, 700);
+    frame(&mut bridge, 0.0, 701);
+    history(&mut bridge, Direction::Undo, 702);
+    let shown = frame(&mut bridge, 0.0, 1_303);
+    library_act(&mut bridge, shown, A::SelectPage { id: b }, 1_304);
+    frame(&mut bridge, 0.0, 1_305);
+    let redo = bridge.try_history(Direction::Redo, 1_306).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == redo));
+    bridge.drive(1_907, true);
+    let until = Instant::now() + Duration::from_secs(8);
+    while !status(&mut bridge, 1_907).history.is_some_and(|r| r.key == redo && r.phase == SavePhase::Durable) {
+        assert!(Instant::now() < until);
+    }
+    let other = frame(&mut bridge, 0.0, 1_908);
+    assert_eq!(bridge.scope().unwrap().page, b);
+    assert!(bridge.frame().unwrap().ink.is_empty());
+    library_act(&mut bridge, other, A::SelectPage { id: a }, 1_909);
+    frame(&mut bridge, 0.0, 1_910);
+    assert_eq!(bridge.frame().unwrap().ink.len(), 1);
+    assert_eq!(encode_ink(bridge.frame().unwrap().ink[0].stroke()), encode_ink(&original));
+    clean_close(bridge, owner, 1_911);
+    assert_eq!(count(&path, "item"), 1);
+}
+
+#[test]
+fn checked_cross_page_history_only_allows_removal_until_target_is_painted() {
+    use nightink::library::{LibraryAction as A, LibraryKind as K, Placement};
+    let t = Temp::new(); let path = t.file();
+    let a = empty_fixture(&path);
+    let section = Db::open_existing(&path).unwrap().int("SELECT parent FROM node WHERE id=?", &[a.into()]).unwrap();
+    let (mut bridge, owner, _) = start(&path);
+    let shown = frame(&mut bridge, 0.0, 1);
+    let b = library_act(&mut bridge, shown, A::Create { kind: K::Page, parent: section,
+        name: "Other page".into(), placement: Placement::End }, 2).created.unwrap();
+    let shown = frame(&mut bridge, 0.0, 3);
+    let token = reserve(&mut bridge, shown, 4);
+    let original = lift(&mut bridge, token, 25.0);
+    adopt(&mut bridge, token, 5);
+    bridge.drive(700, true);
+    expect_ink(&mut bridge, token, SavePhase::Durable, 700);
+    let shown = frame(&mut bridge, 0.0, 701);
+    let id = bridge.frame().unwrap().ink[0].id();
+    library_act(&mut bridge, shown, A::SelectPage { id: b }, 702);
+    frame(&mut bridge, 0.0, 703);
+
+    fn other_page_budget(_: &Frame) -> bool { panic!("the other page's budget cannot describe this ink") }
+    let settle = |bridge: &mut Bridge, key, now| {
+        bridge.drive(now, true);
+        let until = Instant::now() + Duration::from_secs(8);
+        while !status(bridge, now).history.is_some_and(|r| r.key == key && r.phase == SavePhase::Durable) {
+            assert!(Instant::now() < until, "history durability deadline");
+        }
+    };
+    let remove = bridge.try_history_checked(Direction::Undo, 704, other_page_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == remove));
+    settle(&mut bridge, remove, 1_305);
+    assert_eq!(count(&path, "item"), 0);
+
+    let other = frame(&mut bridge, 0.0, 1_306);
+    let restore = bridge.try_history_checked(Direction::Redo, 1_307, other_page_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Err(Reject::HistoryNeedsTargetPage)) if k == restore));
+    assert_eq!(bridge.scope().unwrap().page, b);
+    assert_eq!(bridge.mark_presented(other), Err(TryError::Stale));
+    assert_eq!(bridge.try_history_checked(Direction::Redo, 1_308, other_page_budget), Err(TryError::Stale));
+    assert!(!status(&mut bridge, 1_309).can_redo); // The spent frame no longer authorizes history.
+    assert_eq!(count(&path, "item"), 0);
+
+    let other = frame(&mut bridge, 0.0, 1_310);
+    assert!(bridge.frame().unwrap().ink.is_empty());
+    assert!(status(&mut bridge, 1_310).can_redo); // A new paint reveals the still-present history entry.
+    library_act(&mut bridge, other, A::SelectPage { id: a }, 1_311);
+    frame(&mut bridge, 0.0, 1_312);
+    fn original_budget(frame: &Frame) -> bool { frame.ink.len() == 1 }
+    let restore = bridge.try_history_checked(Direction::Redo, 1_313, original_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == restore));
+    settle(&mut bridge, restore, 1_914);
+    frame(&mut bridge, 0.0, 1_915);
+    let expected = [(id, encode_ink(&original))];
+    let got: Vec<_> = bridge.frame().unwrap().ink.iter().map(|ink| (ink.id(), encode_ink(ink.stroke()))).collect();
+    assert_eq!(got, expected);
+    clean_close(bridge, owner, 1_916);
+    assert_eq!(count(&path, "item"), 1);
 }

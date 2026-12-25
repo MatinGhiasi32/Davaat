@@ -3,18 +3,25 @@
 
 use crate::defaults::PAGE;
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
-use crate::demo_bitmap::{Bitmap, Renderer, MAX_DIMENSION, MAX_FRAME_BYTES};
+use crate::demo_bitmap::{Bitmap, Error as BitmapError, Renderer, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Hold, Kind, Life, Loss, Missed, Notice, Owner, PaintProbe, PaintTag, PenDownVeto, PenFailure, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
-use crate::demo_view::Viewport;
+use crate::demo_view::{ViewSample, Viewport};
+use crate::demo_lifecycle::{PaintHit, Surface};
+use crate::demo_lifecycle::control_list::{ControlList, ListReply};
+use nightink::demo_bridge::{LibraryResult, TryError};
+use nightink::demo_presets::PenPalette;
+use nightink::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryRow, Placement, MAX_LIBRARY_NAME_BYTES};
+use nightink::model::{hex, unhex, Id, Pen, PenKind};
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, FillRect, GetStockObject, GetUpdateRect, InvalidateRect, SetDCBrushColor,
+    BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, GetUpdateRect, InvalidateRect, ScreenToClient,
+    SetBkMode, SetDCBrushColor, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
     StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DC_BRUSH, DIB_RGB_COLORS, GDI_ERROR,
     HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
 };
@@ -24,6 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_Q,
     VK_S, VK_SHIFT, VK_Y, VK_Z,
 };
+use windows::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_INFO, POINTER_FLAG_CANCELED, POINTER_FLAG_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WAKE_ID: usize = 1;
@@ -31,6 +39,218 @@ const FRAME_MS: u32 = 34;
 const FRAME_EVERY: Duration = Duration::from_millis(FRAME_MS as u64);
 const DRIVE_EVERY: Duration = Duration::from_millis(100);
 const MOUSE_LEFT_HELD: usize = 1;
+const PANEL_W: i32 = 360;
+const MIN_CLIENT_H: i32 = 548;
+const ROWS: usize = 5;
+const SCALE: f64 = 96.0 / 72.0;
+
+#[derive(Clone, Copy)]
+struct Box2 { x: i32, y: i32, w: i32, h: i32 }
+impl Box2 {
+    fn contains(self, x: f64, y: f64) -> bool {
+        f64::from(self.x) <= x && x < f64::from(self.x + self.w)
+            && f64::from(self.y) <= y && y < f64::from(self.y + self.h)
+    }
+    fn rect(self) -> RECT { RECT { left: self.x, top: self.y, right: self.x+self.w, bottom: self.y+self.h } }
+}
+#[derive(Clone)]
+enum Act {
+    Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
+    New, Rename, Delete, Restore(Id), Move, Place(Placement), Cancel, Confirm,
+    Pen(usize), EditPen,
+}
+struct CellPaint { rect: Box2, text: String, action: Option<Act>, swatch: Option<[u8; 3]> }
+struct Chrome { cells: Vec<CellPaint> }
+impl Chrome {
+    fn put(&mut self, x: i32, y: i32, w: i32, text: impl Into<String>, action: Option<Act>) {
+        self.cells.push(CellPaint { rect: Box2 { x, y, w, h: 26 }, text: text.into(), action, swatch: None });
+    }
+}
+#[derive(Clone, Copy)]
+enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen, Delete(Id) }
+struct Form { kind: FormKind, text: Vec<u16> }
+
+#[derive(Default)]
+struct Browser {
+    chain: Vec<(Id, String)>,
+    trash: bool,
+    offset: usize,
+    revision: u64,
+    list: ControlList,
+    action_pending: bool,
+    selected: Option<LibraryRow>,
+    moving: Option<LibraryRow>,
+    form: Option<Form>,
+    status: &'static str,
+    query_status: &'static str,
+}
+impl Browser {
+    fn parent(&self) -> Option<Id> { self.chain.last().map(|row| row.0) }
+    fn kind(&self) -> LibraryKind {
+        match self.chain.len() { 0 => LibraryKind::Notebook, 1 => LibraryKind::Section, _ => LibraryKind::Page }
+    }
+    fn query(&self) -> LibraryQuery {
+        if self.trash { LibraryQuery::Trash { offset: self.offset, limit: ROWS } }
+        else { LibraryQuery::Children { parent: self.parent(), offset: self.offset, limit: ROWS } }
+    }
+    fn clear_list(&mut self, offset: usize) {
+        self.offset = offset;
+        self.retire_list();
+        self.selected = None;
+        self.form = None;
+    }
+    fn retire_list(&mut self) {
+        self.list.retire();
+        self.query_status = "";
+    }
+    fn moving_here(&self) -> bool { !self.trash && self.moving.as_ref().is_some_and(|r| r.kind == self.kind()) }
+    fn form(&mut self, kind: FormKind, text: &str) { self.form = Some(Form { kind, text: text.encode_utf16().take(MAX_LIBRARY_NAME_BYTES).collect() }); }
+    fn controls_create(&self, current: Option<Id>) -> Option<(LibraryKind, Id)> {
+        self.list.controls_create(self.query(), self.kind(), current)
+    }
+    fn shown_status(&self) -> &'static str { if self.status.is_empty() { self.query_status } else { self.status } }
+    fn scene(&self, palette: Option<&PenPalette>, unavailable: Option<&'static str>) -> Chrome {
+        let controls_only = palette.is_none();
+        let pageless = controls_only && unavailable.is_none();
+        let controls_create = if pageless { self.controls_create(None) }
+            else if controls_only { self.list.snapshot().and_then(|s| s.page).and_then(|p| self.controls_create(Some(p))) }
+            else { None };
+        let can_create = if controls_only { controls_create.is_some() } else { !self.trash && self.moving.is_none() };
+        let mut c = Chrome { cells: Vec::new() };
+        c.put(8, 8, 344, "NightInk   |   Notebooks / Sections / Pages", None);
+        c.put(8, 38, 78, "Notebooks", Some(Act::Books));
+        c.put(92, 38, 76, "Up", Some(Act::Up));
+        c.put(174, 38, 86, "Recycle bin", Some(Act::Trash));
+        c.put(266, 38, 86, "New", can_create.then_some(Act::New));
+        let names = self.chain.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / ");
+        let title = if self.trash { "Recycle bin".into() } else if names.is_empty() { "Notebooks".into() } else {
+            format!("{}: {names}", if self.chain.len() == 1 { "Sections" } else { "Pages" })
+        };
+        c.put(8, 70, 344, title, None);
+        if let Some(snapshot) = self.list.snapshot() {
+            if snapshot.rows.is_empty() {
+                let hint = if self.trash { "Recycle bin is empty" } else if can_create { "Empty — choose New" } else { "Empty" };
+                c.put(8, 100, 344, hint, None);
+            }
+            for (i, row) in snapshot.rows.iter().take(ROWS).enumerate() {
+                let y = 100 + 28 * i as i32;
+                let title = if row.name.is_empty() { "Untitled page" } else { &row.name };
+                let text = if self.trash { format!("{:?}: {title}", row.kind) } else if snapshot.page == Some(row.id) {
+                    format!("* {title}")
+                } else { title.into() };
+                if self.trash {
+                    c.put(8, y, 254, text, None);
+                    c.put(270, y, 82, "Recover", (unavailable.is_none() && row.deleted.is_some()).then_some(Act::Restore(row.id)));
+                } else {
+                    let can_open = row.kind != LibraryKind::Page || (!pageless && self.moving.is_none()
+                        && (!controls_only || snapshot.page != Some(row.id)));
+                    c.put(8, y, 254, text, can_open.then(|| Act::Open(row.clone())));
+                    if !controls_only {
+                        let (text, act) = if self.moving_here() { ("Before", Act::Place(Placement::Before(row.id))) }
+                            else { ("Manage", Act::Pick(row.clone())) };
+                        c.put(270, y, 82, text, Some(act));
+                    }
+                }
+            }
+            c.put(8, 244, 78, "Previous", (self.offset != 0).then_some(Act::Prev));
+            c.put(92, 244, 76, "Next", snapshot.next_offset.map(|_| Act::Next));
+            if snapshot.truncated { c.put(174, 244, 178, "List budget reached", None); }
+        }
+        let Some(palette) = palette else {
+            if let Some(why) = unavailable {
+                c.put(8, 306, 344, why, None);
+                let next = if can_create { "Choose New to make a blank page here" } else { "Scroll or open another page" };
+                c.put(8, 335, 344, next, None);
+                c.put(8, 364, 344, "Ink and Undo wait for the page to display", None);
+            } else {
+                c.put(8, 306, 344, "No active page — recover from Recycle bin", None);
+                c.put(8, 335, 344, "Or open a notebook or section and choose New", None);
+            }
+            if self.form.as_ref().is_some_and(|f| matches!(f.kind, FormKind::New(kind, Some(parent))
+                if controls_create == Some((kind, parent)))) { self.draw_form(&mut c); }
+            c.put(8, 514, 344, self.shown_status(), None);
+            return c;
+        };
+        if self.moving.is_some() {
+            c.put(8, 274, 160, "Move here at end", self.moving_here().then_some(Act::Place(Placement::End)));
+            c.put(174, 274, 86, "Cancel move", Some(Act::Cancel));
+        } else if self.selected.is_some() {
+            c.put(8, 274, 78, "Rename", Some(Act::Rename));
+            c.put(92, 274, 76, "Move", Some(Act::Move));
+            c.put(174, 274, 86, "Delete", Some(Act::Delete));
+        }
+        c.put(8, 306, 260, "Pens and highlighters", None);
+        c.put(270, 306, 82, "Edit preset", Some(Act::EditPen));
+        for (i, pen) in palette.presets().iter().enumerate() {
+            let x = 8 + (i % 8) as i32 * 43; let y = 335 + (i / 8) as i32 * 28;
+            let selected = if palette.selected() == i { "*" } else { "" };
+            c.put(x, y, 38, format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i+1), Some(Act::Pen(i)));
+            c.cells.last_mut().expect("new swatch").swatch = Some(pen.color);
+        }
+        let active = palette.active_pen();
+        c.put(8, 394, 344, format!("Selected: #{}   {} mm", hex(active.color), active.width_mm), None);
+        self.draw_form(&mut c);
+        c.put(8, 514, 344, self.shown_status(), None);
+        c
+    }
+    fn draw_form(&self, c: &mut Chrome) {
+        if let Some(form) = &self.form {
+            for cell in &mut c.cells { cell.action = None; }
+            let hint = match form.kind {
+                FormKind::Pen => "Keyboard: #RRGGBB WIDTH p (pen) or h (marker)",
+                FormKind::Delete(_) => "Move this item and its contents to the recycle bin?",
+                _ => "Keyboard required: type the new name",
+            };
+            c.put(8, 424, 344, hint, None);
+            c.put(8, 452, 344, String::from_utf16_lossy(&form.text), None);
+            c.put(8, 481, 78, "Confirm", Some(Act::Confirm));
+            c.put(92, 481, 76, "Cancel", Some(Act::Cancel));
+        }
+    }
+}
+
+fn parse_preset(palette: &PenPalette, text: &str) -> Option<PenPalette> {
+    let mut fields = text.split_whitespace();
+    let color = unhex(fields.next()?)?;
+    let width_mm = fields.next()?.parse().ok()?;
+    let kind = match fields.next()? { "p" => PenKind::Pen, "h" => PenKind::Highlighter, _ => return None };
+    if fields.next().is_some() { return None; }
+    let mut pens = palette.presets().to_vec();
+    pens[palette.selected()] = Pen { kind, color, width_mm };
+    PenPalette::new(pens, palette.selected())
+}
+
+/// The ordinary ink decoder deliberately omits out-of-contact points. Controls additionally
+/// require a verified Up position, never a guess from Down or the last sample. Re-read only
+/// this already retrieved pointer and compare its full occurrence identity.
+fn pen_control_up(hwnd: HWND, p: crate::demo_lifecycle::Packet) -> Option<ViewSample> {
+    let Device::Pen { id, native_device } = p.device else { return None };
+    if p.kind != Kind::Up { return None; }
+    let mut info = POINTER_INFO::default();
+    unsafe { GetPointerInfo(id, &mut info) }.ok()?;
+    if info.pointerId != id || info.pointerType != PT_PEN || info.sourceDevice.0 as usize != native_device
+        || info.hwndTarget != hwnd || info.dwTime != p.input_ms || info.frameId != p.frame
+        || info.PerformanceCount != p.counter || info.pointerFlags.0 & POINTER_FLAG_UP.0 == 0
+        || info.pointerFlags.0 & POINTER_FLAG_CANCELED.0 != 0 { return None; }
+    let mut pt = POINT { x: info.ptPixelLocation.x, y: info.ptPixelLocation.y };
+    if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() { return None; }
+    Some(ViewSample { x: f64::from(pt.x), y: f64::from(pt.y), pressure: 0.5 })
+}
+
+fn library_error(error: &LibraryError) -> &'static str {
+    match error {
+        LibraryError::LastPage => "Keep at least one usable page",
+        LibraryError::InvalidName => "Name is empty, too long, or invalid",
+        LibraryError::InvalidParent | LibraryError::InvalidPosition => "Choose a valid destination or position",
+        LibraryError::InvalidPens => "Invalid pen colour, width or slot",
+        LibraryError::StaleNode | LibraryError::UnsupportedNode => "That item is gone or unsupported",
+        LibraryError::Budget => "Operation exceeds the safe library limit",
+        LibraryError::Busy(_) => "The library is busy; no change saved",
+        LibraryError::Uncertain(_) => "Save unconfirmed — preserve the library; no replay",
+        _ => "Library operation refused; no confirmed change",
+    }
+}
+
 
 #[must_use = "OwnerRequired keeps all unsaved custody; do not exit or drop it"]
 pub enum RunExit<P: DesktopPort> {
@@ -39,12 +259,15 @@ pub enum RunExit<P: DesktopPort> {
 }
 
 #[derive(Clone, Copy)]
-struct Frame { tag: PaintTag, preview: bool, authoritative: bool }
+struct Frame { tag: PaintTag, preview: bool, authoritative: bool, canvas: Box2, controls_only: bool }
 #[derive(Default)]
 struct Callbacks {
     used: Cell<bool>,
     bitmap: RefCell<Renderer>,
     front: Cell<Option<Frame>>,
+    chrome: RefCell<Option<Chrome>>,
+    chrome_painted: Cell<Option<PaintTag>>,
+    controls_full_paint: Cell<Option<PaintTag>>,
     painted: Cell<Option<PaintTag>>,
     painting: Cell<bool>,
     paint_failed: Cell<bool>,
@@ -79,16 +302,27 @@ struct Shell<P: DesktopPort> {
     last_drive: Option<Instant>,
     title: String,
     frame_message: &'static str,
+    client_size: Option<(u32, u32)>,
+    canvas_refusal: Option<&'static str>,
     capture_fault: bool,
     raster: u64,
+    browser: Browser,
 }
 
 /// The private launcher has validated the local library and retains the actual Supervisor.
 pub(crate) fn run<P: DesktopPort>(port: P) -> RunExit<P> {
-    let viewport = Viewport::new(96.0 / 72.0, 0.0).expect("fixed demo constants");
+    let viewport = Viewport::new(SCALE, 0.0).expect("fixed demo constants");
+    let life = if let Some(scope) = port.scope() {
+        Life::new(scope, viewport, port)
+    } else {
+        let Some(scope) = port.library_version().map(|v| v.scope).filter(|s| s.page.is_none()) else {
+            return RunExit::OwnerRequired { detail: "Unsupported recovery opening", custody: Life::new_unadmitted(viewport, port).into_owner(ExitReason::LoopFailed) };
+        };
+        Life::new_recovery(scope.opening, scope.activation, viewport, port)
+    };
     let mut shell = Shell {
-        life: Life::new(port.scope(), viewport, port), dirty: true, scroll: 0.0, last_frame: None,
-        last_drive: None, title: String::new(), frame_message: "Waiting for displayed frame", capture_fault: false, raster: 0,
+        life, dirty: true, scroll: 0.0, last_frame: None,
+        last_drive: None, title: String::new(), frame_message: "Waiting for displayed frame", client_size: None, canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(),
     };
     let mut window = None;
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -97,6 +331,7 @@ pub(crate) fn run<P: DesktopPort>(port: P) -> RunExit<P> {
             Err(detail) => return End::Owner(ExitReason::LoopFailed, detail),
         };
         window = Some(hwnd);
+        shell.sync_library(hwnd);
         shell.refresh(hwnd);
         shell.status(hwnd);
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
@@ -144,8 +379,9 @@ impl<P: DesktopPort> Shell<P> {
             self.life.pump_before(Before { close: signal.close, lost: signal.lost(), presented: None });
             self.publish_pen_binding();
             self.geometry_signal(hwnd, &signal);
+            self.withdraw_damaged_controls(hwnd, probe);
             retire_receipt(self.life.presentation_before(probe));
-            let handled = msg.hwnd == hwnd && self.input(hwnd, &msg, promoted);
+            let handled = msg.hwnd == hwnd && self.input(hwnd, &msg, promoted, probe);
             CB.with(|cb| cb.pen_down.set(None)); // Never carry a raw candidate into dispatch/recheck.
             // Publish a newly admitted pen before dispatch or GetUpdateRect can deliver a sent
             // capture change or Up. Publication is TLS only; it cannot reenter user32.
@@ -154,7 +390,7 @@ impl<P: DesktopPort> Shell<P> {
                 let _ = unsafe { TranslateMessage(&msg) };
                 let _ = unsafe { DispatchMessageW(&msg) };
             }
-            let final_probe = if self.life.presentation_needs_recheck() && !CB.with(|cb| cb.destroyed.get()) {
+            let final_probe = if (self.life.presentation_needs_recheck() || self.life.control_needs_recheck()) && !CB.with(|cb| cb.destroyed.get()) {
                 self.probe_presentation(hwnd)
             } else { PaintProbe::default() };
             // Collect signals *after* the native probe, which may dispatch sent notifications.
@@ -162,7 +398,10 @@ impl<P: DesktopPort> Shell<P> {
             self.life.during_dispatch(signal.close, signal.lost());
             self.publish_pen_binding();
             self.geometry_signal(hwnd, &signal);
+            self.withdraw_damaged_controls(hwnd, final_probe);
             retire_receipt(self.life.presentation_after(final_probe));
+            let choice = self.life.finish_control((!final_probe.damaged).then_some(final_probe.front).flatten()
+                .filter(|tag| CB.with(|cb| cb.chrome_painted.get() == Some(*tag))));
             self.publish_pen_binding();
             if CB.with(|cb| cb.destroyed.get()) {
                 // No new offer on this path. Transfer even a just-disposed complete lift with the port.
@@ -171,11 +410,13 @@ impl<P: DesktopPort> Shell<P> {
             }
             let maintenance = self.last_drive.is_none_or(|t| t.elapsed() >= DRIVE_EVERY);
             self.life.pump_after(After { close: false, lost: false, maintenance });
+            if let Some(hit) = choice { self.choose(hwnd, hit); }
+            let library_synced = self.sync_library(hwnd);
             if maintenance { self.last_drive = Some(Instant::now()); }
             self.release_capture(hwnd, false);
-            self.apply_scroll();
+            if library_synced { self.finish_wheel_and_list(hwnd); } else { self.scroll = 0.0; }
             self.sync_frame(hwnd);
-            if self.dirty && self.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY) { self.refresh(hwnd); }
+            if self.dirty && !self.life.bound_to_control() && self.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY) { self.refresh(hwnd); }
             // Close is evaluated only AFTER disposing of the retrieved event and observing losses.
             match self.life.close() {
                 Close::Clean => {
@@ -187,6 +428,161 @@ impl<P: DesktopPort> Shell<P> {
             }
             self.status(hwnd);
         }
+    }
+
+    fn sync_library(&mut self, hwnd: HWND) -> bool {
+        let next = self.life.transport().scope();
+        let Some(version) = self.life.transport().library_version().cloned() else { return false };
+        let changed_scope = next != self.life.scope();
+        if changed_scope {
+            self.scroll = 0.0; // A wheel from the preceding page cannot cross activation.
+            let viewport = Viewport::new(self.life.viewport().scale(), 0.0).expect("valid scale");
+            let was_recovery = self.life.scope().is_none();
+            if !next.is_some_and(|scope| self.life.change_scope(scope, viewport)) {
+                self.browser.status = "Page transition not ready; input blocked";
+                self.hide(hwnd);
+                return false;
+            }
+            self.canvas_refusal = None;
+            if was_recovery { self.browser = Browser::default(); }
+        }
+        if changed_scope || version.revision != self.browser.revision {
+            if next.is_some() && !self.life.set_pen(version.palette.active_pen().clone()) { self.hide(hwnd); return false; }
+            self.browser.revision = version.revision;
+            self.browser.clear_list(0);
+            self.browser.moving = None;
+            self.redraw_chrome(hwnd);
+        }
+        if let Some(reply) = self.life.transport().take_library_reply() {
+            self.browser.action_pending = false;
+            let query = self.browser.query();
+            match self.browser.list.receive(query, self.browser.revision, reply) {
+                ListReply::Refreshed => self.browser.query_status = "", // Never clear the action result.
+                ListReply::Retired => {} // Drain only: it was requested for an older scene.
+                ListReply::Failed(error) => self.browser.query_status = library_error(&error),
+                ListReply::Stale => self.browser.query_status = "Library list changed or busy; use Ctrl+S to refresh",
+                ListReply::Action(result) => {
+                    self.browser.status = match result {
+                        LibraryResult::Action(Ok(receipt)) => {
+                            self.browser.form = None;
+                            if receipt.changed { "Library change saved" } else { "Already up to date" }
+                        }
+                        LibraryResult::Action(Err(ref error)) => library_error(error),
+                        LibraryResult::Uncertain => "Save unconfirmed — preserve the library; no replay",
+                        LibraryResult::Rejected(_) => "Library changed or busy; choose again after repaint",
+                        _ => "Stale library result discarded",
+                    };
+                }
+            }
+            self.redraw_chrome(hwnd);
+        }
+        true
+    }
+
+    fn redraw_chrome(&mut self, hwnd: HWND) {
+        self.life.invalidate();
+        self.hide(hwnd);
+        self.dirty = true;
+    }
+
+    fn choose(&mut self, hwnd: HWND, hit: PaintHit) {
+        let Some((action, controls_only)) = CB.with(|cb| {
+            let frame = cb.front.get().filter(|f| f.tag == hit.tag && f.authoritative)?;
+            let action = cb.chrome.try_borrow().ok()?.as_ref()?.cells.get(hit.index)?.action.clone()?;
+            Some((action, frame.controls_only))
+        }) else { return };
+        let Some(version) = self.life.transport().library_version().cloned() else { return };
+        let palette = version.palette;
+        let pageless = self.life.scope().is_none();
+        let controls_create = if controls_only && pageless && version.scope.page.is_none() { self.browser.controls_create(None) }
+            else if controls_only && self.canvas_refusal.is_some() {
+                version.scope.page.and_then(|p| self.browser.controls_create(Some(p)))
+            } else { None };
+        if controls_only && !match &action {
+            Act::Books | Act::Up | Act::Trash | Act::Prev | Act::Next | Act::Open(_) => true,
+            Act::Restore(_) => pageless,
+            Act::New => controls_create.is_some(),
+            Act::Confirm | Act::Cancel => self.browser.form.as_ref().is_some_and(|f| matches!(f.kind,
+                FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent)))),
+            _ => false,
+        } { return; }
+        self.browser.status = "";
+        let mut mutation = None;
+        match action {
+            Act::Books => { self.browser.chain.clear(); self.browser.trash = false; self.browser.clear_list(0); }
+            Act::Up => { self.browser.chain.pop(); self.browser.trash = false; self.browser.clear_list(0); }
+            Act::Trash => { self.browser.trash = true; self.browser.clear_list(0); }
+            Act::Prev => self.browser.clear_list(self.browser.offset.saturating_sub(ROWS)),
+            Act::Next => if let Some(offset) = self.browser.list.snapshot().and_then(|s| s.next_offset) { self.browser.clear_list(offset); },
+            Act::Open(row) if row.kind == LibraryKind::Page => {
+                if pageless { return; }
+                mutation = Some(LibraryAction::SelectPage { id: row.id });
+            },
+            Act::Open(row) if self.browser.chain.len() < 2 => { self.browser.chain.push((row.id,row.name)); self.browser.clear_list(0); }
+            Act::Open(_) => return,
+            Act::Pick(row) => { self.browser.selected = Some(row); self.browser.status = "Choose Rename, Move or Delete"; }
+            Act::New => {
+                let (kind, parent) = if let Some((kind, parent)) = controls_create { (kind, Some(parent)) }
+                    else { (self.browser.kind(), self.browser.parent()) };
+                self.browser.form(FormKind::New(kind, parent), "");
+            },
+            Act::Rename => if let Some(row) = self.browser.selected.clone() {
+                self.browser.form(FormKind::Rename(row.id), if row.name_truncated { "" } else { &row.name });
+            },
+            Act::Delete => if let Some(row) = self.browser.selected.as_ref() { self.browser.form(FormKind::Delete(row.id), ""); },
+            Act::Restore(id) => mutation = Some(LibraryAction::Restore { id }),
+            Act::Move => { self.browser.moving = self.browser.selected.take(); self.browser.status = "Browse to a destination, then choose Before or End"; }
+            Act::Place(placement) => if let Some(row) = self.browser.moving.as_ref() {
+                mutation = Some(LibraryAction::Move { id: row.id, parent: self.browser.parent(), placement });
+            },
+            Act::Cancel => { if self.browser.form.take().is_none() { self.browser.moving = None; } self.browser.status = "Cancelled"; }
+            Act::Pen(slot) => mutation = Some(LibraryAction::SelectPen { slot }),
+            Act::EditPen => {
+                let pen = palette.active_pen();
+                self.browser.form(FormKind::Pen, &format!("#{} {} {}", hex(pen.color), pen.width_mm, if pen.kind == PenKind::Pen { 'p' } else { 'h' }));
+                self.browser.status = "Ctrl+A to replace the field";
+            }
+            Act::Confirm => if let Some(form) = self.browser.form.as_ref() {
+                let Ok(text) = String::from_utf16(&form.text) else { self.browser.status = "Text is not valid Unicode"; self.redraw_chrome(hwnd); return; };
+                mutation = match form.kind {
+                    FormKind::New(kind, parent) => Some(LibraryAction::Create { kind, parent, name: text, placement: Placement::End }),
+                    FormKind::Rename(id) => Some(LibraryAction::Rename { id, name: text }),
+                    FormKind::Delete(id) => Some(LibraryAction::SoftDelete { id }),
+                    FormKind::Pen => parse_preset(&palette, &text).map(|pens| LibraryAction::SetPens { pens }),
+                };
+                if mutation.is_none() { self.browser.status = "Enter a valid #RRGGBB width in mm and p or h"; }
+            },
+        }
+        if let Some(action) = mutation {
+            let result = if controls_only {
+                let Some(proof) = self.browser.list.proof() else { return };
+                let drawn = match &action {
+                    LibraryAction::Restore { id } => pageless && self.browser.trash && self.browser.list.snapshot()
+                        .is_some_and(|s| s.rows.iter().any(|r| r.deleted.is_some() && r.id == *id)),
+                    LibraryAction::SelectPage { id } => !pageless && !self.browser.trash && self.browser.list.snapshot()
+                        .is_some_and(|s| s.page != Some(*id) && s.rows.iter().any(|r| r.kind == LibraryKind::Page && r.deleted.is_none() && r.id == *id)),
+                    LibraryAction::Create { kind, parent: Some(parent), placement: Placement::End, .. } =>
+                        controls_create == Some((*kind, *parent)),
+                    _ => false,
+                };
+                if !drawn { return; }
+                let result = self.life.transport().try_recovery_action(hit.tag, proof, action);
+                self.browser.clear_list(self.browser.offset); // A new query and gesture even after refusal.
+                result
+            } else {
+                self.life.transport().try_library_action(self.browser.revision, hit.tag.generation, action)
+            };
+            match result {
+                Ok(()) => {
+                    self.browser.retire_list(); // The owner consumes the proof even if revision stays the same.
+                    self.browser.action_pending = true;
+                    self.browser.status = "Waiting for verified save";
+                }
+                Err(TryError::Busy | TryError::Full) => self.browser.status = "Busy; nothing submitted",
+                Err(_) => self.browser.status = "Control not ready; nothing submitted",
+            }
+        }
+        self.redraw_chrome(hwnd);
     }
 
     fn geometry_signal(&mut self, hwnd: HWND, signal: &Signals) {
@@ -205,24 +601,62 @@ impl<P: DesktopPort> Shell<P> {
         self.geometry_signal(hwnd, &signal);
     }
 
-    fn input(&mut self, hwnd: HWND, msg: &MSG, promoted: bool) -> bool {
+    fn withdraw_damaged_controls(&mut self, hwnd: HWND, probe: PaintProbe) {
+        if probe.damaged && CB.with(|cb| cb.front.get().is_some_and(|f| f.controls_only)) {
+            self.life.resize_or_presentation_lost();
+            self.hide(hwnd);
+            self.dirty = true;
+        }
+    }
+
+    fn input_surface(&mut self, hwnd: HWND, point: Option<ViewSample>, probe: PaintProbe) -> Surface {
+        let controls_only = self.controls_only();
+        let Some(p) = point else { return if controls_only || self.life.bound_to_control() { Surface::Controls(None) } else { Surface::Canvas } };
+        if p.x >= f64::from(PANEL_W) && !controls_only && self.browser.form.is_none() { return Surface::Canvas; }
+        if p.x >= f64::from(PANEL_W) || self.browser.action_pending || self.browser.list.awaiting_reply() || unsafe { GetFocus() } != hwnd
+            || self.life.transport().library_version().map(|v| v.revision) != Some(self.browser.revision)
+        { return Surface::Controls(None); }
+        Surface::Controls(CB.with(|cb| {
+            let frame = cb.front.get()?;
+            if !frame.authoritative || frame.controls_only != controls_only || probe.damaged || probe.front != Some(frame.tag)
+                || (controls_only && (self.browser.list.proof().is_none() || probe.receipt.is_some()))
+                || cb.chrome_painted.get() != Some(frame.tag) || self.life.shown() != Some(frame.tag.generation) { return None; }
+            let scene = cb.chrome.try_borrow().ok()?;
+            let index = scene.as_ref()?.cells.iter().position(|c| c.action.is_some() && c.rect.contains(p.x,p.y))?;
+            Some(PaintHit { tag: frame.tag, index })
+        }))
+    }
+
+    fn input(&mut self, hwnd: HWND, msg: &MSG, promoted: bool, probe: PaintProbe) -> bool {
         match msg.message {
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
                 let envelope = demo_input::pen_message(msg);
                 let bound = matches!(self.life.bound(), Some(Device::Pen { id, .. }) if id == envelope.id);
                 let can_start = envelope.kind == Kind::Down && unsafe { GetFocus() } == hwnd && self.capture_available(hwnd);
-                let outcome = demo_input::pen(hwnd, msg, can_start);
+                let mut outcome = demo_input::pen(hwnd, msg, can_start);
+                let mut surface = Surface::Canvas;
+                if let PenRead::Decoded(ref mut p) = outcome {
+                    let point = if self.life.bound_to_control() && p.kind == Kind::Up && p.point.is_none() {
+                        pen_control_up(hwnd, *p)
+                    } else { p.point };
+                    surface = self.input_surface(hwnd, point, probe);
+                    if !self.life.bound_to_control() {
+                        if matches!(surface, Surface::Controls(_)) && bound { self.life.during_dispatch(false, true); }
+                        if let Some(q) = &mut p.point { q.x -= f64::from(PANEL_W); }
+                    }
+                }
                 self.fold_sent_signals(hwnd);
                 // The initial and decode-time candidate signals coalesce until this one take.
                 let candidate = CB.with(|cb| cb.pen_down.take()).map_or_else(PenDownVeto::default, |(_, veto)| veto);
-                self.life.pen_retrieved_candidate(envelope, outcome, candidate);
-                self.dirty |= bound || matches!(outcome, PenRead::Decoded(_)) && envelope.kind == Kind::Down;
+                self.life.pen_retrieved_surface(envelope, outcome, candidate, surface);
+                self.dirty |= bound && !matches!(surface, Surface::Controls(_))
+                    || !matches!(surface, Surface::Controls(_)) && matches!(outcome, PenRead::Decoded(_)) && envelope.kind == Kind::Down;
                 true
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL => {
                 if promoted { return true; }
                 if msg.message == WM_MOUSEWHEEL {
-                    if self.life.close() == Close::Open {
+                    if self.life.can_scroll_page() && !self.browser.action_pending && self.browser.form.is_none() {
                         let delta = (msg.wParam.0 >> 16) as u16 as i16;
                         let limit = f64::from(DEMO_COORD_PT);
                         self.scroll = (self.scroll - f64::from(delta) * 0.6).clamp(-limit, limit);
@@ -231,7 +665,11 @@ impl<P: DesktopPort> Shell<P> {
                 }
                 let down = msg.message == WM_LBUTTONDOWN;
                 let focused_down = down && unsafe { GetFocus() } == hwnd;
-                if focused_down && self.life.idle_for_edit() && self.capture_available(hwnd) {
+                let capture_surface = if focused_down {
+                    let packet = demo_input::mouse(msg, Kind::Down, true, false);
+                    self.input_surface(hwnd, packet.point, probe)
+                } else { Surface::Controls(None) };
+                if focused_down && self.life.idle_for_capture(capture_surface) && self.capture_available(hwnd) {
                     let prior = unsafe { GetCapture() };
                     if prior.0.is_null() || prior == hwnd {
                         CB.with(|cb| cb.mouse_capture.set(true));
@@ -246,12 +684,32 @@ impl<P: DesktopPort> Shell<P> {
                 self.fold_sent_signals(hwnd);
                 let kind = if down { Kind::Down } else if msg.message == WM_LBUTTONUP { Kind::Up } else { Kind::Move };
                 if down || bound {
-                    self.life.packet(demo_input::mouse(msg, kind, focused_down, captured));
-                    self.dirty = true;
+                    let mut packet = demo_input::mouse(msg, kind, focused_down, captured);
+                    let surface = self.input_surface(hwnd, packet.point, probe);
+                    let control = self.life.bound_to_control();
+                    if !control {
+                        if matches!(surface, Surface::Controls(_)) && bound { self.life.during_dispatch(false, true); }
+                        if let Some(p) = &mut packet.point { p.x -= f64::from(PANEL_W); }
+                    }
+                    self.fold_sent_signals(hwnd);
+                    self.life.packet_on(packet, surface);
+                    self.dirty |= !control && (bound || matches!(surface, Surface::Canvas));
                 } else if kind == Kind::Up {
                     // Loss may have cleared the binding during preflight. Dispose of the UP,
                     // but do not forget its queued time (also the mouse's native clock).
                     self.life.retire_unrouted(msg.time);
+                }
+                true
+            }
+            WM_CHAR if self.browser.form.is_some() && self.life.close() == Close::Open && !self.browser.action_pending => {
+                let unit = msg.wParam.0 as u16;
+                if let Some(form) = self.browser.form.as_mut().filter(|f| !matches!(f.kind, FormKind::Delete(_))) {
+                    if unit == 8 {
+                        if form.text.pop().is_some_and(|u| (0xdc00..=0xdfff).contains(&u))
+                            && form.text.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) { form.text.pop(); }
+                    } else if unit >= 0x20 && unit != 0x7f && form.text.len() < MAX_LIBRARY_NAME_BYTES { form.text.push(unit); }
+                    self.browser.status = "";
+                    self.redraw_chrome(hwnd);
                 }
                 true
             }
@@ -264,23 +722,45 @@ impl<P: DesktopPort> Shell<P> {
     fn key(&mut self, hwnd: HWND, msg: &MSG) -> bool {
         let key = msg.wParam.0;
         let repeat = (msg.lParam.0 as usize) & (1usize << 30) != 0;
+        let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        self.fold_sent_signals(hwnd);
+        if ctrl && shift && key == usize::from(VK_Q.0) {
+            if !repeat { let _ = self.life.request_handoff(); }
+            return true;
+        }
+        if self.browser.form.is_some() {
+            if key == usize::from(VK_ESCAPE.0) && !repeat { self.browser.form = None; self.browser.status = ""; self.redraw_chrome(hwnd); return true; }
+            if key == usize::from(b'A') && ctrl {
+                if let Some(form) = &mut self.browser.form { form.text.clear(); }
+                self.browser.status = "";
+                self.redraw_chrome(hwnd); return true;
+            }
+            // Ordinary keyboard text only; no clipboard, modal dialog, or nested pump.
+            return false;
+        }
         if key == usize::from(VK_ESCAPE.0) {
             if !repeat { self.life.acknowledge_cancel(); }
             return true;
         }
-        let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
-        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-        self.fold_sent_signals(hwnd);
         if !ctrl { return false; }
+        if self.controls_only() {
+            if key == usize::from(VK_S.0) {
+                if !repeat && self.life.close() == Close::Open && !self.browser.action_pending && !self.browser.list.awaiting_reply() {
+                    self.browser.clear_list(self.browser.offset);
+                    self.browser.status = "";
+                    self.canvas_refusal = None;
+                    self.redraw_chrome(hwnd);
+                }
+                return true;
+            }
+            return key == usize::from(VK_Z.0) || key == usize::from(VK_Y.0);
+        }
         if key == usize::from(VK_S.0) {
             if !repeat {
                 self.last_drive = None; // Drain accepted work irrespective of the next offer.
                 self.dirty = true;
             }
-            return true;
-        }
-        if key == usize::from(VK_Q.0) && shift {
-            if !repeat { let _ = self.life.request_handoff(); } // Life blocks until finish/cancel.
             return true;
         }
         if key == usize::from(VK_Z.0) || key == usize::from(VK_Y.0) {
@@ -322,30 +802,41 @@ impl<P: DesktopPort> Shell<P> {
         // Pen capture is implicit OS capture; we never acquired an application pen capture handle.
     }
 
-    fn apply_scroll(&mut self) {
-        if self.life.bound().is_some() || self.life.close() != Close::Open || self.scroll == 0.0 { return; }
-        let old = self.life.viewport();
-        let max_scroll = f64::from(DEMO_COORD_PT) - f64::from(MAX_DIMENSION) / old.scale();
-        let y = (old.scroll_y_pt() + std::mem::take(&mut self.scroll)).clamp(0.0, max_scroll);
-        if y != old.scroll_y_pt() {
-            if let Ok(view) = Viewport::new(old.scale(), y) { self.dirty |= self.life.set_viewport(view); }
+    fn finish_wheel_and_list(&mut self, hwnd: HWND) {
+        let query = self.browser.query();
+        if self.browser.list.finish_dispatch(&mut self.life, &mut self.scroll, query, self.browser.revision,
+            self.browser.form.is_some(), self.browser.action_pending)
+        {
+            // The shared dispatch policy already retired the list and the old paint generation.
+            self.withdraw_canvas_geometry(hwnd);
+            self.dirty = true;
         }
     }
 
+    fn withdraw_canvas_geometry(&mut self, hwnd: HWND) {
+        self.canvas_refusal = None;
+        self.browser.query_status = "";
+        self.hide(hwnd);
+        self.frame_message = "Waiting for current page/frame";
+    }
+
     fn probe_presentation(&self, hwnd: HWND) -> PaintProbe {
-        let initial = CB.with(|cb| cb.painted.get());
-        if initial.is_none() { return PaintProbe::default(); }
+        let initial = CB.with(|cb| (cb.painted.get(), cb.front.get().map(|f| f.tag), cb.chrome_painted.get()));
+        if initial.0.is_none() && initial.2.is_none() { return PaintProbe::default(); }
         let damaged = unsafe { GetUpdateRect(hwnd, None, false) }.as_bool();
         CB.with(|cb| {
             let receipt = cb.painted.get();
             // A reentrant paint may have replaced the observed receipt during the query.
-            if receipt != initial { return PaintProbe::default(); }
-            PaintProbe { receipt, front: cb.front.get().map(|frame| frame.tag), damaged }
+            let front = cb.front.get().map(|frame| frame.tag);
+            if (receipt, front, cb.chrome_painted.get()) != initial { return PaintProbe::default(); }
+            PaintProbe { receipt, front, damaged }
         })
     }
 
+    fn controls_only(&self) -> bool { self.life.scope().is_none() || self.canvas_refusal.is_some() }
+
     fn hide(&self, hwnd: HWND) {
-        let had_frame = CB.with(|cb| { cb.painted.set(None); cb.front.take().is_some() });
+        let had_frame = CB.with(|cb| { cb.painted.set(None); cb.chrome_painted.set(None); cb.controls_full_paint.set(None); cb.front.take().is_some() });
         // Clear a withdrawn image once. A failed paint on an already empty window must not
         // invalidate itself again and spin a persistent GDI failure.
         if had_frame { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
@@ -375,21 +866,41 @@ impl<P: DesktopPort> Shell<P> {
             self.frame_failure(hwnd, "Invalid client size");
             return;
         };
-        if width == 0 || height == 0 { self.frame_failure(hwnd, "Waiting for nonempty client area"); return; }
+        if self.client_size.replace((width, height)).is_some_and(|old| old != (width, height)) {
+            self.life.resize_or_presentation_lost();
+            self.browser.retire_list();
+            self.withdraw_canvas_geometry(hwnd);
+        }
+        if width < (PANEL_W + 160) as u32 || height < MIN_CLIENT_H as u32 {
+            self.frame_failure(hwnd, "Make window larger to show the full controls and canvas"); return;
+        }
         if width > MAX_DIMENSION || height > MAX_DIMENSION
             || u64::from(width) * u64::from(height) > (MAX_FRAME_BYTES / 4) as u64
         { self.frame_failure(hwnd, "Bitmap size limit; make the window smaller"); return; }
+        let width = width - PANEL_W as u32;
+        let canvas = Box2 { x: PANEL_W, y: 0, w: width as i32, h: height as i32 };
+        if let Some(why) = self.canvas_refusal {
+            self.paint_controls(hwnd, canvas, Some(why));
+            return;
+        }
+        let Some(scope) = self.life.scope() else {
+            self.paint_controls(hwnd, canvas, None);
+            return;
+        };
         let Some(generation) = self.life.desired() else { return };
-        let query = Visible { scope: self.life.scope(), generation, viewport: self.life.viewport(), width, height };
+        let Some(palette) = self.life.transport().library_version().map(|v| v.palette.clone()) else { return };
+        let query = Visible { scope, generation, viewport: self.life.viewport(), width, height };
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
             self.life.snapshot(|port, preview| {
                 let exact = port.try_snapshot(query, |actual, strokes| {
-                    query.exact(actual, strokes, |current| bitmap.render(width, height, query.viewport, current, preview))
-                        .map(|r| r.map(|_| (preview.is_none(), preview.is_some(), false)))
+                    query.exact(actual, strokes, |current| {
+                        render_with_preview(&mut bitmap, query, current, preview)
+                            .map(|_| (preview.is_none(), preview.is_some(), false))
+                    })
                 });
                 if !matches!(exact, Snapshot::Pending) { return exact; }
-                match port.try_unverified(query, preview, |base, overlay| bitmap.render(width, height, query.viewport, base, Some(overlay))) {
+                match port.try_unverified(query, preview, |base, overlay| render_with_preview(&mut bitmap, query, base, Some(overlay))) {
                     Some(result) => Snapshot::Ready(Some(result.map(|_| (false, true, true)))),
                     None => Snapshot::Pending,
                 }
@@ -397,8 +908,10 @@ impl<P: DesktopPort> Shell<P> {
         });
         match result {
             Snapshot::Pending | Snapshot::Ready(None) => { self.dirty = true; self.frame_message = "Waiting for current page/frame"; }
-            Snapshot::Rejected => self.frame_failure(hwnd, "Visible snapshot refused"),
-            Snapshot::Ready(Some(Err(_))) => self.frame_failure(hwnd, "Bitmap draw or allocation failed"),
+            Snapshot::Rejected => self.refuse_canvas(hwnd, canvas, "Page cannot be displayed safely"),
+            Snapshot::Ready(Some(Err(BitmapError::WorkLimit | BitmapError::SampleLimit))) =>
+                self.refuse_canvas(hwnd, canvas, "Page exceeds the CPU drawing limit"),
+            Snapshot::Ready(Some(Err(_))) => self.refuse_canvas(hwnd, canvas, "Canvas could not be drawn"),
             Snapshot::Ready(Some(Ok((authoritative, preview, waiting_fresh)))) => {
                 let Some(raster) = self.raster.checked_add(1) else {
                     self.frame_failure(hwnd, "Paint raster sequence exhausted");
@@ -410,13 +923,50 @@ impl<P: DesktopPort> Shell<P> {
                 self.dirty |= waiting_fresh; // ask for an exact committed frame as saving finishes
                 CB.with(|cb| {
                     cb.painted.set(None);
-                    cb.front.set(Some(Frame { tag: PaintTag { generation, raster }, preview, authoritative }));
+                    cb.chrome_painted.set(None);
+                    cb.controls_full_paint.set(None);
+                    *cb.chrome.borrow_mut() = Some(self.browser.scene(Some(&palette), None));
+                    cb.front.set(Some(Frame { tag: PaintTag { generation, raster }, preview, authoritative, canvas, controls_only: false }));
                 });
                 if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() {
                     self.frame_failure(hwnd, "Cannot invalidate frame");
                 }
             }
         }
+    }
+
+    fn refuse_canvas(&mut self, hwnd: HWND, canvas: Box2, why: &'static str) {
+        self.life.resize_or_presentation_lost();
+        self.release_capture(hwnd, false);
+        self.hide(hwnd);
+        self.scroll = 0.0;
+        // Even a same-revision action can consume the owner's last proof. Enter fallback with
+        // a fresh list request, never with the cached rows from the preceding canvas scene.
+        self.browser.clear_list(self.browser.offset);
+        self.browser.moving = None;
+        self.canvas_refusal = Some(why);
+        self.paint_controls(hwnd, canvas, Some(why));
+    }
+
+    fn paint_controls(&mut self, hwnd: HWND, canvas: Box2, unavailable: Option<&'static str>) {
+        let Some(generation) = self.life.desired() else { return };
+        let Some(raster) = self.raster.checked_add(1) else {
+            self.frame_failure(hwnd, "Paint raster sequence exhausted");
+            return;
+        };
+        let tag = PaintTag { generation, raster };
+        self.life.transport().revoke_presentation();
+        let authoritative = !self.browser.action_pending && !self.browser.list.awaiting_reply()
+            && self.browser.list.proof().is_some_and(|proof| self.life.transport().stage_recovery_presentation(tag, proof));
+        self.raster = raster;
+        CB.with(|cb| {
+            cb.painted.set(None);
+            cb.chrome_painted.set(None);
+            *cb.chrome.borrow_mut() = Some(self.browser.scene(None, unavailable));
+            cb.controls_full_paint.set(authoritative.then_some(tag));
+            cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas, controls_only: true }));
+        });
+        if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() { self.frame_failure(hwnd, "Cannot invalidate library controls"); }
     }
 
     fn frame_failure(&mut self, hwnd: HWND, why: &'static str) {
@@ -433,6 +983,8 @@ impl<P: DesktopPort> Shell<P> {
             Notice::Cancelled => "Contact cancelled",
             Notice::Busy => "Busy — wait for edit acknowledgement",
             Notice::Invalid => "Invalid or permanently refused edit",
+            Notice::RasterLimit => "Stroke not saved: it exceeds this page's CPU drawing limit",
+            Notice::RasterUnverified => "Stroke not saved: could not verify the CPU drawing budget",
             Notice::Unsupported => "Unsupported tool — no ink offered",
             Notice::Closing => "No new strokes while closing",
             Notice::HandoffBlocked => "Handoff blocked: finish the stroke or press Esc to cancel/acknowledge, then retry",
@@ -474,15 +1026,29 @@ impl<P: DesktopPort> Shell<P> {
             Some(Loss::Contact) => "Cancelled stroke — Esc to acknowledge",
             None => "",
         };
-        let readiness = if self.life.is_current() { "" }
+        let readiness = if let Some(why) = self.canvas_refusal { why }
+            else if self.life.is_current() { "" }
             else if self.frame_message.is_empty() { "Input not ready — waiting for current frame" }
             else { self.frame_message };
-        let title = format!("NightInk CPU demo | {save} | {pending} | {close} | {event} {capture} {readiness} | {missed} {loss}");
+        let library = self.browser.shown_status();
+        let list = if self.browser.status.is_empty() { "" } else { self.browser.query_status };
+        let title = format!("NightInk CPU demo | {library} {list} | {event} {readiness} | {save} | {pending} | {close} | {capture} {missed} {loss}");
         if self.title != title {
             let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
             if unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) }.is_ok() { self.title = title; }
         }
     }
+}
+
+fn render_with_preview(renderer: &mut Renderer, query: Visible, base: &[&crate::ink::Stroke], preview: Option<&crate::ink::Stroke>) -> Result<(), BitmapError> {
+    if let Some(overlay) = preview {
+        if renderer.render(query.width, query.height, query.viewport, base, Some(overlay)).is_ok() {
+            return Ok(());
+        }
+    }
+    // An undrawable draft is not an undrawable page. The caller treats this as display-only
+    // whenever a preview was requested; the whole lift still needs exact admission on Up.
+    renderer.render(query.width, query.height, query.viewport, base, None)
 }
 
 fn retire_receipt(action: ReceiptAction) {
@@ -564,37 +1130,83 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 fn paint(hwnd: HWND) {
     let _ = CB.try_with(|cb| {
         if cb.painting.replace(true) { return; }
+        // Controls-only scenes mint proof only on their initial whole-window invalidate.
+        // A later repaint (including reentrant damage) retires the old hit map, even if its
+        // damage rectangle happens to bound the entire client. The pump makes a new raster.
+        let controls = cb.front.get().filter(|frame| frame.controls_only && frame.authoritative);
+        let armed = cb.controls_full_paint.take();
+        if controls.is_some() {
+            cb.painted.set(None);
+            cb.chrome_painted.set(None);
+        }
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-        let painted = if hdc.0.is_null() { Err(()) } else { paint_pixels(cb, hdc, ps.rcPaint) };
+        let painted = if hdc.0.is_null() { Err(()) } else {
+            catch_unwind(AssertUnwindSafe(|| paint_pixels(cb, hdc, ps.rcPaint))).unwrap_or(Err(()))
+        };
         let ended = unsafe { EndPaint(hwnd, &ps) }.as_bool();
         cb.painting.set(false);
         match (painted, ended) {
-            (Ok(Some(tag)), true) => cb.painted.set(Some(tag)),
-            (Ok(None), true) => {},
-            _ => { cb.painted.set(None); cb.paint_failed.set(true); }
+            (Ok(_), true) if controls.is_some_and(|frame| armed != Some(frame.tag)) => cb.rebuild.set(true),
+            (Ok(Some(tag)), true) => { cb.painted.set(Some(tag)); cb.chrome_painted.set(Some(tag)); }
+            (Ok(None), true) if controls.is_none() => {},
+            _ => { cb.painted.set(None); cb.chrome_painted.set(None); cb.paint_failed.set(true); }
         }
     });
 }
 
 fn paint_pixels(cb: &Callbacks, hdc: HDC, area: RECT) -> Result<Option<PaintTag>, ()> {
     if area.right <= area.left || area.bottom <= area.top { return Ok(None); }
-    let [r, g, b] = PAGE;
-    let paper = COLORREF(u32::from_le_bytes([r, g, b, 0]));
     let stock = unsafe { GetStockObject(DC_BRUSH) };
-    if stock.0.is_null() || unsafe { SetDCBrushColor(hdc, paper) }.0 == u32::MAX
-        || unsafe { FillRect(hdc, &area, HBRUSH(stock.0)) } == 0 { return Err(()); }
+    if stock.0.is_null() { return Err(()); }
+    let brush = HBRUSH(stock.0);
+    solid(hdc, brush, &area, PAGE)?;
     let Some(frame) = cb.front.get() else { return Ok(None) };
-    let owner = cb.bitmap.try_borrow().map_err(|_| ())?;
-    let bitmap = owner.front().ok_or(())?;
-    present(hdc, area, bitmap).map(|copied| (copied && frame.authoritative).then_some(frame.tag))
+    let copied = if frame.controls_only { true } else {
+        let owner = cb.bitmap.try_borrow().map_err(|_| ())?;
+        present(hdc, area, owner.front().ok_or(())?, frame.canvas)?
+    };
+    if area.left < PANEL_W {
+        let scene = cb.chrome.try_borrow().map_err(|_| ())?;
+        draw_chrome(hdc, brush, scene.as_ref().ok_or(())?, frame.canvas.h)?;
+    }
+    let full = area.left <= 0 && area.top <= 0 && area.right >= frame.canvas.x + frame.canvas.w
+        && area.bottom >= frame.canvas.h;
+    // An authoritative scene starts with a whole-window invalidate/paint. Later damage paints
+    // may retain an already-proved hit map, but have no authority to mint a new one.
+    Ok((copied && full && frame.authoritative).then_some(frame.tag))
 }
 
-fn present(hdc: HDC, area: RECT, bitmap: &Bitmap) -> Result<bool, ()> {
+fn rgb([r,g,b]: [u8;3]) -> COLORREF { COLORREF(u32::from_le_bytes([r,g,b,0])) }
+fn solid(hdc: HDC, brush: HBRUSH, rect: &RECT, color: [u8;3]) -> Result<(), ()> {
+    if unsafe { SetDCBrushColor(hdc, rgb(color)) }.0 == u32::MAX || unsafe { FillRect(hdc, rect, brush) } == 0 {
+        Err(())
+    } else { Ok(()) }
+}
+fn draw_chrome(hdc: HDC, brush: HBRUSH, chrome: &Chrome, height: i32) -> Result<(), ()> {
+    solid(hdc, brush, &Box2 { x: 0, y: 0, w: PANEL_W, h: height }.rect(), [32,34,41])?;
+    if unsafe { SetBkMode(hdc, TRANSPARENT) } == 0 { return Err(()); }
+    for cell in &chrome.cells {
+        if cell.action.is_some() { solid(hdc, brush, &cell.rect.rect(), [57,63,74])?; }
+        if let Some(color) = cell.swatch {
+            solid(hdc, brush, &Box2 { x: cell.rect.x + 2, y: cell.rect.y + 2, w: cell.rect.w - 4, h: 4 }.rect(), color)?;
+        }
+        if cell.text.is_empty() { continue; }
+        let mut text: Vec<u16> = cell.text.encode_utf16().collect();
+        let mut rect = cell.rect.rect(); rect.left += 4; rect.right -= 3;
+        if unsafe { SetTextColor(hdc, rgb([239,240,244])) }.0 == u32::MAX ||
+            unsafe { DrawTextW(hdc, &mut text, &mut rect, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS) } == 0
+        { return Err(()); }
+    }
+    Ok(())
+}
+
+fn present(hdc: HDC, area: RECT, bitmap: &Bitmap, canvas: Box2) -> Result<bool, ()> {
     let w = i32::try_from(bitmap.width()).map_err(|_| ())?;
     let h = i32::try_from(bitmap.height()).map_err(|_| ())?;
     let image = u32::try_from(bitmap.bytes().len()).map_err(|_| ())?;
-    if area.left >= w || area.top >= h || area.right <= 0 || area.bottom <= 0 { return Ok(false); }
+    if area.left >= canvas.x + w || area.top >= canvas.y + h || area.right <= canvas.x || area.bottom <= canvas.y { return Ok(false); }
+    if (w,h) != (canvas.w,canvas.h) { return Err(()); }
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1,
@@ -603,7 +1215,7 @@ fn present(hdc: HDC, area: RECT, bitmap: &Bitmap) -> Result<bool, ()> {
         ..Default::default()
     };
     let rows = unsafe {
-        StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, Some(bitmap.bytes().as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY)
+        StretchDIBits(hdc, canvas.x, canvas.y, w, h, 0, 0, w, h, Some(bitmap.bytes().as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY)
     };
     if rows == GDI_ERROR || rows <= 0 { Err(()) } else { Ok(true) }
 }

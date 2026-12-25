@@ -9,7 +9,7 @@ use crate::demo_view::{ViewSample, Viewport};
 use crate::tool::PenButtons;
 use std::collections::VecDeque;
 
-const SCOPE: Scope = Scope { session: 11, library: 22, page: 33 };
+const SCOPE: Scope = Scope { session: 11, library: 22, page: 33, activation: 1 };
 const PEN: Device = Device::Pen { id: 8, native_device: 90 };
 const TIP: PenButtons = PenButtons { barrel: false, eraser: false };
 
@@ -323,4 +323,172 @@ fn native_reset_requires_independent_counter_and_wrap_stays_forward() {
     wrap.event(pen(Kind::Down, 2, 2, 0));
     wrap.event(pen(Kind::Up, 3, 3, 0));
     assert_eq!(samples(&wrap.life).len(), 1);
+}
+
+
+#[test]
+fn controls_require_the_same_proved_target_and_never_reserve_or_leave_ink() {
+    let mut t = Trace::new();
+    t.paint();
+    let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
+    let hit = PaintHit { tag, index: 4 };
+    t.life.pump_before(Before::default());
+    t.life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
+    assert!(t.life.bound_to_control());
+    assert!(t.life.preview().is_none());
+    t.life.pump_after(After::default());
+    t.life.pump_before(Before::default());
+    t.life.packet_on(mouse(Kind::Up, 2, 8.0, true), Surface::Controls(Some(hit)));
+    assert_eq!(t.life.finish_control(Some(tag)), Some(hit));
+    assert_eq!(t.life.finish_control(Some(tag)), None);
+    t.life.pump_after(After::default());
+    assert_eq!(t.life.transport().calls, 0);
+
+    t.life.pump_before(Before::default());
+    t.life.pen_retrieved_surface(PenMessage { id: 8, kind: Kind::Down, queued_ms: 3 },
+        PenRead::Decoded(pen(Kind::Down, 3, 21, 100)), PenDownVeto::default(), Surface::Controls(Some(hit)));
+    t.life.pump_after(After::default());
+    assert!(t.life.bound_to_control());
+    t.life.pump_before(Before::default());
+    t.life.pen_retrieved_surface(PenMessage { id: 8, kind: Kind::Up, queued_ms: 4 },
+        PenRead::Decoded(pen(Kind::Up, 4, 22, 101)), PenDownVeto::default(), Surface::Controls(Some(hit)));
+    // A sent loss between the completed Up and final native paint proof vetoes the control.
+    assert_eq!(t.life.callback_pen_id(), Some(8));
+    t.life.during_dispatch(false, true);
+    assert_eq!(t.life.finish_control(Some(tag)), None);
+    t.life.pump_after(After::default());
+    assert_eq!(t.life.transport().calls, 0);
+    assert!(t.life.pending().is_none());
+
+    t.life.pump_before(Before::default());
+    t.life.packet_on(mouse(Kind::Down, 5, 8.0, true), Surface::Controls(None));
+    t.life.pump_after(After::default());
+    t.event(mouse(Kind::Up, 6, 8.0, true));
+    assert!(t.life.pending().is_none() && t.life.bound().is_none());
+    assert_eq!(t.life.transport().calls, 0);
+}
+
+#[test]
+fn changed_scope_requires_fresh_paint_and_does_not_reset_native_clock() {
+    let mut t = Trace::new();
+    t.paint();
+    let old = t.life.shown().unwrap();
+    t.life.pump_before(Before::default());
+    t.life.packet_on(mouse(Kind::Down, 200, 8.0, true), Surface::Controls(None));
+    t.life.pump_after(After::default());
+    let view = t.life.viewport();
+    assert!(t.life.change_scope(Scope { page: 44, activation: 2, ..SCOPE }, view));
+    assert!(t.life.change_scope(Scope { activation: 3, ..SCOPE }, view));
+    assert!(!t.life.change_scope(SCOPE, view));
+    t.life.show(old);
+    assert!(!t.life.is_current());
+    t.paint();
+    t.event(mouse(Kind::Down, 199, 8.0, true));
+    assert!(t.life.bound().is_none());
+    t.event(mouse(Kind::Down, 201, 8.0, true));
+    assert_eq!(t.life.bound(), Some(Device::Mouse));
+    assert_eq!(t.life.scope().unwrap().activation, 3);
+}
+
+
+#[test]
+fn lifecycle_offers_one_complete_marker_with_style_frozen_at_down() {
+    use nightink::model::{Pen, PenKind};
+    let mut t = Trace::new();
+    let marker = Pen { kind: PenKind::Highlighter, color: [90, 233, 68], width_mm: 6.25 };
+    assert!(t.life.set_pen(marker.clone()));
+    t.paint();
+    t.event(pen(Kind::Down, 1, 21, 100));
+    let other = Pen { kind: PenKind::Pen, color: [225, 28, 12], width_mm: 2.0 };
+    assert!(!t.life.set_pen(other));
+    assert_eq!(t.life.preview().unwrap().color, marker.color);
+    t.event(pen(Kind::Up, 2, 22, 101));
+    let Edit::Ink(stroke) = &t.life.pending().unwrap().edit else { panic!("expected whole marker") };
+    assert!(stroke.highlighter);
+    assert_eq!((stroke.color, stroke.width_pt), (marker.color, crate::ink::mm_to_pt(marker.width_mm)));
+    assert_eq!(t.life.transport().calls, 1);
+}
+
+
+#[test]
+fn recovery_requires_whole_paint_and_occurrence_fence_survives_page_activation() {
+    let view = Viewport::new(1.0, 0.0).unwrap();
+    let mut life = Life::new_recovery(11, 1, view, Fake::default());
+    assert!(life.scope().is_none());
+    assert!(!life.set_viewport(Viewport::new(1.0, 9.0).unwrap()));
+    assert!(!life.set_pen(nightink::demo_presets::PenPalette::default().active_pen().clone()));
+    let tag = PaintTag { generation: life.desired().unwrap(), raster: 91 };
+    let full = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
+    let hit = PaintHit { tag, index: 4 };
+    life.pump_before(Before::default());
+    life.presentation_before(full);
+    life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
+    assert!(life.bound().is_none()); // Not until the final probe validates.
+    life.presentation_after(PaintProbe { damaged: true, ..full });
+    life.pump_after(After::default());
+    assert!(!life.is_current());
+    life.pump_before(Before::default());
+    life.presentation_before(full);
+    life.presentation_after(full);
+    life.pump_after(After::default());
+    assert!(life.is_current());
+    assert!(!life.idle_for_capture(Surface::Canvas) && !life.history(History::Undo));
+    for (kind, time) in [(Kind::Down, 5), (Kind::Up, 6)] {
+        life.pump_before(Before::default());
+        life.packet(mouse(kind, time, 8.0, true));
+        assert!(life.bound().is_none());
+        life.pump_after(After::default());
+    }
+    for (kind, time) in [(Kind::Down, 100), (Kind::Up, 101)] {
+        life.pump_before(Before::default());
+        life.packet_on(mouse(kind, time, 8.0, true), Surface::Controls(Some(hit)));
+        if kind == Kind::Down { assert!(life.bound_to_control()); }
+        else { assert_eq!(life.finish_control(Some(tag)), Some(hit)); }
+        life.pump_after(After::default());
+    }
+    assert!(life.pending().is_none() && life.preview().is_none());
+    assert_eq!(life.transport().calls, 0);
+    let next = Scope { session: 11, library: 11, page: 33, activation: 2 };
+    assert!(!life.change_scope(Scope { activation: 3, ..next }, view));
+    assert!(life.change_scope(next, view));
+    life.show(tag.generation);
+    assert!(!life.is_current());
+    life.show(life.desired().unwrap());
+    for (kind, time) in [(Kind::Up, 102), (Kind::Down, 99), (Kind::Down, 103)] {
+        life.pump_before(Before::default());
+        life.packet(mouse(kind, time, 8.0, true));
+        assert_eq!(life.bound(), (time == 103).then_some(Device::Mouse));
+        life.pump_after(After::default());
+    }
+    assert!(life.preview().is_some() && life.pending().is_none());
+}
+
+#[test]
+fn geometry_only_scroll_waits_for_contact_and_durability_and_rejects_close() {
+    let mut t = Trace::new();
+    let initial = t.life.viewport();
+    t.paint();
+    let generation = t.life.shown().unwrap();
+    t.event(pen(Kind::Down, 1, 21, 100));
+    assert_eq!(t.life.bound(), Some(PEN));
+    assert!(!t.life.can_scroll_page() && !t.life.scroll_page(72.0));
+    assert_eq!(t.life.viewport(), initial);
+    t.event(pen(Kind::Up, 2, 22, 101));
+    let ticket = t.life.pending().unwrap().ticket;
+    assert!(!t.life.scroll_page(72.0));
+    t.ack(Ack::Offer(ticket, Disposition::Adopted));
+    t.turn(Before::default(), None, After::default());
+    assert_eq!(t.life.accepted().next(), Some(ticket));
+    assert!(!t.life.scroll_page(72.0));
+    t.ack(Ack::Durable(ticket));
+    t.turn(Before::default(), None, After::default());
+    assert!(!t.life.is_current() && t.life.can_scroll_page());
+    assert!(t.life.scroll_page(72.0));
+    t.life.show(generation);
+    assert!(!t.life.is_current());
+    let after_scroll = t.life.desired();
+    t.turn(Before { close: true, ..Before::default() }, None, After::default());
+    assert!(!t.life.can_scroll_page() && !t.life.scroll_page(72.0));
+    assert_eq!(t.life.viewport().scroll_y_pt(), 72.0);
+    assert_eq!(t.life.desired(), after_scroll);
 }

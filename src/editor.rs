@@ -11,11 +11,11 @@
 
 use crate::backup::daily_backup;
 use crate::ink::{Sample, Stroke};
-use crate::library::Library;
-use crate::model::{Body, Edit, History, Id, Item, Kind, Lines, Node, PageStyle};
+use crate::library::{Library, LibraryAction, LibraryError, LibraryPlan, LibraryQuery, LibraryReceipt, LibrarySnapshot};
+use crate::model::{Body, Change, Edit, History, Id, Item, Kind, Lines, Node, PageStyle};
 use crate::page::Page;
 use crate::sqlite::{Db, Error};
-use crate::store::{estimated_op_bytes, ops_of, undo_ops_of, unix_ms, Event, IndexedRefusal, Op, Refused, Store};
+use crate::store::{estimated_op_bytes, ops_of, unix_ms, Event, IndexedRefusal, LibraryProof, LibraryWriteResult, Op, Refused, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -113,6 +113,7 @@ pub enum EditError {
 pub enum SelectError {
     Edit(EditError),
     Read(Error),
+    Library(LibraryError),
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +210,14 @@ impl ContactSlot {
     }
 }
 
+// Kept by the editor before the Store sees the request. This is custody, not a second write
+// queue: even a failed proof or a disconnected writer can never cause the plan to be resubmitted.
+struct LibraryHold {
+    plan: Arc<LibraryPlan>,
+    proof: Option<Arc<LibraryProof>>,
+    why: String,
+}
+
 /// One editor owns the Store, optimistic model, and undo history. Only one caller drives it.
 /// `open`, selection, explicit flush/retry, backup and close may block on SQLite. An adapter
 /// should keep those calls away from the UI thread. Feed `tick` logical milliseconds regularly.
@@ -246,6 +255,7 @@ pub struct Editor {
     history_reset: bool,
     read_error: Option<String>,
     worker_lost: bool,
+    pending_library: Option<LibraryHold>,
 }
 
 impl Editor {
@@ -290,7 +300,7 @@ impl Editor {
             opened.starter_created = true;
             Some(loaded_page(id, vec![]))
         } else {
-            first_page(&library).map(|id| match store.read_page(id) {
+            library.opening_page().map(|id| match store.read_page(id) {
                 Ok(items) => loaded_page(id, items),
                 Err(e) => { read_error = Some(e.to_string()); Page::new(id) }
             })
@@ -304,7 +314,7 @@ impl Editor {
             submitted: vec![], submitted_bytes: 0, submitted_start: 0, refused: vec![],
             refused_positions: BTreeSet::new(), verified_ink: BTreeSet::new(), proof_failure: None,
             repair_required: false, last_refusal: None, blocked: None,
-            reload, history_reset: false, read_error, worker_lost: false,
+            reload, history_reset: false, read_error, worker_lost: false, pending_library: None,
         };
         editor.submit(starter, starter_bytes);
         Ok(editor)
@@ -316,6 +326,12 @@ impl Editor {
     pub(crate) fn writer_available(&self) -> bool { !self.worker_lost }
     pub(crate) fn loaded_current_page(&self) -> Option<&Page> { self.page.as_ref().filter(|p| p.loaded) }
     pub fn nodes(&self) -> impl Iterator<Item = &Node> { self.library.nodes.values() }
+    pub(crate) fn node_by_id(&self, id: Id) -> Option<&Node> { self.library.nodes.get(&id) }
+
+    /// Borrow the exact next history entry without moving the history cursor or copying a page.
+    pub(crate) fn history_head(&self, undo: bool) -> Option<&[Change]> {
+        if undo { self.history.peek_undo() } else { self.history.peek_redo() }
+    }
     pub fn page_id(&self) -> Option<Id> { self.page.as_ref().map(|p| p.id) }
     pub fn paper(&self) -> Option<&PageStyle> { self.library.nodes.get(&self.page_id()?).map(|n| &n.style) }
     pub fn contact_status(&self) -> Option<ContactStatus> { self.contact.as_ref().map(|c| c.status) }
@@ -326,8 +342,12 @@ impl Editor {
         let i = c.whole.as_ref()?;
         Some(Ink { id: i.id, z: i.z, stroke: i.stroke()? })
     }
-    pub fn can_undo(&self) -> bool { self.history.can_undo() && self.can_edit() }
-    pub fn can_redo(&self) -> bool { self.history.can_redo() && self.can_edit() }
+    pub fn can_undo(&self) -> bool {
+        self.can_edit() && self.history.peek_undo().is_some_and(|e| self.history_targets_available(e, true))
+    }
+    pub fn can_redo(&self) -> bool {
+        self.can_edit() && self.history.peek_redo().is_some_and(|e| self.history_targets_available(e, false))
+    }
 
     /// Displayable current-page ink in storage stacking order. The viewport can decide how to paint it.
     pub fn ink(&self) -> Vec<Ink<'_>> {
@@ -352,7 +372,7 @@ impl Editor {
             match n.kind {
                 Kind::Notebook => n.parent.is_some(),
                 Kind::Section => !n.parent.and_then(|id| self.library.nodes.get(&id)).is_some_and(|p| p.kind == Kind::Notebook && p.parent.is_none()),
-                Kind::Page => n.deleted.is_none() && !supported_page(&self.library, n.id),
+                Kind::Page => n.deleted.is_none() && !self.library.supports_page(n.id),
                 Kind::Other(_) => true,
             }
         }).map(|n| n.id).collect();
@@ -372,19 +392,85 @@ impl Editor {
         Ok(notices)
     }
 
-    pub fn select_page(&mut self, id: Id, now: i64) -> Result<(), SelectError> {
-        if self.unsettled() { return Err(SelectError::Edit(EditError::ContactUnresolved)); }
-        if !supported_page(&self.library, id) { return Err(SelectError::Edit(EditError::UnsupportedPage)); }
-        let status = self.flush(now);
-        if status.repair_required || status.blocked.is_some() || status.read_error.is_some() || status.waiting_ops != 0 {
-            return Err(SelectError::Edit(EditError::SaveBlocked));
+    /// One bounded, authoritative list. An unresolved transaction deliberately publishes neither
+    /// a prospective snapshot nor a stale snapshot that could authorize a new page revision.
+    pub fn library_snapshot(&self, query: LibraryQuery) -> Result<LibrarySnapshot, LibraryError> {
+        if let Some(hold) = &self.pending_library { return Err(LibraryError::Uncertain(hold.why.clone())); }
+        if self.worker_lost { return Err(LibraryError::Edit(EditError::StoreUnavailable)); }
+        if self.repair_required || self.reload || self.read_error.is_some() || self.proof_failure.is_some() {
+            return Err(LibraryError::Edit(EditError::SaveBlocked));
         }
-        if !supported_page(&self.library, id) { return Err(SelectError::Edit(EditError::UnsupportedPage)); }
-        let items = self.call_store(|store| store.read_page(id)).ok_or(SelectError::Edit(EditError::StoreUnavailable))?
-            .map_err(SelectError::Read)?;
-        self.page = Some(loaded_page(id, items));
-        self.read_error = None;
-        Ok(())
+        self.library.bounded_snapshot(query, self.page_id())
+    }
+
+    /// Runs on the owner, not the UI thread. The Store drains and independently proves prior
+    /// ink before the metadata action. An accepted metadata action itself is never retried.
+    pub fn apply_library_action(&mut self, action: LibraryAction, now: i64) -> Result<LibraryReceipt, LibraryError> {
+        if let Some(hold) = &self.pending_library { return Err(LibraryError::Uncertain(hold.why.clone())); }
+        if self.unsettled() { return Err(LibraryError::Edit(EditError::ContactUnresolved)); }
+        let status = self.flush(now);
+        self.allow_write().map_err(LibraryError::Edit)?;
+        if status.waiting_ops != 0 || !self.submitted.is_empty() || self.unsettled() {
+            return Err(LibraryError::Edit(EditError::SaveBlocked));
+        }
+        let current = self.page_id();
+        let loaded = self.loaded_current_page().is_some();
+        let plan = Arc::new(self.library.plan(action, current, loaded)?);
+        self.pending_library = Some(LibraryHold { plan: plan.clone(), proof: None, why: "library action did not return a disposition".into() });
+        let outcome = self.call_store(|store| store.apply_library(plan)).unwrap_or_else(|| LibraryWriteResult::Uncertain {
+            proof: None, why: "the original Store did not confirm the action's disposition".into(),
+        });
+        self.finish_library_action(outcome)
+    }
+
+    /// Ask the original writer to re-read the exact evidence. No action is issued again, and
+    /// mismatch or loss of the original connection leaves the same action frozen in custody.
+    pub fn reconcile_library_action(&mut self) -> Result<LibraryReceipt, LibraryError> {
+        let hold = self.pending_library.as_ref().ok_or(LibraryError::NoUncertainAction)?;
+        let Some(proof) = hold.proof.clone() else { return Err(LibraryError::Uncertain(hold.why.clone())); };
+        let outcome = self.call_store(|store| store.verify_library(proof)).ok_or_else(||
+            LibraryError::Uncertain("the original Store is no longer available for action proof".into()))?;
+        self.finish_library_action(outcome)
+    }
+
+    fn finish_library_action(&mut self, outcome: LibraryWriteResult) -> Result<LibraryReceipt, LibraryError> {
+        let current = self.page_id();
+        let hold = self.pending_library.as_mut().expect("only a retained library action can finish");
+        match outcome {
+            LibraryWriteResult::Committed(items) => {
+                let plan = &hold.plan;
+                if plan.preload != items.is_some() || (items.is_none() && plan.receipt.page != current)
+                    || (items.is_some() && plan.receipt.page.is_none())
+                {
+                    hold.why = "the original Store returned an incomplete active page proof".into();
+                    return Err(LibraryError::Uncertain(hold.why.clone()));
+                }
+                if let Some(items) = items { self.page = Some(loaded_page(plan.receipt.page.expect("checked page"), items)); }
+                self.library.apply(&plan.edit);
+                for setting in &plan.settings { self.library.settings.insert(setting.key.into(), setting.after.clone()); }
+                let receipt = plan.receipt.clone();
+                self.pending_library = None;
+                Ok(receipt)
+            }
+            LibraryWriteResult::NotCommitted { busy, why } => {
+                self.pending_library = None;
+                Err(if busy { LibraryError::Busy(why) } else { LibraryError::Rejected(why) })
+            }
+            LibraryWriteResult::Uncertain { proof, why } => {
+                hold.proof = proof;
+                hold.why = why.clone();
+                Err(LibraryError::Uncertain(why))
+            }
+        }
+    }
+
+    pub fn select_page(&mut self, id: Id, now: i64) -> Result<(), SelectError> {
+        match self.apply_library_action(LibraryAction::SelectPage { id }, now) {
+            Ok(_) => Ok(()),
+            Err(LibraryError::Edit(e)) => Err(SelectError::Edit(e)),
+            Err(LibraryError::StaleNode | LibraryError::UnsupportedNode | LibraryError::InvalidState) => Err(SelectError::Edit(EditError::UnsupportedPage)),
+            Err(e) => Err(SelectError::Library(e)),
+        }
     }
 
     pub fn reserve_contact(&mut self, contact: u64, now: i64) -> Result<ContactToken, EditError> {
@@ -454,9 +540,10 @@ impl Editor {
         self.advance(now);
         self.allow_edit()?;
         let Some(source) = self.history.peek_undo() else { return Ok(false); };
-        let ops = undo_ops_of(source);
+        let edit = self.history_for_write(source.iter().rev().map(Change::reversed))?;
+        let ops = ops_of(&edit);
         let bytes = self.check_submission(&ops)?;
-        let edit = self.history.undo().expect("peeked undo");
+        let _ = self.history.undo().expect("peeked undo");
         self.apply(&edit, ops, bytes);
         Ok(true)
     }
@@ -465,11 +552,40 @@ impl Editor {
         self.advance(now);
         self.allow_edit()?;
         let Some(source) = self.history.peek_redo() else { return Ok(false); };
-        let ops = ops_of(source);
+        let edit = self.history_for_write(source.iter().cloned())?;
+        let ops = ops_of(&edit);
         let bytes = self.check_submission(&ops)?;
-        let edit = self.history.redo().expect("peeked redo");
+        let _ = self.history.redo().expect("peeked redo");
         self.apply(&edit, ops, bytes);
         Ok(true)
+    }
+
+    /// History never edits hierarchy, palette or selection. Existing ink stays bound to the
+    /// original item/page IDs even when another page is displayed. Trash gates its replay
+    /// without dropping the entry; restoration can make the original target usable again.
+    /// Existing set_lines entries are full Node images. Copy only their style onto the current
+    /// node, and only from the exact expected paper preimage; a rename or reorder survives.
+    fn history_targets_available(&self, edit: &[Change], undo: bool) -> bool {
+        edit.iter().all(|change| match change {
+            Change::Item { page, .. } => self.library.supports_page(*page),
+            Change::Node { id, before: Some(before), after: Some(after) } => self.library.supports_page(*id)
+                && self.library.nodes.get(id).is_some_and(|current| &current.style == if undo { &after.style } else { &before.style }),
+            _ => false,
+        })
+    }
+
+    fn history_for_write(&self, changes: impl Iterator<Item = Change>) -> Result<Edit, EditError> {
+        changes.map(|change| match change {
+            Change::Item { page, .. } if self.library.supports_page(page) => Ok(change),
+            Change::Node { id, before: Some(before), after: Some(after) } if self.library.supports_page(id) => {
+                let current = self.library.nodes.get(&id).ok_or(EditError::UnsupportedPage)?;
+                if current.style != before.style { return Err(EditError::SaveBlocked); }
+                let mut next = current.clone();
+                next.style = after.style;
+                Ok(Change::Node { id, before: Some(Box::new(current.clone())), after: Some(Box::new(next)) })
+            }
+            _ => Err(EditError::UnsupportedPage),
+        }).collect()
     }
 
     /// Advance original-Store acknowledgements, including an immediate barrier once the worker
@@ -478,6 +594,7 @@ impl Editor {
     pub fn tick(&mut self, now: i64) -> SaveStatus {
         self.advance(now);
         self.observe();
+        if self.pending_library.is_some() { return self.status(); }
         let waiting = self.store.waiting().0;
         let completing = self.submitted.iter().any(|op| ink_id(op).is_some())
             || self.contact_status().is_some_and(|c| matches!(c.phase, ContactPhase::Held | ContactPhase::Pending));
@@ -495,6 +612,7 @@ impl Editor {
     pub fn flush(&mut self, now: i64) -> SaveStatus {
         self.advance(now);
         self.observe();
+        if self.pending_library.is_some() { return self.status(); }
         for _ in 0..2 {
             if self.proof_failure.is_some() || self.worker_lost { break; }
             self.queue_held();
@@ -536,7 +654,8 @@ impl Editor {
         let unverified_ink = final_ink_positions(self.submitted_start, &self.submitted).values()
             .filter(|i| !self.verified_ink.contains(i)).count();
         SaveStatus { waiting_ops, waiting_bytes, unverified_ink, repair_required: self.repair_required,
-            retained_refusals: self.refused.len(), last_refusal: self.last_refusal.clone(), blocked: self.blocked.clone(),
+            retained_refusals: self.refused.len(), last_refusal: self.last_refusal.clone(),
+            blocked: self.pending_library.as_ref().map(|h| h.why.clone()).or_else(|| self.blocked.clone()),
             history_reset: self.history_reset, contact: self.contact_status(),
             read_error: self.proof_failure.clone().or_else(|| self.read_error.clone()) }
     }
@@ -593,6 +712,10 @@ impl Editor {
 
     pub fn close(mut self, now: i64) -> CloseOutcome {
         self.advance(now);
+        if let Some(hold) = &self.pending_library {
+            let why = format!("retain the live editor until its library action can be resolved: {}", hold.why);
+            return CloseOutcome::StillOpen { editor: Box::new(self), why };
+        }
         if self.contact_status().is_some_and(|c| matches!(c.phase, ContactPhase::Preview | ContactPhase::BlockedPreview)) {
             return CloseOutcome::StillOpen { editor: Box::new(self), why: "finish or explicitly discard the live contact; a missing overlay is not a disposition".into() };
         }
@@ -764,7 +887,7 @@ impl Editor {
         let contents = self.call_store(Store::read_live_contents)
             .unwrap_or_else(|| Err(Error { code: -5, message: "the writer disconnected during reload".into() }))?;
         let disk = Library::new(contents);
-        let selected = self.page_id().filter(|id| supported_page(&disk, *id)).or_else(|| first_page(&disk));
+        let selected = self.page_id().filter(|id| disk.supports_page(*id)).or_else(|| disk.opening_page());
         let restored = selected.map(|id| {
             self.call_store(|store| store.read_page(id))
                 .unwrap_or_else(|| Err(Error { code: -5, message: "the writer disconnected during reload".into() }))
@@ -840,7 +963,7 @@ impl Editor {
     fn can_edit(&self) -> bool { !self.unsettled() && self.can_write() }
     fn allow_write(&self) -> Result<(), EditError> {
         if self.worker_lost { return Err(EditError::StoreUnavailable); }
-        if self.blocked.is_some() || self.repair_required || self.reload || self.read_error.is_some() || self.proof_failure.is_some() { return Err(EditError::SaveBlocked); }
+        if self.pending_library.is_some() || self.blocked.is_some() || self.repair_required || self.reload || self.read_error.is_some() || self.proof_failure.is_some() { return Err(EditError::SaveBlocked); }
         if self.submitted.len() >= MAX_OUTSTANDING_OPS || self.submitted_bytes >= MAX_OUTSTANDING_BYTES { return Err(EditError::QueueFull); }
         Ok(())
     }
@@ -969,21 +1092,6 @@ fn display_ink(item: &Item) -> Option<&Stroke> {
     item.stroke().filter(|s| valid_width(s.width_pt) && !s.samples.is_empty() && s.samples.iter().all(valid_sample))
 }
 
-fn supported_page(library: &Library, id: Id) -> bool {
-    let Some(page) = library.nodes.get(&id) else { return false };
-    let Some(section) = page.parent.and_then(|id| library.nodes.get(&id)) else { return false };
-    let Some(book) = section.parent.and_then(|id| library.nodes.get(&id)) else { return false };
-    (page.kind, section.kind, book.kind) == (Kind::Page, Kind::Section, Kind::Notebook) && book.parent.is_none() && library.alive(id)
-}
-
-fn first_page(library: &Library) -> Option<Id> {
-    for book in library.children(None).into_iter().filter(|n| n.kind == Kind::Notebook) {
-        for section in library.children(Some(book.id)).into_iter().filter(|n| n.kind == Kind::Section) {
-            if let Some(page) = library.children(Some(section.id)).into_iter().find(|n| n.kind == Kind::Page) { return Some(page.id); }
-        }
-    }
-    None
-}
 
 fn loaded_page(id: Id, items: Vec<Item>) -> Page {
     let mut p = Page::new(id);
@@ -1035,6 +1143,48 @@ mod tests {
     }
 
     #[test]
+    fn library_action_unreadable_commit_freezes_until_original_store_readback() {
+        use crate::library::{LibraryAction as A, LibraryKind, Placement, ACTIVE_PAGE_KEY};
+        let t = Dir::new();
+        let path = t.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let first = editor.page_id().unwrap();
+        let section = editor.library.nodes[&first].parent;
+        let other = editor.apply_library_action(A::Create { kind: LibraryKind::Page, parent: section,
+            name: "other".into(), placement: Placement::End }, 1).unwrap().created.unwrap();
+        let token = editor.reserve_contact(9, 2).unwrap();
+        let item = test_ink(token.id());
+        editor.accept_stroke(token, item.stroke().unwrap().clone(), 2).unwrap();
+        assert_eq!(editor.flush(2).contact.unwrap().phase, ContactPhase::Durable);
+        let action = A::SoftDelete { id: first };
+        let plan = Arc::new(editor.library.plan(action.clone(), Some(first), true).unwrap());
+        editor.pending_library = Some(LibraryHold { plan: plan.clone(), proof: None, why: "unchecked".into() });
+        let outcome = editor.store.apply_library_with_unreadable_commit(plan);
+        assert!(editor.finish_library_action(outcome).unwrap_err().is_uncertain());
+        assert_eq!(editor.page_id(), Some(first));
+        assert_eq!(editor.contact_status().unwrap().phase, ContactPhase::Durable);
+        let query = LibraryQuery::Trash { offset: 0, limit: 1 };
+        assert!(editor.library_snapshot(query).unwrap_err().is_uncertain());
+        assert!(editor.apply_library_action(action, 3).unwrap_err().is_uncertain());
+        assert_eq!(editor.reserve_contact(10, 3), Err(EditError::SaveBlocked));
+        assert!(matches!(editor.backup_if_due(BACKUP_MS), BackupOutcome::Deferred));
+        let mut editor = match editor.close(3) {
+            CloseOutcome::StillOpen { editor, .. } => editor,
+            _ => panic!("the unresolved action left live custody"),
+        };
+        let db = Db::open_existing(&path).unwrap();
+        let persisted = |key: &str| db.int("SELECT CAST(value AS INTEGER) FROM setting WHERE key=?", &[key.into()]).unwrap();
+        assert_eq!(persisted(ACTIVE_PAGE_KEY), Some(other));
+        let count = db.int("SELECT modified FROM node WHERE id=?", &[first.into()]).unwrap();
+        let receipt = editor.reconcile_library_action().unwrap();
+        assert_eq!((receipt.changed, receipt.page, editor.page_id()), (true, Some(other), Some(other)));
+        assert_eq!(editor.library_snapshot(query).unwrap().rows[0].id, first);
+        assert_eq!(db.int("SELECT modified FROM node WHERE id=?", &[first.into()]).unwrap(), count, "proof did not write the action again");
+        assert_eq!(editor.reconcile_library_action(), Err(LibraryError::NoUncertainAction));
+        assert!(closed(*editor).clean());
+    }
+
+    #[test]
     fn queue_admission_checks_exact_limits_and_the_entire_batch() {
         let empty = Op::DeleteItem { id: 1 };
         let bytes = estimated_op_bytes(&empty);
@@ -1054,7 +1204,7 @@ mod tests {
             Change::Setting { key: "k".into(), before: "old".into(), after: "much longer".into() },
         ];
         let forward = ops_of(&edit);
-        let undo = undo_ops_of(&edit);
+        let undo = crate::store::undo_ops_of(&edit);
         assert!(matches!(forward.as_slice(), [Op::PutItem { page: 5, .. }, Op::PutSetting { value, .. }] if value == "much longer"));
         assert!(matches!(undo.as_slice(), [Op::PutSetting { value, .. }, Op::DeleteItem { id: 17 }] if value == "old"));
         let inverse_cost = undo.iter().map(estimated_op_bytes).sum::<usize>();

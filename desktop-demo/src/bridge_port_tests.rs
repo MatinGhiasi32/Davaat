@@ -74,7 +74,7 @@ fn open(path: &Path) -> (Life<BridgePort>, Supervisor, bridge::Opened) {
     let mut port = BridgePort::opened(bridge).unwrap();
     port.set_test_time(0);
     (
-        Life::new(port.scope(), Viewport::new(1.0, 0.0).unwrap(), port),
+        Life::new(port.scope().expect("real page"), Viewport::new(1.0, 0.0).unwrap(), port),
         owner,
         opened,
     )
@@ -116,7 +116,7 @@ fn fixture_home(temp: &Temp) -> PathBuf {
 
 fn query(life: &Life<BridgePort>) -> Visible {
     Visible {
-        scope: life.scope(),
+        scope: life.scope().expect("real page"),
         generation: life.desired().unwrap(),
         viewport: life.viewport(),
         width: 96,
@@ -124,7 +124,10 @@ fn query(life: &Life<BridgePort>) -> Visible {
     }
 }
 fn frame(life: &mut Life<BridgePort>) -> (PaintTag, Vec<Stroke>, Vec<u8>) {
-    let q = query(life);
+    frame_for(life, 96, 96)
+}
+fn frame_for(life: &mut Life<BridgePort>, width: u32, height: u32) -> (PaintTag, Vec<Stroke>, Vec<u8>) {
+    let q = Visible { width, height, ..query(life) };
     let (strokes, bytes) = await_result(|| {
         life.drive();
         match life.transport().try_snapshot(q, |actual, strokes| {
@@ -196,7 +199,10 @@ fn genuine_lift(life: &mut Life<BridgePort>, tick: u32) {
     packet(life, Kind::Up, tick + 2, 35.0);
 }
 fn settle(life: &mut Life<BridgePort>) {
-    life.transport().set_test_time(2_000);
+    settle_at(life, 2_000);
+}
+fn settle_at(life: &mut Life<BridgePort>, now: i64) {
+    life.transport().set_test_time(now);
     await_result(|| {
         life.drive();
         assert!(!life.transport().failed(), "unexpected bridge failure");
@@ -788,4 +794,920 @@ fn nonempty_main_reaches_store_and_ambiguous_journal_refusal_keeps_the_set_intac
         OwnerExit::OpenFailed(_)
     ));
     assert_eq!(test_directory_bytes(&temp.0), before);
+}
+
+
+#[test]
+fn recovery_port_requires_exact_raster_and_retires_authority_on_damage() {
+    use nightink::library::{LibraryAction, LibraryQuery};
+    let temp = Temp::new(); let path = temp.path();
+    let editor = nightink::editor::Editor::open(&path, 0).unwrap();
+    let page = editor.page_id().unwrap();
+    assert!(matches!(editor.close(1), nightink::editor::CloseOutcome::Closed(r) if r.clean()));
+    Db::open_existing(&path).unwrap().run("UPDATE node SET deleted=333 WHERE id=?", &[page.into()]).unwrap();
+    let (mut b, owner) = bridge::launch(path, 2).unwrap();
+    let Update::RecoveryOpen(opened) = await_update(&mut b) else { panic!("exact recovery opening") };
+    let port = BridgePort::opened(b).unwrap();
+    assert!(port.scope().is_none());
+    let mut life = Life::new_recovery(opened.scope.opening, opened.scope.activation, Viewport::new(1.0, 0.0).unwrap(), port);
+    life.transport().set_test_time(3);
+    life.transport().try_library_query(1, LibraryQuery::Trash { offset: 0, limit: 1 }).unwrap();
+    let reply = await_result(|| { life.drive(); life.transport().take_library_reply() });
+    let proof = reply.recovery.unwrap();
+    let action = || LibraryAction::Restore { id: page };
+    let tag = PaintTag { generation: life.desired().unwrap(), raster: 11 };
+    let wrong = PaintTag { raster: 12, ..tag };
+    assert!(life.transport().stage_recovery_presentation(tag, proof));
+    assert!(!life.transport().commit_presentation(wrong));
+    assert_eq!(life.transport().try_recovery_action(tag, proof, action()), Err(TryError::Stale));
+    let full = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
+    life.pump_before(Before::default());
+    life.presentation_before(full);
+    life.presentation_after(full);
+    life.pump_after(After::default());
+    assert!(life.is_current());
+    assert_eq!(life.transport().try_recovery_action(wrong, proof, action()), Err(TryError::Stale));
+    life.resize_or_presentation_lost();
+    assert_eq!(life.transport().try_recovery_action(tag, proof, action()), Err(TryError::Stale));
+    let tag = PaintTag { generation: life.desired().unwrap(), raster: 13 };
+    assert!(life.transport().stage_recovery_presentation(tag, proof));
+    let full = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
+    life.pump_before(Before::default());
+    life.presentation_before(full);
+    life.presentation_after(PaintProbe { damaged: true, ..full });
+    life.pump_after(After::default());
+    assert!(!life.is_current());
+    assert_eq!(life.transport().try_recovery_action(tag, proof, action()), Err(TryError::Stale));
+    let mut b = life.into_owner(ExitReason::RequestedHandoff).hand_to_owner().0.into_bridge();
+    b.try_close(4).unwrap();
+    assert!(matches!(await_update(&mut b), Update::Quit(Quit::Clean)));
+    assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { cause: ExitCause::RequestedClose, .. }));
+}
+
+
+#[test]
+fn pageless_recovery_gesture_through_real_port_restores_ancestors_and_original_frame() {
+    use crate::demo_lifecycle::{PaintHit, Surface};
+    use nightink::demo_bridge::LibraryResult;
+    use nightink::library::{LibraryAction, LibraryQuery};
+    let t = Temp::new(); let path = t.path();
+    let (mut original, original_owner, v4) = open(&path);
+    let (tag, _, _) = frame(&mut original);
+    paint(&mut original, tag, false);
+    genuine_lift(&mut original, 10);
+    settle(&mut original);
+    let (_, strokes_before, pixels_before) = frame(&mut original);
+    assert_eq!(strokes_before.len(), 1);
+    quit(original, original_owner);
+    let page = v4.scope.page;
+    let db = Db::open_existing(&path).unwrap();
+    let parent = |id: i64| db.int("SELECT parent FROM node WHERE id=?", &[id.into()]).unwrap().unwrap();
+    let section = parent(page);
+    let book = parent(section);
+    let read_ink = |db: &Db| {
+        let mut row = db.prepare("SELECT id,data FROM item WHERE page=?").unwrap();
+        row.bind(&[page.into()]).unwrap();
+        assert!(row.next().unwrap());
+        let item = (row.int(0), row.blob(1).to_vec());
+        assert!(!row.next().unwrap());
+        item
+    };
+    let ink = read_ink(&db);
+    db.exec("UPDATE node SET deleted=717").unwrap();
+    let settings = db.int("SELECT count(*) FROM setting", &[]).unwrap();
+    drop(db);
+    let (mut b, owner) = bridge::launch(path.clone(), 2_500).unwrap();
+    let Update::RecoveryOpen(opened) = await_update(&mut b) else { panic!("expected a page-less open") };
+    let view = Viewport::new(1.0, 0.0).unwrap();
+    let mut life = Life::new_recovery(opened.scope.opening, opened.scope.activation, view, BridgePort::opened(b).unwrap());
+    life.transport().set_test_time(2_501);
+    let trash = LibraryQuery::Trash { offset: 0, limit: 6 };
+    let mut tick = 200;
+    for (i, id) in [book, section, page].into_iter().enumerate() {
+        let version = life.transport().library_version().unwrap().clone();
+        assert_eq!(version.scope, opened.scope);
+        assert_eq!(version.revision, i as u64 + 1);
+        assert!(life.scope().is_none() && !life.idle_for_edit() && !life.history(History::Undo));
+        life.transport().try_library_query(version.revision, trash).unwrap();
+        let reply = await_result(|| { life.drive(); life.transport().take_library_reply() });
+        let proof = reply.recovery.unwrap();
+        let LibraryResult::Snapshot(Ok(snapshot)) = reply.result else { panic!("proved recycle bin") };
+        let index = snapshot.rows.iter().position(|row| row.id == id && row.deleted == Some(717)).unwrap();
+        let db = Db::open_existing(&path).unwrap();
+        assert_eq!(db.int("SELECT count(*) FROM node WHERE deleted=717", &[]).unwrap(), Some(3-i as i64));
+        assert_eq!(db.int("SELECT count(*) FROM setting", &[]).unwrap(), settings);
+        assert_eq!(read_ink(&db), ink);
+        drop(db);
+        let tag = PaintTag { generation: life.desired().unwrap(), raster: 110 + i as u64 };
+        let hit = PaintHit { tag, index };
+        let restore = || LibraryAction::Restore { id };
+        assert!(life.transport().stage_recovery_presentation(tag, proof));
+        assert_eq!(life.transport().try_recovery_action(tag, proof, restore()), Err(TryError::Stale));
+        paint(&mut life, tag, false);
+        life.pump_before(Before::default());
+        life.packet_on(mouse(Kind::Down, tick, 10.0), Surface::Controls(Some(hit)));
+        assert!(life.bound_to_control());
+        life.pump_after(After::default());
+        life.pump_before(Before::default());
+        tick += 1;
+        life.packet_on(mouse(Kind::Up, tick, 10.0), Surface::Controls(Some(hit)));
+        let accepted = life.finish_control(Some(tag)).expect("same fresh painted target on lift");
+        assert_eq!(accepted, hit);
+        assert!(life.finish_control(Some(tag)).is_none());
+        life.pump_after(After::default());
+        life.transport().try_recovery_action(accepted.tag, proof, restore()).unwrap();
+        assert_eq!(life.transport().try_recovery_action(tag, proof, restore()), Err(TryError::Stale));
+        let reply = await_result(|| { life.drive(); life.transport().take_library_reply() });
+        let LibraryResult::Action(Ok(receipt)) = reply.result else { panic!("proved restore of original ID {id}") };
+        assert_eq!(receipt.affected, [id]);
+        assert_eq!(receipt.page, (id == page).then_some(page));
+        assert!(receipt.changed && receipt.created.is_none());
+        tick += 1;
+    }
+    let new = life.transport().scope().unwrap();
+    assert_eq!((new.session, new.activation, new.page), (opened.scope.opening, opened.scope.activation + 1, page as u64));
+    assert!(life.change_scope(new, view));
+    assert!(!life.is_current());
+    let (tag, restored_strokes, restored_pixels) = frame(&mut life);
+    assert_eq!(restored_strokes, strokes_before);
+    assert_eq!(restored_pixels, pixels_before);
+    paint(&mut life, tag, false);
+    packet(&mut life, Kind::Up, tick, 10.0);
+    assert!(life.pending().is_none() && life.bound().is_none());
+    quit(life, owner);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(read_ink(&db), ink);
+    assert_eq!(db.int("SELECT count(*) FROM node WHERE deleted IS NULL", &[]).unwrap(), Some(3));
+    assert_eq!(db.int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap(), Some(section));
+    assert_eq!(db.int("SELECT parent FROM node WHERE id=?", &[section.into()]).unwrap(), Some(book));
+}
+
+
+#[test]
+fn exact_marker_budget_refuses_only_the_extra_lift_and_keeps_history_usable() {
+    use crate::demo_lifecycle::Notice;
+    use nightink::model::{Pen, PenKind};
+    let t = Temp::new(); let path = t.path();
+    let (mut life, owner, _) = open(&path);
+    assert!(life.set_viewport(Viewport::new(4.0 / 3.0, 0.0).unwrap()));
+    assert!(life.set_pen(Pen { kind: PenKind::Highlighter, color: [240, 220, 30], width_mm: 50.0 }));
+    let send = |life: &mut Life<BridgePort>, kind, tick, x| {
+        let mut packet = mouse(kind, tick, x);
+        packet.point.as_mut().unwrap().y = 200.0;
+        life.begin_dispatch(false, false);
+        life.packet(packet);
+        life.pump_after(After::default());
+    };
+    let mut tick = 10;
+    for i in 0..7 {
+        let (tag, ink, _) = frame_for(&mut life, 800, 400);
+        assert_eq!(ink.len(), i);
+        paint(&mut life, tag, false);
+        send(&mut life, Kind::Down, tick, 200.0);
+        assert_eq!(life.bound(), Some(Device::Mouse));
+        for step in 1..100 {
+            send(&mut life, Kind::Move, tick + step, 200.0 + 4.0 * f64::from(step));
+        }
+        send(&mut life, Kind::Up, tick + 100, 596.0);
+        settle_at(&mut life, (i as i64 + 1) * 2_000);
+        tick += 101;
+    }
+    let (tag, seven, pixels) = frame_for(&mut life, 800, 400);
+    assert_eq!(seven.len(), 7);
+    assert!(seven.iter().all(|s| s.highlighter && s.samples.len() == 100));
+    paint(&mut life, tag, false);
+    send(&mut life, Kind::Down, tick, 200.0);
+    send(&mut life, Kind::Up, tick + 1, 200.0);
+    settle_at(&mut life, 16_000);
+    assert_eq!(life.notice(), Notice::RasterLimit);
+    assert!(!life.transport().has_unverified_ink());
+    let (tag, retained, after) = frame_for(&mut life, 800, 400);
+    assert_eq!(retained, seven);
+    assert_eq!(after, pixels);
+    assert!(!life.history(History::Undo));
+    paint(&mut life, tag, false);
+    life.begin_dispatch(false, false);
+    assert!(life.history(History::Undo));
+    life.pump_after(After::default());
+    settle_at(&mut life, 18_000);
+    assert_eq!(frame_for(&mut life, 800, 400).1.len(), 6);
+    quit(life, owner);
+    assert_eq!(Db::open_existing(&path).unwrap().int("SELECT COUNT(*) FROM item", &[]).unwrap(), Some(6));
+}
+
+fn choose_control(life: &mut Life<BridgePort>, tag: PaintTag, tick: u32) -> PaintTag {
+    use crate::demo_lifecycle::{PaintHit, Surface};
+    let hit = PaintHit { tag, index: 0 };
+    life.pump_before(Before::default());
+    life.packet_on(mouse(Kind::Down, tick, 10.0), Surface::Controls(Some(hit)));
+    assert!(life.bound_to_control());
+    life.pump_after(After::default());
+    life.pump_before(Before::default());
+    life.packet_on(mouse(Kind::Up, tick + 1, 10.0), Surface::Controls(Some(hit)));
+    let accepted = life.finish_control(Some(tag)).expect("single fresh control gesture");
+    life.pump_after(After::default());
+    accepted.tag
+}
+
+#[test]
+fn active_over_budget_page_navigates_without_ink_or_history_authority() {
+    use crate::ink::{mm_to_pt, Sample};
+    use nightink::demo_bridge::LibraryResult;
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.path();
+    let editor = Editor::open(&path, 0).unwrap();
+    let page = editor.page_id().unwrap();
+    assert!(matches!(editor.close(0), CloseOutcome::Closed(r) if r.clean()));
+    let section = Db::open_existing(&path).unwrap().int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap();
+    let mut editor = Editor::open(&path, 0).unwrap();
+    let healthy = editor.apply_library_action(A::Create { kind: LibraryKind::Page, parent: section,
+        name: "Good".into(), placement: Placement::End }, 1).unwrap().created.unwrap();
+    // Seed a legal old document payload without using the desktop admission we are testing.
+    let token = editor.reserve_contact(1, 2).unwrap();
+    let marker = Stroke { color: [250, 230, 15], width_pt: mm_to_pt(50.0), highlighter: true,
+        samples: (0..701).map(|i| Sample { x: 150.0 + (i % 2) as f32 * 3.0, y: 150.0, p: 0.5 }).collect() };
+    editor.accept_stroke(token, marker, 3).unwrap();
+    assert!(matches!(editor.close(4), CloseOutcome::Closed(r) if r.clean()));
+
+    let (mut life, owner, _) = open(&path);
+    let view = Viewport::new(4.0 / 3.0, 0.0).unwrap();
+    assert!(life.set_viewport(view));
+    let q = Visible { width: 800, height: 400, ..query(&life) };
+    let raster_refusal = await_result(|| {
+        life.drive();
+        match life.transport().try_snapshot(q, |v, base| Renderer::default().render(v.width, v.height, v.viewport, base, None)) {
+            Snapshot::Ready(result) => Some(result), Snapshot::Pending => None, Snapshot::Rejected => panic!("ink DTO itself should be supported"),
+        }
+    });
+    assert_eq!(raster_refusal, Err(crate::demo_bitmap::Error::WorkLimit));
+    life.resize_or_presentation_lost();
+    life.transport().try_library_query(1, Q::Children { parent: section, offset: 0, limit: 6 }).unwrap();
+    let reply = await_result(|| { life.drive(); life.transport().take_library_reply() });
+    let proof = reply.recovery.unwrap();
+    assert!(matches!(reply.result, LibraryResult::Snapshot(Ok(s)) if s.rows.iter().any(|r| r.id == healthy)));
+    let tag = PaintTag { generation: life.desired().unwrap(), raster: 200 };
+    assert!(life.transport().stage_recovery_presentation(tag, proof));
+    paint(&mut life, tag, false);
+    assert!(!life.history(History::Undo));
+    packet(&mut life, Kind::Down, 10, 20.0);
+    assert!(life.bound().is_none());
+    let hit = choose_control(&mut life, tag, 20);
+    life.transport().try_recovery_action(hit, proof, A::SelectPage { id: healthy }).unwrap();
+    let reply = await_result(|| { life.drive(); life.transport().take_library_reply() });
+    assert!(matches!(reply.result, LibraryResult::Action(Ok(a)) if a.changed && a.page == Some(healthy)));
+    let next = life.transport().scope().unwrap();
+    assert!(life.change_scope(next, view));
+    assert!(!life.is_current() && !life.history(History::Undo));
+    let (tag, ink, _) = frame_for(&mut life, 800, 400);
+    assert!(ink.is_empty() && !life.is_current());
+    paint(&mut life, tag, false);
+    assert!(life.is_current());
+    quit(life, owner);
+    assert_eq!(Db::open_existing(&path).unwrap().int("SELECT COUNT(*) FROM item WHERE page=?", &[page.into()]).unwrap(), Some(1));
+}
+
+#[test]
+fn first_page_with_empty_recycle_bin_requires_the_exact_painted_section() {
+    use nightink::demo_bridge::LibraryResult;
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.path();
+    let editor = Editor::open(&path, 0).unwrap();
+    let former = editor.page_id().unwrap();
+    assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+    let db = Db::open_existing(&path).unwrap();
+    let section = db.int("SELECT parent FROM node WHERE id=?", &[former.into()]).unwrap().unwrap();
+    db.run("DELETE FROM node WHERE id=?", &[former.into()]).unwrap();
+    drop(db);
+    let (mut b, owner) = bridge::launch(path.clone(), 2).unwrap();
+    let Update::RecoveryOpen(opened) = await_update(&mut b) else { panic!("page-less opening") };
+    let view = Viewport::new(1.0, 0.0).unwrap();
+    let mut life = Life::new_recovery(opened.scope.opening, opened.scope.activation, view, BridgePort::opened(b).unwrap());
+    life.transport().set_test_time(3);
+    let create = || A::Create { kind: LibraryKind::Page, parent: Some(section), name: "My first page".into(), placement: Placement::End };
+    let mut tick = 10;
+    for (query, allowed) in [(Q::Trash { offset: 0, limit: 6 }, false),
+        (Q::Children { parent: Some(section), offset: 0, limit: 6 }, true)] {
+        life.invalidate();
+        life.transport().try_library_query(1, query).unwrap();
+        let reply = await_result(|| { life.drive(); life.transport().take_library_reply() });
+        assert!(matches!(reply.result, LibraryResult::Snapshot(Ok(s)) if s.rows.is_empty() && s.page.is_none()));
+        let proof = reply.recovery.unwrap();
+        let tag = PaintTag { generation: life.desired().unwrap(), raster: 210 + u64::from(tick) };
+        assert!(life.transport().stage_recovery_presentation(tag, proof));
+        assert_eq!(life.transport().try_recovery_action(tag, proof, create()), Err(TryError::Stale));
+        paint(&mut life, tag, false);
+        let hit = choose_control(&mut life, tag, tick);
+        assert_eq!(Db::open_existing(&path).unwrap().int("SELECT COUNT(*) FROM node WHERE kind=3", &[]).unwrap(), Some(0));
+        life.transport().try_recovery_action(hit, proof, create()).unwrap();
+        let reply = await_result(|| { life.drive(); life.transport().take_library_reply() });
+        if allowed {
+            assert!(matches!(reply.result, LibraryResult::Action(Ok(a)) if a.changed && a.created.is_some() && a.created == a.page));
+        } else {
+            assert!(matches!(reply.result, LibraryResult::Rejected(bridge::Reject::Stale)));
+            assert!(life.scope().is_none());
+        }
+        assert_eq!(life.transport().try_recovery_action(tag, proof, create()), Err(TryError::Stale));
+        tick += 2;
+    }
+    let page = life.transport().scope().unwrap();
+    assert!(life.change_scope(page, view));
+    assert!(!life.is_current());
+    let (tag, ink, _) = frame(&mut life);
+    assert!(ink.is_empty() && !life.is_current());
+    paint(&mut life, tag, false);
+    assert!(life.is_current());
+    quit(life, owner);
+    let (reopened, owner, _) = open(&path);
+    assert_eq!(reopened.scope().unwrap().page, page.page);
+    quit(reopened, owner);
+}
+
+fn owner_list_reply(life: &mut Life<BridgePort>) -> bridge::LibraryUpdate {
+    await_result(|| { life.drive(); life.transport().take_library_reply() })
+}
+
+fn ask_list(life: &mut Life<BridgePort>, list: &mut crate::demo_lifecycle::control_list::ControlList, query: nightink::library::LibraryQuery) {
+    assert!(list.needs_query());
+    let rev = life.transport().library_version().unwrap().revision;
+    life.transport().try_library_query(rev, query).unwrap();
+    list.requested(query);
+    assert!(list.awaiting_reply() && !list.needs_query());
+}
+
+fn read_list(life: &mut Life<BridgePort>, list: &mut crate::demo_lifecycle::control_list::ControlList, query: nightink::library::LibraryQuery) -> bridge::RecoveryProof {
+    use crate::demo_lifecycle::control_list::ListReply;
+    ask_list(life, list, query);
+    let reply = owner_list_reply(life);
+    let rev = life.transport().library_version().unwrap().revision;
+    assert!(matches!(list.receive(query, rev, reply), ListReply::Refreshed));
+    assert!(!list.awaiting_reply() && !list.needs_query());
+    list.proof().unwrap()
+}
+
+fn seeded_ink(db: &Db, page: i64, id: i64, stroke: Stroke) {
+    use nightink::model::{encode_ink, Item};
+    let item = Item::ink(id, id, stroke);
+    let b = item.bounds;
+    let data = encode_ink(item.stroke().unwrap());
+    db.run("INSERT INTO item VALUES(?,?,1,?,?,?,?,?,?,NULL,0,?)", &[
+        id.into(), page.into(), id.into(), (b.x0 as f64).into(), (b.y0 as f64).into(),
+        (b.x1 as f64).into(), (b.y1 as f64).into(), ((b.h() > 400.0) as i64).into(), data.as_slice().into(),
+    ]).unwrap();
+}
+
+#[test]
+fn dense_top_of_only_page_has_wheel_escape_without_stale_canvas_permission() {
+    use crate::demo_lifecycle::control_list::{ControlList, ListReply};
+    use crate::ink::Sample;
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryQuery as Q};
+    let t = Temp::new(); let path = t.path();
+    let editor = Editor::open(&path, 0).unwrap();
+    let page = editor.page_id().unwrap();
+    assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+    let db = Db::open_existing(&path).unwrap();
+    let section = db.int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap();
+    let tap = |y| Stroke { color: [225, 40, 35], width_pt: 2.0, highlighter: false,
+        samples: vec![Sample { x: 20.0, y, p: 0.5 }] };
+    db.exec("BEGIN IMMEDIATE").unwrap();
+    for id in 100..=4196 { seeded_ink(&db, page, id, tap(20.0)); }
+    let lower = tap(420.0);
+    seeded_ink(&db, page, 4197, lower.clone());
+    db.exec("COMMIT").unwrap();
+    let read = |db: &Db| {
+        let mut q = db.prepare("SELECT id,page,kind,z,x0,y0,x1,y1,tall,asset,modified,data FROM item ORDER BY id").unwrap();
+        let mut rows = Vec::new();
+        while q.next().unwrap() {
+            rows.push((q.int(0), q.int(1), q.int(2), q.int(3), q.real(4), q.real(5),
+                q.real(6), q.real(7), q.int(8), q.opt_int(9), q.int(10), q.blob(11).to_vec()));
+        }
+        rows
+    };
+    let before = read(&db);
+    assert_eq!(before.len(), 4098);
+    drop(db);
+
+    let (mut life, owner, _) = open(&path);
+    let initial_scope = life.scope();
+    for (width, height) in [(160, 548), (1200, 900)] {
+        life.resize_or_presentation_lost();
+        let wanted = Visible { width, height, ..query(&life) };
+        await_result(|| {
+            life.drive();
+            match life.transport().try_snapshot(wanted, |_, _| ()) {
+                Snapshot::Rejected => Some(()), Snapshot::Pending => None,
+                Snapshot::Ready(_) => panic!("the dense top must not silently drop ink"),
+            }
+        });
+    }
+    life.resize_or_presentation_lost();
+    let pages = Q::Children { parent: section, offset: 0, limit: 6 };
+    let mut list = ControlList::default();
+    let proof = read_list(&mut life, &mut list, pages);
+    assert_eq!(list.snapshot().unwrap().rows.iter().map(|r| r.id).collect::<Vec<_>>(), [page]);
+    let old = PaintTag { generation: life.desired().unwrap(), raster: 900 };
+    assert!(life.transport().stage_recovery_presentation(old, proof));
+    paint(&mut life, old, false);
+    assert!(life.is_current());
+    assert!(!life.history(History::Undo));
+    packet(&mut life, Kind::Down, 10, 20.0);
+    assert!(life.bound().is_none());
+    assert!(!life.scroll_page(-72.0), "a clamped wheel must not retire the scene");
+    assert_eq!(life.desired(), Some(old.generation));
+    assert!(life.scroll_page(360.0));
+    list.retire();
+    assert!(list.proof().is_none() && list.needs_query());
+    assert_eq!(life.scope(), initial_scope);
+    assert_eq!(life.viewport().scroll_y_pt(), 360.0);
+    assert_eq!(life.transport().try_recovery_action(old, proof, A::SelectPage { id: page }), Err(TryError::Stale));
+    paint(&mut life, old, false);
+    assert!(!life.is_current() && !life.history(History::Undo));
+
+    // If further geometry retires an in-flight query, even the same query/revision cannot
+    // accept that old list's proof. Drain it and request exactly one replacement.
+    ask_list(&mut life, &mut list, pages);
+    assert!(!life.scroll_page(72.0), "owner must settle before another scroll");
+    list.retire();
+    assert!(!list.needs_query());
+    let in_flight = owner_list_reply(&mut life);
+    assert!(matches!(list.receive(pages, 1, in_flight), ListReply::Retired));
+    assert!(list.proof().is_none() && list.needs_query());
+    assert_ne!(read_list(&mut life, &mut list, pages), proof);
+
+    let (fresh, ink, _) = frame(&mut life);
+    assert_eq!(ink, [lower]);
+    packet(&mut life, Kind::Down, 20, 20.0);
+    assert!(life.bound().is_none() && !life.history(History::Undo));
+    paint(&mut life, fresh, false);
+    assert!(life.is_current());
+    life.begin_dispatch(false, false);
+    assert!(life.history(History::Undo));
+    life.during_dispatch(false, true); // Prove it becomes available, but don't modify the fixture.
+    life.pump_after(After::default());
+    quit(life, owner);
+    let db = Db::open_existing(&path).unwrap();
+    assert_eq!(read(&db), before);
+}
+
+#[test]
+fn no_op_page_selection_refreshes_fallback_proof_and_other_page_click_works() {
+    use crate::demo_lifecycle::control_list::{ControlList, ListReply};
+    use crate::ink::{mm_to_pt, Sample};
+    use nightink::demo_bridge::LibraryResult;
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.path();
+    let editor = Editor::open(&path, 0).unwrap();
+    let page = editor.page_id().unwrap();
+    assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+    let section = Db::open_existing(&path).unwrap().int("SELECT parent FROM node WHERE id=?", &[page.into()]).unwrap();
+    let mut editor = Editor::open(&path, 0).unwrap();
+    let healthy = editor.apply_library_action(A::Create { kind: LibraryKind::Page, parent: section,
+        name: "Good".into(), placement: Placement::End }, 2).unwrap().created.unwrap();
+    assert_eq!(editor.apply_library_action(A::SelectPage { id: page }, 3).unwrap().page, Some(page));
+    assert!(matches!(editor.close(4), CloseOutcome::Closed(r) if r.clean()));
+    let marker = Stroke { color: [250, 230, 15], width_pt: mm_to_pt(50.0), highlighter: true,
+        samples: (0..701).map(|i| Sample { x: 150.0 + (i % 2) as f32 * 3.0, y: 150.0, p: 0.5 }).collect() };
+    seeded_ink(&Db::open_existing(&path).unwrap(), page, 101, marker);
+
+    let (mut life, owner, opened) = open(&path);
+    assert_eq!(opened.scope.page, page);
+    let view = Viewport::new(4.0 / 3.0, 0.0).unwrap();
+    assert!(life.set_viewport(view));
+    let pages = Q::Children { parent: section, offset: 0, limit: 6 };
+    let mut list = ControlList::default();
+    let spent = read_list(&mut life, &mut list, pages);
+    let (tag, ink, _) = frame_for(&mut life, 160, 548);
+    assert_eq!(ink.len(), 1);
+    paint(&mut life, tag, false);
+    let hit = choose_control(&mut life, tag, 100);
+    life.transport().try_library_action(1, hit.generation, A::SelectPage { id: page }).unwrap();
+    list.retire(); // Same transition as accepting the action in the shell.
+    let reply = owner_list_reply(&mut life);
+    let rev = life.transport().library_version().unwrap().revision;
+    assert_eq!(rev, 1);
+    assert!(matches!(list.receive(pages, rev, reply), ListReply::Action(LibraryResult::Action(Ok(a))) if !a.changed && a.page == Some(page)));
+    assert!(list.proof().is_none() && list.needs_query());
+    let before_resize = read_list(&mut life, &mut list, pages);
+    assert_ne!(before_resize, spent);
+
+    life.resize_or_presentation_lost();
+    list.retire();
+    let wanted = Visible { width: 800, height: 548, ..query(&life) };
+    let refusal = await_result(|| {
+        life.drive();
+        match life.transport().try_snapshot(wanted, |v, base| Renderer::default().render(v.width, v.height, v.viewport, base, None)) {
+            Snapshot::Ready(result) => Some(result), Snapshot::Pending => None, Snapshot::Rejected => panic!("legal stored ink DTO"),
+        }
+    });
+    assert_eq!(refusal, Err(crate::demo_bitmap::Error::WorkLimit));
+    life.resize_or_presentation_lost();
+    list.retire(); // Entry retires even a list available before this raster refusal.
+    let stale = PaintTag { generation: life.desired().unwrap(), raster: 910 };
+    assert!(life.transport().stage_recovery_presentation(stale, spent));
+    paint(&mut life, stale, false);
+    assert!(!life.is_current());
+    let proof = read_list(&mut life, &mut list, pages);
+    assert_ne!(proof, before_resize);
+    assert!(list.snapshot().unwrap().rows.iter().any(|r| r.id == healthy));
+    let current = PaintTag { raster: 911, ..stale };
+    assert!(life.transport().stage_recovery_presentation(current, proof));
+    paint(&mut life, current, false);
+    let hit = choose_control(&mut life, current, 110);
+    life.transport().try_recovery_action(hit, proof, A::SelectPage { id: healthy }).unwrap();
+    list.retire();
+    let reply = owner_list_reply(&mut life);
+    assert!(matches!(list.receive(pages, 2, reply), ListReply::Action(LibraryResult::Action(Ok(a))) if a.changed && a.page == Some(healthy)));
+    let scope = life.transport().scope().unwrap();
+    assert!(life.change_scope(scope, view));
+    assert!(!life.is_current() && !life.history(History::Undo));
+    let (fresh, ink, _) = frame(&mut life);
+    assert!(ink.is_empty());
+    paint(&mut life, fresh, false);
+    assert!(life.is_current());
+    quit(life, owner);
+}
+
+fn notebook_only(path: &Path) -> (Life<BridgePort>, Supervisor, i64) {
+    use nightink::editor::{CloseOutcome, Editor};
+    let editor = Editor::open(path, 0).unwrap();
+    assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+    let db = Db::open_existing(path).unwrap();
+    let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+    db.exec("DELETE FROM node WHERE kind IN (2,3)").unwrap();
+    assert_eq!(db.int("SELECT COUNT(*) FROM node", &[]).unwrap(), Some(1));
+    drop(db);
+    let (mut bridge, owner) = bridge::launch(path.to_owned(), 2).unwrap();
+    let Update::RecoveryOpen(opened) = await_update(&mut bridge) else { panic!("expected a page-less opening") };
+    let mut life = Life::new_recovery(opened.scope.opening, opened.scope.activation, Viewport::new(1.0, 0.0).unwrap(), BridgePort::opened(bridge).unwrap());
+    life.transport().set_test_time(3);
+    (life, owner, book)
+}
+
+#[test]
+fn notebook_only_shell_offers_new_only_on_proved_empty_children_list() {
+    use crate::demo_lifecycle::control_list::{ControlList, ListReply};
+    use nightink::library::{LibraryKind as K, LibraryQuery as Q};
+    let t = Temp::new(); let path = t.path();
+    let (mut life, owner, book) = notebook_only(&path);
+    let mut list = ControlList::default();
+    let children = Q::Children { parent: Some(book), offset: 0, limit: 6 };
+    let trash = Q::Trash { offset: 0, limit: 6 };
+    read_list(&mut life, &mut list, trash);
+    assert!(list.snapshot().unwrap().rows.is_empty());
+    assert!(list.empty_create(trash, K::Section).is_none());
+    assert!(list.empty_create(children, K::Section).is_none());
+    list.retire();
+    let missing = Q::Children { parent: Some(book + 500), offset: 0, limit: 6 };
+    ask_list(&mut life, &mut list, missing);
+    let failure = owner_list_reply(&mut life);
+    assert!(matches!(list.receive(missing, 1, failure), ListReply::Failed(e) if !e.is_uncertain()));
+    assert!(list.proof().is_none() && !list.needs_query(), "a refused query must not spin");
+    list.retire();
+    read_list(&mut life, &mut list, children);
+    assert_eq!(list.empty_create(children, K::Section), Some((K::Section, book)));
+    assert!(list.empty_create(children, K::Notebook).is_none());
+    assert!(list.empty_create(Q::Children { parent: Some(book), offset: 6, limit: 6 }, K::Section).is_none());
+    assert!(list.empty_create(Q::Children { parent: Some(book + 500), offset: 0, limit: 6 }, K::Section).is_none());
+    list.retire();
+    assert!(list.empty_create(children, K::Section).is_none());
+    assert!(!life.scroll_page(72.0), "page-less controls cannot scroll a canvas");
+    quit(life, owner);
+    assert_eq!(Db::open_existing(&path).unwrap().int("SELECT COUNT(*) FROM node", &[]).unwrap(), Some(1));
+}
+
+#[test]
+fn integrated_notebook_only_explicit_section_then_page_uses_two_distinct_query_proofs() {
+    use crate::demo_lifecycle::control_list::{ControlList, ListReply};
+    use nightink::demo_bridge::LibraryResult;
+    use nightink::library::{LibraryAction as A, LibraryKind as K, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.path();
+    let (mut life, owner, book) = notebook_only(&path);
+    let mut list = ControlList::default();
+    let children = |parent| Q::Children { parent: Some(parent), offset: 0, limit: 6 };
+    let create = |life: &mut Life<BridgePort>, list: &mut ControlList, kind, parent, tick: u32| {
+        let query = children(parent);
+        let proof = read_list(life, list, query);
+        let (kind, parent) = list.empty_create(query, kind).expect("exact empty owner list");
+        let action = || A::Create { kind, parent: Some(parent), placement: Placement::End, name: format!("First {kind:?}") };
+        let start = PaintTag { generation: life.desired().unwrap(), raster: u64::from(tick) };
+        assert!(life.transport().stage_recovery_presentation(start, proof));
+        paint(life, start, false);
+        choose_control(life, start, tick); // New opens the form; it never submits a write.
+        life.invalidate();
+        let confirm = PaintTag { generation: life.desired().unwrap(), raster: u64::from(tick) + 1 };
+        assert_eq!(life.transport().try_recovery_action(start, proof, action()), Err(TryError::Stale));
+        assert!(life.transport().stage_recovery_presentation(confirm, proof));
+        assert_eq!(life.transport().try_recovery_action(confirm, proof, action()), Err(TryError::Stale));
+        paint(life, confirm, false);
+        let hit = choose_control(life, confirm, tick + 2);
+        life.transport().try_recovery_action(hit, proof, action()).unwrap();
+        list.retire();
+        let reply = owner_list_reply(life);
+        let rev = life.transport().library_version().unwrap().revision;
+        let ListReply::Action(LibraryResult::Action(Ok(receipt))) = list.receive(query, rev, reply) else {
+            panic!("exact {kind:?} create must be authorized by the separate bridge grant");
+        };
+        assert_eq!(life.transport().try_recovery_action(hit, proof, action()), Err(TryError::Stale));
+        assert!(receipt.changed && receipt.created.is_some());
+        (receipt, proof)
+    };
+    let (section, section_proof) = create(&mut life, &mut list, K::Section, book, 10);
+    assert!(section.page.is_none() && life.transport().scope().is_none());
+    assert_eq!(Db::open_existing(&path).unwrap().int("SELECT COUNT(*) FROM node WHERE kind=3", &[]).unwrap(), Some(0));
+    let section = section.created.unwrap();
+    let notebook_proof = read_list(&mut life, &mut list, children(book));
+    assert_ne!(notebook_proof, section_proof);
+    assert!(list.snapshot().unwrap().rows.iter().any(|r| r.id == section && r.kind == K::Section));
+    assert!(list.empty_create(children(book), K::Section).is_none());
+    let tag = PaintTag { generation: life.desired().unwrap(), raster: 20 };
+    assert!(life.transport().stage_recovery_presentation(tag, notebook_proof));
+    paint(&mut life, tag, false);
+    choose_control(&mut life, tag, 20); // Open the proved new section before requesting its pages.
+    life.invalidate();
+    list.retire();
+    let (page, page_proof) = create(&mut life, &mut list, K::Page, section, 30);
+    assert_ne!(section_proof, page_proof);
+    assert_eq!(page.page, page.created);
+    let scope = life.transport().scope().unwrap();
+    let view = life.viewport();
+    assert!(life.change_scope(scope, view));
+    assert!(!life.is_current());
+    let (tag, ink, _) = frame(&mut life);
+    assert!(ink.is_empty());
+    paint(&mut life, tag, false);
+    assert!(life.is_current());
+    quit(life, owner);
+    let (reopened, owner, _) = open(&path);
+    assert_eq!(reopened.scope().unwrap().page, scope.page);
+    quit(reopened, owner);
+}
+
+#[test]
+fn admitted_wheel_steps_precede_new_list_reads_and_clamped_wheel_refreshes() {
+    use crate::demo_lifecycle::control_list::{ControlList, ListReply};
+    use nightink::library::LibraryQuery;
+    let t = Temp::new();
+    let path = t.path();
+    let (mut life, owner, _) = open(&path);
+    let scope = life.scope();
+    let revision = life.transport().library_version().unwrap().revision;
+    let query = LibraryQuery::Children { parent: None, offset: 0, limit: 6 };
+    let mut list = ControlList::default();
+    // As on fallback entry, the previous scene and its list are retired. With the old
+    // dispatch order a fresh read here made the actual port busy before the wheel ran.
+    list.retire();
+    for expected in [72.0, 144.0] {
+        assert!(life.can_scroll_page() && list.needs_query());
+        let mut wheel = 72.0; // Admitted by the shell while this page and owner were idle.
+        let generation = life.desired();
+        assert!(list.finish_dispatch(&mut life, &mut wheel, query, revision, false, false));
+        assert_eq!(life.viewport().scroll_y_pt(), expected);
+        assert_eq!(wheel, 0.0);
+        assert_eq!(life.scope(), scope);
+        assert_ne!(life.desired(), generation);
+        assert!(!life.is_current() && !life.history(History::Undo));
+        assert!(list.needs_query() && !life.transport().owner_needs_settlement());
+    }
+
+    let mut idle = 0.0;
+    let generation = life.desired();
+    assert!(!list.finish_dispatch(&mut life, &mut idle, query, revision, false, false));
+    assert!(list.awaiting_reply() && life.transport().owner_needs_settlement());
+    assert!(!life.can_scroll_page());
+    // That busy state is real, not a fake port's choice. Pending geometry may not bypass
+    // a request that was already outstanding before the end-of-dispatch policy runs.
+    let mut stale_wheel = 72.0;
+    assert!(!list.finish_dispatch(&mut life, &mut stale_wheel, query, revision, false, false));
+    assert_eq!(stale_wheel, 0.0);
+    assert_eq!(life.viewport().scroll_y_pt(), 144.0);
+    assert_eq!(life.desired(), generation);
+    let reply = owner_list_reply(&mut life);
+    assert!(matches!(list.receive(query, revision, reply), ListReply::Refreshed));
+    assert!(list.proof().is_some() && !list.needs_query());
+    assert!(!list.finish_dispatch(&mut life, &mut idle, query, revision, false, false));
+    assert!(!life.transport().owner_needs_settlement());
+
+    let mut back_to_top = -144.0;
+    assert!(list.finish_dispatch(&mut life, &mut back_to_top, query, revision, false, false));
+    assert!(list.needs_query() && !life.transport().owner_needs_settlement());
+    assert_eq!(life.viewport().scroll_y_pt(), 0.0);
+    let generation = life.desired();
+    let mut clamped = -72.0;
+    assert!(!list.finish_dispatch(&mut life, &mut clamped, query, revision, false, false));
+    assert_eq!(clamped, 0.0);
+    assert_eq!(life.desired(), generation, "no geometry change must not invalidate paint");
+    assert!(list.awaiting_reply() && life.transport().owner_needs_settlement());
+    let reply = owner_list_reply(&mut life);
+    assert!(matches!(list.receive(query, revision, reply), ListReply::Refreshed));
+    assert!(!list.needs_query());
+    assert!(!list.finish_dispatch(&mut life, &mut clamped, query, revision, false, false));
+    assert!(!life.transport().owner_needs_settlement());
+    quit(life, owner);
+}
+
+#[test]
+fn globally_refused_only_page_can_create_and_open_blank_sibling_with_or_without_trash() {
+    use crate::demo_lifecycle::control_list::{ControlList, ListReply};
+    use crate::ink::Sample;
+    use nightink::demo_bridge::LibraryResult;
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryKind as K, LibraryQuery as Q, Placement};
+
+    for with_trash in [false, true] {
+        let t = Temp::new(); let path = t.path();
+        let editor = Editor::open(&path, 0).unwrap();
+        let old_page = editor.page_id().unwrap();
+        assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+        let db = Db::open_existing(&path).unwrap();
+        let parent = |id: i64| db.int("SELECT parent FROM node WHERE id=?", &[id.into()]).unwrap().unwrap();
+        let section = parent(old_page);
+        let book = parent(section);
+        drop(db);
+        let mut editor = Editor::open(&path, 2).unwrap();
+        let wrong_section = editor.apply_library_action(A::Create { kind: K::Section, parent: Some(book),
+            name: "An unrelated Section".into(), placement: Placement::End }, 2).unwrap().created.unwrap();
+        let deleted = with_trash.then(|| editor.apply_library_action(A::Create { kind: K::Page, parent: Some(section),
+            name: "Deleted original".into(), placement: Placement::End }, 3).unwrap().created.unwrap());
+        assert!(matches!(editor.close(4), CloseOutcome::Closed(r) if r.clean()));
+
+        let db = Db::open_existing(&path).unwrap();
+        let dot = |x, y| Sample { x, y, p: 0.5 };
+        let tall = Stroke { color: [221, 193, 21], width_pt: 2.0, highlighter: false,
+            samples: vec![dot(5000.0, 10.0), dot(5000.0, 450.0)] };
+        let healthy = Stroke { color: [190, 160, 121], width_pt: 2.0, highlighter: false,
+            samples: vec![dot(45.0, 36.0)] };
+        db.exec("BEGIN IMMEDIATE").unwrap();
+        for id in 100_000..132_769 { seeded_ink(&db, old_page, id, tall.clone()); }
+        if let Some(deleted) = deleted {
+            seeded_ink(&db, deleted, 132_769, healthy.clone());
+            db.run("UPDATE node SET deleted=900 WHERE id=?", &[deleted.into()]).unwrap();
+        }
+        db.exec("COMMIT").unwrap();
+        let saved_rows = |db: &Db, page: i64| {
+            let mut rows = db.prepare("SELECT id,kind,z,x0,y0,x1,y1,tall,asset,modified,data FROM item WHERE page=? ORDER BY id").unwrap();
+            rows.bind(&[page.into()]).unwrap();
+            let mut found = Vec::new();
+            while rows.next().unwrap() {
+                found.push((rows.int(0), rows.int(1), rows.int(2), [rows.real(3), rows.real(4), rows.real(5), rows.real(6)],
+                    rows.int(7), rows.opt_int(8), rows.int(9), rows.blob(10).to_vec()));
+            }
+            found
+        };
+        let originals = saved_rows(&db, old_page);
+        assert_eq!(originals.len(), 32_769);
+        assert!(originals.iter().all(|row| row.4 == 1));
+        let deleted_rows = deleted.map(|page| saved_rows(&db, page));
+        assert_eq!(db.int("SELECT COUNT(*) FROM node WHERE kind=3 AND deleted IS NULL", &[]).unwrap(), Some(1));
+        drop(db);
+
+        let (mut life, owner, opened) = open(&path);
+        assert_eq!(opened.scope.page, old_page);
+        for (height, delta) in [(548, 0.0), (1000, 720.0)] {
+            if delta != 0.0 { assert!(life.scroll_page(delta)); }
+            let wanted = Visible { width: 800, height, ..query(&life) };
+            await_result(|| {
+                life.drive();
+                match life.transport().try_snapshot(wanted, |_, _| ()) {
+                    Snapshot::Rejected => Some(()), Snapshot::Pending => None,
+                    Snapshot::Ready(_) => panic!("the global tall index cannot be made drawable by scrolling"),
+                }
+            });
+        }
+        life.resize_or_presentation_lost();
+        let mut list = ControlList::default();
+        let pages = Q::Children { parent: Some(section), offset: 0, limit: 6 };
+        let trash = Q::Trash { offset: 0, limit: 6 };
+        let current = Some(old_page);
+        let create = || A::Create { kind: K::Page, parent: Some(section), placement: Placement::End, name: "Safe blank page".into() };
+        let old = read_list(&mut life, &mut list, pages);
+        assert_eq!(list.controls_create(pages, K::Page, current), Some((K::Page, section)));
+        assert_eq!(list.snapshot().unwrap().rows.iter().map(|r| r.id).collect::<Vec<_>>(), [old_page]);
+        list.retire();
+        let trash_proof = read_list(&mut life, &mut list, trash);
+        assert_eq!(list.snapshot().unwrap().rows.iter().map(|r| r.id).collect::<Vec<_>>(), deleted.into_iter().collect::<Vec<_>>());
+        assert!(list.controls_create(trash, K::Page, current).is_none());
+        assert!(list.controls_create(pages, K::Page, current).is_none());
+        let tag = PaintTag { generation: life.desired().unwrap(), raster: 350 };
+        assert!(life.transport().stage_recovery_presentation(tag, old));
+        paint(&mut life, tag, false);
+        assert!(!life.is_current());
+        assert_eq!(life.transport().try_recovery_action(tag, old, create()), Err(TryError::Stale));
+        assert!(life.transport().stage_recovery_presentation(tag, trash_proof));
+        paint(&mut life, tag, false);
+        let wrong = deleted.map_or_else(create, |id| A::Restore { id });
+        life.transport().try_recovery_action(tag, trash_proof, wrong).unwrap();
+        let rejected = owner_list_reply(&mut life);
+        assert!(matches!(rejected.result, LibraryResult::Rejected(bridge::Reject::Stale)));
+        list.retire();
+        assert_eq!(Db::open_existing(&path).unwrap().int("SELECT COUNT(*) FROM node WHERE kind=3 AND deleted IS NULL", &[]).unwrap(), Some(1));
+        if let Some(page) = deleted {
+            assert_eq!(Db::open_existing(&path).unwrap().int("SELECT deleted FROM node WHERE id=?", &[page.into()]).unwrap(), Some(900));
+        }
+
+        let mut tick = 30;
+        for (q, wrong) in [
+            (Q::Children { parent: Some(section), offset: 1, limit: 6 }, create()),
+            (pages, A::Create { kind: K::Page, parent: Some(wrong_section), placement: Placement::End, name: "Wrong parent".into() }),
+            (pages, A::Create { kind: K::Section, parent: Some(section), placement: Placement::End, name: "Wrong kind".into() }),
+            (pages, A::Create { kind: K::Page, parent: Some(section), placement: Placement::Before(old_page), name: "Wrong placement".into() }),
+        ] {
+            let proof = read_list(&mut life, &mut list, q);
+            let tag = PaintTag { generation: life.desired().unwrap(), raster: u64::from(tick) };
+            assert!(life.transport().stage_recovery_presentation(tag, proof));
+            paint(&mut life, tag, false);
+            let hit = choose_control(&mut life, tag, tick);
+            life.transport().try_recovery_action(hit, proof, wrong).unwrap();
+            let rejected = owner_list_reply(&mut life);
+            assert!(matches!(rejected.result, LibraryResult::Rejected(bridge::Reject::Stale)));
+            assert_eq!(life.transport().try_recovery_action(hit, proof, create()), Err(TryError::Stale));
+            list.retire();
+            tick += 4;
+        }
+
+        let proof = read_list(&mut life, &mut list, pages);
+        let (kind, parent) = list.controls_create(pages, K::Page, current).unwrap();
+        let new_button = PaintTag { generation: life.desired().unwrap(), raster: 400 };
+        assert!(life.transport().stage_recovery_presentation(new_button, proof));
+        paint(&mut life, new_button, false);
+        assert!(!life.history(History::Undo));
+        choose_control(&mut life, new_button, tick); // New opens the form, without mutation.
+        assert_eq!(Db::open_existing(&path).unwrap().int("SELECT COUNT(*) FROM node WHERE kind=3 AND deleted IS NULL", &[]).unwrap(), Some(1));
+        life.invalidate();
+        assert_eq!(life.transport().try_recovery_action(new_button, proof, create()), Err(TryError::Stale));
+        let form = PaintTag { generation: life.desired().unwrap(), raster: 401 };
+        assert!(life.transport().stage_recovery_presentation(form, proof));
+        assert_eq!(life.transport().try_recovery_action(form, proof, create()), Err(TryError::Stale));
+        paint(&mut life, form, false);
+        let hit = choose_control(&mut life, form, tick + 2);
+        life.transport().try_recovery_action(hit, proof, A::Create { kind, parent: Some(parent),
+            placement: Placement::End, name: "Safe blank page".into() }).unwrap();
+        list.retire();
+        let reply = owner_list_reply(&mut life);
+        let rev = life.transport().library_version().unwrap().revision;
+        let ListReply::Action(LibraryResult::Action(Ok(receipt))) = list.receive(pages, rev, reply) else { panic!("the exact sibling create must commit") };
+        let new_page = receipt.created.unwrap();
+        assert!(receipt.changed && new_page != old_page && receipt.page == Some(old_page));
+
+        let proof = read_list(&mut life, &mut list, pages);
+        assert!(list.controls_create(pages, K::Page, current).is_none(), "two living pages no longer confer the narrow grant");
+        assert!(list.snapshot().unwrap().rows.iter().any(|r| r.id == new_page));
+        let grown = PaintTag { generation: life.desired().unwrap(), raster: 402 };
+        assert!(life.transport().stage_recovery_presentation(grown, proof));
+        paint(&mut life, grown, false);
+        assert_eq!(life.transport().try_recovery_action(form, proof, create()), Err(TryError::Stale));
+        life.transport().try_recovery_action(grown, proof, create()).unwrap();
+        let reply = owner_list_reply(&mut life);
+        assert!(matches!(reply.result, LibraryResult::Rejected(bridge::Reject::Stale)));
+        list.retire();
+        let proof = read_list(&mut life, &mut list, pages);
+        let nav = PaintTag { generation: life.desired().unwrap(), raster: 403 };
+        assert!(life.transport().stage_recovery_presentation(nav, proof));
+        paint(&mut life, nav, false);
+        let hit = choose_control(&mut life, nav, tick + 4);
+        life.transport().try_recovery_action(hit, proof, A::SelectPage { id: new_page }).unwrap();
+        list.retire();
+        let reply = owner_list_reply(&mut life);
+        assert!(matches!(reply.result, LibraryResult::Action(Ok(a)) if a.changed && a.page == Some(new_page)));
+        let view = Viewport::new(1.0, 0.0).unwrap();
+        let scope = life.transport().scope().unwrap();
+        assert!(life.change_scope(scope, view));
+        let (new_canvas, ink, _) = frame(&mut life);
+        assert!(ink.is_empty());
+        packet(&mut life, Kind::Down, tick + 6, 20.0);
+        assert!(life.bound().is_none() && !life.history(History::Undo));
+        paint(&mut life, new_canvas, false);
+        genuine_lift(&mut life, tick + 10);
+        settle(&mut life);
+        assert_eq!(frame(&mut life).1.len(), 1);
+
+        if let Some(page) = deleted {
+            life.invalidate();
+            read_list(&mut life, &mut list, trash);
+            assert!(list.snapshot().unwrap().rows.iter().any(|r| r.id == page && r.deleted.is_some()));
+            let (new_canvas, ink, _) = frame(&mut life);
+            assert_eq!(ink.len(), 1);
+            paint(&mut life, new_canvas, false);
+            let hit = choose_control(&mut life, new_canvas, tick + 20);
+            let revision = life.transport().library_version().unwrap().revision;
+            life.transport().try_library_action(revision, hit.generation, A::Restore { id: page }).unwrap();
+            list.retire();
+            let reply = owner_list_reply(&mut life);
+            assert!(matches!(reply.result, LibraryResult::Action(Ok(a)) if a.changed && a.page == Some(new_page) && a.affected == [page]));
+        }
+        quit(life, owner);
+        let (mut reopened, reopened_owner, version) = open(&path);
+        assert_eq!(version.scope.page, new_page);
+        assert_eq!(frame(&mut reopened).1.len(), 1);
+        quit(reopened, reopened_owner);
+        let db = Db::open_existing(&path).unwrap();
+        assert_eq!(saved_rows(&db, old_page), originals);
+        assert_eq!(db.int("SELECT deleted FROM node WHERE id=?", &[old_page.into()]).unwrap(), None);
+        if let Some(page) = deleted {
+            assert_eq!(db.int("SELECT deleted FROM node WHERE id=?", &[page.into()]).unwrap(), None);
+            assert_eq!(saved_rows(&db, page), deleted_rows.unwrap());
+        }
+    }
 }

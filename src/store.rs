@@ -7,6 +7,7 @@
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
 use crate::backup;
+use crate::library::{LibraryPlan, PageOrder, SiblingGrowth, MAX_LIBRARY_ROW_BYTES, MAX_ORDERED_SIBLINGS};
 use crate::lock::{how_to_rescue, preserve_set, try_lock, Lock};
 use crate::model::*;
 use crate::sqlite::{exact_name, file_name, Arg, Db, Error, Result};
@@ -112,7 +113,8 @@ pub fn ops_of(edit: &[Change]) -> Vec<Op> {
     edit.iter().map(|c| op_of(c, false)).collect()
 }
 
-/// The exact operations History's undo would produce, without moving either stack.
+/// Test the legacy undo operation mapping without moving either stack.
+#[cfg(test)]
 pub(crate) fn undo_ops_of(edit: &[Change]) -> Vec<Op> {
     edit.iter().rev().map(|c| op_of(c, true)).collect()
 }
@@ -136,6 +138,10 @@ enum Request {
     Open { page: Id, ticket: u64, top: f32, bottom: f32 },
     ReadPage { page: Id, reply: Sender<Result<Vec<Item>>> },
     ReadContents(Sender<Result<Contents>>),
+    ApplyLibrary { plan: Arc<LibraryPlan>, reply: Sender<LibraryWriteResult> },
+    VerifyLibrary { proof: Arc<LibraryProof>, reply: Sender<LibraryWriteResult> },
+    #[cfg(test)]
+    ApplyLibraryWithUnreadableCommit { plan: Arc<LibraryPlan>, reply: Sender<LibraryWriteResult> },
     ConfirmInk { intents: Vec<Op>, reply: Sender<Result<Vec<Option<&'static str>>>> },
     Asset { id: Id, reply: Option<Sender<Option<Vec<u8>>>> },
     Flush(Sender<(bool, bool)>), // drained, no outstanding refusals
@@ -735,6 +741,298 @@ fn save_one(db: &Db, op: &Op) -> Result<()> {
     }
 }
 
+/// The writer can acknowledge a rejection only before writing, or after an independently
+/// checked rollback. The editor owns the original plan until one of these dispositions arrives.
+pub(crate) enum LibraryWriteResult {
+    Committed(Option<Vec<Item>>),
+    NotCommitted { busy: bool, why: String },
+    Uncertain { proof: Option<Arc<LibraryProof>>, why: String },
+}
+
+/// Exact scoped witness from the original connection; it is not replayable.
+pub(crate) struct LibraryProof {
+    rows: Vec<NodeWitness>,
+    settings: Vec<SettingWitness>,
+    before_page: Option<Id>,
+    page: Option<Id>,
+    preload: bool,
+    fallback: bool,
+    growth: Option<SiblingGrowth>,
+    page_orders: Vec<PageOrder>,
+    stage: ProofStage,
+}
+
+#[derive(Clone, Copy)]
+enum ProofStage { Committed, CommitUnknown, NoCommit }
+
+struct NodeWitness { id: Id, before: Option<RawNode>, after: Option<RawNode> }
+struct SettingWitness { key: &'static str, before: Option<Vec<u8>>, after: Vec<u8> }
+
+/// SQLite storage, not a decoded Node: opaque/case-sensitive bytes and untouched timestamps
+/// participate in readback, and are not rewritten to the model's normalized representation.
+#[derive(Clone, PartialEq)]
+struct RawNode {
+    parent: Option<Id>, kind: i64, name: Vec<u8>, pos: f64, level: i64, color: Vec<u8>,
+    created: i64, modified: i64, deleted: Option<i64>, style: Vec<u8>,
+}
+
+fn library_db_error(message: &'static str) -> Error { Error { code: -18, message: message.into() } }
+
+fn read_raw_node(db: &Db, id: Id) -> Result<Option<RawNode>> {
+    let mut q = db.prepare("SELECT parent,kind,CAST(name AS BLOB),pos,level,CAST(color AS BLOB),created,modified,deleted,CAST(style AS BLOB),
+        (parent IS NULL OR typeof(parent)='integer') AND typeof(kind)='integer' AND typeof(name)='text'
+        AND typeof(pos) IN ('integer','real') AND typeof(level)='integer' AND typeof(color)='text' AND typeof(created)='integer'
+        AND typeof(modified)='integer' AND (deleted IS NULL OR typeof(deleted)='integer') AND typeof(style)='text'
+        AND length(CAST(name AS BLOB))<=? AND length(CAST(color AS BLOB))<=? AND length(CAST(style AS BLOB))<=?
+        FROM node WHERE id=?")?;
+    let max = MAX_LIBRARY_ROW_BYTES as i64;
+    q.bind(&[max.into(), max.into(), max.into(), id.into()])?;
+    if !q.next()? { return Ok(None); }
+    if q.int(10) != 1 || !q.real(3).is_finite() { return Err(library_db_error("node storage is unsupported or exceeds the action readback budget")); }
+    Ok(Some(RawNode { parent: q.opt_int(0), kind: q.int(1), name: q.blob(2).to_vec(), pos: q.real(3), level: q.int(4),
+        color: q.blob(5).to_vec(), created: q.int(6), modified: q.int(7), deleted: q.opt_int(8), style: q.blob(9).to_vec() }))
+}
+
+fn read_raw_setting(db: &Db, key: &str) -> Result<Option<Vec<u8>>> {
+    let mut q = db.prepare("SELECT CAST(value AS BLOB),typeof(value)='text' AND length(CAST(value AS BLOB))<=? FROM setting WHERE key=?")?;
+    q.bind(&[(MAX_LIBRARY_ROW_BYTES as i64).into(), key.into()])?;
+    if !q.next()? { return Ok(None); }
+    if q.int(1) != 1 { return Err(library_db_error("setting storage is unsupported or exceeds the action readback budget")); }
+    Ok(Some(q.blob(0).to_vec()))
+}
+
+impl RawNode {
+    fn matches(&self, n: &Node) -> bool {
+        self.parent == n.parent && self.kind == n.kind.code() && String::from_utf8_lossy(&self.name) == n.name
+            && self.pos == n.pos && self.level == n.level
+            && unhex(&String::from_utf8_lossy(&self.color)).unwrap_or([0x80; 3]) == n.color
+            && self.created == n.created && self.deleted == n.deleted && PageStyle::decode(&String::from_utf8_lossy(&self.style)) == n.style
+    }
+
+    fn new(n: &Node, modified: i64) -> Self {
+        Self { parent: n.parent, kind: n.kind.code(), name: n.name.as_bytes().to_vec(), pos: n.pos, level: n.level,
+            color: hex(n.color).into_bytes(), created: n.created, modified, deleted: n.deleted, style: n.style.encode().into_bytes() }
+    }
+}
+
+fn prepared_library_proof(db: &Db, plan: &LibraryPlan) -> Result<LibraryProof> {
+    let mut rows = vec![];
+    let modified = now();
+    for c in &plan.edit {
+        let Change::Node { id, before, after: Some(after) } = c else { return Err(library_db_error("invalid library action write")); };
+        let stored = read_raw_node(db, *id)?;
+        let expected = match (stored.as_ref(), before.as_ref()) {
+            (None, None) => RawNode::new(after, modified),
+            (Some(raw), Some(old)) if raw.matches(old) => {
+                // Patch only fields this action is allowed to change. In particular, never put
+                // a legacy (possibly noncanonical or future) style through the encoder again.
+                let mut next = raw.clone();
+                next.parent = after.parent;
+                next.pos = after.pos;
+                next.deleted = after.deleted;
+                if old.name != after.name { next.name = after.name.as_bytes().to_vec(); }
+                next.modified = modified;
+                next
+            }
+            _ => return Err(library_db_error("stored node does not match the editor's action precondition")),
+        };
+        rows.push(NodeWitness { id: *id, before: stored, after: Some(expected) });
+    }
+    for n in &plan.guards {
+        let before = read_raw_node(db, n.id)?.filter(|r| r.matches(n))
+            .ok_or_else(|| library_db_error("stored hierarchy does not match the editor's action precondition"))?;
+        rows.push(NodeWitness { id: n.id, before: Some(before.clone()), after: Some(before) });
+    }
+    let settings = plan.settings.iter().map(|w| {
+        let before = read_raw_setting(db, w.key)?;
+        if before.as_deref() != w.before.as_ref().map(|t| t.as_bytes()) {
+            return Err(library_db_error("stored setting does not match the editor's action precondition"));
+        }
+        Ok(SettingWitness { key: w.key, before, after: w.after.as_bytes().to_vec() })
+    }).collect::<Result<_>>()?;
+    // An in-memory None is not authority that the disk is page-less. Check it on the writer
+    // before allowing even a recovery step that leaves the opening page-less.
+    verify_library_page(db, plan.before_page, plan.before_page.is_none())?;
+    if let Some(growth) = plan.growth {
+        if !library_growth_matches(db, growth, false)? {
+            return Err(library_db_error("stored sibling group disagrees with the action precondition"));
+        }
+    }
+    if !library_page_orders_match(db, &plan.page_orders, false)? {
+        return Err(library_db_error("stored page order or levels disagree with the action precondition"));
+    }
+    Ok(LibraryProof { rows, settings, before_page: plan.before_page, page: plan.receipt.page,
+        preload: plan.preload, fallback: plan.fallback, growth: plan.growth,
+        page_orders: plan.page_orders.clone(), stage: ProofStage::NoCommit })
+}
+
+fn apply_library_writes(db: &Db, plan: &LibraryPlan, proof: &LibraryProof) -> Result<()> {
+    for (c, row) in plan.edit.iter().zip(&proof.rows) {
+        let Change::Node { before, after: Some(n), .. } = c else { return Err(library_db_error("invalid library action write")); };
+        let modified = row.after.as_ref().expect("prepared node write").modified;
+        if let Some(old) = before {
+            db.run("UPDATE node SET parent=?,pos=?,deleted=?,modified=?,name=CASE WHEN ? THEN ? ELSE name END WHERE id=?", &[
+                n.parent.into(), n.pos.into(), n.deleted.into(), modified.into(), i64::from(old.name != n.name).into(), n.name.as_str().into(), n.id.into(),
+            ])?;
+        } else {
+            db.run("INSERT INTO node(id,parent,kind,name,pos,level,color,created,modified,deleted,style) VALUES(?,?,?,?,?,?,?,?,?,?,?)", &[
+                n.id.into(), n.parent.into(), n.kind.code().into(), n.name.as_str().into(), n.pos.into(), n.level.into(),
+                hex(n.color).as_str().into(), n.created.into(), modified.into(), n.deleted.into(), n.style.encode().as_str().into(),
+            ])?;
+        }
+    }
+    for w in &plan.settings {
+        if w.before.as_ref() == Some(&w.after) { continue; }
+        db.run("INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", &[w.key.into(), w.after.as_str().into()])?;
+    }
+    Ok(())
+}
+
+fn library_images_match(db: &Db, proof: &LibraryProof, committed: bool) -> Result<bool> {
+    for row in &proof.rows {
+        let wanted = if committed { &row.after } else { &row.before };
+        if &read_raw_node(db, row.id)? != wanted { return Ok(false); }
+    }
+    for w in &proof.settings {
+        let wanted = if committed { Some(w.after.as_slice()) } else { w.before.as_deref() };
+        if read_raw_setting(db, w.key)?.as_deref() != wanted { return Ok(false); }
+    }
+    if let Some(growth) = proof.growth {
+        if !library_growth_matches(db, growth, committed)? { return Ok(false); }
+    }
+    library_page_orders_match(db, &proof.page_orders, committed)
+}
+
+fn library_page_orders_match(db: &Db, orders: &[PageOrder], committed: bool) -> Result<bool> {
+    for order in orders {
+        let want = if committed { &order.after } else { &order.before };
+        let mut q = db.prepare("SELECT id,level FROM node WHERE parent IS ? AND kind=? AND deleted IS NULL
+            AND id>0 AND abs(pos)<=1.7976931348623157e308 ORDER BY pos,id LIMIT ?")?;
+        q.bind(&[order.section.into(), Kind::Page.code().into(), (want.len() as i64 + 1).into()])?;
+        for &slot in want {
+            if !q.next()? || (q.int(0), q.int(1)) != slot { return Ok(false); }
+        }
+        if q.next()? { return Ok(false); }
+    }
+    Ok(true)
+}
+
+fn library_growth_matches(db: &Db, growth: SiblingGrowth, committed: bool) -> Result<bool> {
+    let want = if committed { growth.after } else { growth.before };
+    let have = db.int("SELECT count(*) FROM (SELECT id FROM node WHERE parent IS ? AND kind=? AND deleted IS NULL
+        AND id>0 AND abs(pos)<=1.7976931348623157e308 LIMIT ?)",
+        &[growth.parent.into(), growth.kind.code().into(), (MAX_ORDERED_SIBLINGS as i64 + 1).into()])?;
+    Ok(have == Some(want as i64))
+}
+
+const LIVING_PAGE_JOIN: &str = "SELECT p.id FROM node p JOIN node s ON s.id=p.parent JOIN node b ON b.id=s.parent
+    WHERE (p.kind,s.kind,b.kind)=(3,2,1) AND b.parent IS NULL AND p.deleted IS NULL AND s.deleted IS NULL AND b.deleted IS NULL
+    AND min(p.id,s.id,b.id)>0 AND abs(p.pos)<=1.7976931348623157e308 AND abs(s.pos)<=1.7976931348623157e308
+    AND abs(b.pos)<=1.7976931348623157e308";
+
+fn verify_library_page(db: &Db, expected: Option<Id>, ordered: bool) -> Result<()> {
+    let selected = match expected {
+        Some(id) if !ordered => db.int(&format!("{LIVING_PAGE_JOIN} AND p.id=?"), &[id.into()])?,
+        Some(_) => db.int(&format!("{LIVING_PAGE_JOIN} ORDER BY b.pos,b.id,s.pos,s.id,p.pos,p.id LIMIT 1"), &[])?,
+        None => db.int(&format!("{LIVING_PAGE_JOIN} LIMIT 1"), &[])?,
+    };
+    if selected != expected { return Err(library_db_error("the active page or its ordered fallback could not be verified")); }
+    Ok(())
+}
+
+fn preload_library_page(db: &Db, proof: &LibraryProof) -> Result<Option<Vec<Item>>> {
+    verify_library_page(db, proof.page, proof.fallback)?;
+    if !proof.preload { return Ok(None); }
+    let page = proof.page.ok_or_else(|| library_db_error("a missing page cannot be preloaded"))?;
+    read_full_page(db, page).map(Some)
+}
+
+/// Startup, selection, and recovery use the same complete item decoder. Never clip a valid
+/// page (including opaque items) to a switch-only budget.
+fn read_full_page(db: &Db, page: Id) -> Result<Vec<Item>> {
+    read_items(db, "page=? ORDER BY z,id", &[page.into()])
+}
+
+fn library_refusal(e: Error) -> LibraryWriteResult {
+    LibraryWriteResult::NotCommitted { busy: matches!(e.code & 0xff, 5 | 6), why: e.to_string() }
+}
+
+/// Start a *new* read transaction. In particular, reading our own uncommitted changes is not
+/// proof after an ambiguous COMMIT or a failed ROLLBACK. No writes or retries happen here.
+fn read_library_proof(db: &Db, proof: Arc<LibraryProof>) -> LibraryWriteResult {
+    let checked = (|| {
+        db.exec("BEGIN")?;
+        let result: Result<Option<LibraryWriteResult>> = (|| {
+            if !matches!(proof.stage, ProofStage::NoCommit) && library_images_match(db, &proof, true)? {
+                return Ok(Some(LibraryWriteResult::Committed(preload_library_page(db, &proof)?)));
+            }
+            if !matches!(proof.stage, ProofStage::Committed) && library_images_match(db, &proof, false)? {
+                verify_library_page(db, proof.before_page, proof.before_page.is_none())?;
+                return Ok(Some(LibraryWriteResult::NotCommitted { busy: false, why: "the original action did not commit".into() }));
+            }
+            Ok(None)
+        })();
+        db.exec("ROLLBACK")?; // End the read snapshot; never commit a write during proof.
+        result
+    })();
+    match checked {
+        Ok(Some(outcome)) => outcome,
+        other => LibraryWriteResult::Uncertain { proof: Some(proof), why: match other {
+            Err(e) => format!("could not verify the library action: {e}"),
+            _ => "stored library state does not match a permitted exact outcome".into(),
+        } },
+    }
+}
+
+fn apply_library_atomic(db: &Db, plan: &LibraryPlan) -> LibraryWriteResult {
+    apply_library_atomic_with(db, plan, |_, _| Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomicBoundary { Prepared, Written, Validated, Committed }
+
+fn apply_library_atomic_with(db: &Db, plan: &LibraryPlan, mut checkpoint: impl FnMut(&Db, AtomicBoundary) -> Result<()>) -> LibraryWriteResult {
+    if let Err(e) = db.exec("BEGIN IMMEDIATE") { return library_refusal(e); }
+    let mut proof = match prepared_library_proof(db, plan) {
+        Ok(proof) => proof,
+        Err(e) => return if db.exec("ROLLBACK").is_ok() { library_refusal(e) } else {
+            LibraryWriteResult::Uncertain { proof: None, why: format!("could not close the library action transaction: {e}") }
+        },
+    };
+    let written = (|| {
+        checkpoint(db, AtomicBoundary::Prepared)?;
+        let changes = |db: &Db| db.int("SELECT total_changes()", &[])?.ok_or_else(|| library_db_error("missing action write count"));
+        let before = changes(db)?;
+        apply_library_writes(db, plan, &proof)?;
+        let expected = plan.edit.len() + plan.settings.iter().filter(|w| w.before.as_ref() != Some(&w.after)).count();
+        if changes(db)?.checked_sub(before) != Some(expected as i64) {
+            return Err(library_db_error("the action did not write exactly its intended rows"));
+        }
+        checkpoint(db, AtomicBoundary::Written)?;
+        if !library_images_match(db, &proof, true)? {
+            return Err(library_db_error("the library action's staged contents do not match its write"));
+        }
+        // Preload before COMMIT to avoid removing the current page if its replacement cannot
+        // be opened. The returned items still come from the separate post-COMMIT snapshot.
+        let _ = preload_library_page(db, &proof)?;
+        checkpoint(db, AtomicBoundary::Validated)
+    })();
+    if let Err(e) = written {
+        if db.exec("ROLLBACK").is_ok() { return library_refusal(e); }
+        return read_library_proof(db, Arc::new(proof));
+    }
+    if let Err(e) = db.exec("COMMIT") {
+        if db.exec("ROLLBACK").is_ok() { return library_refusal(e); }
+        proof.stage = if plan.receipt.changed { ProofStage::CommitUnknown } else { ProofStage::NoCommit };
+        return read_library_proof(db, Arc::new(proof));
+    }
+    proof.stage = ProofStage::Committed;
+    if let Err(e) = checkpoint(db, AtomicBoundary::Committed) {
+        return LibraryWriteResult::Uncertain { proof: Some(Arc::new(proof)), why: e.to_string() };
+    }
+    read_library_proof(db, Arc::new(proof))
+}
+
 /// Only when a library is closed after a session in which every edit was saved. Before that, undo or redo could still
 /// bring back an item that needs its image. So could an edit that was not saved, or was refused, even after opening
 /// the library again. After a crash it waits for the next time.
@@ -894,6 +1192,27 @@ impl Store {
         self.send(Request::ReadContents(reply));
         r.recv().unwrap_or_else(|_| Err(Error { code: -5, message: "the saving thread stopped".into() }))
     }
+    pub(crate) fn apply_library(&self, plan: Arc<LibraryPlan>) -> LibraryWriteResult {
+        self.library_request(|reply| Request::ApplyLibrary { plan, reply })
+    }
+
+    pub(crate) fn verify_library(&self, proof: Arc<LibraryProof>) -> LibraryWriteResult {
+        self.library_request(|reply| Request::VerifyLibrary { proof, reply })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_library_with_unreadable_commit(&self, plan: Arc<LibraryPlan>) -> LibraryWriteResult {
+        self.library_request(|reply| Request::ApplyLibraryWithUnreadableCommit { plan, reply })
+    }
+
+    fn library_request(&self, request: impl FnOnce(Sender<LibraryWriteResult>) -> Request) -> LibraryWriteResult {
+        let (reply, result) = channel();
+        self.send(request(reply));
+        result.recv().unwrap_or_else(|_| LibraryWriteResult::Uncertain {
+            proof: None, why: "the saving thread stopped without an action disposition".into(),
+        })
+    }
+
     /// After a drained barrier and collection of refusals, check only the non-refused final
     /// ink intents. The single editor owns all submissions between these ordered requests.
     pub(crate) fn confirm_ink(&self, intents: Vec<Op>) -> Result<Vec<Option<&'static str>>> {
@@ -1056,9 +1375,27 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                 Err(e) => emit(Event::ReadFailed(e.to_string())),
             },
             Ok(Request::ReadPage { page, reply }) => {
-                let _ = reply.send(read_items(&db, "page=? ORDER BY z,id", &[page.into()]));
+                let _ = reply.send(read_full_page(&db, page));
             }
             Ok(Request::ReadContents(reply)) => { let _ = reply.send(read_contents(&db)); }
+            Ok(Request::ApplyLibrary { plan, reply }) => {
+                let outcome = if unsaved.is_empty() && refused.is_empty() { apply_library_atomic(&db, &plan) }
+                    else { LibraryWriteResult::NotCommitted { busy: true, why: "the earlier Store writes have not drained".into() } };
+                let _ = reply.send(outcome);
+            }
+            #[cfg(test)]
+            Ok(Request::ApplyLibraryWithUnreadableCommit { plan, reply }) => {
+                assert!(unsaved.is_empty() && refused.is_empty());
+                let outcome = apply_library_atomic_with(&db, &plan, |_, at| {
+                    if at == AtomicBoundary::Committed { Err(library_db_error("synthetic readback fault")) } else { Ok(()) }
+                });
+                let _ = reply.send(outcome);
+            }
+            Ok(Request::VerifyLibrary { proof, reply }) => {
+                let outcome = if unsaved.is_empty() && refused.is_empty() { read_library_proof(&db, proof) }
+                    else { LibraryWriteResult::Uncertain { proof: Some(proof), why: "the writer is not at its action proof boundary".into() } };
+                let _ = reply.send(outcome);
+            }
             Ok(Request::ConfirmInk { intents, reply }) => {
                 let verified = if unsaved.is_empty() && refused.is_empty() { confirm_ink_intents(&db, &intents) }
                     else { Err(Error { code: -8, message: "ink proof requires a drained saver and collected refusals".into() }) };
@@ -1141,6 +1478,128 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn atomic_two_row_fixture(perform: impl FnOnce(&Db, &LibraryPlan)) {
+        use crate::library::{Library, LibraryAction};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let t = loop {
+            let p = std::env::temp_dir().join(format!("nightink-atomic-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+            match std::fs::create_dir(&p) {
+                Ok(()) => break Fixture(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("synthetic action fixture: {e}"),
+            }
+        };
+        let db = Db::open(&t.0.join("notes.db")).unwrap();
+        db.exec(SCHEMA).unwrap();
+        db.exec("INSERT INTO node VALUES
+            (1,NULL,1,'Book',0,0,'AABBCC',1,1,NULL,''), (2,1,2,'Section',0,0,'AABBCC',1,1,NULL,''),
+            (3,2,3,'First',0,0,'AABBCC',1,1,NULL,''), (4,2,3,'Next',1,0,'AABBCC',1,1,NULL,'')").unwrap();
+        let mut library = Library::new(read_contents(&db).unwrap());
+        let plan = library.plan(LibraryAction::SoftDelete { id: 3 }, Some(3), true).unwrap();
+        perform(&db, &plan);
+    }
+
+    #[test]
+    fn library_action_each_precommit_boundary_rolls_back_both_rows() {
+        for fault in [AtomicBoundary::Prepared, AtomicBoundary::Written, AtomicBoundary::Validated] {
+            atomic_two_row_fixture(|db, plan| {
+                let result = apply_library_atomic_with(db, plan, |_, at| {
+                    if at == fault { Err(library_db_error("synthetic action boundary failure")) } else { Ok(()) }
+                });
+                assert!(matches!(result, LibraryWriteResult::NotCommitted { busy: false, .. }));
+                assert_eq!(db.int("SELECT deleted FROM node WHERE id=3", &[]).unwrap(), None);
+                assert_eq!(db.int("SELECT count(*) FROM setting", &[]).unwrap(), Some(0));
+            });
+        }
+    }
+
+    #[test]
+    fn library_action_commit_refusal_rolls_back_and_proof_detects_postcommit_drift() {
+        atomic_two_row_fixture(|db, plan| {
+            db.exec("PRAGMA foreign_keys=ON; DROP TABLE setting; CREATE TABLE allowed(value TEXT PRIMARY KEY);
+                CREATE TABLE setting(key TEXT PRIMARY KEY,value TEXT NOT NULL REFERENCES allowed DEFERRABLE INITIALLY DEFERRED) WITHOUT ROWID").unwrap();
+            let mut saw_staged = false;
+            let result = apply_library_atomic_with(db, plan, |db, at| {
+                if at == AtomicBoundary::Validated {
+                    saw_staged = true;
+                    assert!(db.int("SELECT deleted FROM node WHERE id=3", &[])?.is_some());
+                    assert_eq!(db.int("SELECT count(*) FROM setting", &[])?, Some(1));
+                }
+                Ok(())
+            });
+            assert!(saw_staged);
+            assert!(matches!(result, LibraryWriteResult::NotCommitted { busy: false, .. }));
+            assert_eq!(db.int("SELECT deleted FROM node WHERE id=3", &[]).unwrap(), None);
+            assert_eq!(db.int("SELECT count(*) FROM setting", &[]).unwrap(), Some(0));
+        });
+        atomic_two_row_fixture(|db, plan| {
+            let result = apply_library_atomic_with(db, plan, |db, at| {
+                if at == AtomicBoundary::Committed {
+                    db.exec("UPDATE setting SET value='externally altered'")?;
+                }
+                Ok(())
+            });
+            let LibraryWriteResult::Uncertain { proof: Some(proof), .. } = result else { panic!("a wrong committed image was accepted"); };
+            assert!(db.int("SELECT deleted FROM node WHERE id=3", &[]).unwrap().is_some());
+            assert!(matches!(read_library_proof(db, proof.clone()), LibraryWriteResult::Uncertain { .. }));
+            // Returning even the original before-image cannot negate a known successful COMMIT.
+            db.exec("UPDATE node SET deleted=NULL,modified=1 WHERE id=3; DELETE FROM setting").unwrap();
+            assert!(matches!(read_library_proof(db, proof), LibraryWriteResult::Uncertain { .. }));
+            assert_eq!(db.int("SELECT count(*) FROM setting", &[]).unwrap(), Some(0));
+        });
+    }
+
+    #[test]
+    fn pageless_action_requires_absence_in_the_staged_and_committed_images() {
+        use crate::library::{Library, LibraryAction, LibraryKind, Placement};
+        for fault in [AtomicBoundary::Written, AtomicBoundary::Committed] {
+            atomic_two_row_fixture(|db, _| {
+                db.exec("UPDATE node SET deleted=123 WHERE kind=3").unwrap();
+                let mut contents = read_contents(db).unwrap();
+                contents.next_id = 20;
+                let mut model = Library::new(contents);
+                let plan = model.plan(LibraryAction::Create { kind: LibraryKind::Notebook, parent: None,
+                    name: "Explicit, empty notebook".into(), placement: Placement::End }, None, false).unwrap();
+                assert_eq!(plan.receipt.page, None);
+                assert!(plan.settings.is_empty());
+                let outcome = apply_library_atomic_with(db, &plan, |db, at| {
+                    if at == fault { db.exec("UPDATE node SET deleted=NULL WHERE id=4")?; }
+                    Ok(())
+                });
+                let v = |sql| db.int(sql, &[]).unwrap().unwrap();
+                if fault == AtomicBoundary::Written {
+                    assert!(matches!(outcome, LibraryWriteResult::NotCommitted { busy: false, .. }));
+                    assert_eq!(v("SELECT count(*) FROM node WHERE id=20"), 0);
+                    assert_eq!(v("SELECT deleted IS NULL FROM node WHERE id=4"), 0);
+                } else {
+                    let LibraryWriteResult::Uncertain { proof: Some(witness), .. } = outcome else { panic!("a stale None was acknowledged"); };
+                    assert!(matches!(read_library_proof(db, witness), LibraryWriteResult::Uncertain { .. }));
+                    assert_eq!(v("SELECT count(*) FROM node WHERE id=20"), 1);
+                    assert_eq!(v("SELECT deleted IS NULL FROM node WHERE id=4"), 1);
+                }
+                assert_eq!(v("SELECT count(*) FROM setting"), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn full_page_reader_keeps_exact_bytes_even_for_text_with_nul() {
+        atomic_two_row_fixture(|db, _| {
+            db.exec("INSERT INTO item VALUES(90,4,99,1,0,0,10,10,0,NULL,1,CAST(X'6100C3A962' AS TEXT)),
+                (91,4,98,2,0,0,10,10,0,NULL,1,X'FF00')").unwrap();
+            // Legacy TEXT length sees only 'a'; the SQLite blob reader returns 5 bytes.
+            assert_eq!(db.int("SELECT length(data) FROM item WHERE id=90", &[]).unwrap(), Some(1));
+            let items = read_full_page(db, 4).unwrap();
+            assert_eq!(items.len(), 2);
+            assert!(matches!(&items[0].body, Body::Unknown { data, .. } if data == b"a\0\xC3\xA9b"));
+            assert!(matches!(&items[1].body, Body::Unknown { data, .. } if data == b"\xFF\0"));
+        });
+    }
 
     #[test]
     fn the_longest_gap_is_found() {
