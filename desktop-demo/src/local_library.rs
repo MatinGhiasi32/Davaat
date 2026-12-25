@@ -25,8 +25,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_UNPINNED, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, VOLUME_NAME_GUID,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, READ_CONTROL, VOLUME_NAME_GUID,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -228,7 +228,8 @@ fn inspect(
         GetFinalPathNameByHandleW(
             handle(file),
             &mut native,
-            FILE_NAME_NORMALIZED | VOLUME_NAME_GUID,
+            // FILE_NAME_NORMALIZED is zero; only select the volume name form.
+            VOLUME_NAME_GUID,
         )
     } as usize;
     if n == 0 || n >= native.len() {
