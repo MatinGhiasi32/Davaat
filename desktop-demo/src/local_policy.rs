@@ -339,3 +339,511 @@ mod tests {
         );
     }
 }
+
+// Win32 file-object policy over the ordinary access rules already decoded by the adapter.
+// A deny never grants authority. We do not try to prove that a foreign allow is cancelled by
+// deny ordering, group membership, a token restriction, or mandatory integrity policy.
+pub(crate) mod acl {
+    pub(crate) const OBJECT_INHERIT: u8 = 0x01;
+    pub(crate) const CONTAINER_INHERIT: u8 = 0x02;
+    const NO_PROPAGATE: u8 = 0x04;
+    const INHERIT_ONLY: u8 = 0x08;
+    const INHERITED: u8 = 0x10;
+    pub(crate) const TO_DESCENDANTS: u8 = OBJECT_INHERIT | CONTAINER_INHERIT;
+    pub(crate) const FILE_ALL: u32 = 0x001f_01ff;
+    const FILE_ADD_SUBDIRECTORY: u32 = 0x04;
+    const FILE_DELETE_CHILD: u32 = 0x40;
+    const FILE_READ: u32 = 0x0012_0089;
+    const FILE_WRITE: u32 = 0x0012_0116;
+    const FILE_EXECUTE: u32 = 0x0012_00a0;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    // FILE_GENERIC_READ / EXECUTE include READ_CONTROL (read security metadata, not change it)
+    // and SYNCHRONIZE as well as read/list, traverse, read EA, and read attributes.
+    const READ_ONLY: u32 = FILE_READ | FILE_EXECUTE;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Principal {
+        User,
+        System,
+        Administrators,
+        Other,
+    }
+
+    impl Principal {
+        fn bit(self) -> u8 {
+            match self {
+                Self::User => 1,
+                Self::System => 2,
+                Self::Administrators => 4,
+                Self::Other => 0,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Place {
+        Ancestor,
+        // Native caller must first pin and strictly validate the existing Users directory.
+        VolumeRootAfterPinnedUsers,
+        Root,
+        BackupDirectory,
+        PrivateFile,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Rule {
+        pub(crate) allow: bool,
+        pub(crate) trustee: Principal,
+        pub(crate) mask: u32,
+        pub(crate) flags: u8,
+    }
+
+    pub(crate) fn ordinary_ace(ty: u8) -> Result<bool, &'static str> {
+        match ty {
+            0 => Ok(true),  // ACCESS_ALLOWED_ACE_TYPE
+            1 => Ok(false), // ACCESS_DENIED_ACE_TYPE
+            _ => Err("Unsupported storage access rule type"),
+        }
+    }
+
+    fn file_mask(mask: u32) -> Option<u32> {
+        let generic = GENERIC_ALL | GENERIC_EXECUTE | GENERIC_WRITE | GENERIC_READ;
+        let mut mapped = mask & !generic;
+        for (flag, rights) in [
+            (GENERIC_ALL, FILE_ALL),
+            (GENERIC_EXECUTE, FILE_EXECUTE),
+            (GENERIC_WRITE, FILE_WRITE),
+            (GENERIC_READ, FILE_READ),
+        ] {
+            if mask & flag != 0 {
+                mapped |= rights;
+            }
+        }
+        (mapped & !FILE_ALL == 0).then_some(mapped)
+    }
+
+    pub(crate) fn check(
+        place: Place,
+        owner: Principal,
+        protected: bool,
+        rules: &[Rule],
+    ) -> Result<(), &'static str> {
+        let ancestor_readable = match place {
+            Place::Ancestor => Some(READ_ONLY),
+            // At this verified boundary, adding unrelated subdirectories grants no authority
+            // to mutate the existing Users object; all descendants use the strict policy.
+            Place::VolumeRootAfterPinnedUsers => Some(READ_ONLY | FILE_ADD_SUBDIRECTORY),
+            _ => None,
+        };
+        // An untrusted owner could change the ACL even if there were no ordinary allow ACE.
+        if if ancestor_readable.is_some() {
+            owner == Principal::Other
+        } else {
+            owner != Principal::User
+        } {
+            return Err("Unsupported owner of demo storage or its ancestor");
+        }
+        if rules.is_empty() || rules.len() > 128 {
+            return Err("Storage ACL outside demo policy");
+        }
+        if ancestor_readable.is_none() && protected != (place == Place::Root) {
+            return Err("Unexpected DACL protection on private demo storage");
+        }
+        let mut trusted = 0;
+        for rule in rules {
+            let flags = rule.flags;
+            if flags & !(TO_DESCENDANTS | NO_PROPAGATE | INHERIT_ONLY | INHERITED) != 0
+                || (flags & (NO_PROPAGATE | INHERIT_ONLY) != 0 && flags & TO_DESCENDANTS == 0)
+            {
+                return Err("Unsupported ACE inheritance flags on demo storage");
+            }
+            let mask = file_mask(rule.mask).ok_or("Unsupported access mask on demo storage")?;
+            if let Some(readable) = ancestor_readable {
+                // INHERIT_ONLY does not grant access on this pinned object. We check the actual
+                // ACL of each child in the path separately; the app root must stop inheritance.
+                if rule.allow
+                    && rule.trustee == Principal::Other
+                    && flags & INHERIT_ONLY == 0
+                    && mask & !readable != 0
+                {
+                    return Err("Another account or group can modify a demo storage ancestor");
+                }
+                continue;
+            }
+            let bit = rule.trustee.bit();
+            if bit == 0 {
+                return Err("Private demo storage has an ACL entry for another account or group");
+            }
+            let expected_flags = match place {
+                Place::Root => TO_DESCENDANTS,
+                Place::BackupDirectory => TO_DESCENDANTS | INHERITED,
+                Place::PrivateFile => INHERITED,
+                Place::Ancestor | Place::VolumeRootAfterPinnedUsers => unreachable!(),
+            };
+            // DELETE_CHILD has no meaning on a nondirectory. Accept that bit being absent there.
+            let allowed_mask = mask == FILE_ALL
+                || (place == Place::PrivateFile && mask == FILE_ALL & !FILE_DELETE_CHILD);
+            if !rule.allow || flags != expected_flags || !allowed_mask || trusted & bit != 0 {
+                return Err("Private demo storage does not match the protected inheritance policy");
+            }
+            trusted |= bit;
+        }
+        if ancestor_readable.is_none() && trusted != 7 {
+            return Err("Private demo storage is missing a required owner or system access rule");
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn rule(trustee: Principal, mask: u32, flags: u8) -> Rule {
+            Rule {
+                allow: true,
+                trustee,
+                mask,
+                flags,
+            }
+        }
+        fn private(flags: u8) -> [Rule; 3] {
+            [
+                Principal::User,
+                Principal::System,
+                Principal::Administrators,
+            ]
+            .map(|who| rule(who, FILE_ALL, flags))
+        }
+
+        #[test]
+        fn inherited_foreign_read_and_execute_are_allowed_on_ancestor_only() {
+            let observed = rule(Principal::Other, FILE_READ | FILE_EXECUTE, INHERITED);
+            let generic = rule(Principal::Other, GENERIC_READ | GENERIC_EXECUTE, 0);
+            let sync_only = rule(Principal::Other, 0x0010_0000, INHERITED);
+            for owner in [
+                Principal::User,
+                Principal::System,
+                Principal::Administrators,
+            ] {
+                assert!(check(
+                    Place::Ancestor,
+                    owner,
+                    false,
+                    &[observed, generic, sync_only]
+                )
+                .is_ok());
+            }
+            // An untrusted owner may be able to rewrite the DACL regardless of the allows.
+            assert!(check(Place::Ancestor, Principal::Other, true, &[observed]).is_err());
+            let mut rows = private(INHERITED).to_vec();
+            rows.push(observed);
+            assert!(check(Place::PrivateFile, Principal::User, false, &rows).is_err());
+        }
+
+        #[test]
+        fn effective_foreign_mutation_is_refused_even_beneath_a_deny() {
+            // Add/write data, add/append, write EA, delete child, attributes, DELETE,
+            // WRITE_DAC, WRITE_OWNER and broad generic write/all.
+            for mask in [
+                2,
+                4,
+                0x10,
+                0x40,
+                0x100,
+                0x1_0000,
+                0x4_0000,
+                0x8_0000,
+                GENERIC_WRITE,
+                GENERIC_ALL,
+            ] {
+                let a = rule(Principal::Other, mask | READ_ONLY, INHERITED);
+                let deny = Rule { allow: false, ..a };
+                assert!(check(Place::Ancestor, Principal::User, false, &[deny, a]).is_err());
+            }
+            let only_children = rule(Principal::Other, GENERIC_ALL, TO_DESCENDANTS | INHERIT_ONLY);
+            assert!(check(Place::Ancestor, Principal::User, false, &[only_children]).is_ok());
+            let effective_child = Rule {
+                flags: INHERITED,
+                ..only_children
+            };
+            assert!(check(Place::Ancestor, Principal::User, false, &[effective_child]).is_err());
+        }
+
+        #[test]
+        fn only_verified_volume_boundary_accepts_foreign_add_subdirectory() {
+            let root = Place::VolumeRootAfterPinnedUsers;
+            for mask in [
+                0x4,
+                0x0010_0004,
+                0x0012_00ad,
+                GENERIC_READ | GENERIC_EXECUTE | FILE_ADD_SUBDIRECTORY,
+            ] {
+                for flags in [0, INHERITED, TO_DESCENDANTS] {
+                    let a = rule(Principal::Other, mask, flags);
+                    assert!(check(root, Principal::Administrators, false, &[a]).is_ok());
+                    // If the root grant descends into Users (or any lower ancestor), reject it.
+                    assert!(check(Place::Ancestor, Principal::User, false, &[a]).is_err());
+                    assert!(check(Place::Root, Principal::User, true, &[a]).is_err());
+                    assert!(check(Place::BackupDirectory, Principal::User, false, &[a]).is_err());
+                    assert!(check(Place::PrivateFile, Principal::User, false, &[a]).is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn volume_boundary_does_not_allow_other_mutation_or_untrusted_owners() {
+            let root = Place::VolumeRootAfterPinnedUsers;
+            let add = rule(Principal::Other, FILE_ADD_SUBDIRECTORY, 0);
+            assert!(check(root, Principal::Other, false, &[add]).is_err());
+            for mask in [
+                2,
+                0x10,
+                FILE_DELETE_CHILD,
+                0x100,
+                0x1_0000,
+                0x4_0000,
+                0x8_0000,
+                GENERIC_WRITE,
+                GENERIC_ALL,
+                0x0200_0000,
+            ] {
+                let a = rule(
+                    Principal::Other,
+                    FILE_ADD_SUBDIRECTORY | READ_ONLY | mask,
+                    0,
+                );
+                assert!(check(root, Principal::Administrators, false, &[a]).is_err());
+                assert!(check(root, Principal::Administrators, false, &[add, a]).is_err());
+            }
+            // A malformed inherit-only flag cannot hide an effective permission.
+            let ambiguous = rule(Principal::Other, FILE_ADD_SUBDIRECTORY, INHERIT_ONLY);
+            assert!(check(root, Principal::Administrators, false, &[ambiguous]).is_err());
+        }
+
+        #[test]
+        fn ambiguous_ace_flags_and_masks_fail_closed() {
+            assert_eq!(ordinary_ace(0), Ok(true));
+            assert_eq!(ordinary_ace(1), Ok(false));
+            for ty in [2, 4, 5, 6, 9, 10, 11, 12, 17, 255] {
+                assert!(ordinary_ace(ty).is_err());
+            }
+            for (flags, mask) in [
+                (0x20, READ_ONLY),
+                (INHERIT_ONLY, FILE_ALL),
+                (NO_PROPAGATE, READ_ONLY),
+                (0, 0x0200_0000),
+                (0, 0x0100_0000),
+                (0, 0x0200),
+            ] {
+                for allow in [true, false] {
+                    let a = Rule {
+                        allow,
+                        ..rule(Principal::Other, mask, flags)
+                    };
+                    assert!(check(Place::Ancestor, Principal::User, false, &[a]).is_err());
+                }
+            }
+            assert!(check(Place::Ancestor, Principal::User, false, &[]).is_err());
+        }
+
+        #[test]
+        fn protected_root_and_private_descendants_require_the_exact_inheritance_layout() {
+            let root = private(TO_DESCENDANTS);
+            let backups = private(TO_DESCENDANTS | INHERITED);
+            let mut file = private(INHERITED);
+            assert!(check(Place::Root, Principal::User, true, &root).is_ok());
+            assert!(check(Place::Root, Principal::User, false, &root).is_err());
+            assert!(check(Place::Root, Principal::Administrators, true, &root).is_err());
+            assert!(check(Place::Root, Principal::User, true, &root[..2]).is_err());
+            assert!(check(Place::Root, Principal::User, true, &backups).is_err());
+            assert!(check(Place::BackupDirectory, Principal::User, false, &backups).is_ok());
+            assert!(check(Place::BackupDirectory, Principal::User, true, &backups).is_err());
+            assert!(check(Place::BackupDirectory, Principal::User, false, &file).is_err());
+            assert!(check(Place::PrivateFile, Principal::User, false, &file).is_ok());
+            file[1].mask &= !FILE_DELETE_CHILD;
+            assert!(check(Place::PrivateFile, Principal::User, false, &file).is_ok());
+            for mask in [FILE_READ, FILE_WRITE, 0] {
+                file[2] = rule(Principal::Other, mask, INHERITED);
+                assert!(check(Place::PrivateFile, Principal::User, false, &file).is_err());
+            }
+            file[2] = rule(Principal::User, FILE_ALL, INHERITED);
+            assert!(check(Place::PrivateFile, Principal::User, false, &file).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_launcher_keeps_exact_arguments_and_process_status() {
+    let cmd = include_bytes!("../NightInk.cmd");
+    let text = std::str::from_utf8(cmd).unwrap();
+    assert!(text.is_ascii() && text.ends_with("\r\n"));
+    let lines: Vec<_> = text.strip_suffix("\r\n").unwrap().split("\r\n").collect();
+    assert!(lines.iter().all(|l| !l.contains(['\n', '\r'])));
+    let prefix = "for %%C in (";
+    let suffix = r#") do if defined NIGHTINK_UNSAFE set "NIGHTINK_UNSAFE=!NIGHTINK_UNSAFE:%%C=!""#;
+    let letters = lines
+        .iter()
+        .find_map(|line| line.strip_prefix(prefix)?.strip_suffix(suffix))
+        .unwrap();
+    let allowed: Vec<_> = letters
+        .split(' ')
+        .map(|s| {
+            assert_eq!(s.len(), 1);
+            s.as_bytes()[0]
+        })
+        .collect();
+    let expected = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:\\";
+    assert_eq!(allowed, expected);
+    assert!(
+        lines.contains(&r#"if defined NIGHTINK_UNSAFE set "NIGHTINK_UNSAFE=!NIGHTINK_UNSAFE: =!""#)
+    );
+    assert!(lines.contains(&"if not defined LOCALAPPDATA goto invalid_localappdata"));
+    // Literal/model only: model guarded, case-insensitive ASCII substitutions and deletion of
+    // the temporary variable when empty; the Windows shell has not been run.
+    let accepts = |input: &str| {
+        if input.is_empty() {
+            return false;
+        }
+        let mut unsafe_bytes = input.as_bytes().to_vec();
+        for c in allowed.iter().copied().chain([b' ']) {
+            if !unsafe_bytes.is_empty() {
+                unsafe_bytes.retain(|b| !b.eq_ignore_ascii_case(&c));
+            }
+        }
+        unsafe_bytes.is_empty()
+    };
+    assert!(accepts(r"C:\Users\Demo\AppData\Local"));
+    assert!(accepts(r"C:\Users\Demo Name-2\AppData\Local"));
+    for invalid in [
+        "",
+        "C:\\bad&path",
+        "C:\\bad!path",
+        "C:\\bad%path",
+        "C:\\bad\"path",
+        "C:\\bad\npath",
+        "C:\\nope|other",
+        "C:\\é",
+    ] {
+        assert!(!accepts(invalid), "{invalid:?}");
+    }
+    let invoke = r#""%~dp0nightink_demo.exe" --allow-cpu-demo --library "%LOCALAPPDATA%\NightInkCpuDemoV1\notes.db""#;
+    let i = lines.iter().position(|&l| l == invoke).unwrap();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("nightink_demo.exe"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        &lines[i - 2..i + 6],
+        &[
+            "endlocal",
+            "set \"ERRORLEVEL=\"",
+            invoke,
+            "set \"NIGHTINK_EXIT=%ERRORLEVEL%\"",
+            "if \"%NIGHTINK_EXIT%\"==\"0\" exit /b 0",
+            "echo NightInk CPU demo failed with exit code %NIGHTINK_EXIT%. 1>&2",
+            "pause",
+            "exit /b %NIGHTINK_EXIT%",
+        ]
+    );
+    assert!(lines[..i].contains(&"if defined NIGHTINK_UNSAFE goto invalid_localappdata"));
+    assert!(!lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        ["mkdir", "powershell", "runas", "start ", " call "]
+            .iter()
+            .any(|x| lower.contains(x))
+    }));
+}
+
+
+#[cfg(test)]
+#[test]
+fn directory_pin_opener_and_routes_preserve_share_and_leaf_contracts() {
+    // Source data only on Linux; the Windows metadata check binds these numeric assertions
+    // to the real Win32 constants and call signatures, not to an emulated Windows open.
+    let code: String = include_str!("local_library.rs")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let between =
+        |begin: &str, end: &str| code.split_once(begin).unwrap().1.split_once(end).unwrap().0;
+    let ordered = |text: &str, items: &[&str]| {
+        let mut tail = text;
+        for item in items {
+            tail = tail
+                .split_once(item)
+                .unwrap_or_else(|| panic!("missing or out of order: {item}"))
+                .1;
+        }
+    };
+    for exact in [
+        "constSHARE:u32=FILE_SHARE_READ.0|FILE_SHARE_WRITE.0;",
+        "constLEAF_METADATA_ACCESS:u32=READ_CONTROL.0|FILE_READ_ATTRIBUTES.0;",
+        "constDIRECTORY_PIN_ACCESS:u32=LEAF_METADATA_ACCESS|FILE_LIST_DIRECTORY.0;",
+        "NT_SHARE_ACCOUNTED:u32=0x0001_0027;",
+        "assert!(LEAF_METADATA_ACCESS&NT_SHARE_ACCOUNTED==0);",
+        "assert!(DIRECTORY_PIN_ACCESS&NT_SHARE_ACCOUNTED==FILE_LIST_DIRECTORY.0);",
+        "assert!(SHARE==3&&SHARE&FILE_SHARE_DELETE.0==0);",
+        "FILE_FLAG_OPEN_REPARSE_POINT.0|FILE_FLAG_BACKUP_SEMANTICS.0|FILE_FLAG_OPEN_NO_RECALL.0",
+    ] {
+        assert!(code.contains(exact), "{exact}");
+    }
+    let leaf = between("fnopen_metadata(", "fnopen_directory_pin(");
+    assert!(leaf.contains("OpenOptions::new().access_mode(LEAF_METADATA_ACCESS).share_mode(SHARE).custom_flags(FLAGS).open(path)"));
+    let pin = between("fnopen_directory_pin(", "fninspect(");
+    assert!(pin.contains("CreateFileW(PCWSTR(path.as_ptr()),DIRECTORY_PIN_ACCESS,FILE_SHARE_MODE(SHARE),None,OPEN_EXISTING,FILE_FLAGS_AND_ATTRIBUTES(FLAGS),None,)"));
+    assert!(!pin.contains("open_metadata("));
+    assert_eq!(code.matches("open_metadata(").count(), 4); // definition, marker, main/sidecars, backup files
+    assert_eq!(code.matches("open_directory_pin(").count(), 6); // definition and five directory sites
+    let users = between("fnpin_users_then_check_root(", "pubfnvalidate(");
+    ordered(
+        users,
+        &[
+            "Path::new(root).join(\"Users\")",
+            "letusers=open_directory_pin(&directory)",
+            "inspect(&users,",
+            "CannotconfirmdistinctUsersdirectoryidentity",
+            "check_acl(&users,ids,acl::Place::Ancestor)?;",
+            "check_acl(disk,ids,acl::Place::VolumeRootAfterPinnedUsers)?;",
+            "Ok((directory,users))",
+        ],
+    );
+    let startup = code.split_once("pubfnvalidate(").unwrap().1;
+    ordered(
+        startup,
+        &[
+            "letdisk=open_directory_pin(Path::new(root))",
+            "inspect(&disk,root,&guid,None,true)?;",
+            "pin_users_then_check_root(&disk,&disk_info,root,&guid,&ids)?;",
+            "pins.push(disk);",
+            "pins.push(users);",
+            "forpartinbelow_users.split",
+            "letfile=open_directory_pin(&directory)",
+            "inspect(&file,spelling,&guid,serial,true)?;",
+            "check_acl(&file,&ids,acl::Place::Ancestor)?;",
+            "pins.push(file);",
+            "GetVolumePathNameW(",
+            "create_private_root(",
+            "letapp=open_directory_pin(&directory)",
+            "inspect(&app,",
+            "check_acl(&app,&ids,acl::Place::Root)?;",
+            "pins.push(app);",
+            "fs::create_dir(&backups)",
+            "letbackup=open_directory_pin(&backups)",
+            "inspect(&backup,",
+            "check_acl(&backup,&ids,acl::Place::BackupDirectory)?;",
+            "pins.push(backup);",
+            "letmeta=open_metadata(&marker_path)",
+            "letfile=open_metadata(&path)",
+            "letfile=open_metadata(&path)",
+            "letstartup=policy::startup(fresh,&set)?;",
+            "_pins:pins,",
+        ],
+    );
+}
