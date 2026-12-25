@@ -1,0 +1,326 @@
+//! Pure traces through the shell's pump_before / routed packet / pump_after policy.
+use crate::demo_bitmap::Renderer;
+include!("pen_evidence_tests.rs");
+include!("occurrence_tests.rs");
+include!("boundary_tests.rs");
+include!("boundary_route.rs");
+use crate::demo_lifecycle::*;
+use crate::demo_view::{ViewSample, Viewport};
+use crate::tool::PenButtons;
+use std::collections::VecDeque;
+
+const SCOPE: Scope = Scope { session: 11, library: 22, page: 33 };
+const PEN: Device = Device::Pen { id: 8, native_device: 90 };
+const TIP: PenButtons = PenButtons { barrel: false, eraser: false };
+
+struct Fake { replies: VecDeque<Ack>, submitted: Vec<Ticket>, calls: usize, drains: usize, submit: Submit }
+impl Default for Fake {
+    fn default() -> Self {
+        Self { replies: VecDeque::new(), submitted: Vec::new(), calls: 0, drains: 0, submit: Submit::Queued }
+    }
+}
+impl Port for Fake {
+    fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit {
+        assert_eq!(ticket.token.scope, SCOPE);
+        assert!(self.submitted.len() < 12);
+        if self.submit == Submit::Queued {
+            assert!(matches!(edit, Edit::Ink(s) if !s.samples.is_empty()));
+            self.submitted.push(ticket);
+        }
+        self.calls += 1;
+        self.submit
+    }
+    fn try_drain(&mut self) { self.drains += 1; }
+    fn try_ack(&mut self) -> Option<Ack> { self.replies.pop_front() }
+}
+
+struct Trace { life: Life<Fake>, renderer: Renderer }
+impl Trace {
+    fn new() -> Self {
+        Self { life: Life::new(SCOPE, Viewport::new(1.0, 0.0).unwrap(), Fake::default()), renderer: Renderer::default() }
+    }
+    /// A synthetic presentation receipt for a frame produced by the actual portable bitmap.
+    /// This does not bypass the coordinator or assert anything about actual Windows painting.
+    fn render(&mut self) -> u64 {
+        self.renderer.render(16, 16, self.life.viewport(), &[], self.life.preview()).unwrap();
+        assert_eq!(self.renderer.front().unwrap().width(), 16);
+        self.life.desired().unwrap()
+    }
+    fn turn(&mut self, before: Before, packet: Option<Packet>, after: After) {
+        self.life.pump_before(before);
+        if let Some(packet) = packet { self.life.packet(packet); }
+        self.life.pump_after(after);
+    }
+    fn event(&mut self, p: Packet) { self.turn(Before::default(), Some(p), After::default()); }
+    fn paint(&mut self) {
+        let generation = self.render();
+        self.turn(Before { presented: Some(generation), ..Before::default() }, None, After::default());
+    }
+    fn ack(&mut self, ack: Ack) {
+        assert!(self.life.transport().replies.len() < 12);
+        self.life.transport().replies.push_back(ack);
+    }
+    fn completed_a(&mut self) -> Ticket {
+        self.paint();
+        self.event(pen(Kind::Down, 1, 21, 100));
+        self.event(pen(Kind::Up, 2, 22, 101));
+        assert_eq!(self.life.transport().calls, 1); // No maintenance tick anywhere.
+        let a = self.life.pending().unwrap();
+        assert_eq!(a.hold, Hold::InFlight);
+        a.ticket
+    }
+}
+fn pen(kind: Kind, queue: u32, clock: u32, counter: u64) -> Packet {
+    Packet {
+        device: PEN, kind, queued_ms: queue, input_ms: clock, counter, frame: queue,
+        point: (kind != Kind::Up).then_some(ViewSample { x: 8.0, y: 7.0, pressure: 0.4 }),
+        buttons: TIP, verified_start: true, captured_mouse: false,
+    }
+}
+fn mouse(kind: Kind, millis: u32, x: f64, captured: bool) -> Packet {
+    Packet {
+        device: Device::Mouse, kind, queued_ms: millis, input_ms: millis, counter: 0, frame: 0,
+        point: Some(ViewSample { x, y: 5.0, pressure: 0.5 }), buttons: TIP, verified_start: true,
+        captured_mouse: captured,
+    }
+}
+fn samples(life: &Life<Fake>) -> &[crate::ink::Sample] {
+    let Edit::Ink(stroke) = &life.pending().unwrap().edit else { panic!("expected whole ink") };
+    &stroke.samples
+}
+
+#[test]
+fn terminal_offers_now_and_ready_a_reply_preflights_b_without_stale_frame_admission() {
+    let mut t = Trace::new();
+    let a = t.completed_a();
+    t.ack(Ack::Offer(a, Disposition::Adopted));
+    t.turn(Before { presented: Some(1), ..Before::default() }, Some(pen(Kind::Down, 3, 23, 102)), After::default());
+    assert_eq!(t.life.accepted().collect::<Vec<_>>(), [a]);
+    assert!(t.life.pending().is_none() && t.life.bound().is_none());
+    assert_eq!(t.life.missed(), Some(Missed::FrameNotReady)); // not busy, ack was processed first
+    assert!(!t.life.is_current());
+    t.paint();
+    assert!(t.life.is_current());
+    assert_ne!(t.life.notice(), Notice::NotReady);
+    t.event(pen(Kind::Move, 4, 24, 103));
+    t.event(pen(Kind::Up, 5, 25, 104));
+    assert_eq!(t.life.missed(), Some(Missed::FrameNotReady));
+    assert_eq!(t.life.transport().submitted, [a]);
+    t.event(pen(Kind::Down, 6, 26, 105));
+    assert_eq!(t.life.bound(), Some(PEN));
+    assert_eq!(t.life.missed(), None);
+}
+
+#[test]
+fn ready_a_reply_and_presented_successor_allow_fresh_b_before_maintenance() {
+    let mut t = Trace::new();
+    let a = t.completed_a();
+    t.ack(Ack::Offer(a, Disposition::Adopted));
+    // Same order as an unrelated retrieved event that drives a new frame ahead of B.
+    t.turn(Before::default(), None, After::default());
+    assert_eq!(t.life.accepted().collect::<Vec<_>>(), [a]);
+    let generation = t.render();
+    t.turn(Before { presented: Some(generation), ..Before::default() }, Some(pen(Kind::Down, 3, 23, 102)), After::default());
+    assert!(t.life.is_current());
+    assert_eq!(t.life.bound(), Some(PEN));
+    t.event(pen(Kind::Up, 4, 24, 103));
+    let b = t.life.pending().unwrap().ticket;
+    assert_ne!(a.token, b.token);
+    assert_eq!(t.life.transport().submitted, [a, b]);
+}
+
+#[test]
+fn busy_miss_survives_adoption_tail_and_independent_drain() {
+    let mut t = Trace::new();
+    let a = t.completed_a();
+    t.event(pen(Kind::Down, 3, 23, 102));
+    assert_eq!(t.life.missed(), Some(Missed::EditorBusy));
+    let drains = t.life.transport().drains;
+    t.ack(Ack::Offer(a, Disposition::Adopted));
+    t.event(pen(Kind::Move, 4, 24, 103));
+    assert!(t.life.transport().drains > drains);
+    t.paint();
+    t.ack(Ack::Durable(a));
+    t.event(pen(Kind::Up, 5, 25, 104));
+    assert!(t.life.is_current() && t.life.pending().is_none() && t.life.bound().is_none());
+    assert!(t.life.accepted().next().is_none());
+    assert_eq!(t.life.missed(), Some(Missed::EditorBusy));
+    assert_eq!(t.life.transport().submitted, [a]);
+}
+
+#[test]
+fn full_or_retryable_offer_does_not_spin_on_input_messages() {
+    let mut t = Trace::new();
+    t.paint();
+    t.life.transport().submit = Submit::Full;
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.event(pen(Kind::Up, 2, 22, 101));
+    assert_eq!(t.life.transport().calls, 1);
+    t.event(pen(Kind::Move, 3, 23, 102));
+    t.event(pen(Kind::Up, 4, 24, 103));
+    assert_eq!(t.life.transport().calls, 1);
+    t.life.transport().submit = Submit::Queued;
+    t.turn(Before::default(), None, After { maintenance: true, ..After::default() });
+    let ticket = t.life.pending().unwrap().ticket;
+    assert_eq!(ticket.attempt, 1);
+    t.ack(Ack::Offer(ticket, Disposition::Backpressure));
+    t.turn(Before::default(), None, After::default());
+    assert_eq!(t.life.pending().unwrap().hold, Hold::Retryable);
+    assert_eq!(t.life.transport().calls, 2);
+    t.turn(Before::default(), None, After { maintenance: true, ..After::default() });
+    assert_eq!(t.life.pending().unwrap().ticket, Ticket { attempt: 2, ..ticket });
+    assert_eq!(t.life.transport().calls, 3);
+}
+
+#[test]
+fn same_or_adjacent_close_after_loss_waits_for_explicit_ack_and_stored_custody() {
+    for same_turn in [false, true] {
+        let mut t = Trace::new();
+        let a = t.completed_a();
+        t.ack(Ack::Offer(a, Disposition::Adopted));
+        t.turn(Before::default(), None, After::default());
+        t.paint();
+        t.event(pen(Kind::Down, 3, 23, 102));
+        t.turn(Before { close: same_turn, lost: true, presented: None }, Some(pen(Kind::Up, 4, 24, 103)), After::default());
+        assert!(t.life.loss_needs_ack());
+        assert_eq!(t.life.accepted().collect::<Vec<_>>(), [a]);
+        assert!(t.life.pending().is_none());
+        if !same_turn {
+            assert_eq!(t.life.close(), Close::Open);
+            t.turn(Before { close: true, ..Before::default() }, None, After::default());
+        }
+        assert_eq!(t.life.close(), Close::ConfirmCancellation);
+        t.life.acknowledge_cancel();
+        assert_eq!(t.life.close(), Close::RetainingEdits);
+        t.ack(Ack::Durable(a));
+        t.turn(Before::default(), None, After::default());
+        assert_eq!(t.life.close(), Close::Clean);
+    }
+}
+
+#[test]
+fn frame_loss_latch_coexists_with_later_uncertain_whole_edit_and_owner_transfer() {
+    let mut t = Trace::new();
+    t.paint();
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.life.resize_or_presentation_lost();
+    t.paint();
+    t.event(pen(Kind::Down, 2, 22, 101));
+    t.event(pen(Kind::Up, 3, 23, 102));
+    let b = t.life.pending().unwrap().ticket;
+    t.ack(Ack::Offer(b, Disposition::Uncertain));
+    t.turn(Before { close: true, ..Before::default() }, None, After::default());
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    assert_eq!(t.life.pending().unwrap().hold, Hold::Uncertain);
+    t.life.acknowledge_cancel();
+    assert_eq!(t.life.close(), Close::RetainingEdits);
+    let owner = t.life.into_owner(ExitReason::WindowDestroyed);
+    assert_eq!(owner.pending().unwrap().ticket, b);
+    let (port, held, _) = owner.hand_to_owner();
+    assert_eq!(port.submitted, [b]);
+    assert_eq!(held.unwrap().hold, Hold::Uncertain);
+}
+
+#[test]
+fn tied_captured_mouse_up_needs_later_retrieval_and_live_capture() {
+    for captured in [true, false] {
+        let mut t = Trace::new();
+        t.paint();
+        t.event(mouse(Kind::Down, 10, 4.0, true));
+        t.event(mouse(Kind::Move, 11, 5.0, true));
+        t.event(mouse(Kind::Up, 11, 5.0, captured));
+        if captured {
+            assert_eq!(samples(&t.life).len(), 2);
+            assert_eq!(t.life.transport().calls, 1);
+            assert!(!t.life.loss_needs_ack());
+        } else {
+            assert!(t.life.pending().is_none() && t.life.loss_needs_ack());
+        }
+    }
+}
+
+#[test]
+fn stale_mouse_up_and_tied_pen_up_remain_ambiguous_across_close() {
+    for mouse_case in [true, false] {
+        let mut t = Trace::new();
+        t.paint();
+        if mouse_case {
+            t.event(mouse(Kind::Down, 10, 4.0, true));
+            t.event(mouse(Kind::Move, 12, 5.0, true));
+            t.event(mouse(Kind::Up, 11, 5.0, true));
+        } else {
+            t.event(pen(Kind::Down, 10, 10, 0));
+            t.event(pen(Kind::Move, 11, 11, 0));
+            t.event(pen(Kind::Up, 11, 11, 0));
+        }
+        assert!(t.life.pending().is_none() && t.life.bound().is_none());
+        t.turn(Before { close: true, ..Before::default() }, None, After::default());
+        assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    }
+}
+
+#[test]
+fn loss_keeps_native_watermark_across_pointer_id_and_rejects_retarded_down_tails() {
+    let mut t = Trace::new();
+    t.paint();
+    t.event(pen(Kind::Down, 11, 90, 900));
+    t.event(pen(Kind::Move, 12, 99, 909));
+    t.turn(Before { lost: true, ..Before::default() }, Some(pen(Kind::Up, 13, 105, 915)), After::default());
+    let newer_id = Device::Pen { id: 15, native_device: 90 };
+    // Lost before routing: the discarded Up retires queue time, not native evidence.
+    t.event(Packet { device: newer_id, ..pen(Kind::Down, 13, 101, 911) });
+    assert_eq!(t.life.missed(), Some(Missed::ClockUnverified)); // Queue tie disallows entry.
+    t.event(Packet { device: newer_id, ..pen(Kind::Down, 14, 98, 908) });
+    assert!(t.life.bound().is_none()); // Regresses from the last admitted Move across ID reuse.
+    t.event(Packet { device: newer_id, ..pen(Kind::Up, 15, 990, 9999) });
+    assert!(t.life.bound().is_none() && t.life.pending().is_none());
+    // Newer than the admitted Move, though older than either unbound terminal.
+    t.event(Packet { device: newer_id, ..pen(Kind::Down, 16, 101, 911) });
+    assert_eq!(t.life.bound(), Some(newer_id));
+    t.event(pen(Kind::Up, 17, 108, 918)); // Other id on same handle, not the bound token.
+    assert!(t.life.pending().is_none() && t.life.bound().is_some());
+    t.event(Packet { device: newer_id, ..pen(Kind::Up, 18, 109, 919) });
+    assert_eq!(samples(&t.life).len(), 1);
+}
+
+#[test]
+fn unbound_retrieved_mouse_up_after_loss_fences_an_older_down() {
+    let mut t = Trace::new();
+    t.paint();
+    t.event(mouse(Kind::Down, 10, 4.0, true));
+    t.event(mouse(Kind::Move, 11, 5.0, true));
+    t.life.pump_before(Before { lost: true, ..Before::default() });
+    // Same disposal as the shell after preflight cleared its mouse binding.
+    t.life.retire_unrouted(15);
+    t.life.pump_after(After::default());
+    t.event(mouse(Kind::Down, 14, 6.0, true));
+    assert!(t.life.bound().is_none() && t.life.pending().is_none());
+    assert_eq!(t.life.missed(), Some(Missed::ClockUnverified));
+    t.event(mouse(Kind::Down, 16, 7.0, true));
+    t.event(mouse(Kind::Up, 17, 7.0, true));
+    assert_eq!(samples(&t.life)[0].x, 7.0);
+}
+
+#[test]
+fn native_reset_requires_independent_counter_and_wrap_stays_forward() {
+    let mut t = Trace::new();
+    t.paint();
+    t.event(pen(Kind::Down, 1, 900, 20));
+    t.turn(Before { lost: true, ..Before::default() }, None, After::default());
+    t.event(pen(Kind::Down, 2, 5, 0)); // No evidence beyond a regressed tick.
+    assert!(t.life.bound().is_none());
+    t.event(pen(Kind::Down, 3, 6, 21)); // New queue timestamp AND independently newer QPC.
+    assert!(t.life.bound().is_some());
+    t.event(pen(Kind::Up, 4, 901, 0)); // Cannot bridge the reset without the new domain's counter.
+    assert!(t.life.pending().is_none());
+    t.event(pen(Kind::Down, 5, 8, 24));
+    t.event(pen(Kind::Up, 6, 9, 25));
+    assert_eq!(samples(&t.life).len(), 1);
+    let mut wrap = Trace::new();
+    wrap.paint();
+    wrap.event(pen(Kind::Down, u32::MAX - 2, u32::MAX - 2, 0));
+    wrap.turn(Before { lost: true, ..Before::default() }, None, After::default());
+    wrap.event(pen(Kind::Down, 2, 2, 0));
+    wrap.event(pen(Kind::Up, 3, 3, 0));
+    assert_eq!(samples(&wrap.life).len(), 1);
+}

@@ -588,6 +588,49 @@ impl Bridge {
         self.send(Kind::Discard(key), now)
     }
 
+    /// Revoke permission for a later reservation/history action without cancelling or changing
+    /// custody of an existing contact. A desktop paint dispatcher uses this on geometry loss.
+    pub fn revoke_presentation(&mut self) {
+        self.presented = None;
+    }
+
+    /// Transfer the whole output of a trusted external DemoView that routed this exact live
+    /// reservation. The dispatcher must settle native contact and paint vetoes first. This is
+    /// not a replay API: only one Ready token can publish, and only before the owner seals it.
+    /// A caller retaining its Arc keeps the exact input on any pre-publication rejection.
+    pub fn publish_captured_lift(&mut self, key: ContactKey, stroke: Arc<Stroke>) -> Result<(), InputError> {
+        self.ready().map_err(InputError::State)?;
+        let c = self
+            .contact
+            .as_mut()
+            .filter(|c| c.key == key)
+            .ok_or(InputError::State(TryError::Stale))?;
+        if c.phase != FrontPhase::Ready {
+            return Err(InputError::State(TryError::WrongPhase));
+        }
+        if stroke.highlighter
+            || stroke.samples.is_empty()
+            || stroke.samples.len() > MAX_DRAFT_SAMPLES
+            || !(stroke.width_pt > 0.0 && stroke.width_pt <= crate::editor::MAX_WIDTH)
+            || !stroke.samples.iter().all(|p| {
+                p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD && (0.0..=1.0).contains(&p.p)
+            })
+        {
+            c.phase = FrontPhase::Discard;
+            return Err(InputError::EditorRange);
+        }
+        if c.loan.escrow.publish(stroke.clone()) {
+            c.phase = FrontPhase::Held;
+            Ok(())
+        } else {
+            // Exactly the same atomic publication vs. sealing as the built-in viewport. A
+            // losing complete candidate can belong only to the frontend, never to recovery.
+            c.unpublished = Some(stroke);
+            c.phase = FrontPhase::Failed;
+            Err(InputError::State(TryError::Disconnected))
+        }
+    }
+
     pub fn try_adopt(&mut self, now: i64) -> Result<(), TryError> {
         let c = self.contact.as_ref().ok_or(TryError::NoContact)?;
         if c.phase != FrontPhase::Held {
@@ -1551,6 +1594,80 @@ mod tests {
         .unwrap();
         assert_eq!(b.finish(PenButtons::default(), 2.0).unwrap(), LiftResult::Held);
         (key, b.held_ink().unwrap().1.clone())
+    }
+
+    fn externally_captured(tag: FrameTag) -> Arc<Stroke> {
+        let mut view = DemoView::new(tag.spec.viewport);
+        let point = |x, y| ViewSample { x, y, pressure: 0.51 };
+        view.begin(point(12.5, 23.0), PenButtons::default(), 1.0).unwrap();
+        view.update(point(20.0, 27.1), PenButtons::default(), 2.0).unwrap();
+        let Lift::Finished(whole) = view.finish(PenButtons::default(), 3.0).unwrap() else { panic!("expected whole lift") };
+        Arc::new(whole)
+    }
+
+    #[test]
+    fn captured_lift_rejects_wrong_key_and_never_admits_a_suffix_after_bad_whole_input() {
+        let t = Temp::new();
+        let (mut bridge, owner) = launch(t.file(), 0).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+        let tag = present(&mut bridge);
+        bridge.revoke_presentation();
+        assert_eq!(bridge.try_reserve(tag, 23, 1), Err(TryError::Stale));
+        assert_eq!(bridge.try_history(Direction::Undo, 1), Err(TryError::Stale));
+        bridge.mark_presented(tag).unwrap();
+        let mut stale = bridge.try_reserve(tag, 23, 1).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Reserved(k, Ok(())) if k == stale));
+        let actual = stale;
+        stale.occurrence += 1;
+        let exact = externally_captured(tag);
+        assert_eq!(bridge.publish_captured_lift(stale, exact.clone()), Err(InputError::State(TryError::Stale)));
+        let mut bad = (*exact).clone();
+        bad.samples[1].x = f32::INFINITY;
+        assert_eq!(bridge.publish_captured_lift(actual, Arc::new(bad)), Err(InputError::EditorRange));
+        assert_eq!(bridge.publish_captured_lift(actual, exact), Err(InputError::State(TryError::WrongPhase)));
+        assert!(bridge.held_ink().is_none() && bridge.unpublished_ink().is_none());
+        bridge.try_cancel(3).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Discarded(k, Ok(())) if k == actual));
+        assert_eq!(bridge.try_reserve(tag, 24, 4), Err(TryError::Stale));
+        bridge.try_close(5).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, .. } if recovery.clean()));
+    }
+
+    #[test]
+    fn captured_lift_atomic_owner_loss_keeps_exact_payload_on_the_winning_side_only() {
+        for publish_first in [false, true] {
+            let t = Temp::new();
+            let (mut bridge, owner, entered, resume) = delay(&t.file(), 3, true);
+            let tag = present(&mut bridge);
+            let key = bridge.try_reserve(tag, 23, 1).unwrap();
+            assert!(matches!(event(&mut bridge), Update::Reserved(k, Ok(())) if k == key));
+            let exact = externally_captured(tag);
+            bridge.revoke_presentation(); // Does not cancel custody of a previously reserved occurrence.
+            bridge.try_status(2).unwrap();
+            entered.recv_timeout(Duration::from_secs(3)).unwrap();
+            if publish_first {
+                bridge.publish_captured_lift(key, exact.clone()).unwrap();
+                assert_eq!(bridge.try_adopt(5), Err(TryError::Full));
+                assert_eq!(bridge.publish_captured_lift(key, exact.clone()), Err(InputError::State(TryError::WrongPhase)));
+            }
+            resume.send(()).unwrap();
+            let OwnerExit::Live { cause: ExitCause::OwnerPanicked, mut editor, contact: Some(contact) } = owner.join().unwrap()
+                else { panic!("original owner was lost") };
+            assert_eq!(contact.key, key);
+            if publish_first {
+                assert_eq!(contact.whole(), Some(exact.as_ref()));
+                assert!(bridge.unpublished_ink().is_none());
+            } else {
+                // The event side deliberately has not polled the disconnected mailbox.
+                assert_eq!(bridge.publish_captured_lift(key, exact.clone()), Err(InputError::State(TryError::Disconnected)));
+                assert_eq!(bridge.unpublished_ink(), Some((key, exact.as_ref())));
+                assert!(bridge.held_ink().is_none() && contact.whole().is_none());
+            }
+            assert!(editor.ink().is_empty());
+            editor.discard_contact(contact.token).unwrap();
+            assert!(matches!(editor.close(7), CloseOutcome::Closed(r) if r.clean()));
+        }
     }
 
     #[test]

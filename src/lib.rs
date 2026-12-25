@@ -19,6 +19,10 @@ pub mod page;
 pub mod sqlite;
 pub mod store;
 pub mod tool;
+
+/// The standalone demo rejects dependency feature unification with either legacy pen target.
+#[doc(hidden)]
+pub const LEGACY_DESKTOP_FEATURES: bool = cfg!(any(feature = "pen-prototype", feature = "pen-injection"));
 pub mod wal;
 #[cfg(all(windows, feature = "pen-prototype"))]
 pub mod platform;

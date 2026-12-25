@@ -1,0 +1,48 @@
+//! Window-to-transport interface; `BridgePort` is the production implementation.
+use crate::demo_bitmap::{MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
+use crate::demo_lifecycle::{Port, Scope};
+use crate::demo_view::Viewport;
+use crate::ink::Stroke;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Visible {
+    pub scope: Scope,
+    pub generation: u64,
+    pub viewport: Viewport,
+    pub width: u32,
+    pub height: u32,
+}
+impl Visible {
+    pub const STROKE_LIMIT: usize = MAX_VISIBLE_STROKES;
+    pub const SAMPLE_LIMIT: usize = MAX_FRAME_SAMPLES;
+
+    /// Check the bridge's actual view tag before letting a renderer touch its work buffer.
+    pub fn exact<R>(self, actual: Self, strokes: &[&Stroke], consume: impl FnOnce(&[&Stroke]) -> R) -> Option<R> {
+        (self == actual).then(|| consume(strokes))
+    }
+}
+
+#[derive(Debug)]
+pub enum Snapshot<R> { Pending, Rejected, Ready(R) }
+
+pub trait DesktopPort: Port {
+    /// A ready, single-writer, app-owned library/page session. The launcher must check the actual
+    /// local volume and pre-open off the event thread; no synchronous open/flush/close here.
+    fn scope(&self) -> Scope;
+
+    /// Try to obtain exactly this tagged, bounded, z-ordered visible snapshot, with index padding.
+    /// No waiting, disk access, lock contention, unrelated generation use or window calls. The
+    /// bridge can enqueue at most one coalesced latest request and return Pending. Only Ready may
+    /// call consume (exactly once); if it did, return its result as Ready, no post-consume errors.
+    /// Ready includes only committed, proved ink; volatile overlays are rendered separately.
+    /// Unsupported visible content is Rejected, not silently omitted. Caller retains prior bitmap.
+    fn try_snapshot<R>(&mut self, wanted: Visible, consume: impl FnOnce(Visible, &[&Stroke]) -> R) -> Snapshot<R>;
+
+    /// Display only: an older proved base of the exact same geometry/scope plus a separate whole
+    /// unverified overlay. A raster from this route must never produce a paint receipt.
+    fn try_unverified<R>(&self, _wanted: Visible, _lift: Option<&Stroke>,
+        _consume: impl FnOnce(&[&Stroke], &Stroke) -> R) -> Option<R> { None }
+    fn has_unverified_ink(&self) -> bool { false }
+    fn save_warning(&self) -> Option<&'static str> { None }
+
+}
