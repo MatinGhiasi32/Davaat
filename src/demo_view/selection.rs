@@ -88,7 +88,7 @@ impl Selection {
     /// Where a copy lands, relative to the original: left of it at the page's right edge.
     pub fn copy_offset(&self) -> (f32, f32) {
         let fits = self.bounds.x1 + 12.0 <= super::PAGE_WIDTH_PT as f32;
-        (if fits { 12.0 } else { -12.0 }, 12.0)
+        (if fits { 12.0 } else if self.bounds.x0 >= 12.0 { -12.0 } else { 0.0 }, 12.0)
     }
 }
 
@@ -130,6 +130,12 @@ mod tests {
         assert_eq!((placed.x1, placed.y1), (3072., 1000000.));
         assert!(placed.intersects(&bottom));
         assert!(Selection::paste_shift(Rect::new((0., 0.), (3073., 1.)), view).is_none());
+    }
+
+    #[test]
+    fn copying_near_both_edges_moves_only_down() {
+        let wide = Selection { ids: vec![1], bounds: Rect::new((4., 30.), (3068., 60.)), has_picture: false };
+        assert_eq!(wide.copy_offset(), (0., 12.));
     }
 
     #[test]

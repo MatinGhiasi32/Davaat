@@ -78,6 +78,7 @@ pub enum Direction {
     Undo,
     Redo,
     CyclePaper,
+    CycleSpacing,
     Paste,
     PageEdit,
 }
@@ -427,8 +428,12 @@ type PdfReply = Result<crate::store::pdf::Snapshot, &'static str>;
 pub struct PdfCollection(Receiver<PdfReply>);
 impl PdfCollection {
     pub fn plan(self) -> Result<(String, CollectionPlan), String> {
+        self.plan_for(crate::export_layout::ExportMode::A4)
+    }
+
+    pub fn plan_for(self, mode: crate::export_layout::ExportMode) -> Result<(String, CollectionPlan), String> {
         let snapshot = self.0.recv().map_err(|_| "Could not read the library for PDF")??;
-        snapshot.plan()
+        snapshot.plan(mode)
     }
 }
 
@@ -2037,6 +2042,19 @@ impl Live {
                 if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
                 self.editor.set_lines(frame.paper.lines, now)
             }
+            Direction::CycleSpacing => {
+                use crate::defaults::{NARROW_SPACING_PT, RULE_SPACING_PT, WIDE_SPACING_PT};
+                let check = admit.ok_or(Reject::Protocol)?;
+                let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                if frame.paper.lines == Lines::Blank { return Err(Reject::Protocol); }
+                frame.paper.spacing = match frame.paper.rule_spacing_pt() {
+                    RULE_SPACING_PT => WIDE_SPACING_PT,
+                    WIDE_SPACING_PT => NARROW_SPACING_PT,
+                    _ => RULE_SPACING_PT,
+                };
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.set_spacing(frame.paper.spacing, now)
+            }
             Direction::Undo | Direction::Redo => {
                 if admit.is_some() && history_adds_ink_off_page(&self.editor, key) {
                     return Err(Reject::HistoryNeedsTargetPage);
@@ -2247,6 +2265,47 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn grid_spacing_positions_both_axes_in_single_section_and_notebook_pdfs() {
+        use crate::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        use crate::export_pdf::{encode_pdf, tests::streams};
+        use crate::model::PageStyle;
+        let t = Temp::new();
+        let path = t.file();
+        let editor = Editor::open(&path, 0).unwrap();
+        assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+        let db = sqlite::Db::open_existing(&path).unwrap();
+        let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+        let section = db.int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+        db.exec(&format!("UPDATE node SET pos=0,style='lines=grid;spacing=24' WHERE kind=3;
+            INSERT INTO node VALUES
+            (101,{section},3,'Normal',1,0,'',0,0,NULL,'lines=grid;spacing=33.12'),
+            (102,{section},3,'Wide',2,0,'',0,0,NULL,'lines=grid;spacing=42'),
+            (103,{section},3,'Custom',3,0,'',0,0,NULL,'lines=grid;spacing=14.17'),
+            (104,{section},3,'Compressed',4,0,'',0,0,NULL,'lines=grid;spacing=8')")).unwrap();
+        drop(db);
+        let export = |id| crate::store::pdf::Snapshot::open(&path, id).unwrap().plan(ExportMode::A4).unwrap().1.encode_pdf().unwrap();
+        let pdf = export(section);
+        assert_eq!(pdf, export(book));
+        assert!(String::from_utf8_lossy(&pdf).contains("/FlateDecode"));
+        let sheets = streams(&pdf);
+        let sizes = [24.0_f32, 33.12, 42., 14.17, 8.];
+        assert_eq!(sheets.len(), sizes.len());
+        for (page, spacing) in sheets.iter().zip(sizes) {
+            let style = PageStyle::decode(&format!("lines=grid;spacing={spacing}"));
+            let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &[] }]).unwrap();
+            let single = encode_pdf(&plan(&doc, ExportMode::A4).unwrap()).unwrap();
+            assert_eq!(page, &streams(&single)[0]);
+            let commands = std::str::from_utf8(page).unwrap();
+            for n in [1., 2.] {
+                let center = n * f64::from(spacing);
+                let (x, y) = (center - 0.375, 841.89 - center - 0.375);
+                assert!(commands.contains(&format!("0.000000000 {y:.9} 595.280000000 0.750000000 re f")));
+                assert!(commands.contains(&format!("{x:.9} 0.000000000 0.750000000 841.890000000 re f")));
+            }
         }
     }
 

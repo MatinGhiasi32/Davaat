@@ -2,7 +2,7 @@
 use crate::demo_adapter::DesktopPort;
 use crate::demo_lifecycle::Life;
 use nightink::demo_bridge::PdfCollection;
-use nightink::export_layout::{ExportError, ExportPlan};
+use nightink::export_layout::{ExportError, ExportMode, ExportPlan};
 use nightink::export_pdf::encode_pdf;
 use nightink::model::Id;
 use std::fs::{self, File, OpenOptions};
@@ -25,6 +25,7 @@ enum Update {
 
 #[derive(Default)]
 pub struct PdfExport {
+    pub(crate) mode: ExportMode,
     active: Option<(Receiver<Update>, thread::JoinHandle<()>)>,
     status: String,
     updated: Option<Instant>,
@@ -62,15 +63,23 @@ impl PdfExport {
                 return;
             }
         };
+        let mode = self.mode;
         let (send, receive) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("nightink-pdf".into())
             .spawn(move || {
                 let export = || {
                     let (name, bytes) = match source {
-                        Source::Page((name, plan)) => (name, encode_pdf(&plan).map_err(ExportError::pdf_message)?),
+                        Source::Page((name, plan)) => {
+                            let bytes = if mode == plan.mode() {
+                                encode_pdf(&plan)
+                            } else {
+                                plan.replan(mode).and_then(|p| encode_pdf(&p))
+                            };
+                            (name, bytes.map_err(ExportError::pdf_message)?)
+                        }
                         Source::Collection(collection) => {
-                            let (name, plan) = collection.plan()?;
+                            let (name, plan) = collection.plan_for(mode)?;
                             if plan.pages().len() > 1 {
                                 let _ = send.send(Update::Pages(plan.pages().len()));
                             }

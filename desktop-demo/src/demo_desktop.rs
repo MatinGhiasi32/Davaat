@@ -6,7 +6,7 @@ use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::{Bitmap, Error as BitmapError, GuideRows, Renderer, BASE_PAGE_SCALE, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
 use crate::demo_ui::{Act, Box2, Chrome, Form, FormKind, Geometry, Metrics, Panel, Swatch, ROWS};
-use crate::demo_lifecycle::SelectionAction;
+use crate::demo_lifecycle::{Eraser, SelectionAction};
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Hold, Kind, Life, Loss, Missed, Notice, Owner, PaintProbe, PaintTag, PenDownVeto, PenFailure, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
 use crate::demo_view::{ViewSample, Viewport};
 use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
@@ -15,8 +15,9 @@ use crate::demo_lifecycle::{PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{ControlList, ListReply};
 use nightink::demo_bridge::{LibraryResult, TryError};
 use nightink::demo_presets::PenPalette;
+use nightink::export_layout::ExportMode;
 use nightink::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryRow, Placement, MAX_LIBRARY_NAME_BYTES};
-use nightink::model::Id;
+use nightink::model::{Id, Look};
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -96,7 +97,7 @@ impl Browser {
         self.list.controls_create(self.query(), self.kind(), current)
     }
     fn shown_status(&self) -> &'static str { if self.status.is_empty() { self.query_status } else { self.status } }
-    fn scene(&self, geometry: Geometry, palette: Option<&PenPalette>, eraser: bool, lasso: bool, ink_selected: bool, can_paste: bool, unavailable: Option<&'static str>) -> Chrome {
+    fn scene(&self, geometry: Geometry, pdf_mode: ExportMode, palette: Option<&PenPalette>, paper: Look, eraser: Eraser, lasso: bool, ink_selected: bool, can_paste: bool, unavailable: Option<&'static str>) -> Chrome {
         let controls_only = palette.is_none();
         let controls_create = if controls_only && unavailable.is_none() { self.controls_create(None) }
             else if controls_only { self.list.snapshot().and_then(|s| s.page).and_then(|p| self.controls_create(Some(p))) }
@@ -110,7 +111,7 @@ impl Browser {
             FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent))));
         Panel {
             eraser, lasso, ink_selected, can_paste,
-            title, snapshot: self.list.snapshot(), palette, unavailable, status: self.shown_status(), form,
+            pdf_mode, title, snapshot: self.list.snapshot(), palette, paper, unavailable, status: self.shown_status(), form,
             trash: self.trash, can_create, prior_items: self.offset != 0, moving: self.moving.is_some(),
             moving_here: self.moving_here(), selected: self.selected.as_ref(),
         }.scene(geometry, self.panel_page)
@@ -461,6 +462,7 @@ impl<P: DesktopPort> Shell<P> {
         let mut mutation = None;
         match action {
             Act::History(_) | Act::PanelPage(_) => unreachable!("handled above"),
+            Act::SetPdfMode(mode) => self.pdf.mode = mode,
             Act::ExportPdf(root) => {
                 // No chrome redraw: exporting must not invalidate the next pen contact.
                 self.pdf.start(&mut self.life, hit.tag.generation, root);
@@ -499,11 +501,11 @@ impl<P: DesktopPort> Shell<P> {
             Act::Eraser => {
                 self.life.selection = None;
                 self.life.lasso_selected = false;
-                self.life.eraser_selected = true;
+                self.life.eraser.select();
             }
             Act::Lasso => {
                 self.life.selection = None;
-                self.life.eraser_selected = false;
+                self.life.eraser.selected = false;
                 self.life.lasso_selected = !self.life.lasso_selected;
             }
             Act::CopyInk => self.life.selection_action(SelectionAction::Copy(crate::clipboard_image::sequence())),
@@ -516,7 +518,7 @@ impl<P: DesktopPort> Shell<P> {
             }
             Act::Pen(slot) => {
                 self.life.lasso_selected = false;
-                self.life.eraser_selected = false;
+                self.life.eraser.selected = false;
                 mutation = Some(LibraryAction::SelectPen { slot });
             }
             Act::EditPen => self.browser.form(FormKind::Pen(palette), ""),
@@ -978,6 +980,7 @@ impl<P: DesktopPort> Shell<P> {
         };
         let Some(generation) = self.life.desired() else { return };
         let Some(palette) = self.life.transport().library_version().map(|v| v.palette.clone()) else { return };
+        let paper = self.life.transport().paper();
         let query = Visible { scope, generation, viewport: self.life.viewport(), width, height };
         let outline = self.life.selection_box(self.pt_per_dip());
         let px = self.px_per_dip();
@@ -986,7 +989,7 @@ impl<P: DesktopPort> Shell<P> {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
             let shown = cb.guides.shown_rows(query);
             self.life.snapshot(|port, preview| {
-                bitmap.paper = port.paper();
+                bitmap.paper = paper;
                 port.images(false).clone_into(&mut bitmap.images);
                 let frozen = busy || preview.is_some() || port.has_unverified_ink();
                 let ready = if frozen { None } else { port.page_guides(query) };
@@ -1034,7 +1037,7 @@ impl<P: DesktopPort> Shell<P> {
                     cb.painted.set(None);
                     cb.chrome_painted.set(None);
                     cb.controls_full_paint.set(None);
-                    *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, Some(&palette), self.life.eraser_selected,
+                    *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, Some(&palette), paper, self.life.eraser,
                         self.life.lasso_selected, self.life.selection.is_some(), self.life.can_paste(), None));
                     let tag = PaintTag { generation, raster };
                     let guide_key = authoritative.then_some(GuideKey { view: query, tag });
@@ -1132,7 +1135,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             cb.painted.set(None);
             cb.chrome_painted.set(None);
-            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, None, false, false, false, false, unavailable));
+            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, None, Look::default(), self.life.eraser, false, false, false, unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
             cb.guides.withdraw();
             cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas: geometry.canvas, controls_only: true, guide_key: None }));

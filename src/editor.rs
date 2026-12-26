@@ -536,10 +536,18 @@ impl Editor {
 
     /// Change just the guide-line kind, preserving all other paper keys (including unknown ones).
     pub fn set_lines(&mut self, lines: Lines, now: i64) -> Result<bool, EditError> {
+        self.change_paper(now, |style| style.set_lines(lines))
+    }
+
+    pub(crate) fn set_spacing(&mut self, spacing: f32, now: i64) -> Result<bool, EditError> {
+        self.change_paper(now, |style| style.set_spacing(spacing))
+    }
+
+    fn change_paper(&mut self, now: i64, change: impl FnOnce(&mut PageStyle)) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
         let id = self.page_id().ok_or(EditError::NoPage)?;
-        let edit = self.library.change(id, |n| n.style.set_lines(lines));
+        let edit = self.library.change(id, |n| change(&mut n.style));
         if edit.is_empty() { return Ok(false); }
         let ops = ops_of(&edit);
         let bytes = self.check_submission(&ops)?;
@@ -654,7 +662,7 @@ impl Editor {
     /// History never edits hierarchy, palette or selection. Existing ink stays bound to the
     /// original item/page IDs even when another page is displayed. Trash gates its replay
     /// without dropping the entry; restoration can make the original target usable again.
-    /// Existing set_lines entries are full Node images. Copy only their style onto the current
+    /// Paper edits are full Node images. Copy only their style onto the current
     /// node, and only from the exact expected paper preimage; a rename or reorder survives.
     fn history_targets_available(&self, edit: &[Change], undo: bool) -> bool {
         edit.iter().all(|change| match change {

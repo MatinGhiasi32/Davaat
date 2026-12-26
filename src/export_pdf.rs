@@ -1,9 +1,9 @@
-//! Dark A4 pages in the exact order, cut positions and stacking order of the display plan.
-use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
-use crate::export_layout::{ExportError, ExportPlan, Limit, SheetLayout};
+//! Dark pages in the exact order, cut positions and stacking order of the display plan.
+use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_WIDTH_PT};
+use crate::export_layout::{ExportError, ExportMode, ExportPlan, Limit, SheetLayout};
 use crate::ink::{radius, Sample, Stroke};
 use crate::image_asset::Picture;
-use crate::model::{Id, Lines};
+use crate::model::{Id, Lines, Look};
 use std::fmt::{self, Write};
 use std::sync::Arc;
 
@@ -98,7 +98,15 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
     // At most one extra form per 129 highlighter samples, in addition to the page objects.
     let mut offsets = Vec::with_capacity(count + 1);
     offsets.push(0); // xref entry 0 is permanently free
-    out.add(HEADER)?;
+    // The planner fits the whole sheet in a 14,400-unit MediaBox. Restore the
+    // original physical size with PDF 1.6 UserUnit only for oversized long pages.
+    // Older readers ignoring it still see the entire page, uniformly reduced.
+    let long = plan.mode() == ExportMode::Continuous;
+    if long && plan.sheets().any(|s| s.scale < 1.0) {
+        out.add(b"%PDF-1.6\n%\xd0\xd4\xc5\xd8\n")?;
+    } else {
+        out.add(HEADER)?;
+    }
     out.object(&mut offsets)?;
     out.write_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")?;
     out.object(&mut offsets)?;
@@ -118,12 +126,13 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         out.object(&mut offsets)?;
         write!(
             out,
-            concat!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.9} {:.9}] ",
-                "/Resources << /ExtGState << /HL 3 0 R >>"
-            ),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.9} {:.9}] ",
             sheet.width_pt, sheet.height_pt
         )?;
+        if long && sheet.scale < 1.0 {
+            write!(out, "/UserUnit {:.9} ", sheet.scale.recip())?;
+        }
+        out.write_str("/Resources << /ExtGState << /HL 3 0 R >>")?;
         if forms > 0 || plan.sheet_images(i).len() > 0 {
             out.write_str(" /XObject <<")?;
             for k in 0..forms {
@@ -145,7 +154,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         out.object(&mut offsets)?;
         write!(out, "<< /Length {} 0 R{OPEN}", stream + 1)?;
         let start = out.bytes.len();
-        paper(out, sheet, look.lines)?;
+        paper(out, sheet, look)?;
         for (k, image) in plan.sheet_images(i).enumerate() {
             let r = image.rect;
             let (x, y) = xy(sheet, r.x0.into(), r.y1.into());
@@ -290,14 +299,14 @@ fn xy(sheet: &SheetLayout, x: f64, y: f64) -> (f64, f64) {
 
 // Use the desktop's dark paper, not the dashed end-guide overlay. Keep the ruling
 // aligned with written y=0 after an early cut. The unused part of each sheet stays dark.
-fn paper(out: &mut Buffer, s: &SheetLayout, lines: Lines) -> fmt::Result {
+fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
     color(out, PAGE)?;
     rect(out, 0.0, 0.0, s.width_pt, s.height_pt)?;
-    if lines == Lines::Blank {
+    if look.lines == Lines::Blank {
         return Ok(());
     }
     let (left, top, bottom) = (s.source_left_pt, s.source_top_pt, s.end_y_pt);
-    let spacing = f64::from(RULE_SPACING_PT);
+    let spacing = f64::from(look.rule_spacing_pt());
     let half = f64::from(RULE_WIDTH_PT) * 0.5;
     let width = (s.source_right_pt - left) * s.scale;
     color(out, RULE)?;
@@ -308,7 +317,7 @@ fn paper(out: &mut Buffer, s: &SheetLayout, lines: Lines) -> fmt::Result {
         rect(out, 0.0, xy(s, left, y1).1, width, (y1 - y0) * s.scale)?;
         y += spacing;
     }
-    if lines == Lines::Grid {
+    if look.lines == Lines::Grid {
         let mut x = ((left - half) / spacing).ceil() * spacing;
         while x - half < s.source_right_pt {
             let x0 = (x - half).max(left);
@@ -583,7 +592,7 @@ pub(crate) mod tests {
         let (sheet, style, _) = plan.sheet_parts(0);
         let mut page = Buffer::default();
         let mut form = Buffer::default();
-        paper(&mut page, sheet, style.lines).unwrap();
+        paper(&mut page, sheet, style).unwrap();
         page.write_str(
             "q 64.000000000 0 0 64.000000000 30.000000000 737.890000000 cm /I0 Do Q\nq\n/HL gs\n",
         )
@@ -599,6 +608,93 @@ pub(crate) mod tests {
         assert_eq!(decoded[0], page.bytes);
         assert_eq!(decoded[1], form.bytes);
         assert_eq!(decoded[2], rgb);
+    }
+
+    fn dot(id: Id, x: f32, y: f32, highlighter: bool) -> Item {
+        Item::ink(id, id, Stroke {
+            samples: vec![Sample { x, y, p: 0.5 }],
+            highlighter,
+            width_pt: 2.,
+            color: [72, 4, 215],
+        })
+    }
+
+    #[test]
+    fn long_sheet_keeps_picture_highlight_and_ink_in_writing_coordinates() {
+        let mut dib = vec![0; 40];
+        dib[0] = 40;
+        dib[4] = 1;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib.extend([3, 2, 1, 0]);
+        let picture = crate::image_asset::parse_dib(&dib).unwrap();
+        let items = [
+            dot(1, 10., 20., false),
+            dot(2, 639., 2900., true),
+            Item::image(3, 3, 3, Rect::new((-20., 2800.), (80., 3000.))),
+        ];
+        let style = PageStyle::decode("size=640x14400;lines=grid;breaks=1000");
+        let doc = DocumentBuilder::default()
+            .push_page(7, &style, &items, Some(&[(3, picture.into())].into()))
+            .and_then(DocumentBuilder::finish)
+            .unwrap();
+        let a4 = plan(&doc, ExportMode::A4).unwrap();
+        let long = a4.replan(ExportMode::Continuous).unwrap();
+        assert!(a4.end_guides().len() > 1 && long.end_guides().is_empty());
+        let pdf = encode_pdf(&long).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Count 1 ") && text.contains("/ca 0.45"));
+        assert!(text.contains("/MediaBox [0 0 660.000000000 3036.500000000]"));
+        let decoded = streams(&pdf);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[1], [1, 2, 3]);
+        let page = std::str::from_utf8(&decoded[0]).unwrap();
+        assert!(page.starts_with("0.125490196 0.121568627 0.117647059 rg\n")); // dark paper
+        assert!(page.contains("19.625000000 0.000000000 0.750000000 3036.500000000 re f")); // grid x=0
+        assert!(page.contains("100.000000000 0 0 200.000000000 0.000000000 36.500000000 cm /I0 Do Q\nq\n/HL gs"));
+        let highlight = page.find("660.000 136.500 m\n").unwrap();
+        let pen = page.find("31.000 3016.500 m\n").unwrap();
+        assert!(page.find("/HL gs").unwrap() < highlight && highlight < pen);
+    }
+
+    #[test]
+    fn long_sheets_use_each_pages_own_spacing_to_the_last_rule() {
+        let doc = DocumentBuilder::default()
+            .push_page(7, &PageStyle::decode("lines=ruled;spacing=24"), &[dot(1, 50., 1700., false)], None)
+            .unwrap()
+            .push_page(8, &PageStyle::decode("lines=grid;spacing=42"), &[dot(2, 50., 1700., false)], None)
+            .and_then(DocumentBuilder::finish)
+            .unwrap();
+        let pdf = encode_pdf(&plan(&doc, ExportMode::Continuous).unwrap()).unwrap();
+        let decoded = streams(&pdf);
+        assert_eq!(decoded.len(), 2);
+        for (page, step) in decoded.iter().zip([24, 42]) {
+            let page = std::str::from_utf8(page).unwrap();
+            // Exclude the clipped half-rule at the top. Check every other horizontal line.
+            let rows = page.lines().filter(|s| s.ends_with(" 595.280000000 0.750000000 re f"));
+            let expected = (step..=1737).step_by(step).map(|y| {
+                format!("0.000000000 {:.9} 595.280000000 0.750000000 re f", 1737.5 - y as f64 - 0.375)
+            });
+            assert!(rows.eq(expected));
+            assert_eq!(page.contains("41.625000000 0.000000000 0.750000000 1737.500000000 re f"), step == 42);
+        }
+    }
+
+    #[test]
+    fn oversized_long_sheet_restores_physical_size_without_a_cut() {
+        let items = [dot(1, 40., 20., false), dot(2, 42., 28762.5, false)];
+        let doc = DocumentBuilder::default()
+            .push_page(7, &PageStyle::decode("size=600x800"), &items, None)
+            .and_then(DocumentBuilder::finish)
+            .unwrap();
+        let pdf = encode_pdf(&plan(&doc, ExportMode::Continuous).unwrap()).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.starts_with("%PDF-1.6") && text.contains("/Count 1 "));
+        assert!(text.contains("/MediaBox [0 0 300.000000000 14400.000000000] /UserUnit 2.000000000 "));
+        let decoded = streams(&pdf);
+        let page = std::str::from_utf8(&decoded[0]).unwrap();
+        assert!(page.contains("20.500 14390.000 m\n") && page.contains("21.500 18.750 m\n"));
     }
 
     #[test]

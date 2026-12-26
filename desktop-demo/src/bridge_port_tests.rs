@@ -1877,9 +1877,54 @@ fn changing_paper_requires_paint_preserves_ink_and_survives_reopen() {
 }
 
 #[test]
+fn spacing_is_one_undo_step_and_survives_paper_changes_and_reopen() {
+    use nightink::model::Lines::*;
+    use History::*;
+    let temp = Temp::new();
+    let (mut life, owner, _) = open(&temp.path());
+    let tag = frame(&mut life).0;
+    assert!(!life.history(CycleSpacing));
+    paint(&mut life, tag, false);
+    genuine_lift(&mut life, 10);
+    settle(&mut life);
+    let (mut tag, ink, original) = frame(&mut life);
+    let mut now = 2_000;
+    for (action, lines, spacing) in [
+        (CycleSpacing, Ruled, 42.), (Undo, Ruled, 33.12), (Redo, Ruled, 42.),
+        (CyclePaper, Grid, 42.), (CycleSpacing, Grid, 24.), (CycleSpacing, Grid, 33.12),
+        (CycleSpacing, Grid, 42.), (CyclePaper, Blank, 42.), (CyclePaper, Ruled, 42.),
+    ] {
+        paint(&mut life, tag, false);
+        assert!(life.history(action));
+        life.drive();
+        now += 1_000;
+        settle_at(&mut life, now);
+        let (fresh, strokes, pixels) = frame(&mut life);
+        tag = fresh;
+        assert_eq!(strokes, ink);
+        let paper = life.transport().paper();
+        assert_eq!((paper.lines, paper.spacing), (lines, spacing));
+        if action == Undo { assert_eq!(pixels, original); }
+        let rule = |x: usize, y: usize| pixels[(96*y+x)*4..(96*y+x+1)*4] == [0x57, 0x3b, 0x13, 0];
+        for at in [24, 33, 42] {
+            assert_eq!(rule(12, at), lines != Blank && at == spacing as usize);
+            assert_eq!(rule(at, 12), lines == Grid && at == spacing as usize);
+        }
+    }
+    quit(life, owner);
+    let (mut reopened, owner, _) = open(&temp.path());
+    assert_eq!(frame(&mut reopened).1, ink);
+    assert_eq!(reopened.transport().paper().spacing, 42.);
+    quit(reopened, owner);
+}
+
+#[test]
 fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
     use crate::demo_lifecycle::{PenMessage, PenRead};
-    for (pen, selected) in [(true, false), (true, true), (false, true)] {
+    for (pen, selected, whole) in [
+        (true, false, false), (true, true, false), (false, true, false),
+        (true, false, true), (true, true, true), (false, true, true),
+    ] {
         let t = Temp::new();
         let (mut life, owner, _) = open(&t.path());
         let tag = frame(&mut life).0;
@@ -1888,7 +1933,9 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         settle(&mut life);
         let (tag, start, _) = frame(&mut life);
         paint(&mut life, tag, false);
-        life.eraser_selected = selected;
+        life.eraser.select();
+        if whole { life.eraser.select(); }
+        if !selected { life.eraser.selected = false; } // Switch back to a pen before using its eraser end.
         let send = |life: &mut Life<BridgePort>, kind, tick, loss| {
             life.pump_before(Before::default());
             let mut p = mouse(kind, tick, 22.);
@@ -1921,9 +1968,9 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         settle(&mut life);
         assert_eq!(life.transport().take_page_edit_reply(), Some(Ok(vec![])));
         let (tag, cut, _) = frame(&mut life);
-        assert_eq!(cut.len(), 2);
+        if whole { assert!(cut.is_empty()); } else { assert_eq!(cut.len(), 2); }
         paint(&mut life, tag, false);
-        life.eraser_selected = false;
+        life.eraser.selected = false;
         genuine_lift(&mut life, 50);
         settle(&mut life);
         let (tag, added, _) = frame(&mut life);
@@ -1939,8 +1986,58 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         quit(life, owner);
         let (mut reopened, owner, _) = open(&t.path());
         assert_eq!(frame(&mut reopened).1, cut);
+        assert!(!reopened.eraser.whole);
         quit(reopened, owner);
     }
+}
+
+#[test]
+fn whole_eraser_crosses_a_picture_and_undo_restores_pen_and_highlighter_together() {
+    use crate::ink::Sample;
+    use nightink::editor::{CloseOutcome, Editor};
+    let t = Temp::new();
+    let mut editor = Editor::open(&t.path(), 0).unwrap();
+    for (id, y, highlighter) in [(1, 10., false), (2, 32., false), (3, 64., true)] {
+        let token = editor.reserve_contact(id, 0).unwrap();
+        let samples = [10., 86.].map(|x| Sample { x, y, p: 0.5 }).to_vec();
+        let stroke = Stroke { samples, color: [15, 45, 75], highlighter, width_pt: 3. };
+        editor.accept_stroke(token, stroke, 0).unwrap();
+        assert_eq!(editor.flush(0).waiting_ops, 0);
+    }
+    assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+
+    let (mut life, owner, _) = open(&t.path());
+    let (tag, start, _) = frame(&mut life);
+    assert_eq!(start.len(), 3);
+    paint(&mut life, tag, false);
+    let mut dib = vec![0u8; 40];
+    dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+    dib.extend([1, 2, 3, 0]);
+    assert!(life.paste(nightink::image_asset::parse_dib(&dib).unwrap()));
+    settle(&mut life);
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    life.eraser.select();
+    life.eraser.select();
+    // Two segments through the centre of the 96-point view, right over the paste.
+    for (kind, tick, y) in [(Kind::Down, 10, 22.), (Kind::Move, 11, 48.), (Kind::Up, 12, 72.)] {
+        life.pump_before(Before::default());
+        let mut p = mouse(kind, tick, 48.);
+        p.point.as_mut().unwrap().y = y;
+        life.packet(p);
+        life.pump_after(After::default());
+        life.finish_eraser();
+    }
+    settle(&mut life);
+    let (tag, remaining, _) = frame(&mut life);
+    assert_eq!(remaining, start[..1]);
+    assert_eq!(life.transport().images(false)[0].picture.pixels(), &[[3, 2, 1]]);
+    paint(&mut life, tag, false);
+    assert!(life.history(History::Undo));
+    settle(&mut life);
+    assert_eq!(frame(&mut life).1, start);
+    assert_eq!(life.transport().images(false).len(), 1);
+    quit(life, owner);
 }
 
 #[test]

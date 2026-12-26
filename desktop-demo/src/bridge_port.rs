@@ -634,6 +634,7 @@ impl Port for BridgePort {
                             History::Undo => Direction::Undo,
                             History::Redo => Direction::Redo,
                             History::CyclePaper => Direction::CyclePaper,
+                            History::CycleSpacing => Direction::CycleSpacing,
                         };
                         self.bridge.try_history_checked(dir, self.now(), admit_history_frame)
                     }
@@ -1309,6 +1310,49 @@ mod admission_tests {
         release.send(()).unwrap();
         wait(|| (!export.status().starts_with("Exporting")).then_some(()));
         assert_eq!(export.status(), "Saved to NightInkExports\\First.pdf");
+        close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
+    }
+
+    #[test]
+    fn long_pdf_mode_applies_to_the_open_page_section_and_notebook() {
+        use crate::demo_lifecycle::Life;
+        use crate::pdf_export::PdfExport;
+        use nightink::export_layout::ExportMode;
+        let tmp = Temp::new();
+        let path = tmp.path();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let mut ink = mark([100.]);
+        ink.width_pt = 2.;
+        ink.samples[0].y = 1700.;
+        let token = editor.reserve_contact(1, 1).unwrap();
+        editor.accept_stroke(token, ink, 2).unwrap();
+        assert!(matches!(editor.close(700), CloseOutcome::Closed(r) if r.clean()));
+        let db = Db::open_existing(&path).unwrap();
+        let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+        let section = db.int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+        db.run("INSERT INTO node VALUES(100,?,3,'Blank',1,0,'',0,0,NULL,'')", &[section.into()]).unwrap();
+        drop(db);
+        let (mut port, owner) = open(&path);
+        let (paint, _, _) = frame(&mut port, 1, 800);
+        assert!(port.commit_presentation(paint));
+        let a4 = wait(|| port.pdf_page(1).ok()).1;
+        assert_eq!(a4.sheets().len(), 3);
+        let mut life = Life::new(port.scope().unwrap(), Viewport::new(4.0 / 3.0, 0.0).unwrap(), port);
+        life.show(1);
+        let mut export = PdfExport::default();
+        assert_eq!(export.mode, ExportMode::A4);
+        export.mode = ExportMode::Continuous;
+        for (root, count) in [(None, 1), (Some(section), 2), (Some(book), 2)] {
+            export.start_with(&mut life, 1, root, move |_, bytes| {
+                let pdf = String::from_utf8_lossy(bytes);
+                assert!(pdf.contains(&format!("/Count {count} ")));
+                assert!(pdf.contains("/MediaBox [0 0 595.280000000 1737.500000000]"));
+                Ok("Long.pdf".into())
+            });
+            wait(|| (!export.status().starts_with("Exporting")).then_some(()));
+            assert_eq!(export.status(), "Saved to NightInkExports\\Long.pdf");
+        }
+        assert_eq!(life.transport().pdf_page(1).unwrap().1.end_guides(), a4.end_guides());
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
     }
 

@@ -37,7 +37,7 @@ pub struct Token { pub scope: Scope, pub serial: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket { pub token: Token, pub attempt: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum History { Undo, Redo, CyclePaper }
+pub enum History { Undo, Redo, CyclePaper, CycleSpacing }
 
 #[derive(Debug, PartialEq)]
 pub enum Edit { Ink(Stroke), History(History), Paste(std::sync::Arc<nightink::image_asset::Picture>) }
@@ -173,6 +173,15 @@ pub enum Close { Open, AwaitingDispatch, AwaitingContact, ConfirmCancellation, R
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitReason { RequestedHandoff, LoopFailed, WindowDestroyed }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Eraser { pub selected: bool, pub whole: bool }
+impl Eraser {
+    pub(crate) fn select(&mut self) {
+        if self.selected { self.whole = !self.whole; }
+        self.selected = true;
+    }
+}
+
 pub struct Life<P: Port> {
     port: P,
     scope: Option<Scope>,
@@ -180,7 +189,7 @@ pub struct Life<P: Port> {
     seq: u64,
     view: DemoView,
     contact: Option<Bound>,
-    pub(crate) eraser_selected: bool,
+    pub(crate) eraser: Eraser,
     eraser_trail: Option<Stroke>,
     pub(crate) lasso_selected: bool,
     pub(crate) selection: Option<Selection>,
@@ -225,7 +234,7 @@ impl<P: Port> Life<P> {
     fn new_inner(scope: Option<Scope>, recovery_opening: Option<(u64,u64)>, viewport: Viewport, port: P) -> Self {
         Self {
             port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
-            eraser_selected: false, eraser_trail: None,
+            eraser: Eraser::default(), eraser_trail: None,
             lasso_selected: false, selection: None, lasso_lift: None, clipboard: None, after_edit: AfterEdit::Clear,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
@@ -776,7 +785,7 @@ impl<P: Port> Life<P> {
             return;
         }
         // A destructive tool is fixed at Down. Do not reserve an ink ID or send its preview as ink.
-        if p.buttons.eraser || (self.eraser_selected && self.selection.is_none() && !p.buttons.barrel) {
+        if p.buttons.eraser || (self.eraser.selected && self.selection.is_none() && !p.buttons.barrel) {
             if !self.idle_for_library() { self.miss(Missed::EditorBusy, Notice::Busy); return; }
             self.eraser_trail = Some(Stroke { samples: vec![], color: crate::defaults::PAGE, width_pt: 12.0, highlighter: false });
             if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
@@ -1017,7 +1026,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         let edit = nightink::page_edit::PageEdit::Erase {
             path: trail.samples.into_iter().map(|p| (p.x, p.y)).collect(),
             radius_pt: trail.width_pt / 2.0,
-            whole: false,
+            whole: self.eraser.whole,
         };
         self.submit_page_edit(edit, AfterEdit::Clear);
     }
@@ -1037,7 +1046,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                     }
                     AfterEdit::Recolor => {
                         self.lasso_selected = false;
-                        self.eraser_selected = false;
+                        self.eraser.selected = false;
                         self.selection = None;
                     }
                     AfterEdit::Clear => self.selection = None,

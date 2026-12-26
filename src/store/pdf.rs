@@ -107,7 +107,7 @@ impl Snapshot {
         Ok((style, stacking_order(items)))
     }
 
-    pub(crate) fn plan(self) -> Result<(String, CollectionPlan), String> {
+    pub(crate) fn plan(self, mode: ExportMode) -> Result<(String, CollectionPlan), String> {
         let ids = self.page_ids().map_err(|_| "Could not list pages for PDF")?;
         if ids.is_empty() {
             return Err(if self.kind == Kind::Section { "This section has no pages" }
@@ -126,7 +126,7 @@ impl Snapshot {
             doc = doc.push_page(id, &style, &items, None).map_err(describe)?;
         }
         let doc = doc.finish().map_err(ExportError::pdf_message)?;
-        let layout = plan(&doc, ExportMode::A4).map_err(|error| message(self.kind, error))?;
+        let layout = plan(&doc, mode).map_err(|error| message(self.kind, error))?;
         // Only collections with pictures need this same snapshot through encoding.
         let pictures = (0..layout.sheets().len()).any(|i| layout.sheet_images(i).len() != 0);
         let db = pictures.then_some(self.db);

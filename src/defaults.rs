@@ -39,6 +39,8 @@ pub const RULE: [u8; 3] = rgb(0x133B57);
 pub const MARGIN: [u8; 3] = rgb(0x910000);
 /// Distance between rule lines, in points (1/72 inch).
 pub const RULE_SPACING_PT: f32 = 33.12;
+pub const NARROW_SPACING_PT: f32 = 24.0;
+pub const WIDE_SPACING_PT: f32 = 42.0;
 pub const MARGIN_X_PT: f32 = 37.5;
 /// Rule and margin lines are 2 physical pixels at 200% scaling.
 pub const RULE_WIDTH_PT: f32 = 0.75;

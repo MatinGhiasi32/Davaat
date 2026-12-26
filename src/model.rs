@@ -172,6 +172,11 @@ impl Default for Look {
 }
 
 impl Look {
+    /// A Look can also be constructed directly. Never step a drawing loop by unchecked data.
+    pub fn rule_spacing_pt(&self) -> f32 {
+        if good_spacing(&self.spacing) { self.spacing } else { defaults::RULE_SPACING_PT }
+    }
+
     /// The keys this version knows, with the values as they are stored.
     fn known(&self) -> [(&'static str, String); 6] {
         let lines = match self.lines {

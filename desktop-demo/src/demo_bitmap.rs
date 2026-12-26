@@ -4,7 +4,7 @@
 //! highlighters. Binary coverage uses pixel centers; there is no production smoothing here.
 //! Highlighters blend once per stroke and all go behind opaque ink, including the draft overlay.
 
-use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
+use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_WIDTH_PT};
 use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
 use nightink::image_asset::{Picture, PlacedImage};
@@ -194,7 +194,7 @@ impl Bitmap {
 // coverage offsets are local to the band. Each band replays the same two ordered layers.
 struct Band<'a> {
     layout: Layout,
-    lines: Lines,
+    paper: Look,
     rows: Range<usize>,
     bytes: &'a mut [u8],
     ink_rows: &'a mut GuideRows,
@@ -203,12 +203,12 @@ struct Band<'a> {
 impl Band<'_> {
     fn guides(&mut self, view: Viewport, rows: &GuideRows) {
         let scale = view.scale();
-        let spacing = f64::from(RULE_SPACING_PT);
+        let spacing = f64::from(self.paper.rule_spacing_pt());
         let step = spacing * scale;
         let half_line = (f64::from(RULE_WIDTH_PT) * scale).max(1.0) / 2.0;
         let margin_x = (f64::from(MARGIN_X_PT) - view.scroll_x_pt()) * scale;
         let w = self.layout.w;
-        let margin = if self.lines == Lines::Ruled {
+        let margin = if self.paper.lines == Lines::Ruled {
             pixels(margin_x - half_line, margin_x + half_line, w)
         } else { 0..0 };
         let paper = bgrx(PAGE);
@@ -219,12 +219,12 @@ impl Band<'_> {
             let phase = pt.rem_euclid(spacing) * scale;
             step >= 4.0 && phase.min(step - phase) <= half_line
         };
-        let columns: Vec<usize> = if self.lines == Lines::Grid {
+        let columns: Vec<usize> = if self.paper.lines == Lines::Grid {
             (0..w as usize).filter(|&x| on_rule(view.scroll_x_pt(), x)).collect()
         } else { Vec::new() };
         for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + y;
-            let ruled = self.lines != Lines::Blank && on_rule(view.scroll_y_pt(), y);
+            let ruled = self.paper.lines != Lines::Blank && on_rule(view.scroll_y_pt(), y);
             let line_color = if ruled { rule } else { paper };
             let pixels = row.as_chunks_mut::<4>().0;
             pixels.fill(line_color);
@@ -596,7 +596,7 @@ impl PictureLayer {
             keys.try_reserve_exact(images.len()).ok()?;
             keys.extend(images.iter().map(|i| (i.id, i.z, i.rect, Arc::downgrade(&i.picture))));
             bitmap.ink_rows = GuideRows::default();
-            Band { layout, lines: paper.lines, rows: 0..layout.h as usize,
+            Band { layout, paper, rows: 0..layout.h as usize,
                 bytes: &mut bitmap.bytes, ink_rows: &mut bitmap.ink_rows }
                 .background(view, rows, images);
             *cache = Some(Self { view, paper, rows: rows.clone(), images: keys, bitmap });
@@ -719,12 +719,12 @@ impl Renderer {
                     thread::available_parallelism().map_or(1, |n| n.get().min(MAX_BANDS))
                 } else { 1 };
                 let cached = PictureLayer::prepare(&mut self.background, layout, view, self.paper, rows, &self.images);
-                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper.lines, &self.images, cached)
+                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper, &self.images, cached)
             }
             RasterPlan::Legacy(legacy, legacy_view) => {
                 self.background = None;
                 let mut low = Bitmap::new(legacy)?;
-                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper.lines, &self.images, None)?;
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper, &self.images, None)?;
                 target.expand_legacy(&low, view.scale() / BASE_PAGE_SCALE);
                 // Keep guide rows in client pixels even when the ink needed a lower-resolution
                 // pass. As with late updates, never paint over an occupied row.
@@ -739,7 +739,7 @@ impl Renderer {
     }
 
     fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
-        strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, lines: Lines, images: &[PlacedImage],
+        strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, paper: Look, images: &[PlacedImage],
         cached: Option<&Bitmap>,
     ) -> Result<usize, Error> {
         let layout = target.layout;
@@ -766,7 +766,7 @@ impl Renderer {
                     words = rest;
                     let strokes = strokes.clone();
                     let paint = move || {
-                        let mut band = Band { layout, lines, rows: first..end, bytes, ink_rows };
+                        let mut band = Band { layout, paper, rows: first..end, bytes, ink_rows };
                         *result = band.draw(view, images, strokes, coverage, budget, rows, cached);
                     };
                     if end == layout.h as usize {
@@ -788,7 +788,7 @@ impl Renderer {
             // A spawn failed. All started threads have joined; draw() resets the entire
             // background and mask before replaying on the caller, including partial bands.
         }
-        Band { layout, lines, rows: 0..layout.h as usize, bytes: &mut target.bytes, ink_rows: &mut target.ink_rows }
+        Band { layout, paper, rows: 0..layout.h as usize, bytes: &mut target.bytes, ink_rows: &mut target.ink_rows }
             .draw(view, images, strokes, mask, budget, rows, cached)
     }
 
@@ -874,7 +874,7 @@ mod tests {
                 MAX_INK_WORK,
                 &GuideRows::default(),
                 3,
-                r.paper.lines,
+                r.paper,
                 &r.images,
                 None,
             )
@@ -912,7 +912,7 @@ mod tests {
             for overlay in [Some(&draft), None] {
                 r.render_with_rows(width, height, v, &[&mark], overlay, rows).unwrap();
                 Renderer::draw(&mut full, &mut vec![], v, [&mark].into_iter().chain(overlay),
-                    MAX_INK_WORK, rows, 1, r.paper.lines, &r.images, None).unwrap();
+                    MAX_INK_WORK, rows, 1, r.paper, &r.images, None).unwrap();
                 let front = r.front().unwrap();
                 assert_eq!(front.bytes(), full.bytes());
                 assert_eq!(front.ink_rows, full.ink_rows);
@@ -932,6 +932,13 @@ mod tests {
         let redraw = |r: &mut Renderer, rows: &GuideRows| check(r, v, 207, 143, rows);
         r.paper.lines = Lines::Grid;
         redraw(&mut r, &rows);
+        let normal = r.front().unwrap().bytes().to_vec();
+        r.paper.spacing = crate::defaults::NARROW_SPACING_PT;
+        redraw(&mut r, &rows);
+        assert_ne!(r.front().unwrap().bytes(), normal);
+        r.paper.spacing = crate::defaults::RULE_SPACING_PT;
+        redraw(&mut r, &rows);
+        assert_eq!(r.front().unwrap().bytes(), normal);
         rows.insert(3);
         rows.insert(50);
         redraw(&mut r, &rows);
@@ -956,7 +963,7 @@ mod tests {
         let cached = &r.background.as_ref().unwrap().bitmap;
         let mut parallel = Bitmap::new(cached.layout).unwrap();
         Renderer::draw(&mut parallel, &mut vec![], v, [&mark].into_iter(),
-            MAX_INK_WORK, &rows, 3, r.paper.lines, &r.images, Some(cached)).unwrap();
+            MAX_INK_WORK, &rows, 3, r.paper, &r.images, Some(cached)).unwrap();
         assert_eq!(parallel.bytes(), r.front().unwrap().bytes());
         assert_eq!(parallel.ink_rows, r.front().unwrap().ink_rows);
         r.images.clear();
@@ -966,9 +973,9 @@ mod tests {
     #[test]
     fn bands_match_scalar_pixels_and_late_guide_footprints() {
         // Pre-banding reference: test every candidate, then blend once per stroke.
-        fn scalar(layout: Layout, v: Viewport, ink: &[&Stroke], rows: &GuideRows, lines: Lines) -> Bitmap {
+        fn scalar(layout: Layout, v: Viewport, ink: &[&Stroke], rows: &GuideRows, paper: Look) -> Bitmap {
             let mut frame = Bitmap::new(layout).unwrap();
-            Band { layout, lines, rows: 0..layout.h as usize, bytes: &mut frame.bytes, ink_rows: &mut frame.ink_rows }
+            Band { layout, paper, rows: 0..layout.h as usize, bytes: &mut frame.bytes, ink_rows: &mut frame.ink_rows }
                 .guides(v, &GuideRows::default());
             frame.page_ends(rows);
             let mut seen = vec![false; layout.bytes / 4];
@@ -1022,8 +1029,9 @@ mod tests {
             let mut frame = Bitmap::new(layout).unwrap();
             for ink in [&[&line, &wash, &tap, &draft, &wash][..], &[&tap], &[&line, &draft], &[]] {
                 for (lines, bands) in [Lines::Ruled, Lines::Grid, Lines::Blank].into_iter().flat_map(|l| [1, 3, MAX_BANDS].map(|b| (l, b))) {
-                    let expected = scalar(layout, v, ink, &rows, lines);
-                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, lines, &[], None).unwrap();
+                    let paper = Look { lines, ..Look::default() };
+                    let expected = scalar(layout, v, ink, &rows, paper);
+                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, paper, &[], None).unwrap();
                     assert_eq!(used, candidate_work(layout, v, ink));
                     assert_eq!(frame.ink_rows, expected.ink_rows);
                     assert!(frame.bytes == expected.bytes, "{w}x{h}, {bands} bands, {} strokes", ink.len());
@@ -1214,6 +1222,30 @@ mod tests {
         let expected = frame.bytes().to_vec();
         r.render(43, 40, view(0.0), &[], None).unwrap();
         assert_eq!(r.front().unwrap().bytes(), expected);
+    }
+
+    #[test]
+    fn invalid_spacing_draws_default_bytes_without_repairing_the_style() {
+        use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        use nightink::model::PageStyle;
+        let pdf = |style: &PageStyle| {
+            let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style, items: &[] }]).unwrap();
+            nightink::export_pdf::encode_pdf(&plan(&doc, ExportMode::A4).unwrap()).unwrap()
+        };
+        let mut r = Renderer::default();
+        let draw = |r: &mut Renderer| r.render(96, 96, view(0.), &[], None).unwrap();
+        draw(&mut r);
+        let pixels = r.front().unwrap().bytes().to_vec();
+        let default_pdf = pdf(&PageStyle::default());
+        for spacing in [33.12, f32::NAN, f32::INFINITY, -1., 0., 1e-30] {
+            let raw = format!("spacing={spacing};future=keep");
+            let style = PageStyle::decode(&raw);
+            assert_eq!(pdf(&style), default_pdf);
+            assert!(style.encode().starts_with(&raw));
+            r.paper.spacing = spacing; // Bypass the decoder as well.
+            draw(&mut r);
+            assert_eq!(r.front().unwrap().bytes(), pixels);
+        }
     }
 
     fn a4_ends(strokes: &[Stroke]) -> PageGuides {

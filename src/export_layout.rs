@@ -17,7 +17,7 @@ pub const MAX_TOTAL_SAMPLES: usize = 1_048_576; // 30 dense A4 heights at ~33k s
 pub const MAX_COORD_PT: f32 = 16_777_216.0;
 pub const MAX_WIDTH_PT: f32 = 512.0; // same upper bound as the editor
 pub const MIN_WIDTH_PT: f32 = 0.001; // reject unrepresentably fine ink rather than silently dropping it
-pub const MAX_PDF_SIDE_PT: f64 = 14_400.0; // PDF 1.4, no /UserUnit
+pub const MAX_PDF_SIDE_PT: f64 = 14_400.0; // maximum MediaBox side in PDF user units
 const MIN_PDF_SIDE_PT: f64 = 3.0;
 pub(crate) const MAX_STYLE_PER_PAGE: usize = 256 * 1024;
 const MAX_STYLE_TOTAL: usize = 4 * 1024 * 1024;
@@ -27,8 +27,9 @@ const MAX_HINTS_TOTAL: usize = 16_384;
 const MAX_KEEP_TOTAL: usize = 65_536;
 const CLEARANCE_PT: f64 = 0.5;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ExportMode {
+    #[default]
     A4,
     Continuous,
 }
@@ -463,6 +464,11 @@ pub struct ExportPlan {
 }
 
 impl ExportPlan {
+    /// Reuse the complete validated snapshot, without changing the displayed A4 guides.
+    pub fn replan(&self, mode: ExportMode) -> Result<Self, ExportError> {
+        plan(&self.document, mode)
+    }
+
     pub fn mode(&self) -> ExportMode {
         self.mode
     }
@@ -561,7 +567,9 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
             ExportMode::Continuous => {
                 let left = page.protected.iter().fold(0.0f64, |x, b| x.min(b.x0));
                 let right = page.protected.iter().fold(nominal_w, |x, b| x.max(b.x1));
-                let bottom = nominal_h.max(end_of_ink);
+                // Protected spans include images and the full stroke radii. Keep a blank
+                // page at its paper size; otherwise leave half an inch below the last mark.
+                let bottom = if page.protected.is_empty() { nominal_h } else { end_of_ink + 36.0 };
                 let (w, h) = (right - left, bottom - span_top);
                 let scale = 1.0f64.min(MAX_PDF_SIDE_PT / w.max(h));
                 let media_side = |dimension: f64, other: f64| {

@@ -1,11 +1,13 @@
 //! DPI metrics and the browser's pure, paged panel layout. Each cell has one physical-pixel
 //! rectangle: the shell paints it and uses that very rectangle for its occurrence hit map.
 
-use crate::demo_lifecycle::History;
+use crate::defaults::{NARROW_SPACING_PT, RULE_SPACING_PT, WIDE_SPACING_PT};
+use crate::demo_lifecycle::{Eraser, History};
 use crate::demo_view::{ViewSample, MAX_SCALE, MIN_SCALE};
 use nightink::demo_presets::PenPalette;
+use nightink::export_layout::ExportMode;
 use nightink::library::{LibraryAction, LibraryKind, LibraryRow, LibrarySnapshot, Placement};
-use nightink::model::{hex, Id, PenKind};
+use nightink::model::{hex, Id, Lines, Look, PenKind};
 
 mod preset;
 
@@ -74,7 +76,7 @@ pub(crate) enum Act {
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
     Eraser, Lasso, CopyInk, PasteInk, DeleteInk,
-    Pen(usize), EditPen, Preset(preset::Edit), ExportPdf(Option<Id>), PanelPage(usize),
+    Pen(usize), EditPen, Preset(preset::Edit), SetPdfMode(ExportMode), ExportPdf(Option<Id>), PanelPage(usize),
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen(PenPalette), Delete(Id) }
 pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16> }
@@ -124,10 +126,12 @@ impl Row {
 }
 
 pub(crate) struct Panel<'a> {
-    pub eraser: bool,
+    pub eraser: Eraser,
+    pub paper: Look,
     pub lasso: bool,
     pub ink_selected: bool,
     pub can_paste: bool,
+    pub pdf_mode: ExportMode,
     pub title: String,
     pub snapshot: Option<&'a LibrarySnapshot>,
     pub palette: Option<&'a PenPalette>,
@@ -199,13 +203,17 @@ impl Panel<'_> {
         let controls_only = self.palette.is_none();
         let pageless = controls_only && self.unavailable.is_none();
         let mut heading = Row::new(BUTTON_H);
-        heading.put(8, 138, &self.title, None);
-        heading.put(144, 212, "Undo", (!controls_only).then_some(Act::History(History::Undo)));
-        heading.put(218, 286, "Redo", (!controls_only).then_some(Act::History(History::Redo)));
+        heading.put(8, 76, "Undo", (!controls_only).then_some(Act::History(History::Undo)));
+        heading.put(82, 150, "Redo", (!controls_only).then_some(Act::History(History::Redo)));
+        let (label, next) = match self.pdf_mode {
+            ExportMode::A4 => ("PDF: A4", ExportMode::Continuous),
+            ExportMode::Continuous => ("PDF: long", ExportMode::A4),
+        };
+        heading.put(156, 286, label, (!controls_only).then_some(Act::SetPdfMode(next)));
         let collection = self.selected.filter(|row| row.kind != LibraryKind::Page);
         let label = if collection.is_some() { "Export page" } else { "Export PDF" };
         heading.put(292, 416, label, (!controls_only).then_some(Act::ExportPdf(None)));
-        let mut rows = vec![heading];
+        let mut rows = vec![heading, Row::info(&self.title)];
         if let Some(snapshot) = self.snapshot {
             if snapshot.rows.is_empty() {
                 rows.push(Row::info(if self.trash { "Recycle bin is empty" }
@@ -268,17 +276,23 @@ impl Panel<'_> {
             rows.push(management);
         }
         let mut pens = Row::new(BUTTON_H);
-        pens.put(8, 88, if self.ink_selected { "Recolour" } else { "Pens" }, None);
-        pens.put(94, 184, if self.lasso { "*Lasso" } else { "Lasso" }, Some(Act::Lasso));
-        pens.put(190, 294, if self.eraser { "*Eraser" } else { "Eraser" }, Some(Act::Eraser));
-        pens.put(300, 416, "Edit preset", Some(Act::EditPen));
+        pens.put(8, 80, if self.ink_selected { "Recolour" } else { "Pens" }, None);
+        pens.put(84, 154, if self.lasso { "*Lasso" } else { "Lasso" }, Some(Act::Lasso));
+        let eraser = match (self.eraser.selected, self.eraser.whole) {
+            (false, false) => "Eraser",
+            (false, true) => "Eraser: whole",
+            (true, false) => "*Eraser: part",
+            (true, true) => "*Eraser: whole",
+        };
+        pens.put(158, 302, eraser, Some(Act::Eraser));
+        pens.put(306, 416, "Edit preset", Some(Act::EditPen));
         rows.push(pens);
         for (group, presets) in palette.presets().chunks(8).enumerate() {
             let mut choices = Row::new(BUTTON_H);
             for (col, pen) in presets.iter().enumerate() {
                 let i = group * 8 + col;
                 let x = 8 + col as i32 * 51;
-                let selected = if !self.eraser && !self.lasso && !self.ink_selected && palette.selected() == i { "*" } else { "" };
+                let selected = if !self.eraser.selected && !self.lasso && !self.ink_selected && palette.selected() == i { "*" } else { "" };
                 choices.put(x, x + 47, format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1), Some(Act::Pen(i)));
                 choices.cells.last_mut().expect("new swatch").swatch = Some(Swatch::Line(pen.color));
             }
@@ -288,15 +302,28 @@ impl Panel<'_> {
         let mut selected = Row::new(BUTTON_H);
         if self.ink_selected {
             selected.put(8, 122, "Copy", Some(Act::CopyInk));
-            selected.put(128, 268, "Delete items", Some(Act::DeleteInk));
+            selected.put(128, 296, "Delete items", Some(Act::DeleteInk));
         } else {
-            selected.put(8, 268, if self.eraser { "Eraser on — choose a pen to write".into() }
-                else if self.lasso { "Lasso — circle ink or a picture".into() }
+            selected.put(8, 296, if self.eraser.selected {
+                if self.eraser.whole { "Whole strokes — tap Eraser for part".into() }
+                else { "Part — tap Eraser for whole strokes".into() }
+            } else if self.lasso { "Lasso — circle ink or a picture".into() }
                 else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
         }
-        if self.can_paste { selected.put(274, 342, "Paste", Some(Act::PasteInk)); }
-        selected.put(348, 416, "Paper", Some(Act::History(History::CyclePaper)));
+        if self.can_paste { selected.put(302, 416, "Paste", Some(Act::PasteInk)); }
         rows.push(selected);
+        let mut paper = Row::new(BUTTON_H);
+        paper.put(8, 160, "Paper", Some(Act::History(History::CyclePaper)));
+        if self.paper.lines != Lines::Blank {
+            let name = match self.paper.rule_spacing_pt() {
+                NARROW_SPACING_PT => "Narrow".into(),
+                RULE_SPACING_PT => "Normal".into(),
+                WIDE_SPACING_PT => "Wide".into(),
+                pt => format!("{pt:.2} pt"),
+            };
+            paper.put(166, 416, format!("Spacing: {name}"), Some(Act::History(History::CycleSpacing)));
+        }
+        rows.push(paper);
         rows
     }
 
@@ -344,7 +371,8 @@ mod tests {
 
     fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
-            eraser: false, lasso: false, ink_selected: false, can_paste: false,
+            eraser: Eraser::default(), paper: Look::default(), lasso: false, ink_selected: false, can_paste: false,
+            pdf_mode: ExportMode::default(),
             title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
             can_create: true, prior_items: true, moving: false, moving_here: false, selected: Some(&s.rows[1]),
@@ -403,6 +431,42 @@ mod tests {
     }
 
     #[test]
+    fn eraser_label_tracks_repeated_taps_and_the_pen_eraser_setting() {
+        let snap = fixture();
+        let narrow = [96, 120, 144, 168, 192].map(|dpi| (dpi, Metrics::new(dpi).px(320), Metrics::new(dpi).px(180)));
+        let mut eraser = Eraser::default();
+        let label = |eraser, expected: &str| {
+            for &(dpi, width, height) in SCREENS.iter().chain(&narrow) {
+                let geometry = Geometry::new(Metrics::new(dpi), width, height).unwrap();
+                for selected in [false, true] {
+                    let (buttons, _) = actions(|i| {
+                        let mut panel = normal(&snap);
+                        panel.eraser = eraser;
+                        panel.ink_selected = selected;
+                        panel.can_paste = selected;
+                        panel.scene(geometry, i)
+                    });
+                    for name in [expected, "Edit preset", "Paper", "Spacing: Normal"] {
+                        assert!(buttons.contains(name), "missing {name} at {dpi} DPI");
+                    }
+                    assert!(!buttons.contains("Cut"));
+                    for name in ["Copy", "Delete items", "Paste"] { assert_eq!(buttons.contains(name), selected); }
+                }
+            }
+        };
+        eraser.select();
+        label(eraser, "*Eraser: part");
+        eraser.select();
+        label(eraser, "*Eraser: whole");
+        eraser.selected = false;
+        label(eraser, "Eraser: whole");
+        eraser.select();
+        label(eraser, "*Eraser: whole");
+        eraser.select();
+        label(eraser, "*Eraser: part");
+    }
+
+    #[test]
     fn full_and_small_clients_keep_every_button_visible_and_exactly_hittable() {
         let snap = fixture();
         for &(dpi, width, height) in SCREENS {
@@ -412,7 +476,7 @@ mod tests {
             assert_eq!(m.font_px(), (16 * dpi / 96) as i32);
             assert_eq!(m.min_client(), (m.px(584), m.px(232)));
             let (all, pages) = actions(|i| normal(&snap).scene(geometry, i));
-            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Export PDF"] {
+            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Spacing: Normal", "Export PDF"] {
                 assert!(all.contains(name), "missing {name} at {dpi} DPI");
             }
             for id in 1..=ROWS {
@@ -423,7 +487,7 @@ mod tests {
             assert!(all.contains("Eraser"));
             assert!(all.contains("Make subpage") && all.contains("Make page"));
             assert!(all.contains("Lasso"));
-            assert_eq!(all.len(), 18 + 2 * ROWS + MAX_PRESETS);
+            assert_eq!(all.len(), 20 + 2 * ROWS + MAX_PRESETS);
             let (selected, _) = actions(|i| {
                 let mut panel = normal(&snap);
                 panel.ink_selected = true;
@@ -443,6 +507,14 @@ mod tests {
                 for name in ["Copy", "Delete items"] { assert_eq!(clipboard.contains(name), ink_selected); }
             }
             let first = normal(&snap).scene(geometry, 0);
+            let toggle = first.cells.iter().find(|c| c.text == "PDF: A4").unwrap();
+            let Some(Act::SetPdfMode(mode)) = toggle.action else { panic!("expected PDF toggle") };
+            let mut panel = normal(&snap);
+            panel.pdf_mode = mode;
+            let long = panel.scene(geometry, 0);
+            validate(&long);
+            let toggle = long.cells.iter().find(|c| c.text == "PDF: long").unwrap();
+            assert!(matches!(toggle.action, Some(Act::SetPdfMode(ExportMode::A4))));
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf(None)))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));
             for (name, direction) in [("Undo", History::Undo), ("Redo", History::Redo)] {
@@ -480,6 +552,21 @@ mod tests {
                 }
                 assert_eq!(targets, [("Export page".into(), None), ("Export PDF".into(), Some(2))]);
             }
+        }
+    }
+
+    #[test]
+    fn spacing_shows_the_current_size_except_on_blank_paper() {
+        let snap = fixture();
+        let geometry = Geometry::new(Metrics::new(192), 2880, 1920).unwrap();
+        for (lines, spacing, label) in [(Lines::Grid, 24., Some("Spacing: Narrow")),
+            (Lines::Ruled, 42., Some("Spacing: Wide")), (Lines::Grid, 14.17, Some("Spacing: 14.17 pt")),
+            (Lines::Blank, 24., None)] {
+            let mut panel = normal(&snap);
+            panel.paper = Look { lines, spacing, ..Look::default() };
+            let chrome = panel.scene(geometry, 0);
+            let button = chrome.cells.iter().find(|c| matches!(c.action, Some(Act::History(History::CycleSpacing))));
+            assert_eq!(button.map(|c| c.text.as_str()), label);
         }
     }
 

@@ -1,7 +1,7 @@
 //! The open page in memory, indexed by position so that work depends on what is near, not on how much
 //! the page holds.
 
-use crate::ink::{eraser_hits, erase_part, lasso_selects};
+use crate::ink::{erase_part, lasso_selects};
 use crate::model::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -163,7 +163,8 @@ impl Page {
         for i in self.near(area) {
             let Some(s) = i.stroke() else { continue };
             if whole {
-                if eraser_hits(s, from, to, r) {
+                // The same contact test as the part eraser, so a near miss never takes a stroke.
+                if erase_part(s, from, to, r).is_some() {
                     e.push(self.change(i.id, None));
                 }
             } else if let Some(parts) = erase_part(s, from, to, r) {
@@ -263,6 +264,15 @@ mod tests {
         assert_eq!(p.items, start);
         p.apply(&e);
         assert_eq!(p.items.len(), 4);
+    }
+
+    #[test]
+    fn whole_eraser_follows_the_tapered_edge() {
+        let samples = [(20.0, 50.0, 0.95), (46.0, 50.0, 0.95), (60.0, 50.0, 0.05)].map(|(x, y, p)| Sample { x, y, p }).to_vec();
+        let p = page(vec![Item::ink(1, 1, Stroke { color: [0; 3], width_pt: 5.67, highlighter: false, samples })]);
+        let tap = |at| p.erase(at, at, 6.0, true, || unreachable!()).len();
+        assert_eq!(tap((60.0, 58.5)), 0, "clear of the thin end");
+        assert_eq!(tap((40.0, 60.0)), 1, "on the thick part");
     }
 
     #[test]
