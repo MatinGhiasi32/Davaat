@@ -164,8 +164,8 @@ fn segments_distance(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32))
     point_segment(a, c, d).min(point_segment(b, c, d)).min(point_segment(c, a, b)).min(point_segment(d, a, b))
 }
 
-/// The line as it is drawn, as straight pieces. Hit tests use this rather than the raw samples, so
-/// they agree with what is on screen.
+/// The smoothed line as straight pieces, for deciding what a lasso selects. The app and its PDFs draw
+/// straight lines between the stored samples, so nothing made from this may be saved as ink.
 pub fn flatten(s: &Stroke) -> Vec<Sample> {
     let to_pressure = |r: f32| ((2.0 * r / s.width_pt - 0.25) / 1.5).clamp(0.0, 1.0);
     let p = |n: &Node| if s.highlighter { 0.5 } else { to_pressure(n.r) };
@@ -176,7 +176,7 @@ pub fn flatten(s: &Stroke) -> Vec<Sample> {
 /// movement, not just its end points, means a fast flick cannot jump over a line.
 pub fn eraser_hits(s: &Stroke, from: (f32, f32), to: (f32, f32), r: f32) -> bool {
     let pt = |s: &Sample| (s.x, s.y);
-    match flatten(s).as_slice() {
+    match s.samples.as_slice() {
         [] => false,
         [one] => point_segment(pt(one), from, to) <= r + radius(s, one.p),
         many => many.windows(2).any(|w| {
@@ -189,7 +189,7 @@ pub fn eraser_hits(s: &Stroke, from: (f32, f32), to: (f32, f32), r: f32) -> bool
 
 /// What is left of a stroke after an eraser of radius `r` passes from `from` to `to`, or None if it
 /// was not touched. Only ink the eraser touched goes: the pieces keep their round ends exactly at the
-/// eraser's edge.
+/// eraser's edge, and every other sample exactly as it was written.
 pub fn erase_part(s: &Stroke, from: (f32, f32), to: (f32, f32), r: f32) -> Option<Vec<Stroke>> {
     if !eraser_hits(s, from, to, r) {
         return None;
@@ -210,7 +210,7 @@ pub fn erase_part(s: &Stroke, from: (f32, f32), to: (f32, f32), r: f32) -> Optio
     let mut prev: Option<Sample> = None;
     // Walk in steps small enough that the eraser cannot fit between two of them.
     let step = (r * 0.5).max(0.2);
-    for (i, b) in flatten(s).iter().enumerate() {
+    for (i, b) in s.samples.iter().enumerate() {
         let a = prev.unwrap_or(*b);
         let n = if i == 0 { 1 } else { ((b.x - a.x).hypot(b.y - a.y) / step).ceil().clamp(1.0, 4000.0) as usize };
         let mut last = a;
@@ -337,13 +337,33 @@ mod tests {
     }
 
     #[test]
-    fn eraser_agrees_with_the_drawn_curve() {
-        // The pen doubles back at x=12, but smoothing only draws as far as x=9.
+    fn eraser_reaches_the_whole_drawn_line() {
+        // The pen doubles back at x=12, and the app draws all the way there.
         let samples = [0.0, 12.0, 0.0].map(|x| Sample { x, y: 0.0, p: 0.5 }).to_vec();
         let s = Stroke { samples, color: [0; 3], width_pt: 1.0, highlighter: false };
-        let right = mesh(&s).iter().map(|v| v.x).fold(f32::MIN, f32::max);
+        let right = 12.0 + radius(&s, 0.5);
         assert!(!eraser_hits(&s, (right + 4.1, 0.0), (right + 4.1, 0.0), 4.0));
         assert!(eraser_hits(&s, (right + 3.8, 0.0), (right + 3.8, 0.0), 4.0));
+    }
+
+    #[test]
+    fn part_eraser_keeps_untouched_samples_exactly() {
+        // An L with its corner at (40, 0), written with varying pressure.
+        let mut samples: Vec<Sample> = (0..=5).map(|i| Sample { x: i as f32 * 8.0, y: 0.0, p: 0.3 + i as f32 * 0.07 }).collect();
+        samples.extend((1..=8).map(|i| Sample { x: 40.0, y: i as f32 * 8.0, p: 0.9 - i as f32 * 0.05 }));
+        for highlighter in [false, true] {
+            let s = Stroke { samples: samples.clone(), color: [0; 3], width_pt: 1.0, highlighter };
+            // The first tap cuts between (40, 24) and (40, 40); the second shortens the first piece again.
+            let cut = erase_part(&s, (40.0, 32.0), (40.0, 32.0), 6.0).unwrap();
+            assert_eq!(cut.len(), 2);
+            assert_eq!(cut[0].samples[..9], s.samples[..9]);
+            assert_eq!(cut[0].samples.len(), 10);
+            assert_eq!(cut[1].samples[1..], s.samples[10..]);
+            let again = erase_part(&cut[0], (40.0, 25.0), (40.0, 25.0), 4.0).unwrap();
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0].samples[..8], s.samples[..8]);
+            assert_eq!(again[0].samples.len(), 9);
+        }
     }
 
     #[test]
