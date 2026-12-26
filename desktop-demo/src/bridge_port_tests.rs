@@ -2041,6 +2041,56 @@ fn whole_eraser_crosses_a_picture_and_undo_restores_pen_and_highlighter_together
 }
 
 #[test]
+fn rectangle_drag_in_every_direction_and_cut_paste_on_the_same_page() {
+    use crate::demo_lifecycle::{Notice, SelectionAction};
+    use nightink::model::Rect;
+    fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame(life);
+        paint(life, tag, false);
+        ink
+    }
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    display(&mut life);
+    genuine_lift(&mut life, 10);
+    let ink = display(&mut life);
+    life.lasso.select();
+    life.lasso.select();
+    let mut tick = 20;
+    for (x, y) in [(2., 12.), (42., 12.), (42., 29.), (2., 29.)] {
+        life.selection = None;
+        let (u, v) = (44. - x, 41. - y);
+        for (kind, a, b) in [(Kind::Down, x, y), (Kind::Move, u, v), (Kind::Up, u, v)] {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind, tick, a);
+            p.point.as_mut().unwrap().y = b;
+            life.packet(p);
+            life.pump_after(After::default());
+            life.finish_lasso(1.);
+            if kind == Kind::Move {
+                assert_eq!(life.selection_box(1.), Some((Rect::new((2., 12.), (42., 29.)), true)));
+            }
+            tick += 1;
+        }
+        assert_eq!(display(&mut life), ink);
+        assert_eq!(life.selection.as_ref().unwrap().ids.len(), 1);
+    }
+    life.selection_action(SelectionAction::Cut(7));
+    assert_eq!(display(&mut life), ink);
+    assert_eq!(life.notice(), Notice::Cut);
+    assert!(life.paste_internal(7) && !life.paste_internal(8));
+    life.paste_selection();
+    let moved = display(&mut life);
+    assert_eq!(moved.len(), 1);
+    assert_ne!(moved, ink);
+    life.paste_selection();
+    assert_eq!(display(&mut life).len(), 2);
+    quit(life, owner);
+}
+
+#[test]
 fn lasso_side_and_panel_copy_move_resize_recolor_delete_and_undo() {
     use crate::demo_lifecycle::{PenMessage, PenRead, SelectionAction};
     fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
@@ -2093,7 +2143,7 @@ fn lasso_side_and_panel_copy_move_resize_recolor_delete_and_undo() {
     assert!(life.selection.is_none());
     assert_eq!(moved[0], start[0]);
     assert_eq!(moved[1].samples[0].y, copies[1].samples[0].y + 20.);
-    life.lasso_selected = true;
+    life.lasso.select();
     gesture(&mut life, 50, circle, false, false);
     display(&mut life);
     let (r, _) = life.selection_box(1.).unwrap();
@@ -2108,11 +2158,16 @@ fn lasso_side_and_panel_copy_move_resize_recolor_delete_and_undo() {
     let colored = display(&mut life);
     assert_eq!(colored[0].color, [3,5,7]);
     assert_eq!(colored[1], moved[1]);
-    assert!(!life.lasso_selected && life.selection.is_none());
-    gesture(&mut life, 80, circle, true, false);
+    assert!(!life.lasso.selected && life.selection.is_none());
+    // A held side button uses the last kind even after switching back to a pen.
+    life.lasso.select();
+    life.lasso.select();
+    life.lasso.selected = false;
+    gesture(&mut life, 80, &[circle[0], circle[2]], true, false);
     display(&mut life);
     life.selection_action(SelectionAction::Delete);
     assert_eq!(display(&mut life), colored[1..]);
+    life.lasso.rectangle = false;
     gesture(&mut life, 90, &[(20., 45.), (65., 45.), (65., 64.), (20., 64.)], true, false);
     display(&mut life);
     assert!(life.selection.is_some() && life.history(History::Undo));

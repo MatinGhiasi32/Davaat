@@ -10,7 +10,7 @@ use nightink::model::{Rect, Xform};
 use nightink::page_edit::PageEdit;
 
 #[derive(Clone, Copy)]
-pub(crate) enum SelectionAction { Copy(u32), Remember(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
+pub(crate) enum SelectionAction { Copy(u32), Remember(u32), Cut(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
 
 // Only geometry and the Windows sequence live here. The Editor owns the originals.
 #[derive(Clone, Copy)]
@@ -20,6 +20,7 @@ enum AfterEdit {
     Clear,
     Recolor,
     Remember(Clipboard),
+    Cut(Clipboard),
     SelectCopies(Clipboard, Xform),
 }
 
@@ -156,7 +157,7 @@ impl PenDownVeto {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, PasteTooWide, RasterLimit, RasterUnverified, LiftHeld, HandoffBlocked }
+pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, Cut, PasteTooWide, RasterLimit, RasterUnverified, LiftHeld, HandoffBlocked }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missed { FrameNotReady, EditorBusy, Closing, CaptureUnverified, ClockUnverified, PenUnreadable(PenFailure) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +183,15 @@ impl Eraser {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Lasso { pub selected: bool, pub rectangle: bool }
+impl Lasso {
+    pub(crate) fn select(&mut self) {
+        if self.selected { self.rectangle = !self.rectangle; }
+        self.selected = true;
+    }
+}
+
 pub struct Life<P: Port> {
     port: P,
     scope: Option<Scope>,
@@ -191,7 +201,7 @@ pub struct Life<P: Port> {
     contact: Option<Bound>,
     pub(crate) eraser: Eraser,
     eraser_trail: Option<Stroke>,
-    pub(crate) lasso_selected: bool,
+    pub(crate) lasso: Lasso,
     pub(crate) selection: Option<Selection>,
     lasso_lift: Option<Vec<(f32, f32)>>,
     clipboard: Option<Clipboard>,
@@ -235,7 +245,7 @@ impl<P: Port> Life<P> {
         Self {
             port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
             eraser: Eraser::default(), eraser_trail: None,
-            lasso_selected: false, selection: None, lasso_lift: None, clipboard: None, after_edit: AfterEdit::Clear,
+            lasso: Lasso::default(), selection: None, lasso_lift: None, clipboard: None, after_edit: AfterEdit::Clear,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, incomplete_cancelled: false,
@@ -301,15 +311,18 @@ impl<P: Port> Life<P> {
 
     /// Only the moving outline is painted while moving/resizing, never speculative ink.
     pub(crate) fn selection_box(&self, pt_per_dip: f32) -> Option<(Rect, bool)> {
-        let selected = self.selection.as_ref()?;
         if let Some(trail) = self.view.lasso_trail() {
             let a = trail.samples.first()?;
             let b = trail.samples.last()?;
-            if let Some(by) = selected.drag(&[(a.x, a.y), (b.x, b.y)], pt_per_dip) {
-                return Some((by.rect(selected.bounds).grow(12.0 * pt_per_dip), true));
+            let ends = [(a.x, a.y), (b.x, b.y)];
+            if let Some(selected) = &self.selection {
+                if let Some(by) = selected.drag(&ends, pt_per_dip) {
+                    return Some((by.rect(selected.bounds).grow(12.0 * pt_per_dip), true));
+                }
             }
+            if self.lasso.rectangle { return Some((Rect::new(ends[0], ends[1]), true)); }
         }
-        Some((selected.outline(pt_per_dip), false))
+        Some((self.selection.as_ref()?.outline(pt_per_dip), false))
     }
     /// Only a settled owner transition may replace the page scope; native clocks and fences live on.
     pub(crate) fn change_scope(&mut self, next: Scope, viewport: Viewport) -> bool {
@@ -513,7 +526,7 @@ impl<P: Port> Life<P> {
     pub fn acknowledge_cancel(&mut self) {
         self.lose_contact();
         self.selection = None;
-        self.lasso_selected = false;
+        self.lasso.selected = false;
         self.loss = None;
         if matches!(self.notice, Notice::Cancelled | Notice::HandoffBlocked) { self.notice = Notice::Idle; }
     }
@@ -796,7 +809,7 @@ impl<P: Port> Life<P> {
             return;
         }
         let Some(token) = self.next_token() else { self.miss(Missed::EditorBusy, Notice::Busy); return };
-        let select = self.lasso_selected || self.selection.is_some();
+        let select = self.lasso.selected || self.selection.is_some();
         match self.view.begin_with_lasso(point, p.buttons, 0.0, select) {
             Ok(progress) => {
                 // No reservation for a lasso. Only a late side-button conversion had one.
@@ -1040,12 +1053,16 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             if let Ok(ids) = result {
                 match effect {
                     AfterEdit::Remember(clip) => self.clipboard = Some(clip),
+                    AfterEdit::Cut(clip) => {
+                        self.clipboard = Some(clip);
+                        self.notice = Notice::Cut;
+                    }
                     AfterEdit::SelectCopies(clip, by) => {
                         self.clipboard = Some(clip);
                         self.selection = Some(Selection { ids, bounds: by.rect(clip.bounds), has_picture: clip.has_picture });
                     }
                     AfterEdit::Recolor => {
-                        self.lasso_selected = false;
+                        self.lasso.selected = false;
                         self.eraser.selected = false;
                         self.selection = None;
                     }
@@ -1058,7 +1075,14 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         if let Some(by) = self.selection.as_ref().and_then(|s| s.drag(&path, pt_per_dip)) {
             if by != Xform::ID { self.selection_action(SelectionAction::Transform(by)); }
         } else if let Some(g) = self.shown {
-            match self.port.lasso(g, &path) {
+            let corners;
+            let polygon = if self.lasso.rectangle && path.len() >= 2 {
+                let (x, y) = path[0];
+                let (u, v) = path[path.len() - 1];
+                corners = [(x, y), (u, y), (u, v), (x, v)];
+                &corners[..]
+            } else { &path };
+            match self.port.lasso(g, polygon) {
                 Ok(selection) => { self.selection = selection; self.invalidate(); }
                 Err(_) => self.notice = Notice::Busy,
             }
@@ -1075,6 +1099,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                 (PageEdit::Duplicate { ids, dx, dy }, AfterEdit::SelectCopies(clip(seq), Xform::shift(dx, dy)))
             }
             SelectionAction::Remember(seq) => (PageEdit::Remember { ids }, AfterEdit::Remember(clip(seq))),
+            SelectionAction::Cut(seq) => (PageEdit::Cut { ids }, AfterEdit::Cut(clip(seq))),
             SelectionAction::Delete => (PageEdit::Delete { ids }, AfterEdit::Clear),
             SelectionAction::Recolor(color) => (PageEdit::Recolor { ids, color }, AfterEdit::Recolor),
             SelectionAction::Transform(by) => (PageEdit::Transform { ids, by }, AfterEdit::Clear),

@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub enum PageEdit {
     Erase { path: Vec<(f32, f32)>, radius_pt: f32, whole: bool },
     Remember { ids: Vec<Id> },
+    Cut { ids: Vec<Id> },
     Paste { dx: f32, dy: f32 },
     Delete { ids: Vec<Id> },
     Transform { ids: Vec<Id>, by: Xform },
@@ -48,7 +49,7 @@ impl PageEdit {
                 selected.extend(clipboard.iter().enumerate());
                 &[] // The original IDs need not exist on the destination page.
             }
-            Self::Remember { ids } | Self::Delete { ids }
+            Self::Remember { ids } | Self::Cut { ids } | Self::Delete { ids }
                 | Self::Transform { ids, .. } | Self::Recolor { ids, .. } | Self::Duplicate { ids, .. } => ids,
         };
         if ids.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -68,12 +69,12 @@ impl PageEdit {
         }
         selected.sort_by_key(|(_, i)| (i.z, i.id));
         if selected.windows(2).any(|p| p[0].1.id == p[1].1.id) { return Err(EditError::InvalidInk); }
-        if matches!(self, Self::Remember { .. } | Self::Duplicate { .. }) {
+        if matches!(self, Self::Remember { .. } | Self::Cut { .. } | Self::Duplicate { .. }) {
             if selected.is_empty() { return Err(EditError::InvalidInk); }
             remembered.try_reserve_exact(ids.len()).map_err(|_| EditError::QueueFull)?;
             remembered.extend(selected.iter().map(|(_, item)| Arc::clone(item)));
         }
-        if matches!(self, Self::Remember { .. }) { return Ok((vec![], copies, remembered)); }
+        if matches!(self, Self::Remember { .. } | Self::Cut { .. }) { return Ok((vec![], copies, remembered)); }
         let mut z = 0;
         if matches!(self, Self::Duplicate { .. } | Self::Paste { .. }) {
             copies.resize(selected.len(), 0);
@@ -98,7 +99,7 @@ impl PageEdit {
                     copies[index] = out.id;
                     out
                 }
-                Self::Remember { .. } | Self::Erase { .. } => unreachable!(),
+                Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } => unreachable!(),
             };
             if after != **item { edit.push(page.change(after.id, Some(Arc::new(after)))); }
         }

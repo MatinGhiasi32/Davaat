@@ -139,7 +139,7 @@ enum Request {
     Save(Vec<Op>),
     ImageEdit { ops: Vec<Op>, reply: Sender<Result<()>> },
     Picture { id: Id, remaining: usize, reply: Sender<Option<Arc<Picture>>> },
-    AtomicInk { ops: Vec<Op>, reply: Sender<Result<bool>> },
+    AtomicInk { ops: Vec<Op>, required: Vec<Op>, reply: Sender<Result<bool>> },
     Open { page: Id, ticket: u64, top: f32, bottom: f32 },
     ReadPage { page: Id, reply: Sender<Result<Vec<Item>>> },
     ReadContents(Sender<Result<Contents>>),
@@ -662,18 +662,18 @@ fn put_item(db: &Db, page: Id, i: &Item) -> Result<()> {
 /// an inaccessible hierarchy are distinct outcomes. Never modify a possible legacy draft here.
 fn confirm_ink_intents(db: &Db, intents: &[Op]) -> Result<Vec<Option<&'static str>>> {
     db.exec("BEGIN")?;
-    let checked = intents.iter().map(|op| check_ink_intent(db, op)).collect::<Result<Vec<_>>>();
+    let checked = intents.iter().map(|op| check_item_intent(db, op)).collect::<Result<Vec<_>>>();
     match checked.and_then(|out| db.exec("COMMIT").map(|_| out)) {
         Ok(out) => Ok(out),
         Err(err) => { let _ = db.exec("ROLLBACK"); Err(err) }
     }
 }
 
-fn check_ink_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
+fn check_item_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
     let id = match op {
-        Op::PutItem { item, .. } if item.stroke().is_some() => item.id,
+        Op::PutItem { item, .. } if matches!(item.body, Body::Ink(_) | Body::Image { .. }) => item.id,
         Op::DeleteItem { id } => *id,
-        _ => return Err(Error { code: -8, message: "not an ink intent".into() }),
+        _ => return Err(Error { code: -8, message: "not an item intent".into() }),
     };
     // Even if this draft would be moved aside by legacy recovery, absence is not yet proven.
     // A valid same-ID draft can become an ordinary item at reopen after a successful delete.
@@ -683,15 +683,16 @@ fn check_ink_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
     let Op::PutItem { page, item } = op else {
         return Ok(db.int("SELECT 1 FROM item WHERE id=?", &[id.into()])?.map(|_| "the item still exists after deletion"));
     };
-    let data = encode_ink(item.stroke().expect("ink intent"));
+    let (kind, data) = encode_body(&item.body);
+    let asset = if let Body::Image { asset, .. } = item.body { Some(asset) } else { None };
     let b = item.bounds;
     match db.int(
         "SELECT page=? AND z=? AND kind=? AND x0=? AND y0=? AND x1=? AND y1=? \
-         AND tall=? AND asset IS NULL AND data=? FROM item WHERE id=?",
+         AND tall=? AND asset IS ? AND data=? FROM item WHERE id=?",
         &[
-            (*page).into(), item.z.into(), KIND_INK.into(),
+            (*page).into(), item.z.into(), kind.into(),
             (b.x0 as f64).into(), (b.y0 as f64).into(), (b.x1 as f64).into(), (b.y1 as f64).into(),
-            ((b.h() > TALL) as i64).into(), data.as_slice().into(), id.into(),
+            ((b.h() > TALL) as i64).into(), asset.into(), data.as_slice().into(), id.into(),
         ],
     )? {
         None => return Ok(Some("the expected ink row is missing")),
@@ -709,12 +710,15 @@ fn check_ink_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
 }
 
 /// false = definitely not committed. A lost commit/readback must not be replayed.
-fn save_atomic_ink(db: &Db, ops: &[Op]) -> Result<bool> {
+fn save_atomic_ink(db: &Db, ops: &[Op], required: &[Op]) -> Result<bool> {
     if db.exec("BEGIN IMMEDIATE").is_err() { return Ok(false); }
     let write = || -> Result<()> {
+        for op in required {
+            if let Some(why) = check_item_intent(db, op)? { return Err(library_db_error(why)); }
+        }
         for op in ops { save_one(db, op)?; }
         for op in ops {
-            if let Some(why) = check_ink_intent(db, op)? { return Err(library_db_error(why)); }
+            if let Some(why) = check_item_intent(db, op)? { return Err(library_db_error(why)); }
         }
         db.exec("COMMIT")
     };
@@ -1258,9 +1262,9 @@ impl Store {
     }
 
     /// Never feed one gesture to save_in_order: its refusal recovery splits batches.
-    pub(crate) fn atomic_ink(&self, ops: Vec<Op>) -> Result<bool> {
+    pub(crate) fn atomic_ink(&self, ops: Vec<Op>, required: Vec<Op>) -> Result<bool> {
         let (reply, r) = channel();
-        self.send(Request::AtomicInk { ops, reply });
+        self.send(Request::AtomicInk { ops, required, reply });
         r.recv().unwrap_or_else(|_| Err(library_db_error("the saving thread stopped")))
     }
 
@@ -1459,8 +1463,8 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                     else { LibraryWriteResult::Uncertain { proof: Some(proof), why: "the writer is not at its action proof boundary".into() } };
                 let _ = reply.send(outcome);
             }
-            Ok(Request::AtomicInk { ops, reply }) => {
-                let result = if unsaved.is_empty() && refused.is_empty() { save_atomic_ink(&db, &ops) } else { Ok(false) };
+            Ok(Request::AtomicInk { ops, required, reply }) => {
+                let result = if unsaved.is_empty() && refused.is_empty() { save_atomic_ink(&db, &ops, &required) } else { Ok(false) };
                 let _ = reply.send(result);
             }
             Ok(Request::ConfirmInk { intents, reply }) => {
@@ -1481,8 +1485,8 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                         if changes()? - before != ops.len() as i64 { return Err(library_db_error("unexpected picture edits")); }
                         // A single lasso edit can include both pictures and writing.
                         for op in &ops {
-                            if matches!(op, Op::DeleteItem { .. }) || matches!(op, Op::PutItem { item, .. } if item.stroke().is_some()) {
-                                if let Some(why) = check_ink_intent(db, op)? { return Err(library_db_error(why)); }
+                            if matches!(op, Op::DeleteItem { .. } | Op::PutItem { .. }) {
+                                if let Some(why) = check_item_intent(db, op)? { return Err(library_db_error(why)); }
                             }
                         }
                         Ok(())

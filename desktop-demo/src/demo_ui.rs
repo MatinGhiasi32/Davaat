@@ -2,7 +2,7 @@
 //! rectangle: the shell paints it and uses that very rectangle for its occurrence hit map.
 
 use crate::defaults::{NARROW_SPACING_PT, RULE_SPACING_PT, WIDE_SPACING_PT};
-use crate::demo_lifecycle::{Eraser, History};
+use crate::demo_lifecycle::{Eraser, History, Lasso};
 use crate::demo_view::{ViewSample, MAX_SCALE, MIN_SCALE};
 use nightink::demo_presets::PenPalette;
 use nightink::export_layout::ExportMode;
@@ -75,7 +75,7 @@ pub(crate) enum Act {
     History(History),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
-    Eraser, Lasso, CopyInk, PasteInk, DeleteInk,
+    Eraser, Lasso, CopyInk, CutInk, PasteInk, DeleteInk,
     Pen(usize), EditPen, Preset(preset::Edit), SetPdfMode(ExportMode), ExportPdf(Option<Id>), PanelPage(usize),
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen(PenPalette), Delete(Id) }
@@ -128,7 +128,7 @@ impl Row {
 pub(crate) struct Panel<'a> {
     pub eraser: Eraser,
     pub paper: Look,
-    pub lasso: bool,
+    pub lasso: Lasso,
     pub ink_selected: bool,
     pub can_paste: bool,
     pub pdf_mode: ExportMode,
@@ -277,7 +277,13 @@ impl Panel<'_> {
         }
         let mut pens = Row::new(BUTTON_H);
         pens.put(8, 80, if self.ink_selected { "Recolour" } else { "Pens" }, None);
-        pens.put(84, 154, if self.lasso { "*Lasso" } else { "Lasso" }, Some(Act::Lasso));
+        let lasso = match (self.lasso.selected, self.lasso.rectangle) {
+            (false, false) => "Lasso",
+            (true, false) => "*Lasso",
+            (false, true) => "Rect",
+            (true, true) => "*Rect",
+        };
+        pens.put(84, 154, lasso, Some(Act::Lasso));
         let eraser = match (self.eraser.selected, self.eraser.whole) {
             (false, false) => "Eraser",
             (false, true) => "Eraser: whole",
@@ -292,7 +298,7 @@ impl Panel<'_> {
             for (col, pen) in presets.iter().enumerate() {
                 let i = group * 8 + col;
                 let x = 8 + col as i32 * 51;
-                let selected = if !self.eraser.selected && !self.lasso && !self.ink_selected && palette.selected() == i { "*" } else { "" };
+                let selected = if !self.eraser.selected && !self.lasso.selected && !self.ink_selected && palette.selected() == i { "*" } else { "" };
                 choices.put(x, x + 47, format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1), Some(Act::Pen(i)));
                 choices.cells.last_mut().expect("new swatch").swatch = Some(Swatch::Line(pen.color));
             }
@@ -301,13 +307,15 @@ impl Panel<'_> {
         let active = palette.active_pen();
         let mut selected = Row::new(BUTTON_H);
         if self.ink_selected {
-            selected.put(8, 122, "Copy", Some(Act::CopyInk));
-            selected.put(128, 296, "Delete items", Some(Act::DeleteInk));
+            selected.put(8, 84, "Copy", Some(Act::CopyInk));
+            selected.put(90, 154, "Cut", Some(Act::CutInk));
+            selected.put(160, 296, "Delete items", Some(Act::DeleteInk));
         } else {
             selected.put(8, 296, if self.eraser.selected {
                 if self.eraser.whole { "Whole strokes — tap Eraser for part".into() }
                 else { "Part — tap Eraser for whole strokes".into() }
-            } else if self.lasso { "Lasso — circle ink or a picture".into() }
+            } else if self.lasso.selected && self.lasso.rectangle { "Rect — drag corner to corner".into() }
+                else if self.lasso.selected { "Lasso — tap again for Rect".into() }
                 else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
         }
         if self.can_paste { selected.put(302, 416, "Paste", Some(Act::PasteInk)); }
@@ -371,7 +379,7 @@ mod tests {
 
     fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
-            eraser: Eraser::default(), paper: Look::default(), lasso: false, ink_selected: false, can_paste: false,
+            eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), ink_selected: false, can_paste: false,
             pdf_mode: ExportMode::default(),
             title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
@@ -431,6 +439,22 @@ mod tests {
     }
 
     #[test]
+    fn lasso_label_toggles_only_when_already_active() {
+        let snap = fixture();
+        let geometry = Geometry::new(Metrics::new(96), 320, 180).unwrap();
+        let mut lasso = Lasso::default();
+        for (tap, name) in [(true, "*Lasso"), (true, "*Rect"), (false, "Rect"), (true, "*Rect"), (true, "*Lasso")] {
+            if tap { lasso.select(); } else { lasso.selected = false; }
+            let (buttons, _) = actions(|i| {
+                let mut panel = normal(&snap);
+                panel.lasso = lasso;
+                panel.scene(geometry, i)
+            });
+            assert!(buttons.contains(name));
+        }
+    }
+
+    #[test]
     fn eraser_label_tracks_repeated_taps_and_the_pen_eraser_setting() {
         let snap = fixture();
         let narrow = [96, 120, 144, 168, 192].map(|dpi| (dpi, Metrics::new(dpi).px(320), Metrics::new(dpi).px(180)));
@@ -449,8 +473,7 @@ mod tests {
                     for name in [expected, "Edit preset", "Paper", "Spacing: Normal"] {
                         assert!(buttons.contains(name), "missing {name} at {dpi} DPI");
                     }
-                    assert!(!buttons.contains("Cut"));
-                    for name in ["Copy", "Delete items", "Paste"] { assert_eq!(buttons.contains(name), selected); }
+                    for name in ["Copy", "Cut", "Delete items", "Paste"] { assert_eq!(buttons.contains(name), selected); }
                 }
             }
         };
@@ -494,7 +517,7 @@ mod tests {
                 panel.scene(geometry, i)
             });
             assert!(selected.contains("Copy") && selected.contains("Delete items") && !selected.contains("Delete"));
-            assert!(!selected.contains("Cut") && !selected.contains("Paste"));
+            assert!(selected.contains("Cut") && !selected.contains("Paste"));
             for ink_selected in [true, false] {
                 let (clipboard, _) = actions(|i| {
                     let mut panel = normal(&snap);
@@ -503,8 +526,7 @@ mod tests {
                     panel.scene(geometry, i)
                 });
                 assert!(clipboard.contains("Paste") && clipboard.contains("Paper"));
-                assert!(!clipboard.contains("Cut"));
-                for name in ["Copy", "Delete items"] { assert_eq!(clipboard.contains(name), ink_selected); }
+                for name in ["Copy", "Cut", "Delete items"] { assert_eq!(clipboard.contains(name), ink_selected); }
             }
             let first = normal(&snap).scene(geometry, 0);
             let toggle = first.cells.iter().find(|c| c.text == "PDF: A4").unwrap();

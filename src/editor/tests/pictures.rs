@@ -210,8 +210,7 @@ fn picture_lasso_moves_resizes_copies_and_deletes_alone_or_with_ink() {
     }
 }
 
-#[test]
-fn delete_and_paste_across_pages_have_separate_exact_history_and_saved_snapshots() {
+fn two_pages_with_picture_and_ink() -> (Dir, Editor, Id, Id, Vec<Item>) {
     let t = Dir::new();
     let mut e = Editor::open(&t.file(), 0).unwrap();
     let a = e.page_id().unwrap();
@@ -228,6 +227,12 @@ fn delete_and_paste_across_pages_have_separate_exact_history_and_saved_snapshots
         .into_iter().map(|(x, y, p)| Sample { x, y, p }).collect();
     e.accept_stroke(token, Stroke { samples, width_pt: 2.5, color: [3, 5, 7], highlighter: true }, 4).unwrap();
     let originals = rows(&mut e);
+    (t, e, a, b, originals)
+}
+
+#[test]
+fn delete_and_paste_across_pages_have_separate_exact_history_and_saved_snapshots() {
+    let (t, mut e, a, b, originals) = two_pages_with_picture_and_ink();
     let db = Db::open_existing(&t.file()).unwrap();
     let saved = |on_a: &[Item], on_b: &[Item]| {
         let copy = Dir::new();
@@ -323,5 +328,103 @@ fn clipboard_limits_refuse_whole_edits_and_leave_the_previous_copy_intact() {
     assert_eq!(rows(&mut e), full);
     assert!(e.undo(9).unwrap());
     assert_eq!(rows(&mut e), full[..full.len() - 2]);
+    assert!(closed(e).clean());
+}
+
+#[test]
+fn cut_keeps_originals_until_saved_then_moves_and_replays_both_pages_together() {
+    let (t, mut e, a, b, originals) = two_pages_with_picture_and_ink();
+    let cut = PageEdit::Cut { ids: originals.iter().map(|i| i.id).collect() };
+    assert!(!e.page_edit(cut.clone(), 5, |_| true).unwrap().0);
+    assert!(closed(e).clean());
+    let mut e = Editor::open(&t.file(), 6).unwrap();
+    assert_eq!(rows(&mut e), originals);
+    assert!(e.clipboard.is_empty());
+    e.page_edit(cut, 7, |_| true).unwrap();
+    e.select_page(b, 8).unwrap();
+    let insert = PageEdit::Paste { dx: 55.25, dy: 110.5 };
+    let db = Db::open_existing(&t.file()).unwrap();
+    db.exec("CREATE TRIGGER refuse BEFORE INSERT ON item WHEN NEW.kind=1 BEGIN SELECT RAISE(ABORT,'full'); END").unwrap();
+    assert_eq!(e.page_edit(insert.clone(), 9, |_| true), Err(EditError::PictureNotSaved));
+    assert_eq!(e.store.read_page(a).unwrap(), originals);
+    assert!(rows(&mut e).is_empty());
+    db.exec("DROP TRIGGER refuse").unwrap();
+    assert!(e.page_edit(insert, 10, |_| true).unwrap().0);
+    let pasted = rows(&mut e);
+    assert!(e.store.read_page(a).unwrap().is_empty());
+    assert_eq!(pasted.len(), 2);
+    for (item, copy) in originals.iter().zip(&pasted) {
+        assert_ne!(item.id, copy.id);
+        assert_eq!(item.transformed(Xform::shift(55.25, 110.5)).body, copy.body);
+    }
+    e.select_page(a, 11).unwrap();
+    assert!(e.undo(12).unwrap());
+    assert_eq!(rows(&mut e), originals);
+    assert!(e.store.read_page(b).unwrap().is_empty());
+    e.select_page(b, 13).unwrap();
+    assert!(e.redo(14).unwrap());
+    drop(db);
+    assert!(closed(e).clean());
+    let mut reopened = Editor::open(&t.file(), 15).unwrap();
+    assert_eq!(rows(&mut reopened), pasted);
+    assert!(reopened.store.read_page(a).unwrap().is_empty());
+    assert!(closed(reopened).clean());
+}
+
+#[test]
+fn cut_stale_or_missing_source_or_refused_removal_leaves_a_normal_copy() {
+    for case in ["edited", "removed", "trash", "refused"] {
+        let (t, mut e, a, b, originals) = two_pages_with_picture_and_ink();
+        let db = Db::open_existing(&t.file()).unwrap();
+        e.page_edit(PageEdit::Cut { ids: originals.iter().map(|i| i.id).collect() }, 5, |_| true).unwrap();
+        let ids = vec![originals[1].id];
+        match case {
+            "edited" => { e.page_edit(PageEdit::Recolor { ids, color: [1, 2, 3] }, 6, |_| true).unwrap(); }
+            "removed" => { e.page_edit(PageEdit::Delete { ids }, 6, |_| true).unwrap(); }
+            "trash" => { e.apply_library_action(A::SoftDelete { id: a }, 6).unwrap(); }
+            _ => db.exec("CREATE TRIGGER refuse BEFORE DELETE ON item WHEN OLD.kind=1 BEGIN SELECT RAISE(ABORT,'full'); END").unwrap(),
+        }
+        let expected = e.store.read_page(a).unwrap();
+        e.select_page(b, 7).unwrap();
+        let insert = PageEdit::Paste { dx: 0., dy: 0. };
+        assert!(e.page_edit(insert, 8, |_| true).unwrap().0);
+        assert_eq!(e.store.read_page(a).unwrap(), expected);
+        let copies = rows(&mut e);
+        assert_eq!(copies.len(), 2);
+        for (item, copy) in originals.iter().zip(copies) { assert_eq!(item.body, copy.body); }
+        if case == "refused" { db.exec("DROP TRIGGER refuse").unwrap(); }
+        assert!(e.undo(9).unwrap());
+        assert!(rows(&mut e).is_empty());
+        assert_eq!(e.store.read_page(a).unwrap(), expected);
+        drop(db);
+        assert!(closed(e).clean());
+    }
+}
+
+#[test]
+fn cut_on_same_page_moves_once_and_replacing_clipboard_cancels_the_move() {
+    let t = Dir::new();
+    let mut e = Editor::open(&t.file(), 0).unwrap();
+    let first = write(&mut e);
+    let second = write(&mut e);
+    let before = rows(&mut e);
+    let insert = PageEdit::Paste { dx: 10., dy: 20. };
+    e.page_edit(PageEdit::Cut { ids: vec![first] }, 5, |_| true).unwrap();
+    e.page_edit(PageEdit::Cut { ids: vec![second] }, 6, |_| true).unwrap();
+    e.page_edit(insert.clone(), 7, |_| true).unwrap();
+    let moved = rows(&mut e);
+    assert_eq!(moved.len(), 2);
+    assert_eq!(moved[0], before[0]);
+    assert_eq!(moved[1].body, before[1].transformed(Xform::shift(10., 20.)).body);
+    assert!(e.undo(8).unwrap());
+    assert_eq!(rows(&mut e), before);
+    assert!(e.redo(9).unwrap());
+    assert_eq!(rows(&mut e), moved);
+    e.page_edit(insert.clone(), 10, |_| true).unwrap();
+    assert_eq!(rows(&mut e).len(), 3);
+    e.page_edit(PageEdit::Cut { ids: vec![first] }, 11, |_| true).unwrap();
+    e.page_edit(PageEdit::Remember { ids: vec![first] }, 12, |_| true).unwrap();
+    e.page_edit(insert, 13, |_| true).unwrap();
+    assert_eq!(rows(&mut e).len(), 4);
     assert!(closed(e).clean());
 }

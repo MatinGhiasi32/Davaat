@@ -6,7 +6,7 @@ use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::{Bitmap, Error as BitmapError, GuideRows, Renderer, BASE_PAGE_SCALE, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
 use crate::demo_ui::{Act, Box2, Chrome, Form, FormKind, Geometry, Metrics, Panel, Swatch, ROWS};
-use crate::demo_lifecycle::{Eraser, SelectionAction};
+use crate::demo_lifecycle::{Eraser, Lasso, SelectionAction};
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Hold, Kind, Life, Loss, Missed, Notice, Owner, PaintProbe, PaintTag, PenDownVeto, PenFailure, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
 use crate::demo_view::{ViewSample, Viewport};
 use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
@@ -97,7 +97,7 @@ impl Browser {
         self.list.controls_create(self.query(), self.kind(), current)
     }
     fn shown_status(&self) -> &'static str { if self.status.is_empty() { self.query_status } else { self.status } }
-    fn scene(&self, geometry: Geometry, pdf_mode: ExportMode, palette: Option<&PenPalette>, paper: Look, eraser: Eraser, lasso: bool, ink_selected: bool, can_paste: bool, unavailable: Option<&'static str>) -> Chrome {
+    fn scene(&self, geometry: Geometry, pdf_mode: ExportMode, palette: Option<&PenPalette>, paper: Look, eraser: Eraser, lasso: Lasso, ink_selected: bool, can_paste: bool, unavailable: Option<&'static str>) -> Chrome {
         let controls_only = palette.is_none();
         let controls_create = if controls_only && unavailable.is_none() { self.controls_create(None) }
             else if controls_only { self.list.snapshot().and_then(|s| s.page).and_then(|p| self.controls_create(Some(p))) }
@@ -500,15 +500,16 @@ impl<P: DesktopPort> Shell<P> {
             Act::Cancel => { if self.browser.form.take().is_none() { self.browser.moving = None; } self.browser.status = "Cancelled"; }
             Act::Eraser => {
                 self.life.selection = None;
-                self.life.lasso_selected = false;
+                self.life.lasso.selected = false;
                 self.life.eraser.select();
             }
             Act::Lasso => {
                 self.life.selection = None;
                 self.life.eraser.selected = false;
-                self.life.lasso_selected = !self.life.lasso_selected;
+                self.life.lasso.select();
             }
             Act::CopyInk => self.life.selection_action(SelectionAction::Copy(crate::clipboard_image::sequence())),
+            Act::CutInk => self.life.selection_action(SelectionAction::Cut(crate::clipboard_image::sequence())),
             Act::PasteInk => self.life.paste_selection(),
             Act::DeleteInk => self.life.selection_action(SelectionAction::Delete),
             Act::Pen(slot) if self.life.selection.is_some() => {
@@ -517,7 +518,7 @@ impl<P: DesktopPort> Shell<P> {
                 }
             }
             Act::Pen(slot) => {
-                self.life.lasso_selected = false;
+                self.life.lasso.selected = false;
                 self.life.eraser.selected = false;
                 mutation = Some(LibraryAction::SelectPen { slot });
             }
@@ -771,7 +772,7 @@ impl<P: DesktopPort> Shell<P> {
         }
         if key == usize::from(VK_ESCAPE.0) {
             if !repeat {
-                let selected = self.life.selection.is_some() || self.life.lasso_selected;
+                let selected = self.life.selection.is_some() || self.life.lasso.selected;
                 self.life.acknowledge_cancel();
                 if selected { self.redraw_chrome(hwnd); }
             }
@@ -806,11 +807,12 @@ impl<P: DesktopPort> Shell<P> {
             }
             return true;
         }
-        if !shift && key == usize::from(b'C') {
+        if !shift && (key == usize::from(b'C') || key == usize::from(b'X')) {
             if !repeat && self.life.selection.is_some() && self.life.idle_for_library()
                 && !self.browser.action_pending && self.navigation.target.is_none() && unsafe { GetFocus() } == hwnd
             {
-                self.life.selection_action(SelectionAction::Remember(crate::clipboard_image::sequence()));
+                let seq = crate::clipboard_image::sequence();
+                self.life.selection_action(if key == usize::from(b'X') { SelectionAction::Cut(seq) } else { SelectionAction::Remember(seq) });
                 self.browser.status = "";
             }
             return true;
@@ -1038,7 +1040,7 @@ impl<P: DesktopPort> Shell<P> {
                     cb.chrome_painted.set(None);
                     cb.controls_full_paint.set(None);
                     *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, Some(&palette), paper, self.life.eraser,
-                        self.life.lasso_selected, self.life.selection.is_some(), self.life.can_paste(), None));
+                        self.life.lasso, self.life.selection.is_some(), self.life.can_paste(), None));
                     let tag = PaintTag { generation, raster };
                     let guide_key = authoritative.then_some(GuideKey { view: query, tag });
                     if let Some(key) = guide_key { cb.guides.stage(key, rows, awaiting); }
@@ -1135,7 +1137,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             cb.painted.set(None);
             cb.chrome_painted.set(None);
-            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, None, Look::default(), self.life.eraser, false, false, false, unavailable));
+            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, None, Look::default(), self.life.eraser, self.life.lasso, false, false, unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
             cb.guides.withdraw();
             cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas: geometry.canvas, controls_only: true, guide_key: None }));
@@ -1158,6 +1160,7 @@ impl<P: DesktopPort> Shell<P> {
             Notice::Cancelled => "Contact cancelled",
             Notice::Busy => "Busy — wait for edit acknowledgement",
             Notice::Invalid => "Invalid or permanently refused edit",
+            Notice::Cut => "Cut: paste to move",
             Notice::PasteTooWide => "Selection does not fit the page",
             Notice::RasterLimit => "Stroke not saved: it exceeds this page's CPU drawing limit",
             Notice::RasterUnverified => "Stroke not saved: could not verify the CPU drawing budget",

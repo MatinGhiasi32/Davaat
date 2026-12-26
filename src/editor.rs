@@ -237,6 +237,7 @@ pub struct Editor {
     // Shared immutable originals, never flattened display geometry. Image items
     // reference the same stored asset as history, retained until clean close.
     clipboard: Vec<Arc<Item>>,
+    cut_source: Option<Id>,
     opened: OpenInfo,
     remaining_ids: u32,
     session: u64,
@@ -316,7 +317,7 @@ impl Editor {
         };
         let reload = read_error.is_some() && page.is_some();
         let mut editor = Self {
-            store, library, page, history: History::default(), clipboard: Vec::new(), opened,
+            store, library, page, history: History::default(), clipboard: Vec::new(), cut_source: None, opened,
             // Store reserved 2^32 IDs before returning Contents. Never step into another block.
             remaining_ids: u32::MAX,
             session, contact: None, now, next_flush: None, next_backup: now,
@@ -569,14 +570,18 @@ impl Editor {
         let first = self.library.next_item_id();
         let mut used = 0u32;
         let pasting = matches!(action, crate::page_edit::PageEdit::Paste { .. });
-        let (edit, copies, remembered) = action.plan(&mut preview, &self.clipboard, || {
+        let cutting = matches!(action, crate::page_edit::PageEdit::Cut { .. });
+        let (mut edit, copies, remembered) = action.plan(&mut preview, &self.clipboard, || {
             let id = first.saturating_add(i64::from(used));
             used += 1;
             id
         })?;
         if used > self.remaining_ids { return Err(EditError::IdsExhausted); }
         if edit.is_empty() {
-            if !remembered.is_empty() { self.clipboard = remembered; }
+            if !remembered.is_empty() {
+                self.clipboard = remembered;
+                self.cut_source = cutting.then_some(preview.id);
+            }
             return Ok((false, copies));
         }
         for c in &edit {
@@ -595,9 +600,18 @@ impl Editor {
                 }
             }
         }
+        // Price both directions as one history entry, but save the paste alone first.
+        let inserted = edit.len();
+        if let Some(page) = self.cut_source.filter(|_| pasting) {
+            edit.extend(self.clipboard.iter().map(|item| Change::Item {
+                page, id: item.id, before: Some(item.clone()), after: None,
+            }));
+        }
         check_atomic_ink(&crate::store::undo_ops_of(&edit))?;
-        let ops = ops_of(&edit);
+        let mut ops = ops_of(&edit);
         check_atomic_ink(&ops)?;
+        let removal = edit.split_off(inserted);
+        let deletes = ops.split_off(inserted);
         let pictures = images::touches_picture(&edit);
         if pictures {
             if images::count(&preview) > crate::image_asset::PAGE_IMAGES { return Err(EditError::PictureLimit); }
@@ -615,19 +629,31 @@ impl Editor {
             self.commit_picture(&edit, ops)?;
             if pasting { self.page.as_mut().unwrap().pictures = preview.pictures; }
         } else {
-            self.commit_ink(ops)?;
+            self.commit_ink(ops, vec![])?;
             self.apply_changes(&edit);
         }
-        if !remembered.is_empty() { self.clipboard = remembered; }
+        if !remembered.is_empty() { self.clipboard = remembered; self.cut_source = None; }
         self.remaining_ids -= used;
         for _ in 0..used { self.library.item_id(); }
+        if pasting { self.cut_source = None; }
+        if !removal.is_empty() {
+            // The copies are committed. Require both sets to still match, in the
+            // deletion transaction itself. A definite refusal leaves a normal copy.
+            let mut required = ops_of(&edit);
+            required.extend(crate::store::undo_ops_of(&removal));
+            match self.commit_ink(deletes, required) {
+                Ok(()) => { self.apply_changes(&removal); edit.extend(removal); }
+                Err(EditError::SaveBlocked) => {}
+                Err(e) => return Err(e), // Uncertain commit: editing is blocked, never retry.
+            }
+        }
         self.history.push(edit);
         Ok((true, copies))
     }
 
-    fn commit_ink(&mut self, ops: Vec<Op>) -> Result<(), EditError> {
+    fn commit_ink(&mut self, ops: Vec<Op>, required: Vec<Op>) -> Result<(), EditError> {
         if !self.submitted.is_empty() { return Err(EditError::SaveBlocked); }
-        match self.call_store(|store| store.atomic_ink(ops)) {
+        match self.call_store(|store| store.atomic_ink(ops, required)) {
             Some(Ok(true)) => Ok(()),
             Some(Ok(false)) => Err(EditError::SaveBlocked),
             _ => {
@@ -1083,7 +1109,7 @@ impl Editor {
         if images::touches_picture(edit) { return self.replay_picture(edit, ops); }
         if ops.len() > 1 {
             check_atomic_ink(&ops)?;
-            self.commit_ink(ops)?;
+            self.commit_ink(ops, vec![])?;
             self.apply_changes(edit);
         } else {
             let bytes = self.check_submission(&ops)?;
