@@ -18,6 +18,8 @@ pub mod demo_bitmap;
 mod demo_desktop;
 #[cfg(all(windows, feature = "nightink_demo"))]
 mod demo_input;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod demo_ui;
 pub mod demo_lifecycle;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod guide_paint;
@@ -32,5 +34,7 @@ mod local_library;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod local_policy;
 mod paint_receipt;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod view_navigation;
 #[cfg(test)]
 mod pump_tests;

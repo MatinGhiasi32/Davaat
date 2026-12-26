@@ -2,16 +2,18 @@
 use crate::demo_lifecycle::{Device, Kind, Packet, PenFailure, PenMessage, PenRead};
 use crate::demo_view::ViewSample;
 use crate::tool::PenButtons;
-use windows::Win32::Foundation::{HWND, WPARAM};
+use crate::view_navigation::{Point, Touch, TouchPhase};
+use windows::Win32::Foundation::{HWND, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::Pointer::{
-    GetPointerPenInfo, GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
-    POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_PEN_INFO,
+    GetPointerPenInfo, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_CANCELED,
+    POINTER_FLAG_CONFIDENCE, POINTER_FLAG_DOWN,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageExtraInfo, MSG, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
     PEN_MASK_PRESSURE, POINTER_INPUT_TYPE, POINTER_MESSAGE_FLAG_CANCELED, PT_MOUSE, PT_PEN,
-    PT_TOUCH, PT_TOUCHPAD,
+    PT_TOUCH, PT_TOUCHPAD, TOUCH_MASK_CONTACTAREA,
     WM_POINTERDOWN, WM_POINTERUP,
 };
 
@@ -35,12 +37,52 @@ pub fn pen_message(msg: &MSG) -> PenMessage {
     PenMessage { id: pointer_id(msg.wParam), kind, queued_ms: msg.time }
 }
 
-/// Keep conclusive non-pen and failed evidence distinct. No guessed source/ticks/geometry.
-pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool) -> PenRead {
-    let id = pointer_id(msg.wParam);
-    if id == 0 { return PenRead::Failed(PenFailure::TypeUnverified); }
+pub fn pointer_type(wparam: WPARAM) -> Option<POINTER_INPUT_TYPE> {
     let mut kind = POINTER_INPUT_TYPE::default();
-    if unsafe { GetPointerType(id, &mut kind) }.is_err() { return PenRead::Failed(PenFailure::TypeUnverified); }
+    let id = pointer_id(wparam);
+    (id != 0 && unsafe { GetPointerType(id, &mut kind) }.is_ok()).then_some(kind)
+}
+
+pub fn pointer_flags(wparam: WPARAM) -> u32 { (wparam.0 >> 16) as u16 as u32 }
+
+pub fn screen_point(hwnd: HWND, packed: isize) -> Option<Point> {
+    let mut p = POINT { x: i32::from(packed as i16), y: i32::from((packed >> 16) as i16) };
+    unsafe { ScreenToClient(hwnd, &mut p) }.as_bool().then_some(Point { x: f64::from(p.x), y: f64::from(p.y) })
+}
+
+/// The touch route consumes only real pointer packets retrieved for this HWND. Failed or
+/// cancelled evidence can retire a finger but never start one or synthesize a click.
+pub fn touch(hwnd: HWND, msg: &MSG, palm_px: f64) -> Touch {
+    let id = pointer_id(msg.wParam);
+    let cancel = Touch { id, phase: TouchPhase::Cancel, point: Point::default(), finger: false, time: msg.time };
+    let mut touch = POINTER_TOUCH_INFO::default();
+    if pointer_flags(msg.wParam) & POINTER_MESSAGE_FLAG_CANCELED != 0
+        || unsafe { GetPointerTouchInfo(id, &mut touch) }.is_err() { return cancel; }
+    let info = touch.pointerInfo;
+    let flags = info.pointerFlags.0;
+    let down = msg.message == WM_POINTERDOWN;
+    let up = msg.message == WM_POINTERUP;
+    if info.pointerId != id || info.pointerType != PT_TOUCH || info.hwndTarget != hwnd
+        || info.sourceDevice.0.is_null() || flags & POINTER_FLAG_CANCELED.0 != 0
+        || down != (flags & POINTER_FLAG_DOWN.0 != 0) || up != (flags & POINTER_FLAG_UP.0 != 0)
+        || (!up && flags & POINTER_FLAG_INCONTACT.0 == 0)
+    { return cancel; }
+    let mut p = info.ptPixelLocation;
+    if !unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() { return cancel; }
+    let r = touch.rcContact;
+    let large = touch.touchMask & TOUCH_MASK_CONTACTAREA != 0
+        && (f64::from(r.right) - f64::from(r.left)).max(f64::from(r.bottom) - f64::from(r.top)) > palm_px;
+    Touch {
+        id, time: msg.time, phase: if down { TouchPhase::Down } else if up { TouchPhase::Up } else { TouchPhase::Move },
+        point: Point { x: f64::from(p.x), y: f64::from(p.y) },
+        finger: !large && (up || flags & POINTER_FLAG_CONFIDENCE.0 != 0),
+    }
+}
+
+/// Keep conclusive non-pen and failed evidence distinct. No guessed source/ticks/geometry.
+pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INPUT_TYPE>) -> PenRead {
+    let id = pointer_id(msg.wParam);
+    let Some(kind) = kind else { return PenRead::Failed(PenFailure::TypeUnverified) };
     if kind == PT_MOUSE || kind == PT_TOUCH || kind == PT_TOUCHPAD { return PenRead::KnownNonPen; }
     if kind != PT_PEN { return PenRead::Failed(PenFailure::TypeUnverified); }
     let mut pen = POINTER_PEN_INFO::default();
@@ -52,7 +94,7 @@ pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool) -> PenRead {
     let flags = info.pointerFlags.0;
     let down = flags & POINTER_FLAG_DOWN.0 != 0;
     let up = flags & POINTER_FLAG_UP.0 != 0;
-    let message_flags = (msg.wParam.0 >> 16) as u16 as u32;
+    let message_flags = pointer_flags(msg.wParam);
     if flags & POINTER_FLAG_CANCELED.0 != 0 || message_flags & POINTER_MESSAGE_FLAG_CANCELED != 0 {
         return PenRead::Failed(PenFailure::Cancelled);
     }

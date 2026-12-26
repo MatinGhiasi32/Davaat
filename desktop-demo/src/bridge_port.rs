@@ -28,6 +28,7 @@ enum Lease {
 #[derive(Clone, Copy)]
 enum Work {
     Idle,
+    InkWaiting { token: Token, frame: FrameTag }, // only behind the one speculative snapshot
     Library { key: LibraryKey, action: bool },
     Ink {
         token: Token,
@@ -54,6 +55,7 @@ pub struct BridgePort {
     recovery_scene: Option<(crate::demo_lifecycle::PaintTag, RecoveryProof)>,
     recovery_presented: Option<(crate::demo_lifecycle::PaintTag, RecoveryProof)>,
     frame: Option<(Visible, FrameTag, FrameState)>,
+    navigation: Option<(Visible, FrameTag, FrameState)>,
     presented: Option<FrameTag>,
     work: Work,
     history_offer: Option<(Token, FrameTag)>,
@@ -87,6 +89,7 @@ impl BridgePort {
             recovery_scene: None,
             recovery_presented: None,
             frame: None,
+            navigation: None,
             presented: None,
             work: Work::Idle,
             history_offer: None,
@@ -144,9 +147,22 @@ impl BridgePort {
         if self.failed || actual != wanted || self.scope != Some(wanted.scope) { return None; }
         self.bridge.frame().filter(|frame| frame.tag == tag)
     }
+    fn retry_navigation_reservation(&mut self) {
+        let Work::InkWaiting { token, frame } = self.work else { return };
+        match self.bridge.try_reserve(frame, token.serial, self.now()) {
+            Ok(key) => {
+                self.work = Work::Ink { token, key, lease: Lease::Asked(false) };
+                if self.presented.is_none() { self.bridge.revoke_presentation(); }
+            }
+            Err(TryError::Full | TryError::Busy) => {},
+            Err(_) => self.failed = true, // keep any finished stroke in Life, never replay it
+        }
+    }
+
     fn forget_frame(&mut self) {
         self.revoke_presentation();
         self.frame = None;
+        self.navigation = None;
     }
     fn sync_library_scope(&mut self) -> bool {
         let next = match self.bridge.scope() {
@@ -166,6 +182,13 @@ impl BridgePort {
                 self.library_reply = Some(reply);
                 if !self.failed { self.work = Work::Idle; }
                 if action { self.forget_frame(); Some(Ack::FrameRetired) } else { None }
+            }
+            (_, Update::PreparedView(key, result)) => {
+                if let Some((_, tag, state)) = &mut self.navigation {
+                    if *tag == key { *state = if result.is_ok() { FrameState::Ready } else { FrameState::Rejected }; }
+                }
+                self.retry_navigation_reservation();
+                None
             }
             (_, Update::FrameReady(key)) => {
                 if let Some((_, actual, state)) = &mut self.frame {
@@ -391,6 +414,12 @@ impl Port for BridgePort {
                 };
                 true
             }
+            Err(TryError::Full) if self.bridge.preparing_view() => {
+                // The old exact view is still authorized. Keep native samples immediately;
+                // reserve as soon as the speculative reply drains, even if Up arrived first.
+                self.work = Work::InkWaiting { token, frame };
+                true
+            }
             Err(TryError::Full | TryError::Busy | TryError::ContactActive | TryError::Stale) => {
                 false
             }
@@ -401,6 +430,10 @@ impl Port for BridgePort {
         }
     }
     fn retire_contact(&mut self, target: Token) {
+        if matches!(self.work, Work::InkWaiting { token, .. } if token == target) {
+            self.work = Work::Idle;
+            if self.presented.is_none() { self.bridge.revoke_presentation(); }
+        }
         if let Work::Ink { token, key, lease } = self.work {
             if token != target {
                 return;
@@ -459,7 +492,9 @@ impl Port for BridgePort {
         self.recovery_presented = None;
         self.presented = None;
         self.history_offer = None;
-        self.bridge.revoke_presentation();
+        // Preview/Up may revoke the front before an outstanding view reply drains. The
+        // already-admitted Down alone owns this bridge proof until it reserves or cancels.
+        if !matches!(self.work, Work::InkWaiting { .. }) { self.bridge.revoke_presentation(); }
     }
     fn owner_needs_settlement(&self) -> bool {
         self.failed || !matches!(self.work, Work::Idle)
@@ -470,6 +505,9 @@ impl Port for BridgePort {
             return Submit::Rejected;
         }
         match (edit, self.work) {
+            (Edit::Ink(_), Work::InkWaiting { token, .. }) if token == ticket.token => {
+                if self.failed { Submit::Rejected } else { Submit::Full }
+            }
             (
                 Edit::Ink(stroke),
                 Work::Ink {
@@ -570,6 +608,7 @@ impl Port for BridgePort {
             return;
         }
         match self.work {
+            Work::InkWaiting { .. } => self.retry_navigation_reservation(),
             Work::Ink {
                 token,
                 key,
@@ -674,6 +713,41 @@ impl DesktopPort for BridgePort {
     fn page_guides(&self, wanted: Visible) -> Option<&PageGuides> {
         self.ready_page_frame(wanted)?.page_guides()
     }
+    fn try_navigation<R>(&mut self, visible: Visible, consume: impl FnOnce(&[&Stroke], Option<&PageGuides>) -> R) -> Snapshot<R> {
+        let Some((old, keep, FrameState::Ready)) = self.frame else { return Snapshot::Rejected };
+        if self.failed || old.scope != visible.scope || (old.width, old.height) != (visible.width, visible.height)
+            || self.presented != Some(keep) || !matches!(self.work, Work::Idle)
+        { return Snapshot::Rejected; }
+        if !self.navigation.is_some_and(|(wanted, _, _)| wanted == visible) {
+            let spec = ViewSpec { viewport: visible.viewport, width: visible.width, height: visible.height };
+            match self.bridge.try_prepare_view(keep, spec, self.now()) {
+                Ok(tag) => self.navigation = Some((visible, tag, FrameState::Sent)),
+                Err(TryError::Full | TryError::Busy) => return Snapshot::Pending,
+                Err(_) => return Snapshot::Rejected,
+            }
+        }
+        match self.navigation {
+            Some((_, tag, FrameState::Ready)) => self.bridge.prepared_view().filter(|frame| frame.tag == tag)
+                .and_then(|frame| with_strokes(frame, |ink| consume(ink, frame.page_guides())))
+                .map_or(Snapshot::Rejected, Snapshot::Ready),
+            Some((_, _, FrameState::Sent)) => Snapshot::Pending,
+            _ => Snapshot::Rejected,
+        }
+    }
+
+    fn adopt_navigation(&mut self, visible: Visible) -> bool {
+        let Some((wanted, tag, FrameState::Ready)) = self.navigation.take() else { return false };
+        let Some(keep) = self.presented else { return false };
+        if wanted != visible || !matches!(self.work, Work::Idle)
+            || self.bridge.adopt_prepared_view(keep, tag).is_err()
+        { return false; }
+        self.revoke_presentation();
+        self.frame = Some((visible, tag, FrameState::Ready));
+        true
+    }
+
+    fn cancel_navigation(&mut self) { self.navigation = None; }
+
     fn try_snapshot<R>(
         &mut self,
         wanted: Visible,

@@ -36,23 +36,29 @@ pub enum Error {
     DraftAllocation,
 }
 
-/// The view origin is `(0, scroll_y_pt)` on the page. Both axes retain their direction (y down).
+/// The view origin is `(scroll_x_pt, scroll_y_pt)` on the page. Both axes retain their direction (y down).
 /// View units are supplied by the caller; scale is view units per page point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     scale: f64,
+    scroll_x_pt: f64,
     scroll_y_pt: f64,
 }
 
 impl Viewport {
     pub fn new(scale: f64, scroll_y_pt: f64) -> Result<Self, Error> {
+        Self::with_offset(scale, 0.0, scroll_y_pt)
+    }
+
+    pub fn with_offset(scale: f64, scroll_x_pt: f64, scroll_y_pt: f64) -> Result<Self, Error> {
         if !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
             return Err(Error::InvalidScale);
         }
-        if !(0.0..=MAX_PAGE_POINT_PT).contains(&scroll_y_pt) {
+        if !(0.0..=MAX_PAGE_POINT_PT).contains(&scroll_x_pt)
+            || !(0.0..=MAX_PAGE_POINT_PT).contains(&scroll_y_pt) {
             return Err(Error::InvalidScroll);
         }
-        Ok(Self { scale, scroll_y_pt })
+        Ok(Self { scale, scroll_x_pt, scroll_y_pt })
     }
 
     pub fn scale(self) -> f64 {
@@ -63,6 +69,7 @@ impl Viewport {
     pub fn guide_y(self, y_pt: f64) -> f64 {
         (y_pt - self.scroll_y_pt) * self.scale
     }
+    pub fn scroll_x_pt(self) -> f64 { self.scroll_x_pt }
 
     pub fn scroll_y_pt(self) -> f64 {
         self.scroll_y_pt
@@ -73,7 +80,7 @@ impl Viewport {
         if !x.is_finite() || !y.is_finite() {
             return Err(Error::NonFinitePoint);
         }
-        let (x, y) = (x / self.scale, self.scroll_y_pt + y / self.scale);
+        let (x, y) = (self.scroll_x_pt + x / self.scale, self.scroll_y_pt + y / self.scale);
         check_page_point(x, y)?;
         Ok((x as f32, y as f32))
     }
@@ -85,7 +92,7 @@ impl Viewport {
             return Err(Error::NonFinitePoint);
         }
         check_page_point(x, y)?;
-        Ok((x * self.scale, (y - self.scroll_y_pt) * self.scale))
+        Ok(((x - self.scroll_x_pt) * self.scale, (y - self.scroll_y_pt) * self.scale))
     }
 
     fn sample(self, point: ViewSample) -> Result<Sample, Error> {

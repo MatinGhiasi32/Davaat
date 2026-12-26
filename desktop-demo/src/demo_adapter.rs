@@ -55,6 +55,11 @@ pub trait DesktopPort: Port {
     /// a frame, consume a paint receipt, or change contact admission.
     fn page_guides(&self, _wanted: Visible) -> Option<&PageGuides> { None }
 
+    /// One speculative owner snapshot for navigation, retaining the current painted ink proof.
+    fn try_navigation<R>(&mut self, _visible: Visible, _consume: impl FnOnce(&[&Stroke], Option<&PageGuides>) -> R) -> Snapshot<R> { Snapshot::Rejected }
+    fn adopt_navigation(&mut self, _visible: Visible) -> bool { false }
+    fn cancel_navigation(&mut self) {}
+
     /// Display only: an older proved base of the exact same geometry/scope plus a separate whole
     /// unverified overlay. A raster from this route must never produce a paint receipt.
     fn try_unverified<R>(&self, _wanted: Visible, _lift: Option<&Stroke>,

@@ -1727,3 +1727,94 @@ fn globally_refused_only_page_can_create_and_open_blank_sibling_with_or_without_
         }
     }
 }
+
+#[test]
+fn pen_down_uses_last_painted_page_during_and_after_pan_or_pinch() {
+    use crate::demo_bitmap::GuideRows;
+    use crate::demo_lifecycle::{PenMessage, PenRead};
+    use crate::view_navigation::{Limits, Navigation, Point, Touch, TouchPhase::*};
+
+    for pinch in [false, true] {
+        for in_flight in [false, true] {
+            let temp = Temp::new();
+            let (mut life, supervisor, _) = open(&temp.path());
+            let (tag, _, _) = frame(&mut life);
+            paint(&mut life, tag, false);
+            let initial = query(&life);
+            let mut n = Navigation::default();
+            let mut finger = |id, phase, x, y| {
+                let event = Touch { id, phase, point: Point { x, y }, finger: true, time: 10 };
+                n.touch(event, initial.viewport, Limits::new(96, 96, 1.0), true, None, false);
+            };
+            finger(1, Down, 40.0, 60.0);
+            finger(1, Move, 20.0, 40.0);
+            if pinch {
+                finger(2, Down, 50.0, 40.0);
+                finger(2, Move, 80.0, 40.0);
+                finger(2, Up, 80.0, 40.0);
+            }
+            if !in_flight { finger(1, Up, 20.0, 40.0); }
+            let target = n.target.unwrap();
+            let visible = Visible { generation: life.navigation_generation().unwrap(), viewport: target, ..initial };
+            n.request = Some(target);
+            assert!(matches!(life.transport().try_navigation(visible, |_, _| ()), Snapshot::Pending));
+            if !in_flight {
+                let mut bitmap = Renderer::default();
+                await_result(|| {
+                    life.drive();
+                    match life.transport().try_navigation(visible, |strokes, guides| {
+                        let rows = guides.map_or_else(GuideRows::default, |g| GuideRows::from_plan(g, target, 96));
+                        bitmap.raster(96, 96, target, strokes, None, &rows).unwrap();
+                    }) {
+                        Snapshot::Ready(()) => Some(()),
+                        Snapshot::Pending => None,
+                        Snapshot::Rejected => panic!("navigation failed"),
+                    }
+                });
+                assert!(life.transport().adopt_navigation(visible));
+                assert!(life.set_viewport(target));
+                n.settled(target);
+                bitmap.publish_prepared();
+                let paint = PaintTag { generation: visible.generation, raster: tag.raster + 1 };
+                assert!(!life.settle_navigation_paint(paint, probe(tag, false)));
+                assert!(!life.settle_navigation_paint(paint, probe(paint, true)));
+                assert!(!life.is_current());
+                assert!(life.settle_navigation_paint(paint, probe(paint, false)));
+                await_result(|| life.transport().page_guides(visible).cloned());
+                let wrong = Viewport::with_offset(target.scale(), 0.0, target.scroll_y_pt()).unwrap();
+                assert!(life.transport().page_guides(Visible { viewport: wrong, ..visible }).is_none());
+            }
+            // No owner poll until after Up: even a complete stroke can arrive while a single
+            // speculative request is pending. A draft repaint withdraws normal presentation.
+            n.pen_near(7, 20);
+            life.transport().cancel_navigation();
+            let shown = if in_flight { initial.viewport } else { target };
+            assert_eq!(life.viewport(), shown);
+            for (kind, tick, x) in [(Kind::Down, 20, 10.0), (Kind::Move, 21, 24.0), (Kind::Up, 22, 24.0)] {
+                let mut packet = mouse(kind, tick, x);
+                packet.device = Device::Pen { id: 7, native_device: 9 };
+                packet.frame = tick;
+                packet.counter = tick.into();
+                packet.captured_mouse = false;
+                if kind == Kind::Up { packet.point = None; }
+                life.begin_dispatch(false, false);
+                life.pen_retrieved(PenMessage { id: 7, kind, queued_ms: tick }, PenRead::Decoded(packet));
+                life.pump_after(After::default());
+                if kind == Kind::Down {
+                    assert_eq!(life.bound(), Some(packet.device));
+                    life.transport().revoke_presentation();
+                }
+            }
+            assert!(life.pending().is_some());
+            settle(&mut life);
+            let (_, strokes, _) = frame(&mut life);
+            assert_eq!(strokes.len(), 1);
+            let points = &strokes[0].samples;
+            assert_eq!(points.len(), 2);
+            for (sample, x) in points.iter().zip([10.0, 24.0]) {
+                assert_eq!((sample.x, sample.y), shown.to_page(x, 22.0).unwrap());
+            }
+            quit(life, supervisor);
+        }
+    }
+}

@@ -173,7 +173,7 @@ pub struct Life<P: Port> {
     discard_retrieved: bool,
     lift_in_dispatch: Option<Device>,
     history_in_dispatch: bool,
-    control_in_dispatch: Option<(Device, PaintHit)>,
+    control_in_dispatch: Option<(Option<Device>, PaintHit)>,
     closing: bool,
     loss: Option<Loss>,
     incomplete_cancelled: bool,
@@ -220,7 +220,7 @@ impl<P: Port> Life<P> {
     /// Keep a just-staged lift visible to callback loss until its dispatch settles. Clearing at
     /// packet completion would prevent a matching sent loss from vetoing this unoffered edit.
     pub fn callback_pen_id(&self) -> Option<u32> {
-        match self.bound().or(self.lift_in_dispatch).or(self.control_in_dispatch.map(|(device, _)| device)) {
+        match self.bound().or(self.lift_in_dispatch).or(self.control_in_dispatch.and_then(|(device, _)| device)) {
             Some(Device::Pen { id, .. }) => Some(id),
             _ => None,
         }
@@ -290,6 +290,33 @@ impl<P: Port> Life<P> {
         (self.dispatching && self.idle_for_library() && exact == Some(hit.tag)).then_some(hit)
     }
 
+    /// A touch tap is already matched to the same painted hit at Down and Up. It does not
+    /// participate in native ink epochs, and still has to pass the final paint/loss recheck.
+    pub(crate) fn stage_touch_control(&mut self, hit: PaintHit) {
+        if self.dispatching && self.provisional.is_none() && self.idle_for_library()
+            && self.shown == Some(hit.tag.generation)
+        { self.control_in_dispatch = Some((None, hit)); }
+    }
+
+    pub(crate) fn cancel_touch_control(&mut self) {
+        if self.control_in_dispatch.is_some_and(|(device, _)| device.is_none()) { self.control_in_dispatch = None; }
+    }
+
+    pub(crate) fn navigation_generation(&self) -> Option<u64> {
+        if self.dispatching || !self.can_scroll_page() || !self.is_current() { return None; }
+        self.wanted?.checked_add(1)
+    }
+
+    /// A navigation WM_PAINT is performed before retrieving more input. Only an exact full
+    /// paint matched to both native front and desired generation may settle it here.
+    pub(crate) fn settle_navigation_paint(&mut self, tag: PaintTag, probe: PaintProbe) -> bool {
+        if self.scope.is_none() || self.closing || self.discard_retrieved || self.contact.is_some()
+            || !probe.matches(tag, self.wanted)
+            || !self.port.commit_presentation(tag) { return false; }
+        self.show(tag.generation);
+        true
+    }
+
     pub fn invalidate(&mut self) {
         self.port.revoke_presentation();
         self.wanted = self.wanted.and_then(|n| n.checked_add(1));
@@ -321,7 +348,7 @@ impl<P: Port> Life<P> {
         let old = self.viewport();
         let max_y = f64::from(DEMO_COORD_PT) - f64::from(crate::demo_bitmap::MAX_DIMENSION) / old.scale();
         let y = (old.scroll_y_pt() + delta_pt).clamp(0.0, max_y);
-        y != old.scroll_y_pt() && Viewport::new(old.scale(), y).is_ok_and(|view| self.set_viewport(view))
+        y != old.scroll_y_pt() && Viewport::with_offset(old.scale(), old.scroll_x_pt(), y).is_ok_and(|view| self.set_viewport(view))
     }
 
     /// One bounded preflight per actually retrieved event, including queued input. A ready A ack
@@ -592,7 +619,7 @@ impl<P: Port> Life<P> {
             self.epochs.record_tail(p);
             if p.kind == Kind::Up {
                 self.contact = None;
-                self.control_in_dispatch = Some((p.device, control));
+                self.control_in_dispatch = Some((Some(p.device), control));
                 self.notice = Notice::Idle;
             } else {
                 let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };

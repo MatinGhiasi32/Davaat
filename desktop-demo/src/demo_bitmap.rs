@@ -19,7 +19,9 @@ const PDF_END_COLOR: [u8; 3] = [67, 75, 92];
 const PDF_DASH: usize = 8;
 const PDF_DASH_PERIOD: usize = 14;
 const MIN_PIXEL_RADIUS: f64 = 0.75;
-const MAX_INK_WORK: usize = 24 * 1024 * 1024; // candidate rows plus pixel tests
+pub(crate) const BASE_PAGE_SCALE: f64 = 96.0 / 72.0;
+const MAX_INK_WORK: usize = 24 * 1024 * 1024; // legacy candidate rows plus pixel tests
+const MAX_NATIVE_INK_WORK: usize = 4 * MAX_INK_WORK; // absolute guard, even during runtime zoom
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -138,7 +140,7 @@ impl Bitmap {
         let spacing = f64::from(RULE_SPACING_PT);
         let step = spacing * scale;
         let half_line = (f64::from(RULE_WIDTH_PT) * scale).max(1.0) / 2.0;
-        let margin_x = f64::from(MARGIN_X_PT) * scale;
+        let margin_x = (f64::from(MARGIN_X_PT) - view.scroll_x_pt()) * scale;
         let w = self.width();
         let margin = pixels(margin_x - half_line, margin_x + half_line, w);
         let paper = bgrx(PAGE);
@@ -188,6 +190,25 @@ impl Bitmap {
             dash_row(&mut bytes[start..]);
         }
         Some(LateGuidePatch { rows, stride, bytes })
+    }
+
+    /// Keep target pixel coordinates, including the fractional right/bottom edges. Only
+    /// the sampling resolution changes: the frame still covers the exact same viewport.
+    fn expand_legacy(&mut self, source: &Self, ratio: f64) {
+        let source_index = |pixel: usize, limit: u32| (((pixel as f64 + 0.5) / ratio) as usize).min(limit as usize - 1);
+        let mut offsets = [0; MAX_DIMENSION as usize];
+        let offsets = &mut offsets[..self.layout.w as usize];
+        for (x, offset) in offsets.iter_mut().enumerate() { *offset = source_index(x, source.width()) * 4; }
+        self.ink_rows = GuideRows::default();
+        for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
+            let sy = source_index(y, source.height());
+            if source.ink_rows.contains(sy) { self.ink_rows.insert(y); }
+            let start = sy * source.layout.stride;
+            let src = &source.bytes[start..start + source.layout.stride];
+            for (dst, &x) in row.chunks_exact_mut(4).zip(offsets.iter()) {
+                dst.copy_from_slice(&src[x..x + 4]);
+            }
+        }
     }
 
     fn stroke(
@@ -382,22 +403,46 @@ pub(crate) fn check_committed_lift(
 ) -> Result<(), Error> {
     let layout = Layout::checked(width, height)?;
     check_counts(committed, Some(lift), true)?;
-    check_work(layout, view, committed.iter().map(|s| (*s, false)).chain([(lift, true)]))
+    raster_plan(layout, view, committed.iter().map(|s| (*s, false)).chain([(lift, true)])).map(drop)
 }
 
-/// The exact post-history frame already contains canonical stored strokes.
-pub(crate) fn check_committed_frame(width: u32, height: u32, view: Viewport, committed: &[&Stroke]) -> Result<(), Error> {
+/// Would this view of the exact ordered/canonical committed strokes render within the CPU limits?
+/// Also used by history admission. The caller must first obtain the strokes visible in this view.
+pub fn check_committed_frame(width: u32, height: u32, view: Viewport, committed: &[&Stroke]) -> Result<(), Error> {
     let layout = Layout::checked(width, height)?;
     check_counts(committed, None, false)?;
-    check_work(layout, view, committed.iter().map(|s| (*s, false)))
+    raster_plan(layout, view, committed.iter().map(|s| (*s, false))).map(drop)
 }
 
-fn check_work<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)>) -> Result<(), Error> {
-    let mut work = MAX_INK_WORK;
+fn check_work<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)>, mut work: usize) -> Result<(), Error> {
     for (stroke, committing) in strokes {
         segments(view, stroke, committing, |a, b| segment_rows(layout, a, b, &mut work, |_, _| {}))?;
     }
     Ok(())
+}
+
+enum RasterPlan { Native(usize), Legacy(Layout, Viewport) }
+
+fn raster_plan<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)> + Clone) -> Result<RasterPlan, Error> {
+    let ratio = view.scale() / BASE_PAGE_SCALE;
+    let work = (MAX_INK_WORK as f64 * ratio.max(1.0).powi(2)).min(MAX_NATIVE_INK_WORK as f64) as usize;
+    match check_work(layout, view, strokes.clone(), work) {
+        Ok(()) => Ok(RasterPlan::Native(work)),
+        // Do not turn a deep pinch into a magnified handful of pixels. Beyond four
+        // times base DPI, a view must fit natively or navigation keeps the last sharp frame.
+        Err(Error::WorkLimit) if ratio > 1.0 && ratio <= 4.0 => {
+            // Subpixel clipping and the minimum pixel radius make a square multiplier alone
+            // insufficient. Try the old budget, at the old DPI, for the same point-space slice.
+            // Round down to keep a subset of the old candidate pixels (ignoring mere FP error
+            // at integral sizes); the fractional edge is expanded from the last legacy pixel.
+            let base_extent = |pixels: u32| ((f64::from(pixels) / ratio) * (1.0 + 4.0 * f64::EPSILON)).floor().max(1.0) as u32;
+            let legacy = Layout::checked(base_extent(layout.w), base_extent(layout.h))?;
+            let legacy_view = Viewport::with_offset(BASE_PAGE_SCALE, view.scroll_x_pt(), view.scroll_y_pt()).map_err(|_| Error::InvalidStroke)?;
+            check_work(legacy, legacy_view, strokes, MAX_INK_WORK)?;
+            Ok(RasterPlan::Legacy(legacy, legacy_view))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The front changes only after a fully successful render. A failed resize or partial raster never
@@ -436,7 +481,7 @@ impl Renderer {
         rows: &GuideRows,
     ) -> Result<(), Error> {
         self.raster(width, height, view, committed, overlay, rows)?;
-        std::mem::swap(&mut self.front, &mut self.scratch);
+        self.publish_prepared();
         Ok(())
     }
 
@@ -459,38 +504,63 @@ impl Renderer {
         if let Some(front) = self.front.as_mut() { front.page_ends(rows); }
     }
 
-    fn raster(
+    /// Prepare a complete candidate. The painted front remains untouched until publication.
+    pub(crate) fn raster(
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
         rows: &GuideRows,
     ) -> Result<usize, Error> {
         let layout = Layout::checked(width, height)?;
         check_counts(committed, overlay, false)?;
         let strokes = || committed.iter().copied().chain(overlay);
+        let plan = raster_plan(layout, view, strokes().map(|s| (s, false)))?;
         let target = match &mut self.scratch {
             Some(frame) => { frame.resize(layout)?; frame }
             None => self.scratch.insert(Bitmap::new(layout)?),
         };
+        match plan {
+            RasterPlan::Native(work) => Self::draw(target, &mut self.coverage, view, strokes(), work, rows),
+            RasterPlan::Legacy(legacy, legacy_view) => {
+                let mut low = Bitmap::new(legacy)?;
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default())?;
+                target.expand_legacy(&low, view.scale() / BASE_PAGE_SCALE);
+                // Keep guide rows in client pixels even when the ink needed a lower-resolution
+                // pass. As with late updates, never paint over an occupied row.
+                let mut clear = GuideRows::default();
+                for y in rows.iter() {
+                    if !target.ink_rows.contains(y) { clear.insert(y); }
+                }
+                target.page_ends(&clear);
+                Ok(used)
+            }
+        }
+    }
+
+    fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
+        strokes: impl Iterator<Item = &'a Stroke> + Clone, budget: usize, rows: &GuideRows,
+    ) -> Result<usize, Error> {
+        let mut work = budget;
         target.guides(view);
         target.page_ends(rows);
-        let mut work = MAX_INK_WORK;
-        let mut markers = strokes().filter(|s| s.highlighter).peekable();
+        let mut markers = strokes.clone().filter(|s| s.highlighter).peekable();
         if markers.peek().is_some() {
             // Checked layout has at most MAX_FRAME_BYTES / 4 pixels: the coverage mask with
             // stamps is at most 3 MiB on 64-bit. Initialize it only on marker frames, once per
             // frame including after a failed partial render. The ordinary pen path needs no mask.
-            let len = (layout.bytes / 4).div_ceil(COVERAGE_BITS);
-            self.coverage.try_reserve_exact(len.saturating_sub(self.coverage.len())).map_err(|_| Error::Allocation)?;
-            self.coverage.resize(len, CoverageWord::default());
-            self.coverage.fill(CoverageWord::default());
+            let len = (target.layout.bytes / 4).div_ceil(COVERAGE_BITS);
+            coverage.try_reserve_exact(len.saturating_sub(coverage.len())).map_err(|_| Error::Allocation)?;
+            coverage.resize(len, CoverageWord::default());
+            coverage.fill(CoverageWord::default());
             for (i, stroke) in markers.enumerate() {
-                target.stroke(view, stroke, Some((&mut self.coverage, i + 1)), &mut work)?;
+                target.stroke(view, stroke, Some((coverage, i + 1)), &mut work)?;
             }
         }
-        for stroke in strokes().filter(|s| !s.highlighter) {
+        for stroke in strokes.filter(|s| !s.highlighter) {
             target.stroke(view, stroke, None, &mut work)?;
         }
-        Ok(MAX_INK_WORK - work)
+        Ok(budget - work)
     }
+
+    pub(crate) fn publish_prepared(&mut self) { std::mem::swap(&mut self.front, &mut self.scratch); }
 }
 
 #[cfg(test)]
@@ -513,6 +583,129 @@ mod tests {
         let frame = r.front().unwrap();
         let i = frame.stride() * y + x * 4;
         frame.bytes()[i..i + 4].try_into().unwrap()
+    }
+
+    fn candidate_work(layout: Layout, view: Viewport, strokes: &[&Stroke]) -> usize {
+        let mut work = usize::MAX;
+        for stroke in strokes {
+            segments(view, stroke, false, |a, b| segment_rows(layout, a, b, &mut work, |_, _| {})).unwrap();
+        }
+        usize::MAX - work
+    }
+
+    fn ceiling_marker(layout: Layout, view: Viewport, below_limit: bool) -> Stroke {
+        // 187x187 candidates at 96 DPI, 376x376 at 192 DPI (plus one charge per
+        // row); the fractional edge makes the new work a little more than four times old.
+        let tap = pt(150.375, 150.375, 0.5);
+        let mut dense = marker(&[tap], 140.7, INK);
+        let cost = candidate_work(layout, view, &[&dense]);
+        let segments = if below_limit { MAX_NATIVE_INK_WORK / cost - 1 } else { MAX_NATIVE_INK_WORK / cost + 1 };
+        assert!(segments < MAX_DRAFT_SAMPLES);
+        dense.samples.resize(segments + 1, tap);
+        dense
+    }
+
+    #[test]
+    fn native_and_legacy_rasters_share_lift_history_and_render_admission() {
+        let (w, h) = (800, 640);
+        let layout = Layout::checked(w, h).unwrap();
+        let base = Viewport::new(BASE_PAGE_SCALE, 0.0).unwrap();
+        let hi = Viewport::new(2.0 * BASE_PAGE_SCALE, 0.0).unwrap();
+        let sharp = ceiling_marker(layout, hi, true);
+        let fallback = ceiling_marker(layout, hi, false);
+        assert!(matches!(raster_plan(layout, hi, [(&sharp, false)].into_iter()), Ok(RasterPlan::Native(MAX_NATIVE_INK_WORK))));
+        let full_cost = candidate_work(layout, hi, &[&fallback]);
+        assert!(full_cost > MAX_NATIVE_INK_WORK);
+        assert!(matches!(raster_plan(layout, hi, [(&fallback, false)].into_iter()), Ok(RasterPlan::Legacy(_, _))));
+        let tap = pen(&[pt(150.375, 150.375, 0.5)], 1.0);
+        let live_page = [&fallback, &tap];
+        // This lift, committed frame and its descendant render remain usable, at both DPIs.
+        check_committed_lift(w / 2, h / 2, base, &[&fallback], &tap).unwrap();
+        check_committed_lift(w, h, hi, &[&fallback], &tap).unwrap();
+        check_committed_frame(w / 2, h / 2, base, &live_page).unwrap();
+        check_committed_frame(w, h, hi, &live_page).unwrap();
+        let mut renderer = Renderer::default();
+        renderer.render(w / 2, h / 2, base, &live_page, None).unwrap();
+        let legacy = renderer.front().unwrap().bytes().to_vec();
+        renderer.render(w, h, hi, &live_page, None).unwrap();
+        let frame = renderer.front().unwrap();
+        assert_eq!((frame.width(), frame.height()), (w, h));
+        for (i, dst) in frame.bytes().chunks_exact(4).enumerate() {
+            let base_index = (((i / w as usize) / 2) * (w as usize / 2) + (i % w as usize) / 2) * 4;
+            assert_eq!(dst, &legacy[base_index..base_index + 4]);
+        }
+        // Stroke positions stay physical and an overlay can be drawn on the fallback frame.
+        assert_eq!(hi.to_page(401.0, 401.0).unwrap(), (150.375, 150.375));
+        renderer.render(w, h, hi, &[&fallback], Some(&tap)).unwrap();
+        assert_eq!(renderer.front().unwrap().bytes().len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn scale_aware_work_applies_beyond_default_and_still_rejects_oversized_input() {
+        let canvas = (576, 720);
+        let pt = pt(80.0, 100.0, 0.5);
+        let mark = marker(&vec![pt; 600], 130.0, INK);
+        let severe = marker(&vec![pt; MAX_DRAFT_SAMPLES], 130.0, INK);
+        // Exact matching page extents for 96, 120, 144, 192, 240 and a runtime-zoom scale.
+        for ratio in [1.0, 1.25, 1.5, 2.0, 2.5, 3.75] {
+            let view = Viewport::new(BASE_PAGE_SCALE * ratio, 0.0).unwrap();
+            let (w, h) = ((f64::from(canvas.0) * ratio) as u32, (f64::from(canvas.1) * ratio) as u32);
+            check_committed_frame(w, h, view, &[&mark]).unwrap();
+            check_committed_lift(w, h, view, &[], &mark).unwrap();
+            assert_eq!(check_committed_frame(w, h, view, &[&severe]), Err(Error::WorkLimit));
+            assert_eq!(check_committed_lift(w, h, view, &[], &severe), Err(Error::WorkLimit));
+        }
+    }
+
+    fn handwriting(count: usize, samples: usize) -> Vec<Stroke> {
+        (0..count).map(|i| {
+            let band = (i / 9) % 38;
+            let col = i % 9;
+            let samples: Vec<_> = (0..samples).map(|j| {
+                let x = 25.0 + 111.0 * col as f32 + 1.1 * j as f32;
+                let y = 16.0 + 17.5 * band as f32 + (j as f32 * 0.58).sin() * 3.6;
+                pt(x, y, 0.45 + 0.35 * (j as f32 * 0.13).cos())
+            }).collect();
+            pen(&samples, 1.3)
+        }).collect()
+    }
+
+    #[test]
+    #[ignore = "manual release-profile CPU raster measurement"]
+    fn measure_ui_scale_raster_at_surface_resolution() {
+        use std::{hint::black_box, time::Instant};
+        let (w, h) = (2880, 1920);
+        let view = Viewport::new(BASE_PAGE_SCALE * 2.0, 0.0).unwrap();
+        let layout = Layout::checked(w, h).unwrap();
+        let normal = handwriting(82, 50);
+        let mut dense = handwriting(360, 85);
+        for i in 0..10 {
+            let row = (0..85).map(|j| pt(43.0 + 11.5 * j as f32, 51.0 + 63.0 * i as f32, 0.5)).collect::<Vec<_>>();
+            dense.push(marker(&row, crate::ink::mm_to_pt(18.0), [67, 128, 45]));
+        }
+        let near = [ceiling_marker(layout, view, true)];
+        let fallback = [ceiling_marker(layout, view, false)];
+        for (label, strokes, uses_fallback) in [("normal", normal.as_slice(), false), ("dense+10 broad passes", &dense, false),
+            ("near native ceiling", &near, false), ("legacy safety net", &fallback, true)]
+        {
+            let ink = strokes.iter().collect::<Vec<_>>();
+            let work = candidate_work(layout, view, &ink);
+            let plan = raster_plan(layout, view, ink.iter().map(|s| (*s, false))).unwrap();
+            assert_eq!(matches!(plan, RasterPlan::Legacy(_, _)), uses_fallback, "{label}");
+            let mut r = Renderer::default();
+            for _ in 0..2 { r.render(w, h, view, &ink, None).unwrap(); }
+            let mut times = Vec::new();
+            for _ in 0..7 {
+                let start = Instant::now();
+                black_box(r.render(w, h, view, black_box(&ink), None)).unwrap();
+                black_box(r.front().unwrap().bytes());
+                times.push(start.elapsed().as_secs_f64() * 1_000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!("{label}: {w}x{h}, scale {:.6}, strokes={}, samples={}, work={work}, plan={}, min/median/max={:.2}/{:.2}/{:.2} ms",
+                view.scale(), ink.len(), ink.iter().map(|s| s.samples.len()).sum::<usize>(),
+                if uses_fallback { "legacy" } else { "native" }, times[0], times[3], times[6]);
+        }
     }
 
     #[test]
@@ -586,6 +779,46 @@ mod tests {
             page_id: 1, style: &PageStyle::default(), items: &items,
         }]).unwrap();
         PageGuides::from_plan(&plan(&doc, ExportMode::A4).unwrap(), 1).unwrap()
+    }
+
+    #[test]
+    fn rejected_zoom_leaves_the_writable_front_and_guide_rows_unchanged() {
+        let mut r = Renderer::default();
+        let v = Viewport::with_offset(BASE_PAGE_SCALE, 26.0, 800.0).unwrap();
+        let ink = marker(&vec![pt(46.0, 820.0, 0.5); 700], 120.0, INK);
+        let rows = GuideRows::from_plan(&a4_ends(&[]), v, 512);
+        r.render_with_rows(512, 512, v, &[&ink], None, &rows).unwrap();
+        let original = r.front().unwrap().bytes().to_vec();
+        let large = Viewport::with_offset(8.0, v.scroll_x_pt(), v.scroll_y_pt()).unwrap();
+        assert_eq!(check_committed_frame(512, 512, large, &[&ink]), Err(Error::WorkLimit));
+        assert_eq!(r.raster(512, 512, large, &[&ink], None, &GuideRows::default()), Err(Error::WorkLimit));
+        assert_eq!(r.front().unwrap().bytes(), original);
+        let lift = pen(&[pt(45.0, 830.0, 0.5)], 1.0);
+        check_committed_lift(512, 512, v, &[&ink], &lift).unwrap();
+    }
+
+    #[test]
+    fn late_guide_row_matches_full_paint_under_zoom_and_horizontal_pan() {
+        let mut r = Renderer::default();
+        let guides = a4_ends(&[]);
+        for scale in [1.25, 8.0 / 3.0, 4.25] {
+            let v = Viewport::with_offset(scale, 113.0, 821.0).unwrap();
+            let ink = pen(&[pt(123.0, 826.0, 0.5)], 2.0);
+            let rows = GuideRows::from_plan(&guides, v, 110);
+            let y = v.guide_y(841.89).floor() as usize;
+            assert_eq!(rows.iter().collect::<Vec<_>>(), vec![y]);
+            r.render(128, 110, v, &[&ink], None).unwrap();
+            let patch = r.front().unwrap().late_guide_patch(&rows).unwrap();
+            let (row, bytes) = patch.rows().next().unwrap();
+            assert_eq!(row, y);
+            r.commit_late_guides(&rows);
+            let late = r.front().unwrap().bytes().to_vec();
+            r.render_with_page_guides(128, 110, v, &[&ink], None, Some(&guides)).unwrap();
+            let frame = r.front().unwrap();
+            assert_eq!(bytes, &frame.bytes()[y * frame.stride()..(y + 1) * frame.stride()]);
+            assert_eq!(late, frame.bytes());
+            assert_eq!(pixel(&r, (10.0 * scale) as usize, (5.0 * scale) as usize), bgrx(INK));
+        }
     }
 
     #[test]
@@ -806,8 +1039,8 @@ mod tests {
         let mut r = Renderer::default();
         r.render(3, 5, view(0.0), &[], None).unwrap();
         let old = r.front().unwrap().bytes().to_vec();
-        let many = pen(&vec![pt(2.0, 0.0, 1.0); MAX_DRAFT_SAMPLES], 256.0);
-        let zoom = Viewport::new(64.0, 0.0).unwrap();
+        let many = marker(&vec![pt(48.0, 48.0, 1.0); MAX_DRAFT_SAMPLES], 256.0, INK);
+        let zoom = Viewport::new(BASE_PAGE_SCALE * 2.0, 0.0).unwrap();
         assert_eq!(r.render(256, 256, zoom, &[&many], None), Err(Error::WorkLimit));
         assert_eq!(r.front().unwrap().bytes(), old);
     }

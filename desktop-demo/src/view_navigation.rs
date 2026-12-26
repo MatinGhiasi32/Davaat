@@ -1,0 +1,308 @@
+//! Portable page navigation. Coordinates are physical canvas pixels, not screen pixels.
+//! No touch routed here can produce an ink packet; the panel gets only a qualified tap.
+
+use crate::demo_lifecycle::{PaintHit, DEMO_COORD_PT};
+use crate::demo_view::{Viewport, MAX_SCALE, MIN_SCALE};
+
+// Keep the widest old 4096-pixel canvas reachable at its 96 DPI opening scale.
+const PAGE_WIDTH_PT: f64 = 3072.0;
+const WHEEL_STEP: f64 = 120.0;
+const WHEEL_ZOOM: f64 = 1.15;
+// A reclassified or resting palm never becomes a finger without a fresh Down.
+const AFTER_PEN_MS: u32 = 250;
+const MIN_SPAN_PX: f64 = 4.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Point { pub x: f64, pub y: f64 }
+impl Point {
+    fn distance(self, b: Self) -> f64 { (self.x - b.x).hypot(self.y - b.y) }
+    fn midpoint(self, b: Self) -> Self { Self { x: (self.x + b.x) * 0.5, y: (self.y + b.y) * 0.5 } }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub width: f64,
+    pub height: f64,
+    pub normal: f64,
+    pub slop: f64,
+}
+impl Limits {
+    pub(crate) fn new(width: i32, height: i32, normal: f64) -> Self {
+        Self { width: f64::from(width), height: f64::from(height), normal,
+            slop: (normal * 4.0).clamp(4.0, 20.0) }
+    }
+
+    pub(crate) fn center(self) -> Point { Point { x: self.width * 0.5, y: self.height * 0.5 } }
+
+    fn scale(self, scale: f64) -> f64 {
+        scale.clamp((self.normal * 0.25).max(MIN_SCALE), (self.normal * 4.0).min(MAX_SCALE))
+    }
+
+    pub(crate) fn bound(self, scale: f64, x: f64, y: f64) -> Viewport {
+        let scale = self.scale(scale);
+        let page_width = PAGE_WIDTH_PT.max(self.width / self.normal);
+        let max_x = (page_width - self.width / scale).max(0.0);
+        let max_y = (f64::from(DEMO_COORD_PT) - self.height / scale).max(0.0);
+        Viewport::with_offset(scale, x.clamp(0.0, max_x), y.clamp(0.0, max_y)).expect("bounded view")
+    }
+
+    fn anchor(self, view: Viewport, before: Point, after: Point, scale: f64) -> Viewport {
+        let scale = self.scale(scale);
+        // Use f64 here (before conversion to the page's f32 ink sample representation).
+        self.bound(scale,
+            view.scroll_x_pt() + before.x / view.scale() - after.x / scale,
+            view.scroll_y_pt() + before.y / view.scale() - after.y / scale)
+    }
+
+    pub(crate) fn wheel(self, view: Viewport, delta: i16, at: Option<Point>) -> Viewport {
+        if let Some(at) = at {
+            self.anchor(view, at, at, view.scale() * WHEEL_ZOOM.powf(f64::from(delta) / WHEEL_STEP))
+        } else {
+            self.bound(view.scale(), view.scroll_x_pt(), view.scroll_y_pt() - f64::from(delta) * 0.6)
+        }
+    }
+
+    pub(crate) fn reset(self, view: Viewport) -> Viewport {
+        self.anchor(view, self.center(), self.center(), self.normal)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TouchPhase { Down, Move, Up, Cancel }
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Touch {
+    pub id: u32,
+    pub phase: TouchPhase,
+    pub point: Point,
+    pub finger: bool,
+    pub time: u32,
+}
+#[derive(Clone, Copy)]
+struct Finger { id: u32, at: Point, from: Point }
+#[derive(Clone, Copy)]
+struct Tap { finger: Finger, hit: PaintHit }
+
+/// One latest target and at most one owner request; neither can replace the exact base until
+/// the target raster succeeds. Cancel/loss/pen arrival discards the unpainted tail of a gesture.
+#[derive(Default)]
+pub(crate) struct Navigation {
+    fingers: [Option<Finger>; 2],
+    tap: Option<Tap>,
+    moved: bool,
+    pen: Option<u32>,
+    last_pen: Option<u32>,
+    pub target: Option<Viewport>,
+    pub request: Option<Viewport>,
+}
+
+impl Navigation {
+    pub(crate) fn active(&self) -> bool { self.fingers[0].is_some() || self.fingers[1].is_some() }
+    pub(crate) fn pen_near(&mut self, id: u32, time: u32) {
+        self.pen = Some(id);
+        self.last_pen = Some(time);
+        // Hover blocks navigation but not an intentional tap on a panel button.
+        if self.active() || self.target.is_some() || self.request.is_some() { self.cancel(); }
+    }
+    pub(crate) fn pen_left(&mut self, id: u32, time: u32) {
+        if self.pen == Some(id) {
+            self.pen = None;
+            self.last_pen = Some(time);
+        }
+    }
+    pub(crate) fn focus_lost(&mut self) {
+        self.cancel();
+        self.pen = None; // A Leave is not guaranteed after leaving the foreground.
+    }
+    pub(crate) fn cancel(&mut self) {
+        self.fingers = [None; 2];
+        self.tap = None;
+        self.moved = false;
+        self.target = None;
+        self.request = None;
+    }
+    pub(crate) fn capture_lost(&mut self, id: u32) {
+        if self.fingers.iter().flatten().any(|f| f.id == id) { self.cancel(); }
+        if self.tap.is_some_and(|t| t.finger.id == id) { self.tap = None; }
+    }
+    pub(crate) fn knows(&self, id: u32) -> bool {
+        self.fingers.iter().flatten().any(|f| f.id == id) || self.tap.is_some_and(|t| t.finger.id == id)
+    }
+    pub(crate) fn set_target(&mut self, view: Viewport, exact: Viewport) {
+        self.target = (view != exact).then_some(view);
+    }
+    /// Never replace a newer movement with an earlier reply. An over-limit candidate
+    /// simply leaves the last displayed view (and its ink permission) alone.
+    pub(crate) fn settled(&mut self, requested: Viewport) {
+        self.request = None;
+        if self.target == Some(requested) { self.target = None; }
+    }
+
+    pub(crate) fn touch(
+        &mut self, event: Touch, exact: Viewport, limits: Limits, page: bool, hit: Option<PaintHit>,
+        pen_contact: bool,
+    ) -> Option<PaintHit> {
+        let Touch { id, phase, point, finger, time } = event;
+        let slot = self.fingers.iter().position(|f| f.is_some_and(|f| f.id == id));
+        if pen_contact { self.cancel(); return None; }
+        let pen_near = self.pen.is_some()
+            || self.last_pen.is_some_and(|last| time.wrapping_sub(last) < AFTER_PEN_MS);
+        if pen_near && (page || slot.is_some()) { self.cancel(); return None; }
+        if matches!(phase, TouchPhase::Cancel) || !finger {
+            self.capture_lost(id);
+            return None;
+        }
+        if self.tap.is_some_and(|tap| tap.finger.id == id) {
+            let tap = self.tap.unwrap();
+            if tap.finger.from.distance(point) > limits.slop || hit != Some(tap.hit) {
+                self.tap = None;
+            } else if matches!(phase, TouchPhase::Up) {
+                self.tap = None;
+                return Some(tap.hit);
+            }
+            return None;
+        }
+        match (phase, slot) {
+            (TouchPhase::Down, None) => {
+                let other_tap = self.tap.take().is_some();
+                let f = Finger { id, at: point, from: point };
+                if page {
+                    if let Some(slot) = self.fingers.iter().position(Option::is_none) {
+                        self.fingers[slot] = Some(f);
+                        if self.fingers.iter().all(Option::is_some) { self.moved = true; }
+                    }
+                } else if !other_tap && !self.active() {
+                    self.tap = hit.map(|hit| Tap { finger: f, hit });
+                }
+            }
+            (TouchPhase::Up, Some(slot)) => {
+                // No transform on membership changes. Rebase on the survivor's latest point.
+                self.fingers[slot] = None;
+                if !self.active() { self.moved = false; }
+            }
+            (TouchPhase::Move, Some(slot)) => {
+                let f = self.fingers[slot].unwrap();
+                let other = self.fingers[1 - slot];
+                if !self.moved && f.from.distance(point) < limits.slop { return None; }
+                self.fingers[slot] = Some(Finger { at: point, ..f });
+                self.moved = true;
+                let view = self.target.unwrap_or(exact);
+                let (before, after, scale) = if let Some(other) = other {
+                    let old = f.at.distance(other.at);
+                    let new = point.distance(other.at);
+                    let ratio = if old >= MIN_SPAN_PX && new >= MIN_SPAN_PX { new / old } else { 1.0 };
+                    (f.at.midpoint(other.at), point.midpoint(other.at), view.scale() * ratio)
+                } else { (f.at, point, view.scale()) };
+                self.set_target(limits.anchor(view, before, after, scale), exact);
+            }
+            _ => {} // A third, cancelled or palm Down never joins via an Update.
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo_lifecycle::PaintTag;
+    use TouchPhase::*;
+
+    fn event(id: u32, phase: TouchPhase, x: f64, y: f64) -> Touch {
+        Touch { id, phase, point: Point { x, y }, finger: true, time: 1000 }
+    }
+    fn page(nav: &mut Navigation, touch: Touch) {
+        let exact = Viewport::with_offset(2.0, 100.0, 120.0).unwrap();
+        let hit = nav.touch(touch, exact, Limits::new(900, 600, 2.0), true, None, false);
+        assert_eq!(hit, None);
+    }
+
+    #[test]
+    fn drag_and_pinch_keep_the_midpoint_and_continue_on_either_survivor() {
+        for (lift, keep, x) in [(1, 2, 460.0), (2, 1, 160.0)] {
+            let mut n = Navigation::default();
+            page(&mut n, event(1, Down, 200.0, 200.0));
+            page(&mut n, event(1, Move, 199.0, 201.0));
+            assert!(n.target.is_none());
+            page(&mut n, event(1, Move, 160.0, 140.0));
+            let pan = n.target.unwrap();
+            assert_eq!(pan, Viewport::with_offset(2.0, 120.0, 150.0).unwrap());
+            n.request = Some(pan);
+            page(&mut n, event(2, Down, 360.0, 140.0));
+            page(&mut n, event(2, Move, 460.0, 140.0));
+            let pinch = n.target.unwrap();
+            assert_eq!(pinch.scale(), 3.0);
+            assert_eq!(pan.to_page(260.0, 140.0), pinch.to_page(310.0, 140.0));
+            n.settled(pan); // Earlier reply must not swallow a new target.
+            page(&mut n, event(lift, Up, 0.0, 0.0));
+            assert_eq!(n.target, Some(pinch));
+            page(&mut n, event(keep, Move, x - 30.0, 80.0));
+            let drag = n.target.unwrap();
+            assert_eq!(drag.to_page(x - 30.0, 80.0), pinch.to_page(x, 140.0));
+            page(&mut n, event(keep, Up, 0.0, 0.0));
+            assert!(!n.active());
+            n.settled(drag);
+            assert!(n.target.is_none());
+        }
+    }
+
+    #[test]
+    fn pen_arrival_palm_capture_and_cancel_discard_unpainted_motion() {
+        let mut n = Navigation::default();
+        page(&mut n, Touch { finger: false, ..event(1, Down, 100.0, 100.0) });
+        page(&mut n, event(1, Move, 50.0, 50.0));
+        assert!(!n.active());
+        for reason in 0..4 {
+            page(&mut n, event(2, Down, 100.0, 100.0));
+            page(&mut n, event(2, Move, 50.0, 50.0));
+            n.request = n.target;
+            assert!(n.request.is_some());
+            match reason {
+                0 => page(&mut n, event(2, Cancel, 50.0, 50.0)),
+                1 => n.capture_lost(2),
+                2 => n.focus_lost(),
+                _ => n.pen_near(7, 1000),
+            }
+            page(&mut n, event(2, Move, 20.0, 20.0));
+            assert!(!n.knows(2) && n.target.is_none() && n.request.is_none());
+        }
+        page(&mut n, event(3, Down, 80.0, 70.0));
+        assert!(!n.active());
+        n.pen_left(7, 1000);
+        page(&mut n, event(4, Down, 80.0, 70.0));
+        assert!(!n.active());
+        page(&mut n, Touch { time: 1400, ..event(5, Down, 80.0, 70.0) });
+        assert!(n.active());
+    }
+
+    #[test]
+    fn only_a_short_tap_on_the_same_painted_button_acts() {
+        let mut n = Navigation::default();
+        let hit = PaintHit { tag: PaintTag { generation: 1, raster: 2 }, index: 1 };
+        let mut send = |phase, x, hit, contact| n.touch(event(5, phase, x, 20.0),
+            Viewport::new(2.0, 0.0).unwrap(), Limits::new(900, 600, 2.0), false, Some(hit), contact);
+        assert_eq!(send(Down, 10.0, hit, false), None);
+        assert_eq!(send(Up, 12.0, hit, false), Some(hit));
+        send(Down, 10.0, hit, false);
+        assert_eq!(send(Up, 40.0, hit, false), None);
+        send(Down, 10.0, hit, false);
+        assert_eq!(send(Up, 10.0, PaintHit { index: 2, ..hit }, false), None);
+        send(Down, 10.0, hit, true);
+        assert_eq!(send(Up, 10.0, hit, false), None);
+        assert!(!n.active() && n.target.is_none());
+    }
+
+    #[test]
+    fn wheel_zoom_and_reset_are_dpi_relative_and_bounded() {
+        for dpi in [96, 120, 144, 192, 240] {
+            let normal = crate::demo_ui::Metrics::new(dpi).page_scale();
+            let l = Limits::new(800, 600, normal);
+            let v = l.bound(normal, 100.0, 200.0);
+            let at = Point { x: 510.0, y: 333.0 };
+            let zoom = l.wheel(v, 120, Some(at));
+            assert_eq!(v.to_page(at.x, at.y), zoom.to_page(at.x, at.y));
+            assert_eq!(l.wheel(v, i16::MAX, Some(at)).scale(), normal * 4.0);
+            assert_eq!(l.wheel(v, i16::MIN, Some(at)).scale(), normal * 0.25);
+            assert_eq!(l.reset(zoom).scale(), normal);
+            assert_eq!(l.wheel(v, 120, None).scroll_y_pt(), 128.0);
+        }
+    }
+}

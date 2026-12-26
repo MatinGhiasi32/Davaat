@@ -303,6 +303,7 @@ pub enum Update {
     RecoveryOpen(RecoveryOpened),
     FrameReady(FrameTag),
     FrameRejected(FrameTag, FrameIssue),
+    PreparedView(FrameTag, Result<(), FrameIssue>),
     StaleFrame(FrameTag),
     Reserved(ContactKey, Result<(), Reject>),
     Discarded(ContactKey, Result<(), Reject>),
@@ -372,6 +373,7 @@ struct Reservation {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Frame(FrameTag),
+    PrepareView { tag: FrameTag, keep: FrameTag },
     Reserve(ContactKey),
     Discard(ContactKey),
     Adopt(ContactKey),
@@ -449,6 +451,7 @@ pub struct Bridge {
     pending: Option<Request>,
     wanted: Option<FrameTag>,
     ready_frame: Option<FrameTag>,
+    prepared_view: Option<Frame>,
     presented: Option<FrameTag>,
     frame: Option<Frame>,
     view: Option<DemoView>,
@@ -493,6 +496,7 @@ fn launch_with(
             pending: None,
             wanted: None,
             ready_frame: None,
+            prepared_view: None,
             presented: None,
             frame: None,
             view: None,
@@ -627,6 +631,43 @@ impl Bridge {
         self.send(Kind::Frame(wanted), now)?;
         self.ready_frame = None;
         self.presented = None;
+        Ok(())
+    }
+
+    /// Ask for one candidate without revoking the last exact view. Preparation alone cannot
+    /// authorize ink; the renderer must adopt a successfully rasterized candidate and present it.
+    pub fn try_prepare_view(&mut self, keep: FrameTag, spec: ViewSpec, now: i64) -> Result<FrameTag, TryError> {
+        let scope = self.ready()?;
+        if self.contact.is_some() || self.history.is_some() { return Err(TryError::Busy); }
+        if !self.is_presented(keep) { return Err(TryError::Stale); }
+        visible_rect(spec).map_err(TryError::Frame)?;
+        let generation = self.generation.checked_add(1).ok_or(TryError::Exhausted)?;
+        let tag = FrameTag { scope, generation, spec };
+        self.send(Kind::PrepareView { tag, keep }, now)?;
+        self.generation = generation;
+        self.prepared_view = None;
+        Ok(tag)
+    }
+
+    pub fn preparing_view(&self) -> bool {
+        self.pending.is_some_and(|request| matches!(request.kind, Kind::PrepareView { .. }))
+    }
+
+    pub fn prepared_view(&self) -> Option<&Frame> { self.prepared_view.as_ref() }
+
+    pub fn adopt_prepared_view(&mut self, keep: FrameTag, tag: FrameTag) -> Result<(), TryError> {
+        if self.ready()? != tag.scope || self.pending.is_some() || self.contact.is_some()
+            || self.history.is_some() || !self.is_presented(keep)
+            || !self.prepared_view.as_ref().is_some_and(|frame| frame.tag == tag)
+        { return Err(TryError::Stale); }
+        let pen = self.library.as_ref().ok_or(TryError::NotReady)?.palette.active_pen().clone();
+        let mut view = DemoView::new(tag.spec.viewport);
+        view.set_pen(pen).map_err(|_| TryError::NotReady)?;
+        self.invalidate_view_except_prepared();
+        self.view = Some(view);
+        self.wanted = Some(tag);
+        self.ready_frame = Some(tag);
+        self.frame = self.prepared_view.take();
         Ok(())
     }
 
@@ -946,6 +987,12 @@ impl Bridge {
                     Err(issue) => Update::FrameRejected(tag, issue),
                 }
             }
+            (Kind::PrepareView { tag, keep }, ResultBody::Frame(result)) => {
+                if result.as_ref().is_ok_and(|f| f.tag != tag) { return self.protocol(); }
+                if !self.is_ready_frame(keep) { return Update::StaleFrame(tag); }
+                let result = result.map(|frame| { self.prepared_view = Some(frame); });
+                Update::PreparedView(tag, result)
+            }
             (Kind::Reserve(key), ResultBody::Reserve(result)) => {
                 if result
                     .as_ref()
@@ -1113,6 +1160,11 @@ impl Bridge {
     }
 
     fn invalidate_view(&mut self) {
+        self.prepared_view = None;
+        self.invalidate_view_except_prepared();
+    }
+
+    fn invalidate_view_except_prepared(&mut self) {
         self.wanted = None;
         self.ready_frame = None;
         self.presented = None;
@@ -1315,6 +1367,7 @@ struct Live {
     scope: LibraryScope,
     recovery_grant: Option<RecoveryGrant>,
     current_frame: Option<FrameTag>,
+    prepared_frame: Option<FrameTag>,
     lease: Option<Lease>,
     history: Option<HistoryReceipt>,
     revision: u64,
@@ -1360,7 +1413,7 @@ fn run_owner(
     let recovered_stroke = opened.recovered_stroke;
     let kept_draft = opened.kept_draft.is_some();
     let mut live = Live {
-        editor, scope, recovery_grant: None, current_frame: None, lease: None, history: None,
+        editor, scope, recovery_grant: None, current_frame: None, prepared_frame: None, lease: None, history: None,
         revision: 1, palette: snapshot.pens, library_uncertain: false,
     };
     let version = live.library_version();
@@ -1540,14 +1593,20 @@ fn owner_loop(
                     now,
                 }
             }
-            Kind::Frame(tag) => ResultBody::Frame(live.frame(tag, now).map(|mut frame| {
-                if let (Some(page), Some(style)) = (live.editor.loaded_current_page(), live.editor.paper()) {
-                    let (ticket, request) = guides.prepare(page, style);
-                    frame.guides = Some(ticket);
-                    guide_request = request;
-                }
-                frame
-            })),
+            Kind::Frame(tag) | Kind::PrepareView { tag, .. } => {
+                let result = match request.kind {
+                    Kind::PrepareView { keep, .. } => live.prepare_view(tag, keep, now),
+                    _ => live.frame(tag, now),
+                };
+                ResultBody::Frame(result.map(|mut frame| {
+                    if let (Some(page), Some(style)) = (live.editor.loaded_current_page(), live.editor.paper()) {
+                        let (ticket, request) = guides.prepare(page, style);
+                        frame.guides = Some(ticket);
+                        guide_request = request;
+                    }
+                    frame
+                }))
+            }
             Kind::Reserve(key) => ResultBody::Reserve(live.reserve(key, now)),
             Kind::Discard(key) => ResultBody::Discard(live.discard(key)),
             Kind::Adopt(key) => ResultBody::Adopt(live.adopt(key, now)),
@@ -1645,7 +1704,7 @@ impl Live {
                     }
                 }
                 (LibraryIntent::Page(frame), LibraryPayload::Action(action))
-                    if self.same_scope(frame.scope) && self.current_frame == Some(frame) => self.apply_library(action, now, None),
+                    if self.activate_frame(frame) => self.apply_library(action, now, None),
                 (LibraryIntent::Recovery(proof), LibraryPayload::Action(action))
                     if (self.scope.page.is_some() || (self.current_frame.is_none() && self.lease.is_none() && self.history.is_none()))
                         && grant.is_some_and(|g| g.proof == proof && g.allows(&action)) => self.apply_library(action, now, Some(proof)),
@@ -1680,7 +1739,7 @@ impl Live {
                 _ => return LibraryResult::Rejected(Reject::Stale),
             }
         }
-        self.current_frame = None;
+        self.retire_frames();
         let applied = self.editor.apply_library_action(action, now);
         self.finish_library_action(applied)
     }
@@ -1697,15 +1756,38 @@ impl Live {
     fn same_scope(&self, scope: Scope) -> bool {
         self.scope.page_scope() == Some(scope) && self.editor.page_id() == Some(scope.page)
     }
-    fn frame(&mut self, tag: FrameTag, now: i64) -> Result<Frame, FrameIssue> {
-        if self
-            .lease
-            .as_ref()
-            .is_some_and(|l| l.state == LeaseState::Reserved)
-        {
-            return Err(FrameIssue::Pending);
-        }
+    fn retire_frames(&mut self) {
         self.current_frame = None;
+        self.prepared_frame = None;
+    }
+
+    fn activate_frame(&mut self, tag: FrameTag) -> bool {
+        if !self.same_scope(tag.scope) { return false; }
+        if self.current_frame == Some(tag) { return true; }
+        if self.prepared_frame != Some(tag) { return false; }
+        self.current_frame = self.prepared_frame.take();
+        true
+    }
+
+    fn frame(&mut self, tag: FrameTag, now: i64) -> Result<Frame, FrameIssue> {
+        // Preserve the reserved frame if a regular view request arrives out of phase.
+        if self.lease.as_ref().is_some_and(|l| l.state == LeaseState::Reserved) { return Err(FrameIssue::Pending); }
+        self.retire_frames();
+        let frame = self.frame_data(tag, now)?;
+        self.current_frame = Some(tag);
+        Ok(frame)
+    }
+
+    fn prepare_view(&mut self, tag: FrameTag, keep: FrameTag, now: i64) -> Result<Frame, FrameIssue> {
+        if self.lease.as_ref().is_some_and(|l| l.state == LeaseState::Reserved) { return Err(FrameIssue::Pending); }
+        if keep.scope != tag.scope || !self.activate_frame(keep) { return Err(FrameIssue::Scope); }
+        self.prepared_frame = None;
+        let frame = self.frame_data(tag, now)?;
+        self.prepared_frame = Some(tag);
+        Ok(frame)
+    }
+
+    fn frame_data(&mut self, tag: FrameTag, now: i64) -> Result<Frame, FrameIssue> {
         let status = self.editor.tick(now);
         if self.library_uncertain || !self.same_scope(tag.scope) {
             return Err(FrameIssue::Scope);
@@ -1721,12 +1803,10 @@ impl Live {
         {
             return Err(FrameIssue::Pending);
         }
-        let frame = query_frame(&self.editor, tag)?;
-        self.current_frame = Some(tag);
-        Ok(frame)
+        query_frame(&self.editor, tag)
     }
     fn reserve(&mut self, key: ContactKey, now: i64) -> Result<Reservation, Reject> {
-        if !self.same_scope(key.frame.scope) || self.current_frame != Some(key.frame) {
+        if !self.activate_frame(key.frame) {
             return Err(Reject::Stale);
         }
         let status = self.status(now);
@@ -1744,6 +1824,7 @@ impl Live {
             .reserve_contact(key.serial, now)
             .map_err(Reject::Editor)?;
         let escrow = Arc::new(LiftSlot::default());
+        self.prepared_frame = None;
         self.lease = Some(Lease {
             key,
             token,
@@ -1765,7 +1846,7 @@ impl Live {
         // Explicit volatile cancellation belongs to its original token even after a page reload.
         self.editor.discard_contact(lease.token).map_err(Reject::Editor)?;
         self.lease = None;
-        self.current_frame = None;
+        self.retire_frames();
         Ok(())
     }
     fn adopt(&mut self, key: ContactKey, now: i64) -> SavePhase {
@@ -1787,7 +1868,7 @@ impl Live {
             match self.editor.accept_stroke(lease.token, whole.clone(), now) {
                 Ok(receipt) if receipt.token == lease.token => {
                     lease.state = LeaseState::Adopted;
-                    self.current_frame = None;
+                    self.retire_frames();
                     return SavePhase::Adopted;
                 }
                 Ok(_) => {
@@ -1798,6 +1879,7 @@ impl Live {
             }
         };
         self.current_frame = None;
+        self.prepared_frame = None;
         if self.editor.discard_contact(lease.token).is_err() {
             lease.state = LeaseState::Uncertain;
             SavePhase::Uncertain
@@ -1807,7 +1889,7 @@ impl Live {
         }
     }
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
-        if !self.same_scope(key.frame.scope) || self.current_frame != Some(key.frame) {
+        if !self.activate_frame(key.frame) {
             return Err(Reject::Stale);
         }
         let status = self.status(now);
@@ -1823,7 +1905,7 @@ impl Live {
         {
             return Err(Reject::Busy);
         }
-        self.current_frame = None; // Even a refused operation requires a fresh painted proof.
+        self.retire_frames(); // Even a refused operation requires a fresh painted proof.
         if admit.is_some() && history_adds_ink_off_page(&self.editor, key) {
             return Err(Reject::HistoryNeedsTargetPage);
         }
@@ -2190,7 +2272,7 @@ mod tests {
         assert!(editor.page_id().is_none() && verified_save(&editor.flush(1)));
         let scope = LibraryScope { opening: editor.opening_session(), activation: 1, page: None };
         let palette = editor.library_snapshot(root_library_query()).unwrap().pens;
-        let mut live = Live { editor, scope, recovery_grant: None, current_frame: None, lease: None, history: None,
+        let mut live = Live { editor, scope, recovery_grant: None, current_frame: None, prepared_frame: None, lease: None, history: None,
             revision: 1, palette, library_uncertain: false };
         let query = LibraryQuery::Trash { offset: 0, limit: 1 };
         let lookup = LibraryKey { id: 1, scope, revision: 1, intent: LibraryIntent::Query(query) };
@@ -2815,6 +2897,7 @@ mod tests {
             scope: scope.into(),
             recovery_grant: None,
             current_frame: None,
+            prepared_frame: None,
             lease: None,
             history: None,
             revision: 1,
