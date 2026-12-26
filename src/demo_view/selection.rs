@@ -37,8 +37,9 @@ impl Selection {
         if !handle && !r.has(x, y) { return None; }
         let (dx, dy) = (end_x - x, end_y - y);
         if dx.hypot(dy) < 2.0 * pt_per_dip { return Some(Xform::ID); }
-        if !handle { return Some(Xform::shift(dx, dy)); }
         let b = self.bounds;
+        // The view cannot scroll left of or above the page. Ink moved there would be lost to sight.
+        if !handle { return Some(Xform::shift(dx.max(-b.x0.max(0.0)), dy.max(-b.y0.max(0.0)))); }
         let (w, h) = (b.w(), b.h());
         let diag2 = (w * w + h * h).max(0.001);
         let scale = (1.0 + (dx * w + dy * h) / diag2).clamp(0.1, 10.0);
@@ -71,6 +72,10 @@ mod tests {
         assert_eq!(s.drag(&[(20., 30.), (22., 26.)], 0.5), Some(Xform::shift(2., -4.)));
         assert_eq!(s.drag(&[(20., 30.), (20.5, 30.)], 0.5), Some(Xform::ID));
         assert_eq!(s.drag(&[(0., 0.)], 0.5), None);
+        // Never past the left or top edge of the page, even for ink that already touches it.
+        assert_eq!(s.drag(&[(60., 50.), (1., 2.)], 0.5), Some(Xform::shift(-20., -30.)));
+        let edge = Selection { ids: vec![1], bounds: Rect::new((-1., -1.), (30., 30.)) };
+        assert_eq!(edge.drag(&[(20., 20.), (5., 25.)], 0.5), Some(Xform::shift(0., 5.)));
         let t = s.drag(&[(66., 56.), (106., 76.)], 0.5).unwrap();
         assert_eq!(t.rect(s.bounds), Rect::new((20., 30.), (100., 70.)));
         assert_eq!(s.drag(&[(66., 56.), (-20., -30.)], 0.5).unwrap().sx, 0.1);

@@ -350,6 +350,7 @@ pub enum LibraryError {
     InvalidPosition,
     NoPreviousPeer,
     InvalidLevel,
+    ParentDeleted,
     InvalidPens,
     InvalidState,
     StaleNode,
@@ -629,6 +630,15 @@ impl Library {
         Ok(v)
     }
 
+    /// The page this subpage was under is still in the recycle bin. Recovering the subpage
+    /// first would silently attach it to an unrelated page.
+    fn owner_deleted(&self, page: &Node) -> bool {
+        self.nodes.values()
+            .filter(|p| p.kind == Kind::Page && p.parent == page.parent && p.level < page.level && child_order(p, page).is_lt())
+            .max_by(|a, b| child_order(a, b))
+            .is_some_and(|p| p.deleted.is_some())
+    }
+
     fn subpage_group<'a>(&'a self, root: &'a Node, siblings: &[&'a Node]) -> Result<Vec<&'a Node>, LibraryError> {
         if root.kind != Kind::Page { return Ok(vec![root]); }
         let at = siblings.iter().position(|n| n.id == root.id).ok_or(LibraryError::StaleNode)?;
@@ -838,6 +848,9 @@ impl Library {
                 // Never revive deleted ancestors implicitly. Find a living home instead.
                 let parent = if n.parent.is_none_or(|p| self.alive(p)) { n.parent }
                     else { Some(self.recovery_parent(n, kind).ok_or(LibraryError::InvalidParent)?) };
+                if kind == LibraryKind::Page && parent == n.parent && self.owner_deleted(n) {
+                    return Err(LibraryError::ParentDeleted);
+                }
                 let siblings = self.slots(kind, parent)?;
                 growth = Some(SiblingGrowth::checked(kind, parent, siblings.len(), group.len())?);
                 let mut revived: Vec<_> = group.into_iter().cloned().collect();
@@ -851,6 +864,9 @@ impl Library {
                     order.after.splice(at+1..at+1, revived[1..].iter().map(|p| (p.id, p.level)));
                     page_orders.push(order);
                 } else if kind == LibraryKind::Page {
+                    // In another section it has no parent page. Do not adopt the last one there.
+                    let level = revived[0].level;
+                    for p in &mut revived { p.level -= level; }
                     let pages: Vec<_> = revived.iter().collect();
                     page_orders.push(PageOrder::insert(parent, &siblings, &siblings, at, &pages)?);
                 }

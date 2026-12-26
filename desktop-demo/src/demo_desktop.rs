@@ -152,6 +152,7 @@ fn library_error(error: &LibraryError) -> &'static str {
         LibraryError::InvalidParent | LibraryError::InvalidPosition => "Choose a valid destination or position",
         LibraryError::NoPreviousPeer => "Needs a page above at the same level",
         LibraryError::InvalidLevel => "Pages allow only two levels of indentation",
+        LibraryError::ParentDeleted => "Recover the page above it first",
         LibraryError::InvalidPens => "Invalid pen colour, width or slot",
         LibraryError::StaleNode | LibraryError::UnsupportedNode => "That item is gone or unsupported",
         LibraryError::Budget => "Operation exceeds the safe library limit",

@@ -1253,6 +1253,26 @@ mod library_action {
     }
 
     #[test]
+    fn subpage_recovered_into_another_section_joins_no_page_there() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (book, home, a) = starter(&e);
+        let other = create(&mut e, K::Section, Some(book), "Other", P::End);
+        let [_, c] = ["B", "C"].map(|name| create(&mut e, K::Page, Some(other), name, P::End));
+        e.apply_library_action(A::Indent { id: c }, 1).unwrap();
+        e.select_page(a, 2).unwrap();
+        e.apply_library_action(A::SoftDelete { id: c }, 3).unwrap();
+        e.apply_library_action(A::SoftDelete { id: other }, 4).unwrap();
+        e.apply_library_action(A::RestoreGroup { id: c }, 5).unwrap();
+        assert_eq!(levels(&e, home), [(a, 0), (c, 0)]);
+        assert!(close(e, 6).clean());
+        let e = Editor::open(&path, 7).unwrap();
+        assert_eq!(levels(&e, home), [(a, 0), (c, 0)]);
+        assert!(close(e, 8).clean());
+    }
+
+    #[test]
     fn child_first_recovery_can_restore_parent_without_adoption() {
         recover_parent_and_child(true, false);
     }
@@ -1317,9 +1337,22 @@ mod library_action {
         }
         let [first, second] = if child_first { [CHILD, PARENT] } else { [PARENT, CHILD] };
         let disk_before = raw_node(second);
-        let recovered = e.apply_library_action(A::Restore { id: first }, 1).unwrap();
-        assert!(recovered.changed && recovered.created.is_none());
-        assert_eq!((recovered.affected, recovered.page), (vec![first], Some(A_PAGE)));
+        if child_first {
+            // Refused now: the child would join A. An older build may already have left it there.
+            let trashed = raw_node(CHILD);
+            for action in [A::Restore { id: CHILD }, A::RestoreGroup { id: CHILD }] {
+                assert_eq!(e.apply_library_action(action, 1), Err(E::ParentDeleted));
+            }
+            assert_eq!(raw_node(CHILD), trashed);
+            assert!(close(e, 1).clean());
+            exec(&path, "UPDATE node SET deleted=NULL WHERE id=15");
+            e = Editor::open(&path, 1).unwrap();
+            assert_eq!(e.page_id(), Some(A_PAGE));
+        } else {
+            let recovered = e.apply_library_action(A::Restore { id: first }, 1).unwrap();
+            assert!(recovered.changed && recovered.created.is_none());
+            assert_eq!((recovered.affected, recovered.page), (vec![first], Some(A_PAGE)));
+        }
         assert_eq!(raw_node(second), disk_before);
         let first_after_recovery = raw_node(first);
         if child_first {
