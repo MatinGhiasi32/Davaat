@@ -1317,7 +1317,7 @@ fn empty_notebook_recovery_requires_typed_complete_list_and_reopens() {
 }
 
 #[test]
-fn portable_history_keeps_original_page_target_without_using_other_pages_frame_budget() {
+fn portable_redo_waits_for_the_original_page() {
     use nightink::library::{LibraryAction as A, LibraryKind as K, Placement};
     let t = Temp::new(); let path = t.file();
     let a = empty_fixture(&path);
@@ -1337,26 +1337,26 @@ fn portable_history_keeps_original_page_target_without_using_other_pages_frame_b
     let shown = frame(&mut bridge, 0.0, 1_303);
     library_act(&mut bridge, shown, A::SelectPage { id: b }, 1_304);
     frame(&mut bridge, 0.0, 1_305);
+    assert!(!status(&mut bridge, 1_305).can_redo);
     let redo = bridge.try_history(Direction::Redo, 1_306).unwrap();
-    assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == redo));
-    bridge.drive(1_907, true);
-    let until = Instant::now() + Duration::from_secs(8);
-    while !status(&mut bridge, 1_907).history.is_some_and(|r| r.key == redo && r.phase == SavePhase::Durable) {
-        assert!(Instant::now() < until);
-    }
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(false)) if k == redo));
+    assert_eq!(count(&path, "item"), 0);
     let other = frame(&mut bridge, 0.0, 1_908);
     assert_eq!(bridge.scope().unwrap().page, b);
     assert!(bridge.frame().unwrap().ink.is_empty());
     library_act(&mut bridge, other, A::SelectPage { id: a }, 1_909);
     frame(&mut bridge, 0.0, 1_910);
+    assert!(status(&mut bridge, 1_910).can_redo);
+    history(&mut bridge, Direction::Redo, 1_911);
+    frame(&mut bridge, 0.0, 2_512);
     assert_eq!(bridge.frame().unwrap().ink.len(), 1);
     assert_eq!(encode_ink(bridge.frame().unwrap().ink[0].stroke()), encode_ink(&original));
-    clean_close(bridge, owner, 1_911);
+    clean_close(bridge, owner, 2_513);
     assert_eq!(count(&path, "item"), 1);
 }
 
 #[test]
-fn checked_cross_page_history_only_allows_removal_until_target_is_painted() {
+fn checked_history_on_a_blank_page_cannot_remove_or_restore_another_pages_ink() {
     use nightink::library::{LibraryAction as A, LibraryKind as K, Placement};
     let t = Temp::new(); let path = t.file();
     let a = empty_fixture(&path);
@@ -1384,34 +1384,73 @@ fn checked_cross_page_history_only_allows_removal_until_target_is_painted() {
             assert!(Instant::now() < until, "history durability deadline");
         }
     };
+    assert!(!status(&mut bridge, 703).can_undo);
     let remove = bridge.try_history_checked(Direction::Undo, 704, other_page_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(false)) if k == remove));
+    assert_eq!(count(&path, "item"), 1);
+    let other = frame(&mut bridge, 0.0, 705);
+    library_act(&mut bridge, other, A::SelectPage { id: a }, 706);
+    frame(&mut bridge, 0.0, 707);
+    assert_eq!(encode_ink(bridge.frame().unwrap().ink[0].stroke()), encode_ink(&original));
+    let remove = bridge.try_history_checked(Direction::Undo, 708, |_| true).unwrap();
     assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == remove));
-    settle(&mut bridge, remove, 1_305);
+    settle(&mut bridge, remove, 1_309);
     assert_eq!(count(&path, "item"), 0);
-
-    let other = frame(&mut bridge, 0.0, 1_306);
-    let restore = bridge.try_history_checked(Direction::Redo, 1_307, other_page_budget).unwrap();
-    assert!(matches!(next(&mut bridge), Update::History(k, Err(Reject::HistoryNeedsTargetPage)) if k == restore));
+    let shown = frame(&mut bridge, 0.0, 1_310);
+    library_act(&mut bridge, shown, A::SelectPage { id: b }, 1_311);
+    let other = frame(&mut bridge, 0.0, 1_312);
+    let restore = bridge.try_history_checked(Direction::Redo, 1_313, other_page_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(false)) if k == restore));
     assert_eq!(bridge.scope().unwrap().page, b);
     assert_eq!(bridge.mark_presented(other), Err(TryError::Stale));
-    assert_eq!(bridge.try_history_checked(Direction::Redo, 1_308, other_page_budget), Err(TryError::Stale));
-    assert!(!status(&mut bridge, 1_309).can_redo); // The spent frame no longer authorizes history.
+    assert_eq!(bridge.try_history_checked(Direction::Redo, 1_314, other_page_budget), Err(TryError::Stale));
+    assert!(!status(&mut bridge, 1_315).can_redo);
     assert_eq!(count(&path, "item"), 0);
-
-    let other = frame(&mut bridge, 0.0, 1_310);
+    let other = frame(&mut bridge, 0.0, 1_316);
     assert!(bridge.frame().unwrap().ink.is_empty());
-    assert!(status(&mut bridge, 1_310).can_redo); // A new paint reveals the still-present history entry.
-    library_act(&mut bridge, other, A::SelectPage { id: a }, 1_311);
-    frame(&mut bridge, 0.0, 1_312);
+    assert!(!status(&mut bridge, 1_316).can_redo);
+    library_act(&mut bridge, other, A::SelectPage { id: a }, 1_317);
+    frame(&mut bridge, 0.0, 1_318);
+    assert!(status(&mut bridge, 1_318).can_redo);
     fn original_budget(frame: &Frame) -> bool { frame.ink.len() == 1 }
-    let restore = bridge.try_history_checked(Direction::Redo, 1_313, original_budget).unwrap();
+    let restore = bridge.try_history_checked(Direction::Redo, 1_319, original_budget).unwrap();
     assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == restore));
-    settle(&mut bridge, restore, 1_914);
-    frame(&mut bridge, 0.0, 1_915);
+    settle(&mut bridge, restore, 1_920);
+    frame(&mut bridge, 0.0, 1_921);
     let expected = [(id, encode_ink(&original))];
     let got: Vec<_> = bridge.frame().unwrap().ink.iter().map(|ink| (ink.id(), encode_ink(ink.stroke()))).collect();
     assert_eq!(got, expected);
-    clean_close(bridge, owner, 1_916);
+
+    // A real two-page Cut is the exception: it still needs the ink's receiving page and proof.
+    use nightink::page_edit::PageEdit;
+    let cut = bridge.try_page_edit(PageEdit::Cut { ids: vec![id] }, 1_922, |_| true).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(false)) if k == cut));
+    let shown = frame(&mut bridge, 0., 1_923);
+    library_act(&mut bridge, shown, A::SelectPage { id: b }, 1_924);
+    frame(&mut bridge, 0., 1_925);
+    let paste = bridge.try_page_edit(PageEdit::Paste { dx: 4., dy: 5. }, 1_926, original_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == paste));
+    settle(&mut bridge, paste, 2_527);
+    frame(&mut bridge, 0., 2_528);
+    let wrong = bridge.try_history_checked(Direction::Undo, 2_529, other_page_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Err(Reject::HistoryNeedsTargetPage)) if k == wrong));
+    let other = frame(&mut bridge, 0., 2_530);
+    assert_ne!(bridge.frame().unwrap().ink[0].id(), id);
+    library_act(&mut bridge, other, A::SelectPage { id: a }, 2_531);
+    frame(&mut bridge, 0., 2_532);
+    let veto = bridge.try_history_checked(Direction::Undo, 2_533, |_| false).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Err(Reject::HistoryNotDrawable)) if k == veto));
+    frame(&mut bridge, 0., 2_534);
+    assert!(bridge.frame().unwrap().ink.is_empty());
+    let undo = bridge.try_history_checked(Direction::Undo, 2_535, original_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == undo));
+    settle(&mut bridge, undo, 3_136);
+    frame(&mut bridge, 0., 3_137);
+    assert_eq!(bridge.frame().unwrap().ink[0].id(), id);
+    assert_eq!(encode_ink(bridge.frame().unwrap().ink[0].stroke()), encode_ink(&original));
+    let wrong = bridge.try_history_checked(Direction::Redo, 3_138, other_page_budget).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Err(Reject::HistoryNeedsTargetPage)) if k == wrong));
+    clean_close(bridge, owner, 3_139);
     assert_eq!(count(&path, "item"), 1);
 }
 

@@ -560,7 +560,7 @@ pub struct History {
     undone: Vec<Edit>,
 }
 
-const MAX_UNDO: usize = 1000;
+pub(crate) const MAX_UNDO: usize = 1000;
 
 impl History {
     pub fn push(&mut self, e: Edit) {
@@ -572,13 +572,6 @@ impl History {
         if self.done.len() > MAX_UNDO {
             self.done.remove(0);
         }
-    }
-    /// Inspect the source edit without moving it; undo applies it in reverse order and direction.
-    pub(crate) fn peek_undo(&self) -> Option<&[Change]> {
-        self.done.last().map(Vec::as_slice)
-    }
-    pub(crate) fn peek_redo(&self) -> Option<&[Change]> {
-        self.undone.last().map(Vec::as_slice)
     }
     /// The changes to apply to undo the last edit.
     pub fn undo(&mut self) -> Option<Edit> {

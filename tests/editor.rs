@@ -1804,6 +1804,10 @@ mod library_action {
         assert_eq!(e.paper().unwrap().encode(), new_style);
         assert!(e.undo(8).unwrap());
         e.apply_library_action(A::SelectPage { id: second }, 9).unwrap();
+        assert!(!e.can_undo() && !e.can_redo());
+        assert!(!e.undo(9).unwrap() && !e.redo(9).unwrap());
+        assert_eq!(val(&path, &format!("SELECT page FROM item WHERE id={id}")), first);
+        e.select_page(first, 9).unwrap();
         assert!(e.undo(9).unwrap());
         assert_eq!(e.flush(9).unverified_ink, 0);
         assert!(e.ink().is_empty());
@@ -1813,10 +1817,13 @@ mod library_action {
         assert_eq!(val(&path, &format!("SELECT page FROM item WHERE id={id}")), first);
         e.apply_library_action(A::SoftDelete { id: first }, 11).unwrap();
         assert!(!e.can_undo() && !e.can_redo());
-        assert_eq!(e.undo(12), Err(EditError::UnsupportedPage));
-        assert_eq!(e.redo(12), Err(EditError::UnsupportedPage));
+        assert_eq!(e.page_id(), Some(second));
+        assert!(!e.undo(12).unwrap());
+        assert!(!e.redo(12).unwrap());
         assert_eq!(val(&path, &format!("SELECT page FROM item WHERE id={id}")), first);
         e.apply_library_action(A::Restore { id: first }, 13).unwrap();
+        assert!(!e.can_undo() && !e.can_redo());
+        e.select_page(first, 13).unwrap();
         assert!(e.can_undo() && e.can_redo());
         assert!(e.redo(14).unwrap());
         assert_eq!(e.flush(14).waiting_ops, 0);

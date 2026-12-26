@@ -1,0 +1,74 @@
+//! Only page edits enter this history. A Cut move occupies one slot shared by both pages.
+use super::*;
+
+struct Entry {
+    edit: Edit,
+    // Cache the footprint so polling availability needn't scan thousands of eraser fragments.
+    pages: BTreeSet<Id>,
+}
+
+#[derive(Default)]
+pub(super) struct PageHistory {
+    done: Vec<Entry>,
+    undone: Vec<Entry>,
+}
+
+impl PageHistory {
+    pub(super) fn push(&mut self, edit: Edit) {
+        if edit.is_empty() { return; }
+        let pages: BTreeSet<_> = edit.iter().map(|change| match change {
+            Change::Item { page, .. } => *page,
+            Change::Node { id, .. } => *id, // paper
+            Change::Setting { .. } => unreachable!("settings are not page edits"),
+        }).collect();
+        if !self.undone.is_empty() {
+            // Walk in replay order. Dropping a move also invalidates later redos
+            // on its other page, but not earlier, independent work there.
+            let mut changed = pages.clone();
+            for i in (0..self.undone.len()).rev() {
+                if !changed.is_disjoint(&self.undone[i].pages) {
+                    changed.extend(self.undone.remove(i).pages);
+                }
+            }
+        }
+        self.done.push(Entry { edit, pages });
+        if self.done.len() + self.undone.len() > crate::model::MAX_UNDO {
+            // Drop only the oldest applied edit or the farthest future redo.
+            if self.undone.is_empty() { self.done.remove(0); } else { self.undone.remove(0); }
+        }
+    }
+
+    pub(super) fn finish(&mut self, index: usize, undo: bool) {
+        if undo { self.undone.push(self.done.remove(index)); }
+        else { self.done.push(self.undone.remove(index)); }
+    }
+
+    pub(super) fn clear(&mut self) -> bool {
+        let reset = !self.done.is_empty() || !self.undone.is_empty();
+        self.done.clear();
+        self.undone.clear();
+        reset
+    }
+}
+
+impl Editor {
+    /// Both painted admission and the write inspect the same whole edit.
+    pub(crate) fn history_head(&self, undo: bool) -> Result<Option<(usize, &[Change])>, EditError> {
+        let page = self.page_id().ok_or(EditError::NoPage)?;
+        let stack = if undo { &self.history.done } else { &self.history.undone };
+        let Some(i) = stack.iter().rposition(|e| e.pages.contains(&page)) else { return Ok(None) };
+        let head = &stack[i];
+        if head.pages.len() > 1 {
+            // A move must be next on BOTH pages. Never skip it to reach an older edit.
+            if stack[i + 1..].iter().any(|e| !e.pages.is_disjoint(&head.pages)) {
+                return Err(EditError::HistoryBlocked);
+            }
+            if head.edit.iter().any(|change| matches!(change,
+                Change::Item { page: target, before, after, .. } if *target != page
+                    && (if undo { before } else { after }).as_ref().is_some_and(|item| item.stroke().is_some()))) {
+                return Err(EditError::HistoryNeedsTargetPage);
+            }
+        }
+        Ok(Some((i, &head.edit)))
+    }
+}

@@ -967,7 +967,7 @@ impl Bridge {
 
     /// Checked desktop history requires the original page's painted proof before adding ink.
     /// The owner runs the pure, bounded renderer check on its prospective frame, before any
-    /// history or Store mutation. An off-page removal does not need a different painted proof.
+    /// history or Store mutation. Only a two-page move may touch another page.
     #[doc(hidden)]
     pub fn try_history_checked(
         &mut self, direction: Direction, now: i64, admit: fn(&Frame) -> bool,
@@ -2104,11 +2104,14 @@ impl Live {
                 self.editor.set_spacing(frame.paper.spacing, now)
             }
             Direction::Undo | Direction::Redo => {
-                if admit.is_some() && history_adds_ink_off_page(&self.editor, key) {
-                    return Err(Reject::HistoryNeedsTargetPage);
-                }
-                if let Some(frame) = history_frame(&self.editor, key).map_err(|_| Reject::HistoryNotDrawable)? {
-                    if admit.is_some_and(|check| !check(&frame)) { return Err(Reject::HistoryNotDrawable); }
+                let head = self.editor.history_head(key.direction == Direction::Undo).map_err(|error| match error {
+                    EditError::HistoryNeedsTargetPage => Reject::HistoryNeedsTargetPage,
+                    other => Reject::Editor(other),
+                })?;
+                if let Some((_, edit)) = head {
+                    if let Some(frame) = history_frame(&self.editor, key, edit).map_err(|_| Reject::HistoryNotDrawable)? {
+                        if admit.is_some_and(|check| !check(&frame)) { return Err(Reject::HistoryNotDrawable); }
+                    }
                 }
                 if key.direction == Direction::Undo { self.editor.undo(now) } else { self.editor.redo(now) }
             }
@@ -2198,18 +2201,8 @@ fn indexed_in(rect: Rect, bounds: Rect) -> bool {
 
 type ItemDelta<'a> = BTreeMap<Id, Option<&'a Arc<Item>>>;
 
-fn history_adds_ink_off_page(editor: &Editor, key: HistoryKey) -> bool {
+fn history_frame(editor: &Editor, key: HistoryKey, head: &[Change]) -> Result<Option<Frame>, FrameIssue> {
     let undo = key.direction == Direction::Undo;
-    editor.history_head(undo).is_some_and(|head| head.iter().any(|change| {
-        matches!(change, Change::Item { page, before, after, .. }
-            if *page != key.frame.scope.page
-                && (if undo { before } else { after }).as_ref().is_some_and(|item| item.stroke().is_some()))
-    }))
-}
-
-fn history_frame(editor: &Editor, key: HistoryKey) -> Result<Option<Frame>, FrameIssue> {
-    let undo = key.direction == Direction::Undo;
-    let Some(head) = editor.history_head(undo) else { return Ok(None) };
     let current = key.frame.scope.page;
     let target = |change: &Change| matches!(change, Change::Item { page, before, after, .. }
         if *page == current && (if undo { before } else { after }).is_some());

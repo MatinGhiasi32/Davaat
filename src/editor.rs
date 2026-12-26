@@ -12,7 +12,7 @@
 use crate::backup::daily_backup;
 use crate::ink::{Sample, Stroke};
 use crate::library::{Library, LibraryAction, LibraryError, LibraryPlan, LibraryQuery, LibraryReceipt, LibrarySnapshot};
-use crate::model::{Body, Change, Edit, History, Id, Item, Kind, Lines, Node, PageStyle};
+use crate::model::{Body, Change, Edit, Id, Item, Kind, Lines, Node, PageStyle};
 use crate::page::Page;
 use crate::sqlite::{Db, Error};
 use crate::store::{estimated_op_bytes, ops_of, unix_ms, Event, IndexedRefusal, LibraryProof, LibraryWriteResult, Op, Refused, Store};
@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 
+mod history;
 mod images;
+use history::PageHistory;
 
 const VIEW_KEY: &str = "nightink.view.v1";
 pub const RETRY_MS: i64 = 500;
@@ -101,6 +103,8 @@ pub struct Ink<'a> {
 pub enum EditError {
     NoPage,
     UnsupportedPage,
+    HistoryBlocked,
+    HistoryNeedsTargetPage,
     ActiveContact,
     ContactUnresolved,
     StaleContact,
@@ -234,7 +238,7 @@ pub struct Editor {
     store: Store,
     library: Library,
     page: Option<Page>,
-    history: History,
+    history: PageHistory,
     // Shared immutable originals, never flattened display geometry. Image items
     // reference the same stored asset as history, retained until clean close.
     clipboard: Vec<Arc<Item>>,
@@ -318,7 +322,7 @@ impl Editor {
         };
         let reload = read_error.is_some() && page.is_some();
         let mut editor = Self {
-            store, library, page, history: History::default(), clipboard: Vec::new(), cut_source: None, opened,
+            store, library, page, history: PageHistory::default(), clipboard: Vec::new(), cut_source: None, opened,
             // Store reserved 2^32 IDs before returning Contents. Never step into another block.
             remaining_ids: u32::MAX,
             session, contact: None, now, next_flush: None, next_backup: now,
@@ -359,10 +363,6 @@ impl Editor {
     pub fn nodes(&self) -> impl Iterator<Item = &Node> { self.library.nodes.values() }
     pub(crate) fn node_by_id(&self, id: Id) -> Option<&Node> { self.library.nodes.get(&id) }
 
-    /// Borrow the exact next history entry without moving the history cursor or copying a page.
-    pub(crate) fn history_head(&self, undo: bool) -> Option<&[Change]> {
-        if undo { self.history.peek_undo() } else { self.history.peek_redo() }
-    }
     pub fn page_id(&self) -> Option<Id> { self.page.as_ref().map(|p| p.id) }
     pub(crate) fn page_position(&self) -> Option<crate::library::PagePosition> { self.library.page_position(self.page_id()?) }
     pub fn paper(&self) -> Option<&PageStyle> { self.library.nodes.get(&self.page_id()?).map(|n| &n.style) }
@@ -375,10 +375,10 @@ impl Editor {
         Some(Ink { id: i.id, z: i.z, stroke: i.stroke()? })
     }
     pub fn can_undo(&self) -> bool {
-        self.can_edit() && self.history.peek_undo().is_some_and(|e| self.history_targets_available(e, true))
+        self.can_edit() && matches!(self.history_head(true), Ok(Some((_, e))) if self.history_targets_available(e, true))
     }
     pub fn can_redo(&self) -> bool {
-        self.can_edit() && self.history.peek_redo().is_some_and(|e| self.history_targets_available(e, false))
+        self.can_edit() && matches!(self.history_head(false), Ok(Some((_, e))) if self.history_targets_available(e, false))
     }
 
     /// Displayable current-page ink in storage stacking order. The viewport can decide how to paint it.
@@ -700,22 +700,22 @@ impl Editor {
     pub fn undo(&mut self, now: i64) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
-        let Some(source) = self.history.peek_undo() else { return Ok(false); };
+        let Some((index, source)) = self.history_head(true)? else { return Ok(false); };
         let edit = self.history_for_write(source.iter().rev().map(Change::reversed))?;
         let ops = ops_of(&edit);
         self.apply_history(&edit, ops)?;
-        let _ = self.history.undo().expect("peeked undo");
+        self.history.finish(index, true);
         Ok(true)
     }
 
     pub fn redo(&mut self, now: i64) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
-        let Some(source) = self.history.peek_redo() else { return Ok(false); };
+        let Some((index, source)) = self.history_head(false)? else { return Ok(false); };
         let edit = self.history_for_write(source.iter().cloned())?;
         let ops = ops_of(&edit);
         self.apply_history(&edit, ops)?;
-        let _ = self.history.redo().expect("peeked redo");
+        self.history.finish(index, false);
         Ok(true)
     }
 
@@ -1055,8 +1055,7 @@ impl Editor {
         self.library.nodes = disk.nodes;
         self.library.settings = disk.settings;
         self.page = restored;
-        self.history_reset |= self.history.can_undo() || self.history.can_redo();
-        self.history.clear();
+        self.history_reset |= self.history.clear();
         Ok(())
     }
 

@@ -370,6 +370,7 @@ fn history_is_paint_bound_and_noop_is_not_mislabeled_as_an_adopted_edit() {
     assert!(life.history(History::Undo));
     life.pump_after(After::default());
     settle(&mut life); // no-op must not wait for a nonexistent durable operation
+    assert_eq!(life.transport().save_warning(), Some("Nothing to undo on this page"));
     let (tag, _, _) = frame(&mut life);
     paint(&mut life, tag, false);
     genuine_lift(&mut life, 10);
@@ -1759,8 +1760,24 @@ fn new_previous_next_and_list_restore_places_for_the_current_canvas() {
     let mut nav = Navigation::default();
     let mut canvas = full;
     assert!(life.set_viewport(right));
+    let mut written = Vec::new();
     for (step, target) in [full, strip, strip, full].into_iter().enumerate() {
-        let tag = frame_for(&mut life, canvas.w as u32, canvas.h as u32).0;
+        let view = life.viewport();
+        let (tag, ink, _) = frame_for(&mut life, canvas.w as u32, canvas.h as u32);
+        paint(&mut life, tag, false);
+        if step < 2 {
+            assert!(ink.is_empty());
+            genuine_lift(&mut life, 10 + step as u32 * 10);
+        } else {
+            // Previous returns to A even though B has the newest stroke; Next returns to B.
+            assert_eq!(ink, written[step - 2]);
+            assert!(life.history(History::Undo));
+        }
+        settle(&mut life);
+        assert_eq!(life.viewport(), view);
+        let (tag, ink, _) = frame_for(&mut life, canvas.w as u32, canvas.h as u32);
+        if step < 2 { assert_eq!(ink.len(), 1); written.push(ink); }
+        else { assert!(ink.is_empty()); }
         paint(&mut life, tag, false);
         let version = life.transport().library_version().unwrap();
         let revision = version.revision;
@@ -1792,6 +1809,12 @@ fn new_previous_next_and_list_restore_places_for_the_current_canvas() {
     assert!(life.set_viewport(right));
     let tag = frame_for(&mut life, full.w as u32, full.h as u32).0;
     paint(&mut life, tag, false);
+    assert!(life.history(History::Redo)); // A's stroke, not the more recently undone one on B.
+    settle(&mut life);
+    let (tag, ink, _) = frame_for(&mut life, full.w as u32, full.h as u32);
+    assert_eq!(ink, written[0]);
+    paint(&mut life, tag, false);
+    assert_eq!(life.viewport(), right);
     let scope = life.scope().unwrap();
     life.transport().remember_on_close(scope, bookmark(right, dpi.page_scale()));
     quit(life, owner);
@@ -1804,7 +1827,8 @@ fn new_previous_next_and_list_restore_places_for_the_current_canvas() {
     let restored = Limits::new(strip.w, strip.h, dpi.page_scale()).restore(saved);
     assert_eq!(restored, Viewport::with_offset(4., 2832., 8000.).unwrap());
     assert!(life.set_viewport(restored));
-    let tag = frame_for(&mut life, strip.w as u32, strip.h as u32).0;
+    let (tag, ink, _) = frame_for(&mut life, strip.w as u32, strip.h as u32);
+    assert_eq!(ink, written[0]);
     paint(&mut life, tag, false);
     assert!(life.is_current());
     quit(life, owner);
@@ -2548,6 +2572,11 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
         let first = frame_for(&mut life, c.w as u32, c.h as u32).0;
         let panel = PanelPaint::default();
         let mut old = scene(&mut life);
+        let [undo, redo] = ["Undo", "Redo"].map(|label| {
+            let button = old.cells.iter().find(|c| c.text == label).unwrap();
+            let Some(crate::demo_ui::Act::History(action)) = button.action else { panic!("missing {label} action") };
+            action
+        });
         let area = PaintRect { left: 0, top: 0, right: c.x + c.w, bottom: c.h };
         assert_eq!(panel.painted(Damage::new(area, c, true), Some(first)), Some(first));
         paint(&mut life, first, false);
@@ -2570,6 +2599,7 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
         let xs = [10., 33., 52.];
         for (i, &x) in xs.iter().enumerate() {
             quick_lift(&mut life, 1 + 3 * i as u32, x, i == 1);
+            assert!(!life.history(undo)); // first save or a queued stroke still holds the page
             assert!(!life.can_toggle_panel(first) && !life.idle_for_library());
             refresh(&mut life, None);
         }
@@ -2581,14 +2611,17 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             refresh(&mut life, Some(tag));
             assert_eq!(life.idle_for_library(), n == 3);
             assert_eq!(life.can_toggle_panel(tag), n == 3);
+            if n < 3 { assert!(!life.history(undo)); }
         }
-        for remaining in (0..3).rev() {
-            assert!(life.history(History::Undo));
+        for (action, remaining) in [(undo, 2), (undo, 1), (undo, 0), (undo, 0), (redo, 1)] {
+            if action == redo { assert_eq!(life.transport().save_warning(), Some("Nothing to undo on this page")); }
+            assert!(life.history(action));
             settle(&mut life);
             let (tag, ink, _) = frame_for(&mut life, c.w as u32, c.h as u32);
             assert_eq!(ink.iter().map(|s| f64::from(s.samples[0].x)).collect::<Vec<_>>(), xs[..remaining]);
             refresh(&mut life, Some(tag));
         }
+        assert_eq!(life.transport().save_warning(), None);
         quit(life, owner);
     }
 }

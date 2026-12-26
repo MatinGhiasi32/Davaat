@@ -169,7 +169,7 @@ impl BridgePort {
             None if self.scope.is_none() && self.bridge.library_version().is_some_and(|v| v.scope.page.is_none()) => None,
             None => { self.failed = true; return false },
         };
-        if next != self.scope { self.scope = next; self.forget_frame(); }
+        if next != self.scope { self.scope = next; self.save_warning = None; self.forget_frame(); }
         true
     }
     fn settle_reply(&mut self, reply: Update) -> Option<Ack> {
@@ -327,6 +327,20 @@ impl BridgePort {
                         Some(Ack::Offer(ticket, Disposition::Adopted))
                     }
                     Ok(false) => {
+                        self.save_warning = match key.direction {
+                            Direction::Undo => Some("Nothing to undo on this page"),
+                            Direction::Redo => Some("Nothing to redo on this page"),
+                            _ => None,
+                        };
+                        self.work = Work::Idle;
+                        Some(Ack::NoChange(ticket))
+                    }
+                    Err(Reject::Editor(nightink::editor::EditError::HistoryBlocked)) => {
+                        self.save_warning = Some(if key.direction == Direction::Undo {
+                            "Undo the newer change on the other page before undoing this move"
+                        } else {
+                            "Redo the earlier change on the other page before redoing this move"
+                        });
                         self.work = Work::Idle;
                         Some(Ack::NoChange(ticket))
                     }
@@ -1636,7 +1650,7 @@ mod admission_tests {
         assert_eq!(rows(b), before_b);
         assert_eq!(port.scope().unwrap().page, b as u64);
         assert!(!port.failed() && !port.owner_needs_settlement() && !port.has_unverified_ink());
-        assert_eq!(port.save_warning(), Some("Open the page where the ink would appear; nothing changed"));
+        assert_eq!(port.save_warning(), Some("Nothing to redo on this page"));
         assert!(!port.commit_presentation(other));
         assert!(!port.stage_history(wrong_page.token, other.generation));
         let (leave_b, _, identical_b) = frame(&mut port, 5, 1000);

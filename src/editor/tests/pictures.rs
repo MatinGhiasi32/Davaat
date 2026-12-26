@@ -231,6 +231,84 @@ fn two_pages_with_picture_and_ink() -> (Dir, Editor, Id, Id, Vec<Item>) {
 }
 
 #[test]
+fn page_history_skips_only_independent_ink_pictures_and_eraser_edits() {
+    let (t, mut e, a, b, originals) = two_pages_with_picture_and_ink();
+    e.select_page(b, 5).unwrap();
+    write(&mut e);
+    let before_erase = rows(&mut e);
+    let erase = PageEdit::Erase { path: vec![(50., 15.), (50., 70.)], radius_pt: 5., whole: false };
+    assert!(e.page_edit(erase, 6, |_| true).unwrap().0);
+    let fragments = rows(&mut e);
+    assert_eq!(fragments.len(), 2);
+    e.select_page(a, 7).unwrap();
+    assert!(e.undo(8).unwrap());
+    assert_eq!(rows(&mut e), originals[..1]);
+    assert!(e.undo(9).unwrap());
+    assert!(rows(&mut e).is_empty());
+    assert_eq!(e.store.read_page(b).unwrap(), fragments);
+    e.select_page(b, 10).unwrap();
+    assert!(e.undo(11).unwrap());
+    assert_eq!(rows(&mut e), before_erase);
+    e.select_page(a, 12).unwrap();
+    assert!(e.redo(13).unwrap()); // picture before B's pending eraser redo
+    assert_eq!(rows(&mut e), originals[..1]);
+    assert_eq!(e.store.read_page(b).unwrap(), before_erase);
+    e.select_page(b, 14).unwrap();
+    assert!(e.redo(15).unwrap());
+    assert_eq!(rows(&mut e), fragments);
+    paste(&mut e, 72); // B's new edit must not erase A's ink redo.
+    let saved_b = rows(&mut e);
+    e.select_page(a, 16).unwrap();
+    assert!(e.redo(17).unwrap());
+    assert_eq!(rows(&mut e), originals);
+    assert!(closed(e).clean());
+    let mut reopened = Editor::open(&t.file(), 18).unwrap();
+    assert_eq!(rows(&mut reopened), originals);
+    reopened.select_page(b, 19).unwrap();
+    assert_eq!(rows(&mut reopened), saved_b);
+    assert!(closed(reopened).clean());
+}
+
+#[test]
+fn page_history_blocks_both_sides_of_a_dependent_move_and_prunes_its_branch() {
+    let (_t, mut e, a, b, originals) = two_pages_with_picture_and_ink();
+    e.page_edit(PageEdit::Cut { ids: originals.iter().map(|i| i.id).collect() }, 5, |_| true).unwrap();
+    e.select_page(b, 6).unwrap();
+    assert!(e.page_edit(PageEdit::Paste { dx: 55., dy: 110. }, 7, |_| true).unwrap().0);
+    let moved = rows(&mut e);
+    assert!(!e.can_undo());
+    assert_eq!(e.undo(8), Err(EditError::HistoryNeedsTargetPage));
+    let remove = PageEdit::Delete { ids: moved.iter().map(|i| i.id).collect() };
+    assert!(e.page_edit(remove, 9, |_| true).unwrap().0);
+    e.select_page(a, 10).unwrap();
+    assert!(!e.can_undo());
+    assert_eq!(e.undo(11), Err(EditError::HistoryBlocked));
+    assert!(rows(&mut e).is_empty() && e.store.read_page(b).unwrap().is_empty());
+    e.select_page(b, 12).unwrap();
+    assert!(e.undo(13).unwrap());
+    assert_eq!(rows(&mut e), moved);
+    e.select_page(a, 14).unwrap();
+    assert!(e.undo(15).unwrap());
+    assert_eq!(rows(&mut e), originals);
+    assert!(!e.can_redo());
+    assert_eq!(e.redo(16), Err(EditError::HistoryNeedsTargetPage));
+    assert!(e.undo(17).unwrap()); // A's original stroke must return before replaying the move.
+    assert_eq!(rows(&mut e), originals[..1]);
+    e.select_page(b, 18).unwrap();
+    assert!(!e.can_redo());
+    assert_eq!(e.redo(19), Err(EditError::HistoryBlocked));
+    assert!(rows(&mut e).is_empty());
+    e.select_page(a, 20).unwrap();
+    assert!(e.redo(21).unwrap());
+    assert_eq!(rows(&mut e), originals);
+    write(&mut e); // Fork A: the pending move and B's dependent delete are both gone.
+    e.select_page(b, 22).unwrap();
+    assert!(!e.can_redo() && !e.redo(23).unwrap());
+    assert!(rows(&mut e).is_empty());
+    assert!(closed(e).clean());
+}
+
+#[test]
 fn delete_and_paste_across_pages_have_separate_exact_history_and_saved_snapshots() {
     let (t, mut e, a, b, originals) = two_pages_with_picture_and_ink();
     let db = Db::open_existing(&t.file()).unwrap();
