@@ -9,11 +9,13 @@ use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
 use nightink::model::{quantize, Lines, Look, HIGHLIGHT_ALPHA};
 use std::ops::Range;
+use std::thread;
 
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_VISIBLE_STROKES: usize = 4096;
 pub const MAX_FRAME_SAMPLES: usize = 131_072;
+const MAX_BANDS: usize = 6; // includes the caller
 const MAX_INK_WIDTH_PT: f32 = 256.0;
 const PDF_END_COLOR: [u8; 3] = [67, 75, 92];
 const PDF_DASH: usize = 8;
@@ -134,45 +136,6 @@ impl Bitmap {
         Ok(())
     }
 
-    fn guides(&mut self, view: Viewport, lines: Lines) {
-        self.ink_rows = GuideRows::default();
-        let scale = view.scale();
-        let spacing = f64::from(RULE_SPACING_PT);
-        let step = spacing * scale;
-        let half_line = (f64::from(RULE_WIDTH_PT) * scale).max(1.0) / 2.0;
-        let margin_x = (f64::from(MARGIN_X_PT) - view.scroll_x_pt()) * scale;
-        let w = self.width();
-        let margin = if lines == Lines::Ruled {
-            pixels(margin_x - half_line, margin_x + half_line, w)
-        } else { 0..0 };
-        let paper = bgrx(PAGE);
-        let rule = bgrx(RULE);
-        let margin_color = bgrx(MARGIN);
-        let on_rule = |scroll: f64, pixel: usize| {
-            let pt = scroll + (pixel as f64 + 0.5) / scale;
-            let phase = pt.rem_euclid(spacing) * scale;
-            step >= 4.0 && phase.min(step - phase) <= half_line
-        };
-        for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
-            let ruled = lines != Lines::Blank && on_rule(view.scroll_y_pt(), y);
-            let line_color = if ruled { rule } else { paper };
-            for x in row.chunks_exact_mut(4) {
-                x.copy_from_slice(&line_color);
-            }
-            for x in row[margin.start * 4..margin.end * 4].chunks_exact_mut(4) {
-                x.copy_from_slice(&margin_color);
-            }
-        }
-        if lines == Lines::Grid {
-            for x in 0..w as usize {
-                if !on_rule(view.scroll_x_pt(), x) { continue; }
-                for row in self.bytes.chunks_exact_mut(self.layout.stride) {
-                    row[x * 4..x * 4 + 4].copy_from_slice(&rule);
-                }
-            }
-        }
-    }
-
     fn page_ends(&mut self, rows: &GuideRows) {
         let stride = self.layout.stride;
         let height = self.height() as usize;
@@ -223,25 +186,100 @@ impl Bitmap {
             }
         }
     }
+}
+
+// Keep all projection and pixel tests in absolute frame coordinates. Only the byte and
+// coverage offsets are local to the band. Each band replays the same two ordered layers.
+struct Band<'a> {
+    layout: Layout,
+    lines: Lines,
+    rows: Range<usize>,
+    bytes: &'a mut [u8],
+    ink_rows: &'a mut GuideRows,
+}
+
+impl Band<'_> {
+    fn guides(&mut self, view: Viewport, rows: &GuideRows) {
+        let scale = view.scale();
+        let spacing = f64::from(RULE_SPACING_PT);
+        let step = spacing * scale;
+        let half_line = (f64::from(RULE_WIDTH_PT) * scale).max(1.0) / 2.0;
+        let margin_x = (f64::from(MARGIN_X_PT) - view.scroll_x_pt()) * scale;
+        let w = self.layout.w;
+        let margin = if self.lines == Lines::Ruled {
+            pixels(margin_x - half_line, margin_x + half_line, w)
+        } else { 0..0 };
+        let paper = bgrx(PAGE);
+        let rule = bgrx(RULE);
+        let margin_color = bgrx(MARGIN);
+        let on_rule = |scroll: f64, pixel: usize| {
+            let pt = scroll + (pixel as f64 + 0.5) / scale;
+            let phase = pt.rem_euclid(spacing) * scale;
+            step >= 4.0 && phase.min(step - phase) <= half_line
+        };
+        let columns: Vec<usize> = if self.lines == Lines::Grid {
+            (0..w as usize).filter(|&x| on_rule(view.scroll_x_pt(), x)).collect()
+        } else { Vec::new() };
+        for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
+            let y = self.rows.start + y;
+            let ruled = self.lines != Lines::Blank && on_rule(view.scroll_y_pt(), y);
+            let line_color = if ruled { rule } else { paper };
+            let pixels = row.as_chunks_mut::<4>().0;
+            pixels.fill(line_color);
+            pixels[margin.clone()].fill(margin_color);
+            for &x in &columns { pixels[x] = rule; }
+            if rows.contains(y) { dash_row(row); }
+        }
+    }
+
+    fn draw<'a>(&mut self, view: Viewport, strokes: impl Iterator<Item = &'a Stroke> + Clone,
+        coverage: &mut [CoverageWord], budget: usize, rows: &GuideRows,
+    ) -> Result<usize, Error> {
+        self.guides(view, rows);
+        coverage.fill(CoverageWord::default());
+        let mut work = budget;
+        for (i, stroke) in strokes.clone().filter(|s| s.highlighter).enumerate() {
+            self.stroke(view, stroke, Some((coverage, i + 1)), &mut work)?;
+        }
+        for stroke in strokes.filter(|s| !s.highlighter) {
+            self.stroke(view, stroke, None, &mut work)?;
+        }
+        Ok(budget - work)
+    }
 
     fn stroke(
         &mut self, view: Viewport, stroke: &Stroke, coverage: Option<(&mut [CoverageWord], usize)>, work: &mut usize,
     ) -> Result<(), Error> {
+        if self.bytes.len() < self.layout.bytes {
+            // Reject only strokes wholly above/below this band; an extra pixel covers
+            // marker quantization even at MAX_SCALE.
+            let r = (f64::from(radius(stroke, 1.0)) * view.scale()).max(MIN_PIXEL_RADIUS) + 1.0;
+            let y = |p: &Sample| view.guide_y(f64::from(p.y));
+            if stroke.samples.iter().all(|p| y(p) < self.rows.start as f64 - r) ||
+               stroke.samples.iter().all(|p| y(p) > self.rows.end as f64 + r) { return Ok(()); }
+        }
         let mut brush = Brush { color: bgrx(stroke.color), coverage };
-        segments(view, stroke, false, |a, b| self.segment(a, b, &mut brush, work))
+        let mut stationary = false;
+        segments(view, stroke, false, |a, b| {
+            // Consecutive stationary segments share the same dot. Charge them all but paint once.
+            let repeat = stationary && a == b;
+            stationary = a == b;
+            self.segment(a, b, &mut brush, work, repeat)
+        })
     }
 
-    fn segment(&mut self, a: Dot, b: Dot, brush: &mut Brush<'_>, work: &mut usize) -> Result<(), Error> {
+    fn segment(&mut self, a: Dot, b: Dot, brush: &mut Brush<'_>, work: &mut usize, repeat: bool) -> Result<(), Error> {
         let (dx, dy, dr) = (b.x - a.x, b.y - a.y, b.r - a.r);
         let curve = dx * dx + dy * dy - dr * dr;
-        segment_rows(self.layout, a, b, work, |y, cols| {
+        segment_rows_in(self.layout, self.rows.clone(), a, b, work, |y, cols| {
+            if repeat { return; }
             // The same charged row walker marks a conservative footprint, without touching
             // ink geometry, blending, or spending a second pass over committed samples.
             if !cols.is_empty() { self.ink_rows.insert(y); }
             let center_y = y as f64 + 0.5;
-            let row = y * self.layout.stride;
+            let row = (y - self.rows.start) * self.layout.w as usize;
             let py = center_y - a.y;
-            for x in cols {
+            let inside = |x: usize| {
                 let px = x as f64 + 0.5 - a.x;
                 let covers = |t: f64| {
                     let (x, y, r) = (px - t * dx, py - t * dy, a.r + t * dr);
@@ -249,15 +287,13 @@ impl Bitmap {
                 };
                 // Minimize |pixel - center(t)|² - r(t)² over 0..=1. If this quadratic is
                 // concave or linear, the minimum is at an endpoint, including stationary dots.
-                let inside = if curve > 0.0 {
+                if curve > 0.0 {
                     covers(((px * dx + py * dy + a.r * dr) / curve).clamp(0.0, 1.0))
                 } else {
                     covers(0.0) || covers(1.0)
-                };
-                if inside {
-                    brush.paint(&mut self.bytes, row + x * 4);
                 }
-            }
+            };
+            brush.paint_row(self.bytes.as_chunks_mut::<4>().0, row, cols, inside);
         })
     }
 }
@@ -281,11 +317,19 @@ fn segments(
 
 /// The same clipped candidate rows and columns are charged whether or not pixels are written.
 fn segment_rows(
-    layout: Layout, a: Dot, b: Dot, work: &mut usize, mut visit: impl FnMut(usize, Range<usize>),
+    layout: Layout, a: Dot, b: Dot, work: &mut usize, visit: impl FnMut(usize, Range<usize>),
+) -> Result<(), Error> {
+    segment_rows_in(layout, 0..layout.h as usize, a, b, work, visit)
+}
+
+fn segment_rows_in(
+    layout: Layout, band: Range<usize>, a: Dot, b: Dot, work: &mut usize, mut visit: impl FnMut(usize, Range<usize>),
 ) -> Result<(), Error> {
     let r = a.r.max(b.r);
     if pixels(a.x.min(b.x) - r, a.x.max(b.x) + r, layout.w).is_empty() { return Ok(()); }
-    let rows = pixels(a.y.min(b.y) - r, a.y.max(b.y) + r, layout.h);
+    let mut rows = pixels(a.y.min(b.y) - r, a.y.max(b.y) + r, layout.h);
+    rows.start = rows.start.max(band.start);
+    rows.end = rows.end.min(band.end);
     spend(work, rows.len())?;
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     for y in rows {
@@ -321,23 +365,37 @@ struct Brush<'a> {
 }
 
 impl Brush<'_> {
-    fn paint(&mut self, frame: &mut [u8], offset: usize) {
-        let pixel = &mut frame[offset..offset + 4];
+    fn paint_row(&mut self, pixels: &mut [[u8; 4]], row: usize, cols: Range<usize>, inside: impl Fn(usize) -> bool) {
         let Some((words, stamp)) = &mut self.coverage else {
-            pixel.copy_from_slice(&self.color);
+            for x in cols {
+                if inside(x) { pixels[row + x] = self.color; }
+            }
             return;
         };
-        let index = offset / 4;
-        let word = &mut words[index / COVERAGE_BITS];
-        let bit = 1u64 << (index % COVERAGE_BITS);
-        if word.stamp != *stamp {
-            *word = CoverageWord { bits: 0, stamp: *stamp };
-        }
-        if word.bits & bit != 0 { return; }
-        word.bits |= bit;
-        for (dst, src) in pixel[..3].iter_mut().zip(self.color) {
-            let sum = u16::from(src) * HIGHLIGHT_PERCENT + u16::from(*dst) * (100 - HIGHLIGHT_PERCENT);
-            *dst = ((sum + 50) / 100) as u8;
+        // Intersect each word with the clipped columns *before* testing geometry.
+        // Broad swipes revisit most of the same pixels at every sample.
+        let end = row + cols.end;
+        let mut i = row + cols.start;
+        while i < end {
+            let word = &mut words[i / COVERAGE_BITS];
+            if word.stamp != *stamp { *word = CoverageWord { bits: 0, stamp: *stamp }; }
+            let base = i / COVERAGE_BITS * COVERAGE_BITS;
+            let stop = end.min(base + COVERAGE_BITS);
+            let clipped = (u64::MAX << (i - base)) & (u64::MAX >> (base + COVERAGE_BITS - stop));
+            let mut candidates = clipped & !word.bits;
+            while candidates != 0 {
+                let bit = candidates.trailing_zeros() as usize;
+                let index = base + bit;
+                if inside(index - row) {
+                    word.bits |= 1 << bit;
+                    for (dst, src) in pixels[index][..3].iter_mut().zip(self.color) {
+                        let sum = u16::from(src) * HIGHLIGHT_PERCENT + u16::from(*dst) * (100 - HIGHLIGHT_PERCENT);
+                        *dst = ((sum + 50) / 100) as u8;
+                    }
+                }
+                candidates &= candidates - 1;
+            }
+            i = stop;
         }
     }
 }
@@ -370,7 +428,7 @@ fn spend(work: &mut usize, amount: usize) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Dot { x: f64, y: f64, r: f64 }
 
 impl Dot {
@@ -427,20 +485,21 @@ pub fn check_committed_frame(width: u32, height: u32, view: Viewport, committed:
     raster_plan(layout, view, committed.iter().map(|s| (*s, false))).map(drop)
 }
 
-fn check_work<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)>, mut work: usize) -> Result<(), Error> {
+fn check_work<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)>, budget: usize) -> Result<usize, Error> {
+    let mut work = budget;
     for (stroke, committing) in strokes {
         segments(view, stroke, committing, |a, b| segment_rows(layout, a, b, &mut work, |_, _| {}))?;
     }
-    Ok(())
+    Ok(budget - work)
 }
 
-enum RasterPlan { Native(usize), Legacy(Layout, Viewport) }
+enum RasterPlan { Native { budget: usize, used: usize }, Legacy(Layout, Viewport) }
 
 fn raster_plan<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)> + Clone) -> Result<RasterPlan, Error> {
     let ratio = view.scale() / BASE_PAGE_SCALE;
     let work = (MAX_INK_WORK as f64 * ratio.max(1.0).powi(2)).min(MAX_NATIVE_INK_WORK as f64) as usize;
     match check_work(layout, view, strokes.clone(), work) {
-        Ok(()) => Ok(RasterPlan::Native(work)),
+        Ok(used) => Ok(RasterPlan::Native { budget: work, used }),
         // Do not turn a deep pinch into a magnified handful of pixels. Beyond four
         // times base DPI, a view must fit natively or navigation keeps the last sharp frame.
         Err(Error::WorkLimit) if ratio > 1.0 && ratio <= 4.0 => {
@@ -533,10 +592,17 @@ impl Renderer {
             None => self.scratch.insert(Bitmap::new(layout)?),
         };
         match plan {
-            RasterPlan::Native(work) => Self::draw(target, &mut self.coverage, view, strokes(), work, rows, self.paper.lines),
+            RasterPlan::Native { budget, used } => {
+                // Small writing updates stay serial; only fan out after admission has
+                // counted at least a million candidate pixels and rows.
+                let bands = if used >= 1024 * 1024 {
+                    thread::available_parallelism().map_or(1, |n| n.get().min(MAX_BANDS))
+                } else { 1 };
+                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper.lines)
+            }
             RasterPlan::Legacy(legacy, legacy_view) => {
                 let mut low = Bitmap::new(legacy)?;
-                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), self.paper.lines)?;
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper.lines)?;
                 target.expand_legacy(&low, view.scale() / BASE_PAGE_SCALE);
                 // Keep guide rows in client pixels even when the ink needed a lower-resolution
                 // pass. As with late updates, never paint over an occupied row.
@@ -551,28 +617,56 @@ impl Renderer {
     }
 
     fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
-        strokes: impl Iterator<Item = &'a Stroke> + Clone, budget: usize, rows: &GuideRows, lines: Lines,
+        strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, lines: Lines,
     ) -> Result<usize, Error> {
-        let mut work = budget;
-        target.guides(view, lines);
-        target.page_ends(rows);
-        let mut markers = strokes.clone().filter(|s| s.highlighter).peekable();
-        if markers.peek().is_some() {
-            // Checked layout has at most MAX_FRAME_BYTES / 4 pixels: the coverage mask with
-            // stamps is at most 3 MiB on 64-bit. Initialize it only on marker frames, once per
-            // frame including after a failed partial render. The ordinary pen path needs no mask.
-            let len = (target.layout.bytes / 4).div_ceil(COVERAGE_BITS);
+        let layout = target.layout;
+        target.ink_rows = GuideRows::default();
+        // At most 3 MiB on 64-bit. Initialize only for marker frames, including retries.
+        let mask: &mut [CoverageWord] = if strokes.clone().any(|s| s.highlighter) {
+            let len = (layout.bytes / 4).div_ceil(COVERAGE_BITS);
             coverage.try_reserve_exact(len.saturating_sub(coverage.len())).map_err(|_| Error::Allocation)?;
             coverage.resize(len, CoverageWord::default());
-            coverage.fill(CoverageWord::default());
-            for (i, stroke) in markers.enumerate() {
-                target.stroke(view, stroke, Some((coverage, i + 1)), &mut work)?;
+            coverage
+        } else { &mut [] };
+        if bands > 1 {
+            // A multiple of 64 rows never splits a coverage word, even on odd widths.
+            let height = (layout.h as usize).div_ceil(bands).next_multiple_of(COVERAGE_BITS);
+            let mut results = std::array::from_fn::<_, MAX_BANDS, _>(|_| (GuideRows::default(), Ok(0)));
+            let started = thread::scope(|scope| {
+                let mut words = &mut mask[..];
+                let chunks = target.bytes.chunks_mut(height * layout.stride);
+                for ((i, bytes), (ink_rows, result)) in chunks.enumerate().zip(&mut results) {
+                    let first = i * height;
+                    let end = first + bytes.len() / layout.stride;
+                    let count = (bytes.len() / 4).div_ceil(COVERAGE_BITS).min(words.len());
+                    let (coverage, rest) = words.split_at_mut(count);
+                    words = rest;
+                    let strokes = strokes.clone();
+                    let paint = move || {
+                        let mut band = Band { layout, lines, rows: first..end, bytes, ink_rows };
+                        *result = band.draw(view, strokes, coverage, budget, rows);
+                    };
+                    if end == layout.h as usize {
+                        paint();
+                    } else if thread::Builder::new().spawn_scoped(scope, paint).is_err() {
+                        return false;
+                    }
+                }
+                true
+            });
+            if started {
+                let mut work = budget;
+                for (ink_rows, used) in results {
+                    spend(&mut work, used?)?;
+                    for (dst, src) in target.ink_rows.0.iter_mut().zip(ink_rows.0) { *dst |= src; }
+                }
+                return Ok(budget - work);
             }
+            // A spawn failed. All started threads have joined; draw() resets the entire
+            // background and mask before replaying on the caller, including partial bands.
         }
-        for stroke in strokes.filter(|s| !s.highlighter) {
-            target.stroke(view, stroke, None, &mut work)?;
-        }
-        Ok(budget - work)
+        Band { layout, lines, rows: 0..layout.h as usize, bytes: &mut target.bytes, ink_rows: &mut target.ink_rows }
+            .draw(view, strokes, mask, budget, rows)
     }
 
     pub(crate) fn publish_prepared(&mut self) { std::mem::swap(&mut self.front, &mut self.scratch); }
@@ -598,6 +692,75 @@ mod tests {
         let frame = r.front().unwrap();
         let i = frame.stride() * y + x * 4;
         frame.bytes()[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn bands_match_scalar_pixels_and_late_guide_footprints() {
+        // Pre-banding reference: test every candidate, then blend once per stroke.
+        fn scalar(layout: Layout, v: Viewport, ink: &[&Stroke], rows: &GuideRows, lines: Lines) -> Bitmap {
+            let mut frame = Bitmap::new(layout).unwrap();
+            Band { layout, lines, rows: 0..layout.h as usize, bytes: &mut frame.bytes, ink_rows: &mut frame.ink_rows }
+                .guides(v, &GuideRows::default());
+            frame.page_ends(rows);
+            let mut seen = vec![false; layout.bytes / 4];
+            let mut work = MAX_INK_WORK;
+            for marker in [true, false] {
+                for s in ink.iter().filter(|s| s.highlighter == marker) {
+                    if marker { seen.fill(false); }
+                    segments(v, s, false, |a, b| {
+                        let (dx, dy, dr) = (b.x - a.x, b.y - a.y, b.r - a.r);
+                        let curve = dx * dx + dy * dy - dr * dr;
+                        segment_rows(layout, a, b, &mut work, |y, cols| {
+                            if !cols.is_empty() { frame.ink_rows.insert(y); }
+                            for x in cols {
+                                let (px, py) = (x as f64 + 0.5 - a.x, y as f64 + 0.5 - a.y);
+                                let covers = |t: f64| {
+                                    let (x, y, r) = (px - t * dx, py - t * dy, a.r + t * dr);
+                                    x * x + y * y <= r * r
+                                };
+                                let inside = if curve > 0.0 {
+                                    covers(((px * dx + py * dy + a.r * dr) / curve).clamp(0.0, 1.0))
+                                } else { covers(0.0) || covers(1.0) };
+                                if !inside { continue; }
+                                let i = y * layout.w as usize + x;
+                                let pixel = &mut frame.bytes[4 * i..4 * i + 4];
+                                if !marker { pixel.copy_from_slice(&bgrx(s.color)); }
+                                else if !seen[i] {
+                                    seen[i] = true;
+                                    for (dst, src) in pixel[..3].iter_mut().zip(bgrx(s.color)) {
+                                        *dst = ((u16::from(src) * 45 + u16::from(*dst) * 55 + 50) / 100) as u8;
+                                    }
+                                }
+                            }
+                        })
+                    }).unwrap();
+                }
+            }
+            frame
+        }
+
+        let path = [pt(-10.0, 246.0, 0.0), pt(68.0, 62.498, 1.0), pt(150.0, 270.0, 0.3), pt(5.5, 65.0, 0.9)];
+        let line = pen(&path, 4.0);
+        let wash = marker(&path, 21.0, [48, 91, 150]);
+        let tap = marker(&[pt(63.5, 127.5, 0.5); 5], 54.0, [210, 150, 73]);
+        let draft = Stroke { color: PAGE, ..pen(&path[1..], 1.5) };
+        let mut rows = GuideRows::default();
+        for y in [0, 63, 64, 127, 128, 192, 256, 383] { rows.insert(y); }
+        let mut mask = Vec::new();
+        for (w, h, scale) in [(65, 257, 1.0), (192, 384, 1.25), (217, 395, 8.0 / 3.0)] {
+            let layout = Layout::checked(w, h).unwrap();
+            let v = Viewport::with_offset(scale, 3.125, 12.5).unwrap();
+            let mut frame = Bitmap::new(layout).unwrap();
+            for ink in [&[&line, &wash, &tap, &draft, &wash][..], &[&tap], &[&line, &draft], &[]] {
+                for (lines, bands) in [Lines::Ruled, Lines::Grid, Lines::Blank].into_iter().flat_map(|l| [1, 3, MAX_BANDS].map(|b| (l, b))) {
+                    let expected = scalar(layout, v, ink, &rows, lines);
+                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, lines).unwrap();
+                    assert_eq!(used, candidate_work(layout, v, ink));
+                    assert_eq!(frame.ink_rows, expected.ink_rows);
+                    assert!(frame.bytes == expected.bytes, "{w}x{h}, {bands} bands, {} strokes", ink.len());
+                }
+            }
+        }
     }
 
     fn candidate_work(layout: Layout, view: Viewport, strokes: &[&Stroke]) -> usize {
@@ -628,7 +791,7 @@ mod tests {
         let hi = Viewport::new(2.0 * BASE_PAGE_SCALE, 0.0).unwrap();
         let sharp = ceiling_marker(layout, hi, true);
         let fallback = ceiling_marker(layout, hi, false);
-        assert!(matches!(raster_plan(layout, hi, [(&sharp, false)].into_iter()), Ok(RasterPlan::Native(MAX_NATIVE_INK_WORK))));
+        assert!(matches!(raster_plan(layout, hi, [(&sharp, false)].into_iter()), Ok(RasterPlan::Native { budget: MAX_NATIVE_INK_WORK, .. })));
         let full_cost = candidate_work(layout, hi, &[&fallback]);
         assert!(full_cost > MAX_NATIVE_INK_WORK);
         assert!(matches!(raster_plan(layout, hi, [(&fallback, false)].into_iter()), Ok(RasterPlan::Legacy(_, _))));
