@@ -12,7 +12,8 @@ const OBJECTS_PER_FORM: usize = 2; // long-highlight transparency group, indirec
 
 // Keep each fill below PDF 1.4's 1,500 path segment implementation limit.
 const SAMPLES_PER_FILL: usize = 128;
-const PATH_DECIMALS: usize = 6;
+// Budget 0.015 pt for reduction, leaving space for decimal and circle approximation.
+const PATH_TOLERANCE: f64 = 0.015;
 
 // The plan already bounds the number of sheets, strokes and samples. Only the serialized
 // bytes need a separate cap; no intermediate content streams or geometry buffers.
@@ -275,9 +276,46 @@ impl Dot {
     }
 }
 
-fn point(out: &mut Buffer, s: &SheetLayout, p: (f64, f64), op: &str) -> fmt::Result {
+// Simplify one bounded fill, never the saved samples. Replacing a run by a tangent
+// connector sweeps discs whose centers AND radii vary linearly. At each original
+// sample the center displacement plus radius change bounds the error of the disc.
+// Interpolate between those matches: the same bound holds along the whole sweep.
+fn simplify(s: &Stroke, samples: &[Sample], keep: &mut [bool]) {
+    if samples.len() <= 2 {
+        return;
+    }
+    let last = samples.len() - 1;
+    let a = Dot::new(s, &samples[0]);
+    let b = Dot::new(s, &samples[last]);
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let length2 = dx * dx + dy * dy;
+    let mut worst = PATH_TOLERANCE;
+    let mut split = 0;
+    for i in 1..last {
+        let d = Dot::new(s, &samples[i]);
+        let (x, y) = (d.x - a.x, d.y - a.y);
+        let t = if length2 == 0.0 {
+            0.0
+        } else {
+            ((x * dx + y * dy) / length2).clamp(0.0, 1.0)
+        };
+        let error = (x - t * dx).hypot(y - t * dy) + (d.r - a.r - t * (b.r - a.r)).abs();
+        if error > worst {
+            worst = error;
+            split = i;
+        }
+    }
+    if split == 0 {
+        keep[1..last].fill(false);
+    } else {
+        simplify(s, &samples[..=split], &mut keep[..=split]);
+        simplify(s, &samples[split..], &mut keep[split..]);
+    }
+}
+
+fn point(out: &mut Buffer, s: &SheetLayout, p: (f64, f64), op: &str, digits: usize) -> fmt::Result {
     let (x, y) = xy(s, p.0, p.1);
-    writeln!(out, "{x:.PATH_DECIMALS$} {y:.PATH_DECIMALS$} {op}")
+    writeln!(out, "{x:.digits$} {y:.digits$} {op}")
 }
 
 fn reader_coordinate(value: f64) -> Option<f32> {
@@ -285,7 +323,7 @@ fn reader_coordinate(value: f64) -> Option<f32> {
     // decimal rounding can move a value across a binary32 midpoint. No heap/output copy.
     let mut text = [0; 32];
     let mut cursor = std::io::Cursor::new(&mut text[..]);
-    std::io::Write::write_fmt(&mut cursor, format_args!("{value:.PATH_DECIMALS$}")).ok()?;
+    std::io::Write::write_fmt(&mut cursor, format_args!("{value:.6}")).ok()?;
     std::str::from_utf8(&cursor.get_ref()[..cursor.position() as usize])
         .ok()?
         .parse()
@@ -297,20 +335,20 @@ fn reader_span(low: f64, high: f64) -> bool {
         (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi)
 }
 
-fn disc(out: &mut Buffer, s: &SheetLayout, d: Dot) -> fmt::Result {
+fn disc(out: &mut Buffer, s: &SheetLayout, d: Dot, digits: usize) -> fmt::Result {
     // These are the exact cardinal endpoints emitted below. If either axis collapses in
     // binary32 PDF user space, the fill can lose the dot. Refuse the whole export, without
     // choosing a minimum width, moving ink, or changing the shared layout transform.
     let (left, bottom) = xy(s, d.x - d.r, d.y + d.r);
     let (right, top) = xy(s, d.x + d.r, d.y - d.r);
-    if !reader_span(left, right) || !reader_span(bottom, top) {
+    if digits == 6 && (!reader_span(left, right) || !reader_span(bottom, top)) {
         out.failure = Some(ExportError::Limit(Limit::InkGeometry));
         return Err(fmt::Error);
     }
     // Four cubics approximate the exact round disk (<0.028% radial error). Its axis extrema
     // are exact, and all subpaths have the same winding, including bridges at sharp reversals.
     const K: f64 = 0.552_284_749_830_793_6;
-    point(out, s, d.offset(1.0, 0.0), "m")?;
+    point(out, s, d.offset(1.0, 0.0), "m", digits)?;
     for ((x, y), (a, b)) in [
         ((1.0, 0.0), (0.0, 1.0)),
         ((0.0, 1.0), (-1.0, 0.0)),
@@ -323,12 +361,15 @@ fn disc(out: &mut Buffer, s: &SheetLayout, d: Dot) -> fmt::Result {
         let (px, py) = xy(s, p.0, p.1);
         let (qx, qy) = xy(s, q.0, q.1);
         let (rx, ry) = xy(s, r.0, r.1);
-        writeln!(out, "{px:.PATH_DECIMALS$} {py:.PATH_DECIMALS$} {qx:.PATH_DECIMALS$} {qy:.PATH_DECIMALS$} {rx:.PATH_DECIMALS$} {ry:.PATH_DECIMALS$} c")?;
+        writeln!(
+            out,
+            "{px:.digits$} {py:.digits$} {qx:.digits$} {qy:.digits$} {rx:.digits$} {ry:.digits$} c"
+        )?;
     }
     out.write_str("h\n")
 }
 
-fn connector(out: &mut Buffer, s: &SheetLayout, a: Dot, b: Dot) -> fmt::Result {
+fn connector(out: &mut Buffer, s: &SheetLayout, a: Dot, b: Dot, digits: usize) -> fmt::Result {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let len = dx.hypot(dy);
     let dr = a.r - b.r;
@@ -340,23 +381,34 @@ fn connector(out: &mut Buffer, s: &SheetLayout, a: Dot, b: Dot) -> fmt::Result {
     let n = (1.0 - t * t).max(0.0).sqrt();
     let minus = (t * ux + n * uy, t * uy - n * ux);
     let plus = (t * ux - n * uy, t * uy + n * ux);
-    point(out, s, a.offset(minus.0, minus.1), "m")?;
-    point(out, s, b.offset(minus.0, minus.1), "l")?;
-    point(out, s, b.offset(plus.0, plus.1), "l")?;
-    point(out, s, a.offset(plus.0, plus.1), "l")?;
+    point(out, s, a.offset(minus.0, minus.1), "m", digits)?;
+    point(out, s, b.offset(minus.0, minus.1), "l", digits)?;
+    point(out, s, b.offset(plus.0, plus.1), "l", digits)?;
+    point(out, s, a.offset(plus.0, plus.1), "l", digits)?;
     out.write_str("h\n")
 }
 
 fn stroke(out: &mut Buffer, sheet: &SheetLayout, s: &Stroke) -> fmt::Result {
     color(out, s.color)?;
+    // Keep fine ink at its original precision and avoid removing large discs where
+    // the existing cubic approximation itself can use up the remaining tolerance.
+    let fine = f64::from(s.width_pt) * sheet.scale < 0.4;
+    let digits = if fine { 6 } else { 3 };
     let mut previous = None;
     for samples in s.samples.chunks(SAMPLES_PER_FILL) {
-        for p in samples {
+        let mut keep = [true; SAMPLES_PER_FILL];
+        if !fine && s.width_pt <= 16.0 {
+            simplify(s, samples, &mut keep[..samples.len()]);
+        }
+        for (p, keep) in samples.iter().zip(keep) {
+            if !keep {
+                continue;
+            }
             let dot = Dot::new(s, p);
             if let Some(last) = previous {
-                connector(out, sheet, last, dot)?;
+                connector(out, sheet, last, dot, digits)?;
             }
-            disc(out, sheet, dot)?;
+            disc(out, sheet, dot, digits)?;
             previous = Some(dot);
         }
         // Same-winding nonzero fill covers each overlap once. A small highlight has just one

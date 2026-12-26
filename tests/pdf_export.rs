@@ -1,7 +1,7 @@
 use nightink::demo_view::{PageGuides, Viewport};
 use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput, ExportPlan};
 use nightink::export_pdf::encode_pdf;
-use nightink::ink::{Sample, Stroke};
+use nightink::ink::{inside, radius, Sample, Stroke};
 use nightink::model::{Item, PageStyle};
 use std::io::Write;
 
@@ -15,15 +15,19 @@ fn layout(items: &[Item]) -> ExportPlan {
     plan(&doc, ExportMode::A4).unwrap()
 }
 
-fn check(plan: &ExportPlan, name: &str) -> String {
-    let bytes = encode_pdf(plan).unwrap();
+fn keep_for_parser(name: &str, bytes: &[u8]) {
     // Optionally keep the same synthetic PDFs for a separate, offline parser check.
     if let Some(dir) = std::env::var_os("NIGHTINK_PDF_CHECK_DIR") {
         std::fs::File::create_new(std::path::Path::new(&dir).join(name))
             .unwrap()
-            .write_all(&bytes)
+            .write_all(bytes)
             .unwrap();
     }
+}
+
+fn check(plan: &ExportPlan, name: &str) -> String {
+    let bytes = encode_pdf(plan).unwrap();
+    keep_for_parser(name, &bytes);
     assert!(bytes.starts_with(b"%PDF-1.4\n"));
     assert!(bytes.ends_with(b"%%EOF\n"));
     let pdf = std::str::from_utf8(&bytes[15..]).unwrap();
@@ -111,13 +115,15 @@ fn pressure_width_and_highlights_are_vector_paths_behind_ink() {
     assert!(pdf.contains("/ca 0.45 /BM /Normal"));
     assert_eq!(pdf.matches("/HL gs").count(), 2);
     assert!(pdf.contains("/S /Transparency /I true"));
-    assert!(pdf.contains("1.000000000 1.000000000 0.000000000 rg\n54.000000 801.890000 m"));
+    assert!(pdf.contains("1.000000000 1.000000000 0.000000000 rg\n54.000 801.890 m"));
     let pen = pdf
-        .find("0.000000000 0.000000000 1.000000000 rg\n51.000000 801.890000 m")
+        .find("0.000000000 0.000000000 1.000000000 rg\n51.000 801.890 m")
         .unwrap();
     assert!(pdf.find("/H0 Do").unwrap() < pen);
-    assert!(pdf[pen..].contains("87.000000 801.890000 m"));
-    assert_eq!(pdf.matches(" c\n").count(), 4 * 163);
+    assert!(pdf[pen..].contains("87.000 801.890 m"));
+    // The two collinear highlight chunks need only their endpoints; the single
+    // dot and both ends of the pressure-changing pen stroke are still present.
+    assert_eq!(pdf.matches(" c\n").count(), 4 * (2 + 1 + 4));
 }
 
 #[test]
@@ -138,7 +144,7 @@ fn long_page_cuts_before_crossing_ink_exactly_at_display_guides() {
         let body = body.split("\nendstream").next().unwrap();
         let x = 21 + i * 20;
         let y = 841.89 - ([100., 820., 1900., 3000.][i] - top);
-        assert!(body.contains(&format!("{x}.000000 {y:.6} m")));
+        assert!(body.contains(&format!("{x}.000 {y:.3} m")));
         assert_eq!(body.matches(" c\n").count(), if i == 1 { 8 } else { 4 });
         top = cuts[i].y_pt;
     }
@@ -156,7 +162,112 @@ fn four_full_handwritten_sheets_fit() {
         .collect();
     let page = layout(&items);
     assert!(page.sheets().len() >= 4);
+    let start = std::time::Instant::now();
     let bytes = encode_pdf(&page).unwrap();
+    let elapsed = start.elapsed();
     assert!(bytes.ends_with(b"%%EOF\n"));
-    eprintln!("{} sheets, {} bytes", page.sheets().len(), bytes.len());
+    eprintln!(
+        "{} sheets, {} bytes, {:.3} bytes/sample, encode {elapsed:?}",
+        page.sheets().len(),
+        bytes.len(),
+        bytes.len() as f64 / 96_000.0
+    );
+    assert!(bytes.len() <= 8_000_000);
+    keep_for_parser("full.pdf", &bytes);
+}
+
+// Read the actual ink paths (paper uses re), subdividing each quarter-circle cubic.
+fn polygons(pdf: &str) -> Vec<Vec<(f32, f32)>> {
+    let mut paths = Vec::new();
+    let mut path = Vec::new();
+    for line in pdf.lines() {
+        let Some((coords, op)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        if !matches!(op, "m" | "l" | "c") {
+            continue;
+        }
+        let v: Vec<f32> = coords
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        if op == "m" && !path.is_empty() {
+            paths.push(std::mem::take(&mut path));
+        }
+        if op != "c" {
+            path.push((v[0], v[1]));
+        } else {
+            let (x, y) = *path.last().unwrap();
+            for i in 1..=32 {
+                let t = i as f32 / 32.0;
+                let u = 1.0 - t;
+                let cubic =
+                    |a, b, c, d| u * u * u * a + 3. * u * t * (u * b + t * c) + t * t * t * d;
+                path.push((cubic(x, v[0], v[2], v[4]), cubic(y, v[1], v[3], v[5])));
+            }
+        }
+    }
+    paths.push(path);
+    paths
+}
+
+// Independent reference: does a linearly varying disc ever cover this point?
+// Minimize squared distance minus squared radius on each original segment.
+fn covered(s: &Stroke, x: f32, y: f32, pad: f32) -> bool {
+    s.samples.iter().enumerate().any(|(i, a)| {
+        let b = &s.samples[(i + 1).min(s.samples.len() - 1)];
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let (u, v) = (x - a.x, y - a.y);
+        let r = radius(s, a.p) + pad;
+        let dr = radius(s, b.p) - radius(s, a.p);
+        let k = dx * dx + dy * dy - dr * dr;
+        let f = u * dx + v * dy + r * dr;
+        let t = if k > 0. { (f / k).clamp(0., 1.) } else { 0. };
+        // Both endpoints are visited independently, including coincident dots.
+        (u - t * dx).hypot(v - t * dy) <= r + t * dr
+    })
+}
+
+#[test]
+fn actual_pdf_covers_original_ink_within_twenty_millipoints() {
+    for marker in [false, true] {
+        let items = [
+            ink(1, marker, vec![sample(16., 22., 1.)]),
+            ink(
+                2,
+                marker,
+                vec![
+                    sample(30., 16., 0.),
+                    sample(36., 16.012, 0.5),
+                    sample(42., 16., 1.),
+                    sample(30., 28., 0.),
+                    sample(42., 23., 0.),
+                    sample(50., 23., 1.),
+                    sample(58., 23., 0.),
+                    sample(58., 23., 0.75),
+                ],
+            ),
+        ];
+        let name = if marker { "marker.pdf" } else { "pen.pdf" };
+        let paths = polygons(&check(&layout(&items), name));
+        for ix in 0..=600 {
+            for iy in 0..=300 {
+                let (x, y) = (8.0 + ix as f32 / 10.0, 7.0 + iy as f32 / 10.0);
+                let expected = |pad| {
+                    items
+                        .iter()
+                        .any(|i| covered(i.stroke().unwrap(), x, y, pad))
+                };
+                let drawn = paths.iter().any(|p| inside(p, x, 841.89 - y));
+                assert!(
+                    if drawn {
+                        expected(0.02)
+                    } else {
+                        !expected(-0.02)
+                    },
+                    "marker={marker}, ({x},{y}), drawn={drawn}"
+                );
+            }
+        }
+    }
 }
