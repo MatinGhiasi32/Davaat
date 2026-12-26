@@ -25,7 +25,7 @@ fn locatable(b: Rect) -> bool {
     !b.is_empty() && [b.x0, b.y0, b.x1, b.y1].into_iter().all(f32::is_finite)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Page {
     pub id: Id,
     pub items: HashMap<Id, Arc<Item>>,

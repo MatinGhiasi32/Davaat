@@ -1600,3 +1600,75 @@ mod library_action {
         assert!(close(e, 11).clean());
     }
 }
+
+#[test]
+fn split_erase_is_atomic_and_restores_exact_ink_and_order() {
+    use nightink::page_edit::PageEdit;
+    fn contents(e: &Editor) -> Vec<(Id, i64, Stroke)> {
+        e.ink().iter().map(|i| (i.id, i.z, i.stroke.clone())).collect()
+    }
+    let t = Temp::new();
+    let path = t.path();
+    let mut e = Editor::open(&path, 0).unwrap();
+    let first = e.reserve_contact(1, 1).unwrap();
+    let mut line = payload(0.0);
+    line.samples = (0..=20).map(|i| point(5.0 * i as f32, 30.0)).collect();
+    e.accept_stroke(first, line, 2).unwrap();
+    e.flush(3);
+    let untouched = stroke(&mut e, 40.0, 4);
+    let bytes = || text(&path, &format!("SELECT hex(data) || ':' || z || ':' || modified FROM item WHERE id={untouched}"));
+    let original = contents(&e);
+    let original_bytes = bytes();
+    let erase = || PageEdit::Erase { path: vec![(25., 15.), (25., 50.), (75., 50.), (75., 15.)], radius_pt: 6., whole: false };
+    // Fail on a new fragment, after the first piece would have replaced the original row.
+    exec(&path, &format!("CREATE TRIGGER reject_piece BEFORE INSERT ON item WHEN NEW.id > {untouched} BEGIN SELECT RAISE(ABORT,'no space'); END;"));
+    assert_eq!(e.page_edit(erase(), 5, |_| true), Err(EditError::SaveBlocked));
+    assert_eq!(contents(&e), original);
+    assert_eq!(val(&path, "SELECT count(*) FROM item"), 2);
+    assert_eq!(text(&path, &format!("SELECT hex(data) FROM item WHERE id={}", first.id())),
+        nightink::model::encode_ink(&original[0].2).iter().map(|b| format!("{b:02X}")).collect::<String>());
+    exec(&path, "DROP TRIGGER reject_piece");
+    assert_eq!(e.page_edit(erase(), 6, |_| true), Ok((true, vec![])));
+    let cut = contents(&e);
+    assert_eq!(cut.len(), 4);
+    assert_eq!(cut[0].0, first.id());
+    assert!(cut[..3].iter().all(|(_, z, line)| *z == first.z() && line.samples.iter().all(|p| {
+        (p.x-25.).abs() >= 6. && (p.x-75.).abs() >= 6.
+    })));
+    assert_eq!(cut[3], original[1]);
+    assert!(e.undo(7).unwrap());
+    assert_eq!(contents(&e), original);
+    assert!(e.redo(8).unwrap());
+    assert_eq!(contents(&e), cut);
+    assert_eq!(bytes(), original_bytes);
+    let last = stroke(&mut e, 92., 9);
+    assert!(last > cut[2].0);
+    let saved = contents(&e);
+    assert_eq!(&saved[..4], cut.as_slice());
+    assert!(close(e, 10).clean());
+    let opened = Editor::open(&path, 11).unwrap();
+    assert_eq!(contents(&opened), saved);
+    assert_eq!(bytes(), original_bytes);
+    assert!(close(opened, 12).clean());
+}
+
+#[test]
+fn selection_edits_preserve_ids_and_duplicate_in_original_stacking_order() {
+    use nightink::page_edit::PageEdit::*;
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let a = stroke(&mut e, 10., 1);
+    let b = stroke(&mut e, 50., 2);
+    let (_, ids) = e.page_edit(Duplicate { ids: vec![b, a], dx: 4., dy: 5. }, 3, |_| true).unwrap();
+    assert_eq!(e.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [a, b, ids[1], ids[0]]);
+    assert_eq!(e.ink()[2].stroke.samples[0].x, 14.);
+    e.page_edit(Transform { ids: ids.clone(), by: nightink::model::Xform::shift(2., 1.) }, 4, |_| true).unwrap();
+    e.page_edit(Recolor { ids: ids.clone(), color: [3, 5, 7] }, 5, |_| true).unwrap();
+    assert_eq!(e.ink()[2].stroke.samples[0].x, 16.);
+    assert_eq!(e.ink()[3].stroke.color, [3, 5, 7]);
+    assert!(e.page_edit(Delete { ids: vec![ids[0], -1] }, 6, |_| true).is_err());
+    assert_eq!(e.ink().len(), 4);
+    e.page_edit(Delete { ids }, 7, |_| true).unwrap();
+    assert_eq!(e.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [a, b]);
+    assert!(close(e, 8).clean());
+}

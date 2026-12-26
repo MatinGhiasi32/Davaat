@@ -71,6 +71,7 @@ pub(crate) enum Act {
     History(History),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Cancel, Confirm,
+    Eraser,
     Pen(usize), EditPen, ExportPdf, PanelPage(usize),
 }
 #[derive(Clone, Copy)]
@@ -108,6 +109,7 @@ impl Row {
 }
 
 pub(crate) struct Panel<'a> {
+    pub eraser: bool,
     pub title: String,
     pub snapshot: Option<&'a LibrarySnapshot>,
     pub palette: Option<&'a PenPalette>,
@@ -236,7 +238,8 @@ impl Panel<'_> {
             rows.push(management);
         }
         let mut pens = Row::new(BUTTON_H);
-        pens.put(8, 294, "Pens and highlighters", None);
+        pens.put(8, 185, "Pens and highlighters", None);
+        pens.put(190, 294, if self.eraser { "*Eraser" } else { "Eraser" }, Some(Act::Eraser));
         pens.put(300, 416, "Edit preset", Some(Act::EditPen));
         rows.push(pens);
         for (group, presets) in palette.presets().chunks(8).enumerate() {
@@ -244,7 +247,7 @@ impl Panel<'_> {
             for (col, pen) in presets.iter().enumerate() {
                 let i = group * 8 + col;
                 let x = 8 + col as i32 * 51;
-                let selected = if palette.selected() == i { "*" } else { "" };
+                let selected = if !self.eraser && palette.selected() == i { "*" } else { "" };
                 choices.put(x, x + 47, format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1), Some(Act::Pen(i)));
                 choices.cells.last_mut().expect("new swatch").swatch = Some(pen.color);
             }
@@ -252,7 +255,8 @@ impl Panel<'_> {
         }
         let active = palette.active_pen();
         let mut selected = Row::new(BUTTON_H);
-        selected.put(8, 294, format!("Selected: #{}   {} mm", hex(active.color), active.width_mm), None);
+        selected.put(8, 294, if self.eraser { "Eraser on — choose a pen to write".into() }
+            else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
         selected.put(300, 416, "Paper", Some(Act::History(History::CyclePaper)));
         rows.push(selected);
         rows
@@ -303,6 +307,7 @@ mod tests {
 
     fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
+            eraser: false,
             title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose Rename, Move or Delete", form: None, trash: false,
             can_create: true, prior_items: true, moving: false, moving_here: false, selected: true,
@@ -378,7 +383,8 @@ mod tests {
                 assert!(all.contains(&format!("Manage {id}")));
             }
             for slot in 0..MAX_PRESETS { assert!(all.contains(&format!("Pen {slot}"))); }
-            assert_eq!(all.len(), 14 + 2 * ROWS + MAX_PRESETS);
+            assert!(all.contains("Eraser"));
+            assert_eq!(all.len(), 15 + 2 * ROWS + MAX_PRESETS);
             let first = normal(&snap).scene(geometry, 0);
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));
@@ -424,6 +430,7 @@ mod tests {
             });
             assert!(!recovery.contains("Export PDF"));
             assert!(!recovery.contains("Undo") && !recovery.contains("Redo") && !recovery.contains("Paper"));
+            assert!(!recovery.contains("Eraser"));
             for id in 1..=ROWS { assert!(recovery.contains(&format!("Recover {id}"))); }
         }
     }

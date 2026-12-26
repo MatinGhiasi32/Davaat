@@ -113,8 +113,7 @@ pub fn ops_of(edit: &[Change]) -> Vec<Op> {
     edit.iter().map(|c| op_of(c, false)).collect()
 }
 
-/// Test the legacy undo operation mapping without moving either stack.
-#[cfg(test)]
+/// Price the inverse operation without moving either stack.
 pub(crate) fn undo_ops_of(edit: &[Change]) -> Vec<Op> {
     edit.iter().rev().map(|c| op_of(c, true)).collect()
 }
@@ -135,6 +134,7 @@ fn op_of(change: &Change, undo: bool) -> Op {
 
 enum Request {
     Save(Vec<Op>),
+    AtomicInk { ops: Vec<Op>, reply: Sender<Result<bool>> },
     Open { page: Id, ticket: u64, top: f32, bottom: f32 },
     ReadPage { page: Id, reply: Sender<Result<Vec<Item>>> },
     ReadContents(Sender<Result<Contents>>),
@@ -703,6 +703,26 @@ fn check_ink_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
     Ok((!reachable).then_some("the exact ink is stored on an inaccessible page"))
 }
 
+/// false = definitely not committed. A lost commit/readback must not be replayed.
+fn save_atomic_ink(db: &Db, ops: &[Op]) -> Result<bool> {
+    if db.exec("BEGIN IMMEDIATE").is_err() { return Ok(false); }
+    let write = || -> Result<()> {
+        for op in ops { save_one(db, op)?; }
+        for op in ops {
+            if let Some(why) = check_ink_intent(db, op)? { return Err(library_db_error(why)); }
+        }
+        db.exec("COMMIT")
+    };
+    if write().is_err() {
+        db.exec("ROLLBACK")?;
+        return Ok(false);
+    }
+    if confirm_ink_intents(db, ops)?.iter().any(Option::is_some) {
+        return Err(library_db_error("could not verify the committed ink edit"));
+    }
+    Ok(true)
+}
+
 fn save_one(db: &Db, op: &Op) -> Result<()> {
     match op {
         Op::PutItem { page, item } => {
@@ -1213,6 +1233,13 @@ impl Store {
         })
     }
 
+    /// Never feed one gesture to save_in_order: its refusal recovery splits batches.
+    pub(crate) fn atomic_ink(&self, ops: Vec<Op>) -> Result<bool> {
+        let (reply, r) = channel();
+        self.send(Request::AtomicInk { ops, reply });
+        r.recv().unwrap_or_else(|_| Err(library_db_error("the saving thread stopped")))
+    }
+
     /// After a drained barrier and collection of refusals, check only the non-refused final
     /// ink intents. The single editor owns all submissions between these ordered requests.
     pub(crate) fn confirm_ink(&self, intents: Vec<Op>) -> Result<Vec<Option<&'static str>>> {
@@ -1395,6 +1422,10 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                 let outcome = if unsaved.is_empty() && refused.is_empty() { read_library_proof(&db, proof) }
                     else { LibraryWriteResult::Uncertain { proof: Some(proof), why: "the writer is not at its action proof boundary".into() } };
                 let _ = reply.send(outcome);
+            }
+            Ok(Request::AtomicInk { ops, reply }) => {
+                let result = if unsaved.is_empty() && refused.is_empty() { save_atomic_ink(&db, &ops) } else { Ok(false) };
+                let _ = reply.send(result);
             }
             Ok(Request::ConfirmInk { intents, reply }) => {
                 let verified = if unsaved.is_empty() && refused.is_empty() { confirm_ink_intents(&db, &intents) }

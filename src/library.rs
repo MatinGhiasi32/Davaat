@@ -33,6 +33,7 @@ impl Library {
         }
     }
 
+    pub(crate) fn next_item_id(&self) -> Id { self.next_item }
     pub fn item_id(&mut self) -> Id {
         self.next_item += 1;
         self.next_item - 1

@@ -107,7 +107,7 @@ pub(crate) struct PaintHit { pub tag: PaintTag, pub index: usize }
 pub(crate) enum Surface { Canvas, Controls(Option<PaintHit>) }
 
 #[derive(Clone, Copy)]
-enum Binding { Canvas(Token), Control(PaintHit) }
+enum Binding { Canvas(Token), Eraser, Control(PaintHit) }
 #[derive(Clone, Copy)]
 struct Bound {
     binding: Binding, start: Packet, last: Packet, last_turn: u64,
@@ -163,6 +163,8 @@ pub struct Life<P: Port> {
     seq: u64,
     view: DemoView,
     contact: Option<Bound>,
+    pub(crate) eraser_selected: bool,
+    eraser_trail: Option<Stroke>,
     /// Queue-clock high water for future starts, not validation of a currently bound packet.
     /// A tie cannot start another contact, including after a queue-only orphan observation.
     fence: Option<u32>,
@@ -201,6 +203,7 @@ impl<P: Port> Life<P> {
     fn new_inner(scope: Option<Scope>, recovery_opening: Option<(u64,u64)>, viewport: Viewport, port: P) -> Self {
         Self {
             port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
+            eraser_selected: false, eraser_trail: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, incomplete_cancelled: false,
@@ -254,12 +257,15 @@ impl<P: Port> Life<P> {
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
     pub fn transport(&mut self) -> &mut P { &mut self.port }
     pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>) -> R) -> R {
-        let preview = self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke)
+        let preview = self.eraser_trail.as_ref().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
             .or_else(|| completed_overlay(self.pending.as_ref()));
         work(&mut self.port, preview)
     }
     pub fn has_local_overlay(&self) -> bool { self.preview().is_some() || completed_overlay(self.pending.as_ref()).is_some() }
-    pub fn preview(&self) -> Option<&Stroke> { self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke) }
+    pub fn preview(&self) -> Option<&Stroke> {
+        self.eraser_trail.as_ref().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
+    }
+    pub(crate) fn erasing(&self) -> bool { self.eraser_trail.is_some() }
     /// Only a settled owner transition may replace the page scope; native clocks and fences live on.
     pub(crate) fn change_scope(&mut self, next: Scope, viewport: Viewport) -> bool {
         if Some(next) == self.scope { return true; }
@@ -627,6 +633,20 @@ impl<P: Port> Life<P> {
             }
             return;
         }
+        if let Binding::Eraser = bound.binding {
+            if let Some(point) = p.point {
+                if !self.trace_eraser(point) { self.lose_contact(); return; }
+            }
+            self.epochs.record_tail(p);
+            if p.kind == Kind::Up {
+                self.contact = None;
+                self.lift_in_dispatch = Some(p.device); // A later loss in this dispatch still cancels it.
+            } else {
+                let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
+                self.contact = Some(Bound { last: p, last_turn: self.turn, occurrence_counter, ..bound });
+            }
+            return;
+        }
         let Binding::Canvas(token) = bound.binding else { return };
         if let Some(point) = p.point {
             if !same_sample(p, bound.last) {
@@ -707,6 +727,17 @@ impl<P: Port> Life<P> {
             self.missed = None;
             return;
         }
+        // A destructive tool is fixed at Down. Do not reserve an ink ID or send its preview as ink.
+        if p.buttons.eraser || (self.eraser_selected && !p.buttons.barrel) {
+            if !self.idle_for_library() { self.miss(Missed::EditorBusy, Notice::Busy); return; }
+            self.eraser_trail = Some(Stroke { samples: vec![], color: crate::defaults::PAGE, width_pt: 12.0, highlighter: false });
+            if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
+            if let Some(admission) = pen_admission { self.epochs.admit(admission); }
+            self.contact = Some(Bound { binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.missed = None;
+            self.notice = Notice::Drawing;
+            return;
+        }
         let Some(token) = self.next_token() else { self.miss(Missed::EditorBusy, Notice::Busy); return };
         match self.view.begin(point, p.buttons, 0.0) {
             Ok(progress) => {
@@ -723,6 +754,14 @@ impl<P: Port> Life<P> {
             Err(_) => self.notice = Notice::Invalid,
         }
     }
+    fn trace_eraser(&mut self, point: ViewSample) -> bool {
+        let Ok((x, y)) = self.viewport().to_page(point.x, point.y) else { return false };
+        let Some(trail) = self.eraser_trail.as_mut() else { return false };
+        if trail.samples.last().is_some_and(|p| p.x == x && p.y == y) { return true; }
+        if trail.samples.len() >= MAX_DRAFT_SAMPLES || x.abs() > DEMO_COORD_PT || y.abs() > DEMO_COORD_PT { return false; }
+        trail.samples.push(crate::ink::Sample { x, y, p: 0.5 });
+        true
+    }
     fn miss(&mut self, missed: Missed, notice: Notice) {
         self.missed = Some(missed);
         self.notice = notice;
@@ -738,6 +777,11 @@ impl<P: Port> Life<P> {
     fn lose_contact(&mut self) { self.lose_with(Loss::Contact); }
     fn lose_with(&mut self, reason: Loss) {
         let preview = self.contact.take();
+        if self.eraser_trail.take().is_some() {
+            self.lift_in_dispatch = None;
+            self.notice = Notice::Idle;
+            return;
+        }
         let lost_preview = if let Some(Binding::Canvas(token)) = preview.map(|contact| contact.binding) {
             self.incomplete_cancelled = true;
             let _ = self.view.cancel();
@@ -901,6 +945,23 @@ impl<P: Port> Owner<P> {
     /// latter was not acknowledged. These are not instructions to insert a second stroke.
     pub fn hand_to_owner(self) -> (P, Option<Pending>, [Option<Ticket>; MAX_ACCEPTED]) {
         (self.life.port, self.life.pending, self.life.accepted)
+    }
+}
+
+impl<P: crate::demo_adapter::DesktopPort> Life<P> {
+    /// Call after pump_after: only a complete, uncancelled lift can still own the trail.
+    pub(crate) fn finish_eraser(&mut self) {
+        if self.dispatching || self.contact.is_some() { return; }
+        let Some(trail) = self.eraser_trail.take() else { return };
+        let edit = nightink::page_edit::PageEdit::Erase {
+            path: trail.samples.into_iter().map(|p| (p.x, p.y)).collect(),
+            radius_pt: trail.width_pt / 2.0,
+            whole: false,
+        };
+        self.notice = if self.idle_for_library() && self.wanted.is_some_and(|g| self.port.try_page_edit(g, edit).is_ok()) {
+            self.invalidate();
+            Notice::Idle
+        } else { Notice::Busy };
     }
 }
 

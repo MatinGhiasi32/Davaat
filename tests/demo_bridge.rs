@@ -1431,3 +1431,33 @@ fn refusing_prospective_paper_leaves_the_page_and_history_unchanged() {
     assert!(!status(&mut bridge, 3).can_undo);
     clean_close(bridge, owner, 4);
 }
+
+#[test]
+fn page_edit_needs_settled_paint_and_admits_the_result_before_writing() {
+    use nightink::page_edit::PageEdit;
+    let t = Temp::new();
+    let (mut b, owner, _) = start(&t.file());
+    let erase = || PageEdit::Erase { path: vec![(12., 30.)], radius_pt: 6., whole: false };
+    assert!(b.try_page_edit(erase(), 0, |_| true).is_err());
+    let tag = frame(&mut b, 0., 1);
+    let key = reserve(&mut b, tag, 2);
+    assert_eq!(b.try_page_edit(erase(), 2, |_| true), Err(TryError::Busy));
+    lift(&mut b, key, 10.);
+    assert_eq!(b.try_page_edit(erase(), 2, |_| true), Err(TryError::Busy));
+    adopt(&mut b, key, 3);
+    expect_ink(&mut b, key, SavePhase::Durable, 604);
+    frame(&mut b, 0., 605);
+    let k = b.try_page_edit(erase(), 606, |f| !f.ink.is_empty()).unwrap();
+    assert!(matches!(next(&mut b), Update::History(reply, Err(Reject::HistoryNotDrawable)) if reply == k));
+    assert_eq!(count(&t.file(), "item"), 1);
+    assert_eq!(b.try_page_edit(erase(), 607, |_| true), Err(TryError::Stale));
+    frame(&mut b, 0., 608);
+    let id = b.frame().unwrap().ink[0].id();
+    let k = b.try_page_edit(PageEdit::Duplicate { ids: vec![id], dx: 2., dy: 3. }, 609, |f| f.ink.len() == 2).unwrap();
+    assert!(matches!(next(&mut b), Update::History(reply, Ok(true)) if reply == k));
+    assert_eq!(status(&mut b, 610).history, Some(HistoryReceipt { key: k, phase: SavePhase::Durable }));
+    let ids = b.take_duplicate_ids();
+    frame(&mut b, 0., 611);
+    assert_eq!(ids, [b.frame().unwrap().ink[1].id()]);
+    clean_close(b, owner, 612);
+}

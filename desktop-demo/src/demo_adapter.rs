@@ -37,6 +37,12 @@ pub trait DesktopPort: Port {
         Err(TryError::NotReady)
     }
 
+    fn try_page_edit(&mut self, _generation: u64, _edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
+        Err(TryError::NotReady)
+    }
+    /// A duplicate returns its new IDs in input order. Other successful gestures return an empty list.
+    fn take_page_edit_reply(&mut self) -> Option<Result<Vec<nightink::model::Id>, nightink::demo_bridge::Reject>> { None }
+
     fn library_version(&self) -> Option<&LibraryVersion> { None }
     fn try_library_query(&mut self, _revision: u64, _query: LibraryQuery) -> Result<(), TryError> { Err(TryError::NotReady) }
     fn try_library_action(&mut self, _revision: u64, _generation: u64, _action: LibraryAction) -> Result<(), TryError> {

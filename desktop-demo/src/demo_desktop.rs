@@ -95,7 +95,7 @@ impl Browser {
         self.list.controls_create(self.query(), self.kind(), current)
     }
     fn shown_status(&self) -> &'static str { if self.status.is_empty() { self.query_status } else { self.status } }
-    fn scene(&self, geometry: Geometry, palette: Option<&PenPalette>, unavailable: Option<&'static str>) -> Chrome {
+    fn scene(&self, geometry: Geometry, palette: Option<&PenPalette>, eraser: bool, unavailable: Option<&'static str>) -> Chrome {
         let controls_only = palette.is_none();
         let controls_create = if controls_only && unavailable.is_none() { self.controls_create(None) }
             else if controls_only { self.list.snapshot().and_then(|s| s.page).and_then(|p| self.controls_create(Some(p))) }
@@ -108,6 +108,7 @@ impl Browser {
         let form = self.form.as_ref().filter(|f| !controls_only || matches!(f.kind,
             FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent))));
         Panel {
+            eraser,
             title, snapshot: self.list.snapshot(), palette, unavailable, status: self.shown_status(), form,
             trash: self.trash, can_create, prior_items: self.offset != 0, moving: self.moving.is_some(),
             moving_here: self.moving_here(), selected: self.selected.is_some(),
@@ -341,6 +342,7 @@ impl<P: DesktopPort> Shell<P> {
             let maintenance = self.last_drive.is_none_or(|t| t.elapsed() >= DRIVE_EVERY);
             let choice = choice.and_then(|hit| self.stage_choice(hit));
             self.life.pump_after(After { close: false, lost: false, maintenance });
+            self.life.finish_eraser();
             if let Some((hit, action, controls_only)) = choice { self.choose(hwnd, hit, action, controls_only); }
             let library_synced = self.sync_library(hwnd);
             if maintenance { self.last_drive = Some(Instant::now()); }
@@ -497,7 +499,11 @@ impl<P: DesktopPort> Shell<P> {
                 mutation = Some(LibraryAction::Move { id: row.id, parent: self.browser.parent(), placement });
             },
             Act::Cancel => { if self.browser.form.take().is_none() { self.browser.moving = None; } self.browser.status = "Cancelled"; }
-            Act::Pen(slot) => mutation = Some(LibraryAction::SelectPen { slot }),
+            Act::Eraser => self.life.eraser_selected = true,
+            Act::Pen(slot) => {
+                self.life.eraser_selected = false;
+                mutation = Some(LibraryAction::SelectPen { slot });
+            }
             Act::EditPen => {
                 let pen = palette.active_pen();
                 self.browser.form(FormKind::Pen, &format!("#{} {} {}", hex(pen.color), pen.width_mm, if pen.kind == PenKind::Pen { 'p' } else { 'h' }));
@@ -583,6 +589,7 @@ impl<P: DesktopPort> Shell<P> {
         let controls_only = self.controls_only();
         let Some(p) = point else { return if controls_only || self.life.bound_to_control() { Surface::Controls(None) } else { Surface::Canvas } };
         let Some(geometry) = self.geometry else { return Surface::Controls(None) };
+        if self.life.erasing() && !geometry.canvas.contains(p.x, p.y) { return Surface::Controls(None); }
         let on_canvas_side = p.x >= f64::from(geometry.canvas.x);
         if on_canvas_side && !controls_only && self.browser.form.is_none() { return Surface::Canvas; }
         if on_canvas_side || self.browser.action_pending || self.browser.list.awaiting_reply() || unsafe { GetFocus() } != hwnd
@@ -967,14 +974,15 @@ impl<P: DesktopPort> Shell<P> {
                     return;
                 };
                 self.raster = raster;
-                // Pixels of a new raster, including a display-only lift, revoke older paint proof.
-                self.life.transport().revoke_presentation();
+                // An eraser overlay keeps the exact underlying Down proof for this bound gesture.
+                // The overlay itself never creates a paint receipt.
+                if !self.life.erasing() { self.life.transport().revoke_presentation(); }
                 self.dirty |= waiting_fresh; // ask for an exact committed frame as saving finishes
                 CB.with(|cb| {
                     cb.painted.set(None);
                     cb.chrome_painted.set(None);
                     cb.controls_full_paint.set(None);
-                    *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, Some(&palette), None));
+                    *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, Some(&palette), self.life.eraser_selected, None));
                     let tag = PaintTag { generation, raster };
                     let guide_key = authoritative.then_some(GuideKey { view: query, tag });
                     if let Some(key) = guide_key { cb.guides.stage(key, rows, awaiting); }
@@ -1071,7 +1079,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             cb.painted.set(None);
             cb.chrome_painted.set(None);
-            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, None, unavailable));
+            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, None, false, unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
             cb.guides.withdraw();
             cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas: geometry.canvas, controls_only: true, guide_key: None }));

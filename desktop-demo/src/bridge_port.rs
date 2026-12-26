@@ -7,7 +7,7 @@ use crate::demo_lifecycle::{
 use crate::demo_view::PageGuides;
 use crate::ink::Stroke;
 use nightink::demo_bridge::{
-    Bridge, ContactKey, Direction, FrameTag, HistoryKey, Quit, SavePhase, TryError, Update,
+    Bridge, ContactKey, Direction, Reject, FrameTag, HistoryKey, Quit, SavePhase, TryError, Update,
     LibraryKey, LibraryResult, LibraryUpdate, LibraryVersion, RecoveryProof, ViewSpec,
 };
 use nightink::library::{LibraryAction, LibraryQuery};
@@ -30,6 +30,7 @@ enum Work {
     Idle,
     InkWaiting { token: Token, frame: FrameTag }, // only behind the one speculative snapshot
     Library { key: LibraryKey, action: bool },
+    PageEdit { key: HistoryKey, adopted: bool },
     Ink {
         token: Token,
         key: ContactKey,
@@ -60,6 +61,7 @@ pub struct BridgePort {
     work: Work,
     history_offer: Option<(Token, FrameTag)>,
     library_reply: Option<LibraryUpdate>,
+    page_edit_reply: Option<Result<Vec<nightink::model::Id>, Reject>>,
     failed: bool,
     save_warning: Option<&'static str>,
     #[cfg(test)]
@@ -94,6 +96,7 @@ impl BridgePort {
             work: Work::Idle,
             history_offer: None,
             library_reply: None,
+            page_edit_reply: None,
             failed: false,
             save_warning: None,
             #[cfg(test)]
@@ -176,6 +179,40 @@ impl BridgePort {
     fn settle_reply(&mut self, reply: Update) -> Option<Ack> {
         match (self.work, reply) {
             (_, Update::Idle | Update::StaleFrame(_)) => None,
+            (Work::PageEdit { key, adopted: false }, Update::History(reply, result)) if key == reply => {
+                if result == Ok(true) {
+                    self.work = Work::PageEdit { key, adopted: true };
+                    return None;
+                }
+                self.save_warning = match result {
+                    Ok(_) => None,
+                    Err(Reject::Editor(nightink::editor::EditError::StoreUnavailable)) => {
+                        self.failed = true;
+                        Some("Page change unverified; do not retry")
+                    }
+                    Err(Reject::HistoryNotDrawable) => Some("Page edit exceeds drawing limits; nothing changed"),
+                    Err(_) => Some("Could not apply page edit; nothing changed"),
+                };
+                self.page_edit_reply = Some(result.map(|_| vec![]));
+                self.work = Work::Idle;
+                Some(Ack::FrameRetired)
+            }
+            (Work::PageEdit { key, adopted: true }, Update::Status(s)) => {
+                match s.history.filter(|h| h.key == key).map(|h| h.phase) {
+                    Some(SavePhase::Durable) => {
+                        self.page_edit_reply = Some(Ok(self.bridge.take_duplicate_ids()));
+                        self.save_warning = None;
+                        self.work = Work::Idle;
+                        Some(Ack::FrameRetired)
+                    }
+                    Some(SavePhase::Pending) => None,
+                    _ => {
+                        self.failed = true;
+                        self.save_warning = Some("Page change unverified; do not retry");
+                        None
+                    }
+                }
+            }
             (Work::Library { key, action }, Update::Library(reply)) if key == reply.key => {
                 self.failed |= matches!(&reply.result, LibraryResult::Uncertain);
                 if !self.sync_library_scope() || self.library_reply.is_some() { self.failed = true; }
@@ -302,6 +339,12 @@ impl BridgePort {
                     }
                     Err(nightink::demo_bridge::Reject::HistoryNotDrawable) => {
                         self.save_warning = Some("Undo or redo would exceed this view's drawing limits; nothing changed");
+                        self.work = Work::Idle;
+                        Some(Ack::NoChange(ticket))
+                    }
+                    Err(Reject::Editor(nightink::editor::EditError::SaveBlocked)) => {
+                        // The writer refused this transaction before moving either history stack.
+                        self.save_warning = Some("Undo or redo not saved; nothing changed");
                         self.work = Work::Idle;
                         Some(Ack::NoChange(ticket))
                     }
@@ -629,6 +672,7 @@ impl Port for BridgePort {
                 lease: Lease::Adopted(_),
                 ..
             }
+            | Work::PageEdit { adopted: true, .. }
             | Work::History { adopted: true, .. } => match self.bridge.try_status(now) {
                 Ok(()) | Err(TryError::Busy | TryError::Full) => {}
                 Err(_) => self.failed = true,
@@ -643,6 +687,18 @@ impl Port for BridgePort {
 }
 
 impl DesktopPort for BridgePort {
+    fn try_page_edit(&mut self, generation: u64, edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
+        self.available(generation).ok_or(TryError::NotReady)?;
+        if self.history_offer.is_some() || self.library_reply.is_some() { return Err(TryError::Busy); }
+        let key = self.bridge.try_page_edit(edit, self.now(), admit_history_frame)?;
+        self.page_edit_reply = None;
+        self.work = Work::PageEdit { key, adopted: false };
+        self.forget_frame();
+        Ok(())
+    }
+    fn take_page_edit_reply(&mut self) -> Option<Result<Vec<nightink::model::Id>, Reject>> {
+        self.page_edit_reply.take()
+    }
     fn scope(&self) -> Option<Scope> {
         self.scope
     }

@@ -19,6 +19,7 @@ mod lock;
 pub mod model;
 pub mod optin;
 pub mod page;
+pub mod page_edit;
 pub mod sqlite;
 pub mod store;
 pub mod tool;

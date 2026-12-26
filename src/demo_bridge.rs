@@ -21,6 +21,7 @@ use crate::demo_presets::PenPalette;
 use crate::ink::{radius, Stroke};
 use crate::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryReceipt, LibrarySnapshot, Placement};
 use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Lines, Look, Rect};
+use crate::page_edit::PageEdit;
 use crate::page::{band_of, bands_for, Page, TALL_BAND};
 use crate::sqlite;
 use crate::tool::PenButtons;
@@ -75,6 +76,7 @@ pub enum Direction {
     Undo,
     Redo,
     CyclePaper,
+    PageEdit,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HistoryKey {
@@ -399,14 +401,14 @@ struct Request {
     now: i64,
 }
 enum LibraryPayload { Query(LibraryQuery), Action(LibraryAction) }
-enum Payload { Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool) }
+enum Payload { Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), PageEdit(PageEdit, fn(&Frame) -> bool) }
 struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
     Frame(Result<Frame, FrameIssue>),
     Reserve(Result<Reservation, Reject>),
     Discard(Result<(), Reject>),
     Adopt(SavePhase),
-    History(Result<bool, Reject>),
+    History(Result<bool, Reject>, Vec<Id>),
     Status(Status),
     Library(LibraryUpdate),
     Backup(BackupOutcome),
@@ -465,6 +467,7 @@ pub struct Bridge {
     view: Option<DemoView>,
     contact: Option<FrontContact>,
     history: Option<HistoryKey>,
+    duplicate_ids: Vec<Id>,
 }
 
 /// Start off the event thread. Only the spawned owner opens or calls the editor. The path is not a
@@ -510,6 +513,7 @@ fn launch_with(
             view: None,
             contact: None,
             history: None,
+            duplicate_ids: vec![],
         },
         Supervisor(owner),
     ))
@@ -893,6 +897,13 @@ impl Bridge {
         self.send_history(direction, now, Some(Payload::HistoryAdmission(admit)))
     }
 
+    pub fn try_page_edit(&mut self, edit: PageEdit, now: i64, admit: fn(&Frame) -> bool) -> Result<HistoryKey, TryError> {
+        self.send_history(Direction::PageEdit, now, Some(Payload::PageEdit(edit, admit)))
+    }
+
+    /// In input order, after the matching durable history receipt and before another edit.
+    pub fn take_duplicate_ids(&mut self) -> Vec<Id> { std::mem::take(&mut self.duplicate_ids) }
+
     fn send_history(&mut self, direction: Direction, now: i64, payload: Option<Payload>) -> Result<HistoryKey, TryError> {
         self.ready()?;
         if self.contact.is_some() || self.history.is_some() {
@@ -907,7 +918,9 @@ impl Bridge {
             serial: self.next,
             direction,
         };
+        if direction == Direction::PageEdit && !matches!(payload, Some(Payload::PageEdit(..))) { return Err(TryError::WrongPhase); }
         self.send_with(Kind::History(key), payload, now)?;
+        self.duplicate_ids.clear();
         self.history = Some(key);
         self.invalidate_view();
         Ok(key)
@@ -1052,7 +1065,8 @@ impl Bridge {
                 };
                 Update::Ink(InkReceipt { key, phase })
             }
-            (Kind::History(key), ResultBody::History(result)) if self.history == Some(key) => {
+            (Kind::History(key), ResultBody::History(result, ids)) if self.history == Some(key) => {
+                self.duplicate_ids = ids;
                 if result != Ok(true) {
                     self.history = None;
                 }
@@ -1620,12 +1634,16 @@ fn owner_loop(
             Kind::Discard(key) => ResultBody::Discard(live.discard(key)),
             Kind::Adopt(key) => ResultBody::Adopt(live.adopt(key, now)),
             Kind::History(key) => {
-                let admit = match payload {
-                    None => None,
-                    Some(Payload::HistoryAdmission(admit)) => Some(admit),
+                let (result, ids) = match payload {
+                    None => (live.history(key, now, None), vec![]),
+                    Some(Payload::HistoryAdmission(admit)) => (live.history(key, now, Some(admit)), vec![]),
+                    Some(Payload::PageEdit(edit, admit)) => match live.page_edit(key, now, edit, admit) {
+                        Ok((applied, ids)) => (Ok(applied), ids),
+                        Err(e) => (Err(e), vec![]),
+                    },
                     _ => return Stop { cause: ExitCause::Protocol, request: None, now },
                 };
-                ResultBody::History(live.history(key, now, admit))
+                ResultBody::History(result, ids)
             }
             Kind::Library(key) => {
                 if key.id != request.serial { return Stop { cause: ExitCause::Protocol, request: None, now }; }
@@ -1897,7 +1915,7 @@ impl Live {
             SavePhase::Rejected(rejected)
         }
     }
-    fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
+    fn begin_history(&mut self, key: HistoryKey, now: i64) -> Result<(), Reject> {
         if !self.activate_frame(key.frame) {
             return Err(Reject::Stale);
         }
@@ -1915,10 +1933,26 @@ impl Live {
             return Err(Reject::Busy);
         }
         self.retire_frames(); // Even a refused operation requires a fresh painted proof.
+        if !verified_save(&status.save) { return Err(Reject::Busy); }
+        Ok(())
+    }
+    fn page_edit(&mut self, key: HistoryKey, now: i64, edit: PageEdit, admit: fn(&Frame) -> bool)
+        -> Result<(bool, Vec<Id>), Reject>
+    {
+        self.begin_history(key, now)?;
+        let paper = *self.editor.paper().ok_or(Reject::Stale)?.look();
+        let result = self.editor.page_edit(edit, now, |preview| {
+            query_indexed_frame(preview, paper, key.frame, &ItemDelta::new()).is_ok_and(|f| admit(&f))
+        }).map_err(|e| if e == EditError::InvalidInk { Reject::HistoryNotDrawable } else { Reject::Editor(e) })?;
+        self.lease = None;
+        self.history = result.0.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
+        Ok(result)
+    }
+    fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
+        self.begin_history(key, now)?;
         let applied = match key.direction {
             Direction::CyclePaper => {
                 // A new edit, not a replay of whatever is on the redo stack.
-                if !verified_save(&status.save) { return Err(Reject::Busy); }
                 let check = admit.ok_or(Reject::Protocol)?;
                 let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
                 frame.paper.lines = match frame.paper.lines {
@@ -1938,6 +1972,7 @@ impl Live {
                 }
                 if key.direction == Direction::Undo { self.editor.undo(now) } else { self.editor.redo(now) }
             }
+            Direction::PageEdit => return Err(Reject::Protocol),
         }
         .map_err(Reject::Editor)?;
         self.lease = None;

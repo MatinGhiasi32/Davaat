@@ -993,6 +993,17 @@ fn exact_marker_budget_refuses_only_the_extra_lift_and_keeps_history_usable() {
     let (tag, seven, pixels) = frame_for(&mut life, 800, 400);
     assert_eq!(seven.len(), 7);
     assert!(seven.iter().all(|s| s.highlighter && s.samples.len() == 100));
+    let id = Db::open_existing(&path).unwrap().int("SELECT min(id) FROM item", &[]).unwrap().unwrap();
+    let copy = || nightink::page_edit::PageEdit::Duplicate { ids: vec![id], dx: 0., dy: 0. };
+    assert!(life.transport().try_page_edit(tag.generation, copy()).is_err());
+    paint(&mut life, tag, false);
+    assert!(life.transport().try_page_edit(tag.generation + 1, copy()).is_err());
+    life.transport().try_page_edit(tag.generation, copy()).unwrap();
+    settle_at(&mut life, 15_000);
+    assert_eq!(life.transport().take_page_edit_reply(), Some(Err(bridge::Reject::HistoryNotDrawable)));
+    let (tag, retained, after) = frame_for(&mut life, 800, 400);
+    assert_eq!(retained, seven);
+    assert_eq!(after, pixels);
     paint(&mut life, tag, false);
     send(&mut life, Kind::Down, tick, 200.0);
     send(&mut life, Kind::Up, tick + 1, 200.0);
@@ -1863,4 +1874,71 @@ fn changing_paper_requires_paint_preserves_ink_and_survives_reopen() {
     assert_eq!(frame(&mut reopened).1, ink);
     assert_eq!(reopened.transport().paper().lines, Grid);
     quit(reopened, owner);
+}
+
+#[test]
+fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
+    use crate::demo_lifecycle::{PenMessage, PenRead};
+    for (pen, selected) in [(true, false), (true, true), (false, true)] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let tag = frame(&mut life).0;
+        paint(&mut life, tag, false);
+        genuine_lift(&mut life, 10);
+        settle(&mut life);
+        let (tag, start, _) = frame(&mut life);
+        paint(&mut life, tag, false);
+        life.eraser_selected = selected;
+        let send = |life: &mut Life<BridgePort>, kind, tick, loss| {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind, tick, 22.);
+            if pen {
+                p.device = Device::Pen { id: 7, native_device: 9 };
+                p.frame = tick;
+                p.counter = tick.into();
+                p.captured_mouse = false;
+                p.buttons.eraser = !selected && kind != Kind::Up;
+                if kind == Kind::Up { p.point = None; }
+                life.pen_retrieved(PenMessage { id: 7, kind, queued_ms: tick }, PenRead::Decoded(p));
+            } else { life.packet(p); }
+            life.pump_after(After { lost: loss, ..After::default() });
+            life.finish_eraser();
+        };
+        send(&mut life, Kind::Down, 20, false);
+        assert_eq!(life.preview().unwrap().color, crate::defaults::PAGE);
+        assert_eq!(life.preview().unwrap().width_pt, 12.);
+        life.acknowledge_cancel(); // Escape
+        send(&mut life, Kind::Up, 21, false);
+        assert_eq!(frame(&mut life).1, start);
+        send(&mut life, Kind::Down, 30, false);
+        send(&mut life, Kind::Up, 31, true); // sent capture loss inside the Up dispatch
+        assert_eq!(frame(&mut life).1, start);
+        assert!(life.transport().take_page_edit_reply().is_none());
+        send(&mut life, Kind::Down, 40, false);
+        send(&mut life, Kind::Move, 41, false);
+        send(&mut life, Kind::Up, 42, false);
+        assert!(life.pending().is_none() && !life.is_current());
+        settle(&mut life);
+        assert_eq!(life.transport().take_page_edit_reply(), Some(Ok(vec![])));
+        let (tag, cut, _) = frame(&mut life);
+        assert_eq!(cut.len(), 2);
+        paint(&mut life, tag, false);
+        life.eraser_selected = false;
+        genuine_lift(&mut life, 50);
+        settle(&mut life);
+        let (tag, added, _) = frame(&mut life);
+        assert_eq!(added, [cut.clone(), start.clone()].concat());
+        paint(&mut life, tag, false);
+        for (dir, expected) in [(History::Undo, &cut), (History::Undo, &start), (History::Redo, &cut)] {
+            assert!(life.history(dir));
+            settle(&mut life);
+            let (tag, ink, _) = frame(&mut life);
+            assert_eq!(&ink, expected);
+            paint(&mut life, tag, false);
+        }
+        quit(life, owner);
+        let (mut reopened, owner, _) = open(&t.path());
+        assert_eq!(frame(&mut reopened).1, cut);
+        quit(reopened, owner);
+    }
 }

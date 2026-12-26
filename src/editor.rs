@@ -28,7 +28,7 @@ pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A har
 pub const BACKUP_MS: i64 = 20 * 60 * 60 * 1_000;
 const BACKUP_ERROR_MS: i64 = 60 * 1_000;
 pub const MAX_STROKE_SAMPLES: usize = 16_384;
-const MAX_OUTSTANDING_OPS: usize = 256;
+pub(crate) const MAX_OUTSTANDING_OPS: usize = 256;
 const MAX_OUTSTANDING_BYTES: usize = 8 * 1024 * 1024;
 // One complete Held lift always fits once the earlier shadow has drained.
 const _: () = assert!(std::mem::size_of::<Op>() + std::mem::size_of::<Item>()
@@ -536,6 +536,56 @@ impl Editor {
         Ok(true)
     }
 
+    /// Run on the owner only. Check both directions before changing a byte or consuming IDs.
+    pub fn page_edit(&mut self, action: crate::page_edit::PageEdit, now: i64, admit: impl FnOnce(&Page) -> bool)
+        -> Result<(bool, Vec<Id>), EditError>
+    {
+        self.advance(now);
+        self.allow_edit()?;
+        if !self.submitted.is_empty() { return Err(EditError::SaveBlocked); }
+        let mut preview = self.loaded_current_page().ok_or(EditError::NoPage)?.clone();
+        let first = self.library.next_item_id();
+        let mut used = 0u32;
+        let (edit, copies) = action.plan(&mut preview, || {
+            let id = first.saturating_add(i64::from(used));
+            used += 1;
+            id
+        })?;
+        if used > self.remaining_ids { return Err(EditError::IdsExhausted); }
+        if edit.is_empty() { return Ok((false, copies)); }
+        for c in &edit {
+            if let Change::Item { before, after, .. } = c {
+                for item in before.iter().chain(after) {
+                    if display_ink(item).is_none_or(|s| s.samples.len() > MAX_STROKE_SAMPLES) {
+                        return Err(EditError::InvalidInk);
+                    }
+                }
+            }
+        }
+        self.check_submission(&crate::store::undo_ops_of(&edit))?;
+        let ops = ops_of(&edit);
+        self.check_submission(&ops)?;
+        if !admit(&preview) { return Err(EditError::InvalidInk); }
+        self.commit_ink(ops)?;
+        self.remaining_ids -= used;
+        for _ in 0..used { self.library.item_id(); }
+        self.apply_changes(&edit);
+        self.history.push(edit);
+        Ok((true, copies))
+    }
+
+    fn commit_ink(&mut self, ops: Vec<Op>) -> Result<(), EditError> {
+        if !self.submitted.is_empty() { return Err(EditError::SaveBlocked); }
+        match self.call_store(|store| store.atomic_ink(ops)) {
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => Err(EditError::SaveBlocked),
+            _ => {
+                self.proof_failure = Some("Ink edit could not be verified; do not retry".into());
+                Err(EditError::StoreUnavailable)
+            }
+        }
+    }
+
     pub fn undo(&mut self, now: i64) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
@@ -543,8 +593,8 @@ impl Editor {
         let edit = self.history_for_write(source.iter().rev().map(Change::reversed))?;
         let ops = ops_of(&edit);
         let bytes = self.check_submission(&ops)?;
+        self.apply_history(&edit, ops, bytes)?;
         let _ = self.history.undo().expect("peeked undo");
-        self.apply(&edit, ops, bytes);
         Ok(true)
     }
 
@@ -555,8 +605,8 @@ impl Editor {
         let edit = self.history_for_write(source.iter().cloned())?;
         let ops = ops_of(&edit);
         let bytes = self.check_submission(&ops)?;
+        self.apply_history(&edit, ops, bytes)?;
         let _ = self.history.redo().expect("peeked redo");
-        self.apply(&edit, ops, bytes);
         Ok(true)
     }
 
@@ -980,9 +1030,23 @@ impl Editor {
         queue_bytes(self.submitted.len(), self.submitted_bytes, ops)
     }
 
-    fn apply(&mut self, edit: &Edit, ops: Vec<Op>, projected_bytes: usize) {
+    fn apply_history(&mut self, edit: &Edit, ops: Vec<Op>, bytes: usize) -> Result<(), EditError> {
+        if ops.len() > 1 {
+            self.commit_ink(ops)?;
+            self.apply_changes(edit);
+        } else {
+            self.apply(edit, ops, bytes);
+        }
+        Ok(())
+    }
+
+    fn apply_changes(&mut self, edit: &Edit) {
         self.library.apply(edit);
         if let Some(page) = &mut self.page { page.apply(edit); page.log.clear(); }
+    }
+
+    fn apply(&mut self, edit: &Edit, ops: Vec<Op>, projected_bytes: usize) {
+        self.apply_changes(edit);
         self.submit(ops, projected_bytes);
     }
 
