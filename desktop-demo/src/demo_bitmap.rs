@@ -779,7 +779,7 @@ mod tests {
         dib[14] = 32;
         dib.extend([30, 60, 90, 0, 20, 40, 80, 0]);
         let image = PlacedImage {
-            id: 7,
+            id: 7, asset: 1,
             z: 9,
             picture: nightink::image_asset::parse_dib(&dib).unwrap().into(),
             rect: nightink::model::Rect::new((10., 10.), (110., 210.)),

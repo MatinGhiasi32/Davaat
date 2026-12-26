@@ -41,7 +41,16 @@ impl PageEdit {
         if ids.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
         let mut selected = Vec::with_capacity(ids.len());
         for (index, id) in ids.iter().enumerate() {
-            let item = page.items.get(id).filter(|i| i.stroke().is_some()).ok_or(EditError::InvalidInk)?;
+            let item = page.items.get(id).ok_or(EditError::InvalidInk)?;
+            match &item.body {
+                Body::Ink(_) => {}
+                Body::Image { asset, more, .. } if more.is_empty() && page.pictures.contains_key(asset) => {
+                    if matches!(self, Self::Transform { by, .. } if by.sx != by.sy || by.sx <= 0.) {
+                        return Err(EditError::InvalidInk);
+                    }
+                }
+                _ => return Err(EditError::InvalidInk),
+            }
             selected.push((index, item));
         }
         selected.sort_by_key(|(_, i)| (i.z, i.id));
@@ -57,6 +66,7 @@ impl PageEdit {
                 Self::Delete { .. } => { edit.push(page.change(item.id, None)); continue; }
                 Self::Transform { by, .. } => item.transformed(by),
                 Self::Recolor { color, .. } => {
+                    if item.stroke().is_none() { continue; }
                     let mut out = (**item).clone();
                     if let Body::Ink(s) = &mut out.body { s.color = color; }
                     out

@@ -1,11 +1,21 @@
-//! Transient, page-space ink selection. No item or history mutation here.
-use crate::model::{Id, Rect, Xform};
+//! Transient, page-space selection. No item or history mutation here.
+use crate::model::{Body, Id, Rect, Xform};
 use crate::page::Page;
 
 #[derive(Debug, PartialEq)]
 pub struct Selection {
     pub ids: Vec<Id>,
     pub bounds: Rect,
+    pub has_picture: bool,
+}
+
+// A pen can't loop outside the canvas. Check just inside all four corners,
+// keeping at least 80% of each side even on a tiny picture.
+fn circled(polygon: &[(f32, f32)], r: Rect) -> bool {
+    let dx = (r.w() * 0.1).min(12.0);
+    let dy = (r.h() * 0.1).min(12.0);
+    [r.x0 + dx, r.x1 - dx].into_iter().all(|x|
+        [r.y0 + dy, r.y1 - dy].into_iter().all(|y| crate::ink::inside(polygon, x, y)))
 }
 
 impl Selection {
@@ -18,10 +28,16 @@ impl Selection {
         let mut polygon: Vec<_> = path.iter().copied().step_by(step).collect();
         if polygon.last() != path.last() { polygon.push(path[path.len() - 1]); }
         let mut ids = page.lasso(&polygon);
-        ids.retain(|id| page.items[id].stroke().is_some());
+        // A loop around handwriting, even across a picture's centre, must leave
+        // its background alone. To move the picture, include all four corners.
+        ids.retain(|id| match page.items[id].body {
+            Body::Image { asset, rect, .. } => page.pictures.contains_key(&asset) && circled(&polygon, rect),
+            _ => true, // Page::lasso already excludes unknown items.
+        });
         if ids.is_empty() { return None; }
+        let has_picture = ids.iter().any(|id| matches!(page.items[id].body, Body::Image { .. }));
         let bounds = page.bounds_of(&ids.iter().copied().collect());
-        Some(Self { ids, bounds })
+        Some(Self { ids, bounds, has_picture })
     }
 
     /// Fixed screen padding leaves room to grab even a single dot at low zoom.
@@ -47,6 +63,9 @@ impl Selection {
         let diag2 = (w * w + h * h).max(0.001);
         let widest = ((super::PAGE_WIDTH_PT as f32 - b.x0) / w.max(0.001)).clamp(1.0, 10.0);
         let scale = (1.0 + (dx * w + dy * h) / diag2).clamp(0.1, widest);
+        // At minimum Surface zoom 2,400 pt occupies 1,600 px, leaving room
+        // to circle a picture again. Don't shrink a larger group on a grow gesture.
+        let scale = if self.has_picture { scale.min((2400.0 / w.max(h)).max(1.0)) } else { scale };
         Some(Xform { sx: scale, sy: scale, dx: b.x0 * (1.0 - scale), dy: b.y0 * (1.0 - scale) })
     }
 
@@ -77,21 +96,28 @@ mod tests {
     }
 
     #[test]
+    fn tiny_picture_still_needs_a_loop_around_most_of_it() {
+        let tiny = Rect::new((0., 0.), (4., 2.));
+        assert!(circled(&[(0.1, 0.1), (3.9, 0.1), (3.9, 1.9), (0.1, 1.9)], tiny));
+        assert!(!circled(&[(1., 0.5), (3., 0.5), (3., 1.5), (1., 1.5)], tiny));
+    }
+
+    #[test]
     fn move_tap_and_proportional_resize_use_the_visible_handle() {
-        let s = Selection { ids: vec![1], bounds: Rect::new((20., 30.), (60., 50.)) };
+        let s = Selection { ids: vec![1], bounds: Rect::new((20., 30.), (60., 50.)), has_picture: false };
         assert_eq!(s.drag(&[(20., 30.), (22., 26.)], 0.5), Some(Xform::shift(2., -4.)));
         assert_eq!(s.drag(&[(20., 30.), (20.5, 30.)], 0.5), Some(Xform::ID));
-        assert_eq!(s.drag(&[(0., 0.)], 0.5), None);
+        assert_eq!(s.drag(&[(0., 0.), (20., 30.)], 0.5), None);
         // Never past the left or top edge of the page, even for ink that already touches it.
         assert_eq!(s.drag(&[(60., 50.), (1., 2.)], 0.5), Some(Xform::shift(-20., -30.)));
-        let edge = Selection { ids: vec![1], bounds: Rect::new((-1., -1.), (30., 30.)) };
+        let edge = Selection { ids: vec![1], bounds: Rect::new((-1., -1.), (30., 30.)), has_picture: false };
         assert_eq!(edge.drag(&[(20., 20.), (5., 25.)], 0.5), Some(Xform::shift(0., 5.)));
         // Nor past the right edge, by moving, enlarging or copying.
-        let right = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3060., 60.)) };
+        let right = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3060., 60.)), has_picture: false };
         assert_eq!(right.drag(&[(3000., 40.), (3070., 50.)], 0.5), Some(Xform::shift(12., 10.)));
         assert!(right.drag(&[(3066., 66.), (3200., 200.)], 0.5).unwrap().rect(right.bounds).x1 <= 3072.01);
         assert_eq!((right.copy_offset(), s.copy_offset()), ((12., 12.), (12., 12.)));
-        let full = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3072., 60.)) };
+        let full = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3072., 60.)), has_picture: false };
         assert_eq!(full.copy_offset(), (-12., 12.));
         let t = s.drag(&[(66., 56.), (106., 76.)], 0.5).unwrap();
         assert_eq!(t.rect(s.bounds), Rect::new((20., 30.), (100., 70.)));

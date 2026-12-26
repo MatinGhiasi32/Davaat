@@ -567,7 +567,11 @@ impl Editor {
         for c in &edit {
             if let Change::Item { before, after, .. } = c {
                 for item in before.iter().chain(after) {
-                    if display_ink(item).is_none_or(|s| s.samples.len() > MAX_STROKE_SAMPLES) {
+                    if let Body::Image { rect, .. } = item.body {
+                        if rect.w() <= 0. || rect.h() <= 0. || item.bounds != rect
+                            || ![rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD)
+                        { return Err(EditError::InvalidInk); }
+                    } else if display_ink(item).is_none_or(|s| s.samples.len() > MAX_STROKE_SAMPLES) {
                         return Err(EditError::InvalidInk);
                     }
                 }
@@ -577,10 +581,15 @@ impl Editor {
         let ops = ops_of(&edit);
         check_atomic_ink(&ops)?;
         if !admit(&preview) { return Err(EditError::InvalidInk); }
-        self.commit_ink(ops)?;
+        if images::touches_picture(&edit) {
+            if images::count(&preview) > crate::image_asset::PAGE_IMAGES { return Err(EditError::PictureLimit); }
+            self.commit_picture(&edit, ops)?;
+        } else {
+            self.commit_ink(ops)?;
+            self.apply_changes(&edit);
+        }
         self.remaining_ids -= used;
         for _ in 0..used { self.library.item_id(); }
-        self.apply_changes(&edit);
         self.history.push(edit);
         Ok((true, copies))
     }

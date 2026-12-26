@@ -141,3 +141,71 @@ fn decoded_items_order_pictures_and_ink_by_z_then_id() {
     assert_eq!(rows(&mut e), expected);
     assert!(closed(e).clean());
 }
+
+#[test]
+fn picture_lasso_moves_resizes_copies_and_deletes_alone_or_with_ink() {
+    for with_ink in [false, true] {
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        paste(&mut e, 63);
+        if with_ink {
+            write(&mut e);
+        }
+        let mut states = vec![rows(&mut e)];
+        let rect = states[0][0].bounds;
+        let selected =
+            Selection::lasso(e.loaded_current_page().unwrap(), &[(0., 0.), (100., 0.), (100., 100.), (0., 100.)])
+                .unwrap();
+        let ids = selected.ids;
+        assert_eq!(ids.len(), states[0].len());
+        let db = Db::open_existing(&t.file()).unwrap();
+        let by = Xform::shift(4., 8.);
+        let moved = PageEdit::Transform { ids: ids.clone(), by };
+        if with_ink {
+            // Fail the ink write after the picture has moved in the transaction.
+            db.exec(
+                "CREATE TRIGGER refuse BEFORE INSERT ON item WHEN NEW.kind=1 BEGIN SELECT RAISE(ABORT,'full'); END",
+            )
+            .unwrap();
+            assert_eq!(e.page_edit(moved.clone(), 6, |_| true), Err(EditError::PictureNotSaved));
+            assert_eq!(rows(&mut e), states[0]);
+            db.exec("DROP TRIGGER refuse").unwrap();
+        }
+        assert!(e.page_edit(moved, 7, |_| true).unwrap().0);
+        states.push(rows(&mut e));
+        assert_eq!(states[1][0].bounds, by.rect(rect));
+        let by = Xform { sx: 0.5, sy: 0.5, dx: 1., dy: 2. };
+        assert!(e.page_edit(PageEdit::Transform { ids: ids.clone(), by }, 8, |_| true).unwrap().0);
+        states.push(rows(&mut e));
+        assert_eq!(states[2][0].bounds, by.rect(states[1][0].bounds));
+        let (_, copies) = e.page_edit(PageEdit::Duplicate { ids: ids.clone(), dx: 12., dy: 13. }, 9, |_| true).unwrap();
+        states.push(rows(&mut e));
+        assert_eq!(copies.len(), ids.len());
+        assert_eq!(states[3][ids.len()].bounds, Xform::shift(12., 13.).rect(states[2][0].bounds));
+        assert_eq!(db.int("SELECT count(*) FROM asset", &[]).unwrap(), Some(1));
+        let color = [9, 8, 7];
+        assert_eq!(e.page_edit(PageEdit::Recolor { ids: ids.clone(), color }, 10, |_| true).unwrap().0, with_ink);
+        if with_ink {
+            states.push(rows(&mut e));
+            assert_eq!(states[4][0], states[3][0]);
+            assert_eq!(states[4][1].stroke().unwrap().color, color);
+        }
+        assert!(e.page_edit(PageEdit::Delete { ids }, 11, |_| true).unwrap().0);
+        states.push(rows(&mut e));
+        let last = states.last().unwrap();
+        assert_eq!(last.iter().map(|i| i.id).collect::<Vec<_>>(), copies);
+        for state in states[..states.len() - 1].iter().rev() {
+            assert!(e.undo(20).unwrap());
+            assert_eq!(rows(&mut e), *state);
+        }
+        for state in &states[1..] {
+            assert!(e.redo(30).unwrap());
+            assert_eq!(rows(&mut e), *state);
+        }
+        drop(db);
+        assert!(closed(e).clean());
+        let mut reopened = Editor::open(&t.file(), 50).unwrap();
+        assert_eq!(rows(&mut reopened), *last);
+        assert!(closed(reopened).clean());
+    }
+}

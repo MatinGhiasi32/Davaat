@@ -20,6 +20,7 @@ pub struct Picture {
 #[derive(Clone, Debug)]
 pub struct PlacedImage {
     pub id: Id,
+    pub asset: Id,
     pub z: i64,
     pub rect: Rect,
     pub picture: Arc<Picture>,

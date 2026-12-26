@@ -1469,6 +1469,12 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                         let before = changes()?;
                         for op in &ops { save_one(db, op)?; }
                         if changes()? - before != ops.len() as i64 { return Err(library_db_error("unexpected picture edits")); }
+                        // A single lasso edit can include both pictures and writing.
+                        for op in &ops {
+                            if matches!(op, Op::DeleteItem { .. }) || matches!(op, Op::PutItem { item, .. } if item.stroke().is_some()) {
+                                if let Some(why) = check_ink_intent(db, op)? { return Err(library_db_error(why)); }
+                            }
+                        }
                         Ok(())
                     })
                 } else { Err(library_db_error("earlier writes not drained")) };

@@ -1534,6 +1534,10 @@ fn paste_rolls_back_as_one_change_and_preserves_ink_through_history_and_recovery
     let pasted = &b.frame().unwrap().images[0];
     assert!(std::sync::Arc::ptr_eq(&pasted.picture, &picture));
     let id = pasted.id;
+    let loop_path = [(20., 980.), (80., 980.), (80., 1020.), (20., 1020.)];
+    let selection = b.frame().unwrap().lasso(&loop_path).unwrap();
+    assert!(selection.ids.contains(&id));
+    assert_eq!(selection.ids.len(), 2);
     assert_eq!(ink(), original);
     history(&mut b, Direction::Undo, 8);
     frame(&mut b, 950., 610);

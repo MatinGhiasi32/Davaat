@@ -266,10 +266,10 @@ impl Panel<'_> {
         let mut selected = Row::new(BUTTON_H);
         if self.ink_selected {
             selected.put(8, 146, "Copy", Some(Act::CopyInk));
-            selected.put(152, 294, "Delete ink", Some(Act::DeleteInk));
+            selected.put(152, 294, "Delete items", Some(Act::DeleteInk));
         } else {
             selected.put(8, 294, if self.eraser { "Eraser on — choose a pen to write".into() }
-                else if self.lasso { "Lasso — circle ink to select".into() }
+                else if self.lasso { "Lasso — circle ink or a picture".into() }
                 else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
         }
         selected.put(300, 416, "Paper", Some(Act::History(History::CyclePaper)));
@@ -407,7 +407,7 @@ mod tests {
                 panel.ink_selected = true;
                 panel.scene(geometry, i)
             });
-            assert!(selected.contains("Copy") && selected.contains("Delete ink") && !selected.contains("Delete"));
+            assert!(selected.contains("Copy") && selected.contains("Delete items") && !selected.contains("Delete"));
             let first = normal(&snap).scene(geometry, 0);
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));

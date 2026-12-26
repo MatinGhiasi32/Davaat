@@ -1160,6 +1160,99 @@ mod admission_tests {
     }
 
     #[test]
+    fn surface_picture_and_writing_stay_selectable_at_edges_after_reopen_and_enlargement() {
+        use crate::demo_view::{Selection, PAGE_WIDTH_PT};
+        use crate::view_navigation::Limits;
+        use nightink::model::Rect;
+        use nightink::page_edit::PageEdit;
+
+        fn show(port: &mut BridgePort, generation: u64, viewport: Viewport, count: usize) {
+            let visible = Visible { scope: port.scope().unwrap(), generation, viewport, width: 2032, height: 1776 };
+            wait(|| {
+                port.try_ack();
+                match port.try_snapshot(visible, |_, ink| assert_eq!(ink.len(), count)) {
+                    Snapshot::Ready(()) => Some(()), Snapshot::Pending => None,
+                    Snapshot::Rejected => panic!("expected a drawable Surface view"),
+                }
+            });
+            assert!(port.commit_presentation(PaintTag { generation, raster: generation }));
+        }
+        fn circle(port: &BridgePort, generation: u64) -> Selection {
+            let b = port.images(false)[0].rect;
+            let r = b.grow(-6.0); // 4 physical pixels inside the edges at minimum zoom
+            let path = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
+            let view = port.bridge.frame().unwrap().tag.spec.viewport;
+            for (x, y) in path {
+                let (px, py) = view.to_view(x, y).unwrap();
+                assert!((0.0..2032.0).contains(&px) && (0.0..1776.0).contains(&py));
+            }
+            let s = port.lasso(generation, &path).unwrap().unwrap();
+            assert!(s.has_picture && s.ids.len() == 2);
+            assert_eq!(s.bounds, b);
+            s
+        }
+        fn drag(port: &mut BridgePort, generation: u64, s: Selection, path: [(f32, f32); 2]) {
+            let by = s.drag(&path, 3.0).unwrap(); // 200% DPI, 2/3 px per point
+            port.try_page_edit(generation, PageEdit::Transform { ids: s.ids, by }).unwrap();
+            assert_eq!(ack(port), Ack::FrameRetired);
+            assert_eq!(port.take_page_edit_reply(), Some(Ok(vec![])));
+        }
+
+        let tmp = Temp::new();
+        let (mut port, owner) = open(&tmp.path());
+        let limits = Limits::new(2032, 1776, 8.0 / 3.0);
+        let normal = limits.bound(limits.normal, 0., 0.);
+        show(&mut port, 1, normal, 0);
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40; dib[12] = 1; dib[14] = 32;
+        dib[4..8].copy_from_slice(&400i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&400i32.to_le_bytes());
+        dib.resize(40 + 400 * 400 * 4, 123);
+        let t = ticket(&port, 1);
+        assert!(port.stage_history(t.token, 1));
+        let edit = Edit::Paste(nightink::image_asset::parse_dib(&dib).unwrap().into());
+        assert_eq!(port.try_submit(t, &edit), Submit::Queued);
+        assert_eq!(ack(&mut port), Ack::Offer(t, Disposition::Adopted));
+        assert_eq!(ack(&mut port), Ack::Durable(t));
+        show(&mut port, 2, normal, 0);
+        let pen = ticket(&port, 2);
+        assert!(port.try_begin_contact(pen.token, 2));
+        wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
+        let samples = [205., 390.].map(|x| Sample { x, y: 333., p: 0.5 }).to_vec();
+        let ink = Stroke { samples, width_pt: 2., color: [200; 3], highlighter: false };
+        assert_eq!(port.try_submit(pen, &Edit::Ink(ink)), Submit::Queued);
+        assert_eq!(ack(&mut port), Ack::Offer(pen, Disposition::Adopted));
+        port.set_test_time(1_000);
+        assert_eq!(ack(&mut port), Ack::Durable(pen));
+
+        let right = limits.bound(0., PAGE_WIDTH_PT, 0.);
+        assert_eq!(right.scroll_x_pt(), 24.);
+        show(&mut port, 3, right, 1);
+        let small = [(190., 310.), (402., 310.), (402., 350.), (190., 350.)];
+        let writing = port.lasso(3, &small).unwrap().unwrap();
+        assert!(!writing.has_picture && writing.ids.len() == 1);
+        let selected = circle(&port, 3);
+        drag(&mut port, 3, selected, [(250., 333.), (3066., 333.)]);
+        close(port, owner);
+
+        let (mut port, owner) = open(&tmp.path());
+        show(&mut port, 1, right, 1);
+        let selected = circle(&port, 1);
+        assert_eq!(selected.bounds.x1, PAGE_WIDTH_PT as f32);
+        assert_eq!(selected.copy_offset(), (-12., 12.));
+        drag(&mut port, 1, selected, [(2980., 333.), (25., 1.)]);
+        let left = limits.bound(0., 0., 0.);
+        show(&mut port, 2, left, 1);
+        let selected = circle(&port, 2);
+        assert_eq!(selected.bounds, Rect::new((0., 0.), (300., 300.)));
+        let handle = selected.outline(3.0);
+        drag(&mut port, 2, selected, [(handle.x1, handle.y1), (2930., 2600.)]);
+        show(&mut port, 3, left, 1);
+        assert_eq!(circle(&port, 3).bounds, Rect::new((0., 0.), (2400., 2400.)));
+        close(port, owner);
+    }
+
+    #[test]
     fn pdf_export_does_not_hold_the_pen_or_omit_a_pending_lift() {
         use crate::demo_lifecycle::Life;
         use crate::pdf_export::PdfExport;

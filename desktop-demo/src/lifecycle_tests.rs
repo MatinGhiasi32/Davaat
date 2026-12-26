@@ -302,7 +302,7 @@ fn geometry_over_editor_range_keeps_whole_rejected_lift_and_never_reserves() {
 fn paste_clears_the_previous_selection_on_adoption() {
     let mut life = ready();
     life.selection = Some(crate::demo_view::Selection {
-        ids: vec![27], bounds: nightink::model::Rect::new((10., 10.), (20., 20.)),
+        ids: vec![27], bounds: nightink::model::Rect::new((10., 10.), (20., 20.)), has_picture: false,
     });
     let mut dib = vec![0u8; 44];
     dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;

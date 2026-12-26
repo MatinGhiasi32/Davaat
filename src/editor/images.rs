@@ -4,6 +4,19 @@ use super::*;
 use crate::image_asset::{Picture, MIME, PAGE_IMAGES, PAGE_PIXELS};
 use crate::model::Rect;
 
+pub(super) fn count(page: &Page) -> usize {
+    page.items.values().filter(|i| matches!(i.body, Body::Image { .. })).count()
+}
+
+// Copies share one decoded asset. Drop only unreferenced buffers before loading
+// a new one; undo can still retrieve a deleted picture until the library closes.
+fn trim(page: &mut Page) {
+    let active: BTreeSet<_> = page.items.values().filter_map(|i| match i.body {
+        Body::Image { asset, .. } => Some(asset), _ => None,
+    }).collect();
+    page.pictures.retain(|asset, _| active.contains(asset));
+}
+
 fn remaining(page: &Page) -> usize {
     PAGE_PIXELS - page.pictures.values().map(|p| p.pixels().len()).sum::<usize>()
 }
@@ -35,18 +48,8 @@ impl Editor {
         let width = self.paper().ok_or(EditError::NoPage)?.size().points().0;
         let rect = picture.fit(view, width).ok_or(EditError::PictureLimit)?;
         let page = self.page.as_mut().ok_or(EditError::NoPage)?;
-        // A successful new edit discards redo. Don't count those unused assets
-        // against the open page; redo can still reload them after a failed paste.
-        let active: BTreeSet<_> = page
-            .items
-            .values()
-            .filter_map(|i| match i.body {
-                Body::Image { asset, .. } => Some(asset),
-                _ => None,
-            })
-            .collect();
-        page.pictures.retain(|asset, _| active.contains(asset));
-        if active.len() >= PAGE_IMAGES || picture.pixels().len() > remaining(page) {
+        trim(page);
+        if count(page) >= PAGE_IMAGES || picture.pixels().len() > remaining(page) {
             return Err(EditError::PictureLimit);
         }
         let z = page
@@ -75,6 +78,10 @@ impl Editor {
 
     pub(super) fn replay_picture(&mut self, edit: &Edit, ops: Vec<Op>) -> Result<(), EditError> {
         if let Some(current) = &mut self.page {
+            let missing = edit.iter().any(|change| matches!(change,
+                Change::Item { page, after: Some(item), .. } if *page == current.id &&
+                    matches!(item.body, Body::Image { asset, .. } if !current.pictures.contains_key(&asset))));
+            if missing { trim(current); }
             for change in edit {
                 if let Change::Item { page, after: Some(item), .. } = change {
                     if let Body::Image { asset, .. } = item.body {
@@ -88,7 +95,7 @@ impl Editor {
         self.commit_picture(edit, ops)
     }
 
-    fn commit_picture(&mut self, edit: &Edit, ops: Vec<Op>) -> Result<(), EditError> {
+    pub(super) fn commit_picture(&mut self, edit: &Edit, ops: Vec<Op>) -> Result<(), EditError> {
         if !self.submitted.is_empty() {
             return Err(EditError::SaveBlocked);
         }

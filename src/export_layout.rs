@@ -249,7 +249,7 @@ impl ExportDocument {
                             || ![rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD_PT)
                         { return Err(invalid); }
                         by_id.insert(item_id, Bounds { x0: rect.x0.into(), y0: rect.y0.into(), x1: rect.x1.into(), y1: rect.y1.into() });
-                        images.push(PlacedImage { id: item_id, z: item.z, rect: *rect, picture: picture.clone() });
+                        images.push(PlacedImage { id: item_id, asset: *asset, z: item.z, rect: *rect, picture: picture.clone() });
                         continue;
                     }
                     Body::Unknown { .. } => {

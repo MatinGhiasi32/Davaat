@@ -112,11 +112,16 @@ pub struct Frame {
     page_name: String,
 }
 impl Frame {
-    /// Lasso only ink in this exact, bounded frame. Index shared items without copying samples.
+    /// Lasso only items in this exact, bounded frame. Index shared items without copying samples.
     pub fn lasso(&self, path: &[(f32, f32)]) -> Option<crate::demo_view::Selection> {
         let mut page = Page::new(self.tag.scope.page);
         for ink in &self.ink {
             page.apply(&[page.change(ink.id(), Some(ink.0.clone()))]);
+        }
+        for image in &self.images {
+            let item = Item::image(image.id, image.z, image.asset, image.rect);
+            page.pictures.insert(image.asset, image.picture.clone());
+            page.apply(&[page.change(image.id, Some(Arc::new(item)))]);
         }
         crate::demo_view::Selection::lasso(&page, path)
     }
@@ -2145,7 +2150,7 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
                 return Err(FrameIssue::Unsupported(item.id));
             }
             if let Some(picture) = page.pictures.get(&asset) {
-                out.images.push(PlacedImage { id: item.id, z: item.z, rect, picture: picture.clone() });
+                out.images.push(PlacedImage { id: item.id, asset, z: item.z, rect, picture: picture.clone() });
             } else if !delta.contains_key(&item.id) {
                 // A redo after switching pages reloads its asset before committing.
                 return Err(FrameIssue::Unsupported(item.id));
