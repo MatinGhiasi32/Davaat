@@ -2251,6 +2251,24 @@ fn spacing_is_one_undo_step_and_survives_paper_changes_and_reopen() {
     quit(reopened, owner);
 }
 
+fn erase_pixels(life: &mut Life<BridgePort>, current: &[Stroke]) -> Vec<u8> {
+    let q = query(life);
+    let mut r = Renderer::default();
+    r.paper = life.transport().paper();
+    life.transport().images(false).clone_into(&mut r.images);
+    let erased = life.erase_preview(q);
+    assert_eq!(life.eraser_path().is_some(), erased.is_some());
+    life.snapshot(|_, preview, following| {
+        assert!(preview.is_none() && following.is_empty(), "eraser is never a paint stroke");
+    });
+    let strokes: Vec<_> = match &erased {
+        Some(ink) => ink.iter().map(|i| i.stroke()).collect(),
+        None => current.iter().collect(),
+    };
+    r.render_with_preview(96, 96, q.viewport, &strokes, None, &[], &Default::default()).unwrap();
+    r.front().unwrap().bytes().to_vec()
+}
+
 #[test]
 fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
     use crate::demo_lifecycle::{PenMessage, PenRead};
@@ -2266,8 +2284,9 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         settle(&mut life);
         let (tag, start, _) = frame(&mut life);
         paint(&mut life, tag, false);
-        life.eraser.select();
-        if whole { life.eraser.select(); }
+        assert!(life.eraser.whole && !life.eraser.selected);
+        if selected || !whole { life.eraser.select(); }
+        if !whole { life.eraser.select(); }
         if !selected { life.eraser.selected = false; } // Switch back to a pen before using its eraser end.
         let send = |life: &mut Life<BridgePort>, kind, tick, loss| {
             life.pump_before(Before::default());
@@ -2284,10 +2303,13 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
             life.pump_after(After { lost: loss, ..After::default() });
             life.finish_eraser();
         };
+        let original = erase_pixels(&mut life, &start);
         send(&mut life, Kind::Down, 20, false);
-        assert_eq!(life.preview().unwrap().color, crate::defaults::PAGE);
-        assert_eq!(life.preview().unwrap().width_pt, 12.);
+        let preview = erase_pixels(&mut life, &start);
+        assert!(preview != original && life.has_local_overlay());
+        assert!(!life.transport().owner_needs_settlement());
         life.acknowledge_cancel(); // Escape
+        assert!(erase_pixels(&mut life, &start) == original);
         send(&mut life, Kind::Up, 21, false);
         assert_eq!(frame(&mut life).1, start);
         send(&mut life, Kind::Down, 30, false);
@@ -2302,6 +2324,7 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         assert_eq!(life.transport().take_page_edit_reply(), Some(Ok(vec![])));
         let (tag, cut, _) = frame(&mut life);
         if whole { assert!(cut.is_empty()); } else { assert_eq!(cut.len(), 2); }
+        assert!(erase_pixels(&mut life, &cut) == preview);
         paint(&mut life, tag, false);
         life.eraser.selected = false;
         genuine_lift(&mut life, 50);
@@ -2330,9 +2353,46 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         let position = reopened.transport().library_version().unwrap().resume.unwrap();
         assert_eq!(limits.restore(position), saved);
         assert_eq!(frame(&mut reopened).1, cut);
-        assert!(!reopened.eraser.whole);
+        assert_eq!(reopened.eraser.whole, whole);
+        assert!(!reopened.eraser.selected);
         quit(reopened, owner);
     }
+}
+
+#[test]
+fn eraser_mode_round_trips_without_coupling_a_bad_setting_to_ink_or_view() {
+    let t = Temp::new();
+    for whole in [true, false] {
+        let (mut life, owner, _) = open(&t.path());
+        assert_eq!(life.eraser.whole, whole);
+        life.eraser.select();
+        life.eraser.select();
+        quit(life, owner);
+    }
+    let db = Db::open_existing(&t.path()).unwrap();
+    assert_eq!(db.int("SELECT value='whole' FROM setting WHERE key='nightink.eraser.v1'", &[]).unwrap(), Some(1));
+    db.exec("UPDATE setting SET value='unknown' WHERE key='nightink.eraser.v1';
+        CREATE TRIGGER reject_eraser BEFORE INSERT ON setting WHEN NEW.key='nightink.eraser.v1'
+        BEGIN SELECT RAISE(ABORT,'no eraser'); END").unwrap();
+    drop(db);
+    let (mut life, owner, _) = open(&t.path());
+    assert!(life.eraser.whole);
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    genuine_lift(&mut life, 10);
+    settle(&mut life);
+    let ink = frame(&mut life).1;
+    life.eraser.select();
+    life.eraser.select();
+    let scope = life.scope().unwrap();
+    let view = Viewport::new(1.0, 100.).unwrap();
+    life.transport().remember_on_close(scope, view);
+    quit(life, owner);
+    let (mut life, owner, _) = open(&t.path());
+    assert!(life.eraser.whole);
+    assert_eq!(life.transport().library_version().unwrap().resume, Some(view));
+    assert_eq!(frame(&mut life).1, ink);
+    quit(life, owner);
 }
 
 #[test]
@@ -2362,19 +2422,26 @@ fn whole_eraser_crosses_a_picture_and_undo_restores_pen_and_highlighter_together
     let tag = frame(&mut life).0;
     paint(&mut life, tag, false);
     life.eraser.select();
-    life.eraser.select();
     // Two segments through the centre of the 96-point view, right over the paste.
-    for (kind, tick, y) in [(Kind::Down, 10, 22.), (Kind::Move, 11, 48.), (Kind::Up, 12, 72.)] {
+    let mut preview = Vec::new();
+    for (kind, tick, y, expected) in [(Kind::Down, 10, 22., 3), (Kind::Move, 11, 48., 2),
+        (Kind::Move, 12, 72., 1), (Kind::Up, 13, 72., 1)] {
         life.pump_before(Before::default());
         let mut p = mouse(kind, tick, 48.);
         p.point.as_mut().unwrap().y = y;
         life.packet(p);
         life.pump_after(After::default());
         life.finish_eraser();
+        if kind != Kind::Up {
+            preview = erase_pixels(&mut life, &start);
+            let ink = life.erase_preview(query(&life)).unwrap();
+            assert_eq!(ink.len(), expected);
+        }
     }
     settle(&mut life);
     let (tag, remaining, _) = frame(&mut life);
     assert_eq!(remaining, start[..1]);
+    assert!(preview == erase_pixels(&mut life, &remaining));
     assert_eq!(life.transport().images(false)[0].picture.pixels(), &[[3, 2, 1]]);
     paint(&mut life, tag, false);
     let picture = life.transport().images(false)[0].rect;
@@ -2686,7 +2753,7 @@ fn quick_lift(life: &mut Life<BridgePort>, tick: u32, x: f64, dot: bool) {
     }
 }
 
-// A fresh committed-only frame and receipt are required between consecutive reservations.
+// A fresh committed base and receipt are required between consecutive reservations.
 fn quick_durable(life: &mut Life<BridgePort>) {
     await_result(|| {
         life.pump_before(Before::default());
@@ -2756,7 +2823,7 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             assert!(!life.can_toggle_panel(first) && !life.idle_for_library());
             refresh(&mut life, None);
         }
-        // Each new reservation needs the committed-only paint of the preceding lift.
+        // Each new reservation needs the freshly painted base with the preceding lift.
         for n in 1..=3 {
             quick_durable(&mut life);
             let (tag, ink, _) = frame_for(&mut life, c.w as u32, c.h as u32);
@@ -3250,4 +3317,72 @@ pub(crate) fn measure_navigation_reply(label: &str, strokes: Vec<Stroke>) {
     bridge.try_close(1).unwrap();
     assert!(matches!(await_update(&mut bridge), Update::Quit(Quit::Clean)));
     assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, .. } if recovery.clean()));
+}
+
+#[test]
+fn quick_lifts_stay_visible_through_adoption_and_each_exact_repaint() {
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    quick_lift(&mut life, 1, 10., false);
+    await_result(|| { life.drive(); life.accepted().next() });
+    quick_lift(&mut life, 4, 30., true);
+    quick_lift(&mut life, 7, 50., false);
+    let mut bitmap = Renderer::default();
+    let q = query(&life);
+    bitmap.paper = life.transport().paper();
+    life.snapshot(|port, preview, following| {
+        assert!(matches!(port.try_snapshot(q, |_, _| ()), Snapshot::Pending));
+        port.try_unverified(q, preview, |base, held| {
+            bitmap.render_with_preview(96, 96, q.viewport, base, Some(held), following, &Default::default()).unwrap();
+        }).unwrap();
+    });
+    let all = bitmap.front().unwrap().bytes().to_vec();
+    for saved in 1..=3 {
+        quick_durable(&mut life);
+        assert!(!life.is_current());
+        let q = query(&life);
+        assert!(matches!(life.transport().try_snapshot(q, |_, _| ()), Snapshot::Pending));
+        let (tag, ink, _) = frame(&mut life);
+        assert_eq!(ink.len(), saved);
+        life.snapshot(|_, preview, following| {
+            let base = ink.iter().collect::<Vec<_>>();
+            let (overlay, rest) = crate::demo_lifecycle::exact_overlays(preview, following);
+            bitmap.render_with_preview(96, 96, q.viewport, &base, overlay, rest, &Default::default()).unwrap();
+        });
+        assert!(bitmap.front().unwrap().bytes() == all, "changed pixels with {saved} saved");
+        paint(&mut life, tag, false);
+        assert_eq!(life.idle_for_edit(), saved == 3);
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn quick_draft_must_not_replace_newly_saved_ink_with_a_stale_base() {
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    quick_lift(&mut life, 1, 10., false);
+    life.begin_dispatch(false, false);
+    quick_packet(&mut life, Kind::Down, 4, 30.);
+    life.pump_after(After::default());
+    quick_durable(&mut life);
+    let q = query(&life);
+    life.snapshot(|port, preview, _| {
+        assert_eq!(preview.unwrap().samples[0].x, 30.);
+        assert!(matches!(port.try_snapshot(q, |_, _| ()), Snapshot::Pending));
+        // Leave the previous bitmap alone until the new base includes stroke one.
+        assert!(port.try_unverified(q, preview, |_, _| ()).is_none());
+    });
+    life.begin_dispatch(false, false);
+    quick_packet(&mut life, Kind::Up, 5, 30.);
+    life.pump_after(After::default());
+    let (tag, ink, _) = frame(&mut life);
+    assert_eq!(ink.len(), 1);
+    paint(&mut life, tag, false);
+    quick_durable(&mut life);
+    assert_eq!(frame(&mut life).1.len(), 2);
+    quit(life, owner);
 }

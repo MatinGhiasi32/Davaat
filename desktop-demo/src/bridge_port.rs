@@ -471,6 +471,15 @@ impl Port for BridgePort {
         if port_scope(tag.scope) != Some(scope) { return None; }
         Some(InkBasis { scope, view: tag.spec, revision: self.bridge.library_version()?.revision })
     }
+    fn whole_eraser(&self) -> bool {
+        self.bridge.library_version().is_none_or(|v| v.whole_eraser)
+    }
+    fn remember_eraser_on_close(&mut self, whole: bool) {
+        self.bridge.remember_eraser_on_close(whole);
+    }
+    fn erase_frame(&self, view: Visible) -> Option<&nightink::demo_bridge::Frame> {
+        self.ready_page_frame(view)
+    }
     fn reservation_ready(&self, token: Token) -> bool {
         matches!(self.work, Work::Ink { token: current, lease: Lease::Ready, .. } if current == token)
     }
@@ -840,6 +849,9 @@ impl DesktopPort for BridgePort {
         if self.failed || Some(wanted.scope) != self.scope {
             return None;
         }
+        // Once durable, the old base lacks the stroke just saved. A later live draft
+        // cannot fill that gap: retain the bitmap until its replacement arrives.
+        if !matches!(self.work, Work::Ink { .. } | Work::InkWaiting { .. }) { return None; }
         let overlay = lift
             .or_else(|| self.bridge.held_ink().map(|(_, whole)| whole))
             .filter(|stroke| valid_stroke(stroke))?;

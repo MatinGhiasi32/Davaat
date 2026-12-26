@@ -101,6 +101,31 @@ impl VisibleInk {
     pub fn stroke(&self) -> &Stroke {
         self.0.stroke().expect("only validated ink in a frame")
     }
+
+    /// Display only. Run the actual erase planner on a scratch index of visible ink
+    /// within reach of this gesture. Never send these temporary IDs to the editor.
+    pub fn preview_erase(base: &[Self], edit: PageEdit) -> Option<Arc<[Self]>> {
+        let PageEdit::Erase { path, radius_pt, .. } = &edit else { return None };
+        let area = path.iter().fold(Rect::EMPTY, |r, &p| r.union(&Rect::new(p, p))).grow(*radius_pt);
+        let mut scratch = Page::default();
+        let mut ink = Vec::with_capacity(base.len());
+        let mut next = 0;
+        let mut candidates = Vec::new();
+        for item in base {
+            next = next.max(item.id());
+            if item.0.bounds.intersects(&area) {
+                candidates.push(scratch.change(item.id(), Some(item.0.clone())));
+            } else {
+                ink.push(VisibleInk(item.0.clone()));
+            }
+        }
+        scratch.apply(&candidates);
+        edit.plan(&mut scratch, &[], || { next = next.saturating_add(1); next }).ok()?;
+        if ink.len() + scratch.items.len() > MAX_VISIBLE_STROKES { return None; }
+        ink.extend(scratch.items.into_values().map(VisibleInk));
+        ink.sort_unstable_by_key(|i| (i.z(), i.id()));
+        Some(ink.into())
+    }
 }
 #[derive(Debug)]
 pub struct Frame {
@@ -283,6 +308,7 @@ pub struct LibraryVersion {
     pub position: Option<crate::library::PagePosition>,
     /// Opening page only; scale here is a zoom ratio, independent of the screen DPI.
     pub resume: Option<Viewport>,
+    pub whole_eraser: bool,
 }
 
 fn decode_view(text: &str, page: Id) -> Option<Viewport> {
@@ -467,7 +493,9 @@ impl PdfCollection {
     }
 }
 
-enum Payload { View(Scope, Viewport), Pdf(mpsc::Sender<PdfReply>), Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
+#[derive(Clone, Copy, Default)]
+struct Preferences { view: Option<(Scope, Viewport)>, whole_eraser: Option<bool> }
+enum Payload { Preferences(Preferences), Pdf(mpsc::Sender<PdfReply>), Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
 struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
     Frame(Result<Frame, FrameIssue>),
@@ -518,7 +546,7 @@ pub struct Bridge {
     opening: bool,
     failed: bool,
     quitting: bool,
-    close_view: Option<(Scope, Viewport)>,
+    preferences: Preferences,
     scope: Option<Scope>,
     library: Option<LibraryVersion>,
     library_uncertain: bool,
@@ -567,7 +595,7 @@ fn launch_with(
             opening: true,
             failed: false,
             quitting: false,
-            close_view: None,
+            preferences: Preferences::default(),
             scope: None,
             library: None,
             library_uncertain: false,
@@ -1027,7 +1055,10 @@ impl Bridge {
     }
     /// Hold only a DPI-independent position; do no I/O until the normal close request.
     pub fn remember_on_close(&mut self, view: Viewport) {
-        self.close_view = self.scope.map(|scope| (scope, view));
+        self.preferences.view = self.scope.map(|scope| (scope, view));
+    }
+    pub fn remember_eraser_on_close(&mut self, whole: bool) {
+        self.preferences.whole_eraser = Some(whole);
     }
     pub fn try_close(&mut self, now: i64) -> Result<(), TryError> {
         if self
@@ -1037,8 +1068,7 @@ impl Bridge {
         {
             return Err(TryError::ContactActive);
         }
-        let view = self.close_view.map(|(scope, view)| Payload::View(scope, view));
-        self.send_with(Kind::Close, view, now)?;
+        self.send_with(Kind::Close, Some(Payload::Preferences(self.preferences)), now)?;
         self.quitting = true;
         Ok(())
     }
@@ -1697,12 +1727,13 @@ fn owner_loop(
         let mut guide_request = None;
         let result = match request.kind {
             Kind::Close => {
-                if let Some(Payload::View(scope, view)) = payload {
-                    if !live.library_uncertain && live.same_scope(scope)
-                        && live.lease.as_ref().is_none_or(|l| l.state == LeaseState::Adopted)
-                    {
-                        live.editor.remember_view(format!("{}:{}:{}:{}", scope.page,
-                            view.scale(), view.scroll_x_pt(), view.scroll_y_pt()));
+                if !live.library_uncertain && live.lease.as_ref().is_none_or(|l| l.state == LeaseState::Adopted) {
+                    if let Some(Payload::Preferences(prefs)) = payload {
+                        if let Some((scope, view)) = prefs.view.filter(|(scope, _)| live.same_scope(*scope)) {
+                            live.editor.remember_view(format!("{}:{}:{}:{}", scope.page,
+                                view.scale(), view.scroll_x_pt(), view.scroll_y_pt()));
+                        }
+                        if let Some(whole) = prefs.whole_eraser { live.editor.remember_eraser(whole); }
                     }
                 }
                 return Stop {
@@ -1808,7 +1839,7 @@ impl Live {
         let resume = self.scope.page.filter(|_| self.scope.activation == 1)
             .and_then(|id| decode_view(self.editor.saved_view()?, id));
         LibraryVersion { scope: self.scope, revision: self.revision, palette: self.palette.clone(),
-            position: self.editor.page_position(), resume }
+            position: self.editor.page_position(), resume, whole_eraser: self.editor.whole_eraser() }
     }
 
     // Called only after an exact settled mutation. No mute demotion from a live page.

@@ -8,6 +8,8 @@ use crate::tool::PenButtons;
 use crate::demo_view::Selection;
 use nightink::model::{Rect, Xform};
 use nightink::page_edit::PageEdit;
+use nightink::demo_bridge::{Frame, FrameTag, VisibleInk};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SelectionAction { Copy(u32), Remember(u32), Cut(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
@@ -80,6 +82,9 @@ pub trait Port {
     fn try_begin_contact(&mut self, _token: Token, _generation: u64) -> bool { true }
     /// Only a live, same-view ink frame can anchor a volatile follow-up. No lease implied.
     fn ink_basis(&self) -> Option<InkBasis> { None }
+    fn whole_eraser(&self) -> bool { true }
+    fn remember_eraser_on_close(&mut self, _whole: bool) {}
+    fn erase_frame(&self, _view: crate::demo_adapter::Visible) -> Option<&Frame> { None }
     fn reservation_ready(&self, _token: Token) -> bool { false }
     fn retire_contact(&mut self, _token: Token) {}
     fn stage_history(&mut self, _token: Token, _generation: u64) -> bool { true }
@@ -241,10 +246,20 @@ pub enum ExitReason { RequestedHandoff, LoopFailed, WindowDestroyed }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Eraser { pub selected: bool, pub whole: bool }
 impl Eraser {
+    fn edit(self, path: Vec<(f32, f32)>) -> PageEdit {
+        PageEdit::Erase { path, radius_pt: 6.0, whole: self.whole }
+    }
     pub(crate) fn select(&mut self) {
         if self.selected { self.whole = !self.whole; }
         self.selected = true;
     }
+}
+
+#[derive(Default)]
+struct EraserTrail {
+    path: Vec<(f32, f32)>,
+    // Display only. The lift always sends the original full path.
+    preview: Option<(FrameTag, usize, Arc<[VisibleInk]>)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -264,7 +279,7 @@ pub struct Life<P: Port> {
     view: DemoView,
     contact: Option<Bound>,
     pub(crate) eraser: Eraser,
-    eraser_trail: Option<Stroke>,
+    eraser_trail: Option<EraserTrail>,
     pub(crate) lasso: Lasso,
     pub(crate) selection: Option<Selection>,
     lasso_lift: Option<Vec<(f32, f32)>>,
@@ -312,9 +327,10 @@ impl<P: Port> Life<P> {
         Self::new_inner(None, Some((opening, activation)), viewport, port)
     }
     fn new_inner(scope: Option<Scope>, recovery_opening: Option<(u64,u64)>, viewport: Viewport, port: P) -> Self {
+        let eraser = Eraser { selected: false, whole: port.whole_eraser() };
         Self {
             port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
-            eraser: Eraser::default(), eraser_trail: None,
+            eraser, eraser_trail: None,
             lasso: Lasso::default(), selection: None, lasso_lift: None, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
@@ -372,20 +388,40 @@ impl<P: Port> Life<P> {
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
     pub fn transport(&mut self) -> &mut P { &mut self.port }
     pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>, &[&Stroke]) -> R) -> R {
-        let draft = self.eraser_trail.as_ref().or_else(|| self.view.lasso_trail()).or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke));
+        let draft = self.view.lasso_trail().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke));
         let lift = completed_overlay(self.pending.as_ref());
         let saving = lift.is_some() || self.accepted().next().is_some();
         if self.waiting.is_empty() && (draft.is_none() || !saving) {
             return work(&mut self.port, draft.or(lift), &[]);
         }
-        // While saving, show the whole run over the same base. Once durable, an exact
-        // committed-only repaint must authorize the next reservation (never a preview).
+        // Keep queued ink separate: the next reservation needs a fresh committed base.
+        // Until then the bridge may still supply a held stroke in front of this queue.
         let following: Vec<_> = self.waiting.iter().filter_map(|p| completed_overlay(Some(p))).chain(draft).collect();
         work(&mut self.port, lift, &following)
     }
-    pub fn has_local_overlay(&self) -> bool { self.preview().is_some() || completed_overlay(self.pending()).is_some() }
+    pub fn has_local_overlay(&self) -> bool {
+        self.eraser_path().is_some() || self.preview().is_some() || completed_overlay(self.pending()).is_some()
+    }
+    pub(crate) fn eraser_path(&self) -> Option<&[(f32, f32)]> {
+        self.eraser_trail.as_ref().map(|trail| trail.path.as_slice())
+    }
+    pub(crate) fn erase_preview(&mut self, view: crate::demo_adapter::Visible) -> Option<Arc<[VisibleInk]>> {
+        let trail = self.eraser_trail.as_mut()?;
+        let frame = self.port.erase_frame(view)?;
+        let len = trail.path.len();
+        let (base, start) = match &trail.preview {
+            Some((tag, n, ink)) if *tag == frame.tag && *n == len => return Some(ink.clone()),
+            // A tap is a zero-length segment, *not* part of the first real move.
+            Some((tag, n, ink)) if *tag == frame.tag && *n > 1 => (&ink[..], n - 1),
+            _ => (&frame.ink[..], 0),
+        };
+        let edit = self.eraser.edit(trail.path[start..].to_vec());
+        let ink = VisibleInk::preview_erase(base, edit)?;
+        trail.preview = Some((frame.tag, len, ink.clone()));
+        Some(ink)
+    }
     pub fn preview(&self) -> Option<&Stroke> {
-        self.eraser_trail.as_ref().or_else(|| self.view.lasso_trail()).or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
+        self.view.lasso_trail().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
     }
     pub(crate) fn select_lasso(&mut self) {
         if !self.lasso.selected { self.selection = None; }
@@ -1003,7 +1039,7 @@ impl<P: Port> Life<P> {
         // A destructive tool is fixed at Down. Do not reserve an ink ID or send its preview as ink.
         if p.buttons.eraser || (self.eraser.selected && self.selection.is_none() && !p.buttons.barrel) {
             if !self.idle_for_library() { self.miss(Missed::EditorBusy, Notice::Busy); return; }
-            self.eraser_trail = Some(Stroke { samples: vec![], color: crate::defaults::PAGE, width_pt: 12.0, highlighter: false });
+            self.eraser_trail = Some(EraserTrail::default());
             if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
             self.contact = Some(Bound { binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
@@ -1036,10 +1072,10 @@ impl<P: Port> Life<P> {
     }
     fn trace_eraser(&mut self, point: ViewSample) -> bool {
         let Ok((x, y)) = self.viewport().to_page(point.x, point.y) else { return false };
-        let Some(trail) = self.eraser_trail.as_mut() else { return false };
-        if trail.samples.last().is_some_and(|p| p.x == x && p.y == y) { return true; }
-        if trail.samples.len() >= MAX_DRAFT_SAMPLES || x.abs() > DEMO_COORD_PT || y.abs() > DEMO_COORD_PT { return false; }
-        trail.samples.push(crate::ink::Sample { x, y, p: 0.5 });
+        let Some(EraserTrail { path: trail, .. }) = &mut self.eraser_trail else { return false };
+        if trail.last() == Some(&(x, y)) { return true; }
+        if trail.len() >= MAX_DRAFT_SAMPLES || x.abs() > DEMO_COORD_PT || y.abs() > DEMO_COORD_PT { return false; }
+        trail.push((x, y));
         true
     }
     fn miss(&mut self, missed: Missed, notice: Notice) {
@@ -1237,8 +1273,10 @@ impl<P: Port> Life<P> {
         Owner { reason, life: self }
     }
     /// The caller can recover the whole Life on a premature close attempt, never just the port.
-    pub fn take_clean(self) -> Result<P, Self> {
-        if self.close() == Close::Clean { Ok(self.port) } else { Err(self) }
+    pub fn take_clean(mut self) -> Result<P, Self> {
+        if self.close() != Close::Clean { return Err(self); }
+        self.port.remember_eraser_on_close(self.eraser.whole);
+        Ok(self.port)
     }
 }
 
@@ -1314,7 +1352,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             parts.push(pdf);
         }
         if parts.is_empty() {
-            parts.push(if self.closing { "Closing…" } else if self.preview().is_some() { "Writing…" }
+            parts.push(if self.closing { "Closing…" } else if self.eraser_path().is_some() || self.preview().is_some() { "Writing…" }
                 else if saving { "Saving…" } else if !self.is_current() { "Loading page…" }
                 else if self.navigation_limited { "Too much ink to show at this zoom." } else { "Saved" });
         }
@@ -1341,12 +1379,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
     pub(crate) fn finish_eraser(&mut self) {
         if self.dispatching || self.contact.is_some() { return; }
         let Some(trail) = self.eraser_trail.take() else { return };
-        let edit = nightink::page_edit::PageEdit::Erase {
-            path: trail.samples.into_iter().map(|p| (p.x, p.y)).collect(),
-            radius_pt: trail.width_pt / 2.0,
-            whole: self.eraser.whole,
-        };
-        self.submit_page_edit(edit, AfterEdit::Clear);
+        self.submit_page_edit(self.eraser.edit(trail.path), AfterEdit::Clear);
     }
 
     /// Called after dispatch. Only a complete, uncancelled lift can act on its painted page.
@@ -1450,6 +1483,16 @@ fn same_sample(a: Packet, b: Packet) -> bool {
     a.point == b.point && a.buttons == b.buttons && (a.device == Device::Mouse
         || (a.input_ms == b.input_ms && a.frame == b.frame && a.counter == b.counter))
 }
+/// Only for drawing over an exact base. After durability the held stroke is in the
+/// base, so the first waiting lift takes its place in the renderer, not in the save queue.
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+pub(crate) fn exact_overlays<'a>(preview: Option<&'a Stroke>, following: &'a [&'a Stroke]) -> (Option<&'a Stroke>, &'a [&'a Stroke]) {
+    match (preview, following.split_first()) {
+        (None, Some((first, rest))) => (Some(*first), rest),
+        _ => (preview, following),
+    }
+}
+
 fn completed_overlay(pending: Option<&Pending>) -> Option<&Stroke> {
     match &pending?.edit { Edit::Ink(stroke) if valid_stroke(stroke) => Some(stroke), _ => None }
 }

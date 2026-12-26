@@ -28,6 +28,7 @@ mod images;
 use history::PageHistory;
 
 const VIEW_KEY: &str = "nightink.view.v1";
+const ERASER_KEY: &str = "nightink.eraser.v1";
 pub const RETRY_MS: i64 = 500;
 pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep NightInk open until they are saved.";
 pub const BACKUP_MS: i64 = 20 * 60 * 60 * 1_000;
@@ -341,15 +342,29 @@ impl Editor {
         self.library.settings.get(VIEW_KEY).map(String::as_str)
     }
 
-    /// One best-effort, settings-only transaction on normal close. Never enqueue it with ink,
-    /// retry it, or let a missing preference change the disposition of any user edit.
+    pub(crate) fn whole_eraser(&self) -> bool {
+        self.library.settings.get(ERASER_KEY).map(String::as_str) != Some("part")
+    }
+
+    pub(crate) fn remember_eraser(&mut self, whole: bool) {
+        if whole != self.whole_eraser() {
+            self.remember_setting(ERASER_KEY, if whole { "whole" } else { "part" }.into());
+        }
+    }
+
     pub(crate) fn remember_view(&mut self, value: String) {
+        self.remember_setting(VIEW_KEY, value);
+    }
+
+    /// Independent best-effort transactions on normal close. Never enqueue preferences
+    /// with ink, retry them, or let a missing setting change any user edit's disposition.
+    fn remember_setting(&mut self, key: &'static str, value: String) {
         if !self.can_edit() || !self.submitted.is_empty() || !self.refused.is_empty() { return; }
         let Some(id) = self.page_id() else { return };
-        let before = self.saved_view();
+        let before = self.library.settings.get(key).map(String::as_str);
         if before.is_some_and(|s| s == value || s.len() > crate::library::MAX_LIBRARY_ROW_BYTES) { return; }
         let plan = Arc::new(LibraryPlan {
-            settings: vec![crate::library::SettingWrite { key: VIEW_KEY, before: before.map(str::to_owned), after: value }],
+            settings: vec![crate::library::SettingWrite { key, before: before.map(str::to_owned), after: value }],
             receipt: LibraryReceipt { page: Some(id), changed: true, affected: vec![], created: None },
             before_page: Some(id), preload: false, fallback: false, growth: None,
             edit: vec![], guards: vec![], page_orders: vec![],

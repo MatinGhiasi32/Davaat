@@ -1014,7 +1014,7 @@ impl<P: DesktopPort> Shell<P> {
     fn sync_frame(&mut self, hwnd: HWND) {
         let Some(front) = CB.with(|cb| cb.front.get()) else { return };
         let overlay = self.life.has_local_overlay() || self.life.transport().has_unverified_ink();
-        // Restore waiting previews after the committed-only paint used to reserve the next lift.
+        // The exact base has authorized a queued lift. Refresh when it enters transport.
         self.dirty |= !front.preview && overlay && self.life.transport().owner_needs_settlement();
         if Some(front.tag.generation) != self.life.desired() || (front.preview && !overlay) {
             if Some(front.tag.generation) == self.life.desired() { self.life.retire_frame(); }
@@ -1083,6 +1083,8 @@ impl<P: DesktopPort> Shell<P> {
         let paper = self.life.transport().paper();
         let query = Visible { scope, generation, viewport: self.life.viewport(), width, height };
         let outline = self.life.selection_box(self.pt_per_dip());
+        let erasing = self.life.eraser_path().is_some();
+        let erased = self.life.erase_preview(query);
         let px = self.px_per_dip();
         let busy = self.life.bound().is_some() || self.life.pending().is_some() || self.life.close() != Close::Open;
         let result = CB.with(|cb| {
@@ -1091,7 +1093,8 @@ impl<P: DesktopPort> Shell<P> {
             self.life.snapshot(|port, preview, following| {
                 bitmap.paper = paper;
                 port.images(false).clone_into(&mut bitmap.images);
-                let frozen = busy || preview.is_some() || port.has_unverified_ink();
+                let transient = preview.is_some() || erasing;
+                let frozen = busy || transient || port.has_unverified_ink();
                 let ready = if frozen { None } else { port.page_guides(query) };
                 let rows = if frozen {
                     shown.clone()
@@ -1103,9 +1106,16 @@ impl<P: DesktopPort> Shell<P> {
                     query.exact(actual, strokes, |current| {
                         // This is the ordinary A/B raster, once: the guides are background rows.
                         let overlay = if matches!(outline, Some((_, true))) { None } else { preview };
-                        bitmap.render_with_preview(width, height, query.viewport, current, overlay, following, &rows)?;
+                        let (overlay, rest) = crate::demo_lifecycle::exact_overlays(overlay, following);
+                        // Never cover paper, rules or pictures. An over-limit preview falls
+                        // back to the untouched page, not a refusal of the committed frame.
+                        let drawn = erased.as_ref().is_some_and(|ink| {
+                            let strokes: Vec<_> = ink.iter().map(|i| i.stroke()).collect();
+                            bitmap.render_with_preview(width, height, query.viewport, &strokes, None, &[], &rows).is_ok()
+                        });
+                        if !drawn { bitmap.render_with_preview(width, height, query.viewport, current, overlay, rest, &rows)?; }
                         if let Some((r, _)) = outline { bitmap.selection_box(query.viewport, r, px); }
-                        Ok((preview.is_none(), preview.is_some(), false, rows, awaiting))
+                        Ok((!transient, transient, false, rows, awaiting))
                     })
                 });
                 if !matches!(exact, Snapshot::Pending) { return exact; }

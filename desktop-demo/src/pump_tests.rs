@@ -1050,9 +1050,15 @@ fn navigation_copy_vetoes_only_the_queued_start_and_not_the_next_stroke() {
                 assert_eq!(t.life.bound(), Some(device));
                 assert_eq!(t.life.missed(), None);
                 assert_eq!(t.life.editing_overlay(), erase);
-                let sample = t.life.preview().unwrap().samples[0];
+                let start = if erase {
+                    assert!(t.life.preview().is_none());
+                    t.life.eraser_path().unwrap()[0]
+                } else {
+                    let sample = t.life.preview().unwrap().samples[0];
+                    (sample.x, sample.y)
+                };
                 let y = if device == PEN { 7. } else { 5. };
-                assert_eq!((sample.x, sample.y), viewport.to_page(8., y).unwrap());
+                assert_eq!(start, viewport.to_page(8., y).unwrap());
             }
         }
     }
