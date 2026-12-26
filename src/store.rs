@@ -6,6 +6,8 @@
 //!
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
+pub(crate) mod pdf;
+
 use crate::backup;
 use crate::image_asset::{Picture, MIME};
 use crate::library::{LibraryPlan, PageOrder, SiblingGrowth, MAX_LIBRARY_ROW_BYTES, MAX_ORDERED_SIBLINGS};
@@ -975,9 +977,12 @@ fn preload_library_page(db: &Db, proof: &LibraryProof) -> Result<Option<Vec<Item
 /// page (including opaque items) to a switch-only budget.
 fn read_full_page(db: &Db, page: Id) -> Result<Vec<Item>> {
     // Sort decoded items, not whole ink blobs in SQLite's temporary ORDER BY tree.
-    let mut items = read_items(db, "page=?", &[page.into()])?;
+    Ok(stacking_order(read_items(db, "page=?", &[page.into()])?))
+}
+
+fn stacking_order(mut items: Vec<Item>) -> Vec<Item> {
     items.sort_unstable_by_key(|i| (i.z, i.id));
-    Ok(items)
+    items
 }
 
 fn library_refusal(e: Error) -> LibraryWriteResult {
@@ -1072,14 +1077,26 @@ fn read_items(db: &Db, filter: &str, args: &[Arg]) -> Result<Vec<Item>> {
     st.bind(args)?;
     let mut out = vec![];
     while st.next()? {
-        out.push(Item {
-            id: st.int(0),
-            z: st.int(1),
-            bounds: Rect { x0: st.real(2) as f32, y0: st.real(3) as f32, x1: st.real(4) as f32, y1: st.real(5) as f32 },
-            body: decode_body(st.int(6), st.opt_int(8), st.blob(7)),
-        });
+        out.push(read_item(&mut st));
     }
     Ok(out)
+}
+
+fn read_picture(db: &Db, id: Id, remaining: usize) -> Option<Arc<Picture>> {
+    // Limit the SQLite read too, not only the decoded pixel allocation.
+    let mut st = db.prepare("SELECT data FROM asset WHERE id=? AND mime=? AND length(data)<=64000018").ok()?;
+    st.bind(&[id.into(), MIME.into()]).ok()?;
+    if !st.next().ok()? { return None; }
+    Picture::decode(st.blob(0), remaining).map(Arc::new)
+}
+
+fn read_item(st: &mut crate::sqlite::Stmt<'_>) -> Item {
+    Item {
+        id: st.int(0),
+        z: st.int(1),
+        bounds: Rect { x0: st.real(2) as f32, y0: st.real(3) as f32, x1: st.real(4) as f32, y1: st.real(5) as f32 },
+        body: decode_body(st.int(6), st.opt_int(8), st.blob(7)),
+    }
 }
 
 /// A page being read piece by piece: down from what is visible, then up.
@@ -1452,14 +1469,7 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                 let _ = reply.send(verified);
             }
             Ok(Request::Picture { id, remaining, reply }) => {
-                // Limit the SQLite read too, not only the decoded pixel allocation.
-                let picture = (|| {
-                    let mut st = db.prepare("SELECT data FROM asset WHERE id=? AND mime=? AND length(data)<=64000018").ok()?;
-                    st.bind(&[id.into(), MIME.into()]).ok()?;
-                    if !st.next().ok()? { return None; }
-                    Picture::decode(st.blob(0), remaining).map(Arc::new)
-                })();
-                let _ = reply.send(picture);
+                let _ = reply.send(read_picture(&db, id, remaining));
             }
             Ok(Request::ImageEdit { ops, reply }) => {
                 // Unlike the streaming saver, never split a failed paste into individual ops.

@@ -104,12 +104,13 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
             Err(_) => None,
         }
     });
-    let (mut bridge, mut front, requested_clean, detail) = match exited {
-        Some(RunExit::Clean(port)) => (
+    let (mut bridge, mut front, requested_clean, detail, pdf) = match exited {
+        Some(RunExit::Clean(port, pdf)) => (
             Some(port.into_bridge()),
             FrontCustody::default(),
             true,
             "Verified close not received",
+            Some(pdf),
         ),
         Some(RunExit::OwnerRequired { detail, custody }) => {
             let cancelled = custody.incomplete_cancelled();
@@ -119,6 +120,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
                 FrontCustody::from_window(pending, accepted, cancelled),
                 false,
                 detail,
+                None,
             )
         }
         None => (
@@ -126,6 +128,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
             FrontCustody::without_window_report(),
             false,
             "Window lane could not complete normally",
+            None,
         ),
     };
     let mut quit = false;
@@ -144,6 +147,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
         && matches!(collected,
         Some(OwnerExit::Closed { cause: ExitCause::RequestedClose, ref recovery, contact: None }) if recovery.clean())
     {
+        if let Some(pdf) = pdf { pdf.finish_after_save(); }
         recovery_notice.finish_after_save();
         return ExitCode::SUCCESS;
     }

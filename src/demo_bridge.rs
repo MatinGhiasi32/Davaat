@@ -2,6 +2,7 @@
 //!
 //! Keep [`Supervisor`] outside the event loop until shutdown is accounted for. The event side
 //! uses one request and one reply slot, plus a coalesced clock/drain signal independent of them.
+//! A PDF snapshot request has its own reply channel and one extra command slot.
 //! Nothing here joins on the event side. A valid lift is published exactly once into the owner's
 //! reservation before an adoption request is needed; even dropping the event side cannot drop a
 //! completed lift. A quit is clean only after both an explicit close and a clean owner outcome.
@@ -406,6 +407,7 @@ enum Kind {
     Adopt(ContactKey),
     History(HistoryKey),
     Library(LibraryKey),
+    Pdf(FrameTag, Id),
     Status,
     Backup,
     Close,
@@ -418,7 +420,19 @@ struct Request {
     now: i64,
 }
 enum LibraryPayload { Query(LibraryQuery), Action(LibraryAction) }
-enum Payload { Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
+pub use crate::store::pdf::CollectionPlan;
+type PdfReply = Result<crate::store::pdf::Snapshot, &'static str>;
+
+/// The PDF worker, never the event loop, waits for the pinned read transaction.
+pub struct PdfCollection(Receiver<PdfReply>);
+impl PdfCollection {
+    pub fn plan(self) -> Result<(String, CollectionPlan), String> {
+        let snapshot = self.0.recv().map_err(|_| "Could not read the library for PDF")??;
+        snapshot.plan()
+    }
+}
+
+enum Payload { Pdf(mpsc::Sender<PdfReply>), Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
 struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
     Frame(Result<Frame, FrameIssue>),
@@ -498,7 +512,9 @@ fn launch_with(
     now: i64,
     before_work: impl FnMut() + Send + 'static,
 ) -> io::Result<(Bridge, Supervisor)> {
-    let (tx, owner_rx) = mpsc::sync_channel(MAILBOX);
+    // Leave the normal slot free for the next contact even before the owner has
+    // received a snapshot request. Normal commands still require pending == None.
+    let (tx, owner_rx) = mpsc::sync_channel(MAILBOX + 1);
     let (owner_tx, rx) = mpsc::sync_channel(MAILBOX);
     let signals = Arc::new(Signals::default());
     signals.now.store(now, Ordering::Relaxed);
@@ -541,6 +557,14 @@ impl Bridge {
         self.scope
     }
     pub fn library_version(&self) -> Option<&LibraryVersion> { self.library.as_ref() }
+
+    pub fn try_pdf_collection(&mut self, frame: FrameTag, root: Id, now: i64) -> Result<PdfCollection, TryError> {
+        if !self.is_presented(frame) { return Err(TryError::Stale); }
+        if self.library_uncertain || self.contact.is_some() || self.history.is_some() { return Err(TryError::Busy); }
+        let (tx, rx) = mpsc::channel();
+        self.send_with(Kind::Pdf(frame, root), Some(Payload::Pdf(tx)), now)?;
+        Ok(PdfCollection(rx))
+    }
 
     pub fn try_library_query(&mut self, revision: u64, query: LibraryQuery, now: i64) -> Result<LibraryKey, TryError> {
         let sent = self.send_library(revision, LibraryIntent::Query(query), LibraryPayload::Query(query), now)?;
@@ -1235,7 +1259,7 @@ impl Bridge {
         };
         match self.tx.try_send(Envelope { request, payload }) {
             Ok(()) => {
-                self.pending = Some(request);
+                if !matches!(kind, Kind::Pdf(..)) { self.pending = Some(request); }
                 self.next = next;
                 Ok(())
             }
@@ -1672,6 +1696,21 @@ fn owner_loop(
                 if key.id != request.serial { return Stop { cause: ExitCause::Protocol, request: None, now }; }
                 let Some(Payload::Library(payload)) = payload else { return Stop { cause: ExitCause::Protocol, request: None, now } };
                 ResultBody::Library(live.library(key, payload, now))
+            }
+            Kind::Pdf(tag, root) => {
+                let Some(Payload::Pdf(reply)) = payload else { return Stop { cause: ExitCause::Protocol, request: None, now } };
+                let save = live.editor.status();
+                let result = if live.library_uncertain || !live.same_scope(tag.scope)
+                    || !(live.current_frame == Some(tag) || live.prepared_frame == Some(tag))
+                    || !live.editor.writer_available() || !verified_save(&save)
+                    || save.contact.is_some_and(|c| !matches!(c.phase, ContactPhase::Durable | ContactPhase::Discarded))
+                {
+                    Err("Wait for the page to save, then retry")
+                } else {
+                    crate::store::pdf::Snapshot::open(live.editor.path(), root)
+                };
+                let _ = reply.send(result);
+                continue;
             }
             Kind::Status => ResultBody::Status(live.status(now)),
             Kind::Backup if live.scope.page.is_some() => ResultBody::Backup(live.editor.backup_if_due(now)),

@@ -1484,6 +1484,7 @@ fn paste_rolls_back_as_one_change_and_preserves_ink_through_history_and_recovery
     .unwrap();
     assert_eq!(e.flush(4).waiting_ops, 0);
     let parent = e.nodes().find(|n| n.id == page).unwrap().parent;
+    let book = e.nodes().find(|n| Some(n.id) == parent).unwrap().parent.unwrap();
     let other = e
         .apply_library_action(
             LibraryAction::Create {
@@ -1575,8 +1576,279 @@ fn paste_rolls_back_as_one_change_and_preserves_ink_through_history_and_recovery
     assert!(pages[1].find("/I0 Do").unwrap() < pages[1].find("/HL gs").unwrap());
     assert!(pages[1].contains("/Subtype /Image /Width 2 /Height 1"));
     assert!(bytes.windows(6).any(|p| p == [7, 8, 9, 4, 5, 6]));
+    let tag = b.frame().unwrap().tag;
+    let notebook = b.try_pdf_collection(tag, book, 1).unwrap().plan().unwrap().1;
+    assert_eq!(notebook.pages().len(), 2);
+    let sheet = notebook.pages().iter().find(|p| p.page_id == page).unwrap().sheet_range.end - 1;
+    let bytes = notebook.encode_pdf().unwrap();
+    let pdf = String::from_utf8_lossy(&bytes);
+    let sheets: Vec<_> = pdf.split("/Type /Page ").skip(1).collect();
+    assert_eq!(sheets.len(), 3);
+    assert_eq!(pdf.matches("/I0 Do").count(), 1);
+    assert!(sheets[sheet].find("/I0 Do").unwrap() < sheets[sheet].find("/HL gs").unwrap());
+    assert!(bytes.windows(6).any(|p| p == [7, 8, 9, 4, 5, 6]));
     frame(&mut b, 950., 1);
     assert_eq!(b.frame().unwrap().images[0].picture, picture);
     assert_eq!(ink(), original);
     clean_close(b, owner, 5);
+}
+
+#[test]
+fn pdf_collection_orders_subpages_and_starts_each_page_on_a_fresh_sheet() {
+    use nightink::library::LibraryQuery;
+    let t = Temp::new();
+    let path = t.file();
+    let first = empty_fixture(&path);
+    let db = Db::open_existing(&path).unwrap();
+    let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+    db.exec(&format!("INSERT INTO node VALUES
+        (100,{book},2,'Early',-10,0,'',0,0,NULL,''),
+        (101,100,3,'Blank',3,0,'',0,0,NULL,''),
+        (102,100,3,'Parent',1,0,'',0,0,NULL,''),
+        (103,100,3,'Child',1,1,'',0,0,NULL,''),
+        (104,100,3,'Grandchild',2,2,'',0,0,NULL,''),
+        (105,100,3,'Removed',4,0,'',0,0,1,''),
+        (106,{book},2,'Deleted',-9,0,'',0,0,1,''),
+        (107,106,3,'Hidden',0,0,'',0,0,NULL,''),
+        (108,NULL,1,'Other',7,0,'',0,0,NULL,''),
+        (109,108,2,'Unrelated',1,0,'',0,0,NULL,''),
+        (110,109,3,'Elsewhere',1,0,'',0,0,NULL,'')")).unwrap();
+    fixture_item(&db, 102, 90, 1, (20., 900.), 1);
+    fixture_item(&db, 103, 91, 1, (20., 120.), 2);
+    drop(db);
+    let (mut bridge, owner, _) = start(&path);
+    let reader = Db::open_existing(&path).unwrap();
+    let version = || reader.int("PRAGMA data_version", &[]).unwrap().unwrap();
+    let before = version();
+    let tag = frame(&mut bridge, 0., 1);
+    let rows = library_rows(&mut bridge, LibraryQuery::Children { parent: Some(100), offset: 0, limit: 5 }, 2);
+    let (title, section) = bridge.try_pdf_collection(tag, 100, 3).unwrap().plan().unwrap();
+    assert_eq!(title, "Early");
+    assert!(section.pages().iter().map(|p| p.page_id).eq(rows.rows.iter().map(|r| r.id)));
+    let (title, notebook) = bridge.try_pdf_collection(tag, book, 4).unwrap().plan().unwrap();
+    assert_eq!(title, "My notebook");
+    assert_eq!(notebook.pages().iter().map(|p| p.page_id).collect::<Vec<_>>(), [102, 103, 104, 101, first]);
+    assert_eq!(notebook.sheets().map(|s| s.page_id).collect::<Vec<_>>(), [102, 102, 103, 104, 101, first]);
+    for page in notebook.pages() {
+        assert_eq!(notebook.sheets().nth(page.sheet_range.start).unwrap().start_y_pt, 0.);
+    }
+    let pdf = notebook.encode_pdf().unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/Count 6 "));
+    assert_eq!(text.matches("/MediaBox [0 0 595.280000000 841.890000000]").count(), 6);
+    assert_eq!(version(), before, "no database writes");
+    assert_eq!(bridge.frame().unwrap().tag, tag);
+    clean_close(bridge, owner, 5);
+}
+
+#[test]
+fn pdf_collection_pins_the_saved_version_and_does_not_hold_the_next_write() {
+    use nightink::export_pdf::encode_pdf;
+    let t = Temp::new();
+    let path = t.file();
+    empty_fixture(&path);
+    let section = Db::open_existing(&path).unwrap().int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+    let (mut bridge, owner, _) = start(&path);
+    let tag = frame(&mut bridge, 0., 0);
+    let pinned = bridge.try_pdf_collection(tag, section, 1).unwrap();
+    // Do not receive or release that snapshot until another write has committed.
+    let key = reserve(&mut bridge, tag, 2);
+    lift(&mut bridge, key, 18.5);
+    assert!(bridge.try_pdf_collection(tag, section, 3).is_err());
+    adopt(&mut bridge, key, 4);
+    assert!(bridge.try_pdf_collection(tag, section, 5).is_err());
+    bridge.drive(605, false);
+    expect_ink(&mut bridge, key, SavePhase::Durable, 605);
+    let before = pinned.plan().unwrap().1.encode_pdf().unwrap();
+    assert!(!String::from_utf8_lossy(&before).contains(" c\n"));
+    let tag = frame(&mut bridge, 0., 606);
+    let after = bridge.try_pdf_collection(tag, section, 607).unwrap().plan().unwrap().1;
+    let bytes = after.encode_pdf().unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains(" c\n"));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let page = loop {
+        if let Ok((_, plan)) = bridge.frame().unwrap().pdf_page() { break plan; }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert_eq!(bytes, encode_pdf(&page).unwrap());
+    clean_close(bridge, owner, 608);
+}
+
+#[test]
+fn pdf_collection_uses_the_right_picture_below_ink_on_each_page() {
+    use nightink::library::LibraryAction;
+    use std::sync::Arc;
+    let t = Temp::new();
+    let path = t.file();
+    let first = empty_fixture(&path);
+    let db = Db::open_existing(&path).unwrap();
+    let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+    let section = db.int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+    db.run("INSERT INTO node VALUES(200,?,3,'Next',1,0,'',0,0,NULL,'')", &[section.into()]).unwrap();
+    fixture_item(&db, first, 91, 1, (50., 50.), 1);
+    fixture_item(&db, 200, 92, 1, (50., 50.), 1);
+    drop(db);
+    let (mut bridge, owner, _) = start(&path);
+    let mut tag = frame(&mut bridge, 0., 1);
+    let mut singles = Vec::new();
+    for (now, rgb) in [(2, b"GREEN!"), (10, b"OCEAN!")] {
+        if now == 10 {
+            library_act(&mut bridge, tag, LibraryAction::SelectPage { id: 200 }, now - 2);
+            frame(&mut bridge, 0., now - 1);
+        }
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        for p in rgb.chunks_exact(3) { dib.extend([p[2], p[1], p[0], 0]); }
+        let picture = Arc::new(nightink::image_asset::parse_dib(&dib).unwrap());
+        let key = bridge.try_paste(picture, now).unwrap();
+        assert!(matches!(next(&mut bridge), Update::History(k, Ok(true)) if k == key));
+        assert_eq!(status(&mut bridge, now + 1).history.unwrap().phase, SavePhase::Durable);
+        tag = frame(&mut bridge, 0., now + 2);
+        let until = Instant::now() + Duration::from_secs(8);
+        let page = loop {
+            if let Ok((_, plan)) = bridge.frame().unwrap().pdf_page() { break plan; }
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        };
+        let single = nightink::export_pdf::encode_pdf(&page).unwrap();
+        singles.push(String::from_utf8_lossy(&single).into_owned());
+    }
+    let section_pdf = bridge.try_pdf_collection(tag, section, 14).unwrap().plan().unwrap().1.encode_pdf().unwrap();
+    let notebook = bridge.try_pdf_collection(tag, book, 15).unwrap().plan().unwrap().1;
+    // The pinned reader still has the pictures after the original writer closes.
+    clean_close(bridge, owner, 16);
+    assert_eq!(notebook.encode_pdf().unwrap(), section_pdf);
+    let pdf = String::from_utf8_lossy(&section_pdf);
+    let pages: Vec<_> = pdf.split("/Type /Page ").skip(1).collect();
+    assert_eq!(pages.len(), 2);
+    for (i, marker) in ["GREEN!", "OCEAN!"].into_iter().enumerate() {
+        let page = pages[i];
+        assert!(page.contains(marker) && !pages[1 - i].contains(marker));
+        assert!(page.find("/I0 Do").unwrap() < page.find(" c\n").unwrap());
+        // Both the content stream and the RGB stream must match open-page output.
+        let streams = |s: &str| s.split("\nstream\n").skip(1)
+            .map(|part| part.split("\nendstream").next().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(streams(page), streams(&singles[i]));
+    }
+
+    // An unreadable asset on a non-current page must refuse the entire notebook.
+    let db = Db::open_existing(&path).unwrap();
+    db.run("UPDATE asset SET data=x'00' WHERE id IN (SELECT asset FROM item WHERE page=?)", &[first.into()]).unwrap();
+    drop(db);
+    let (mut bridge, owner, _) = start(&path);
+    let tag = frame(&mut bridge, 0., 1);
+    let plan = bridge.try_pdf_collection(tag, book, 2).unwrap().plan().unwrap().1;
+    assert_eq!(plan.encode_pdf().unwrap_err(), "Page 1 could not be read or drawn");
+    clean_close(bridge, owner, 3);
+}
+
+#[test]
+fn pdf_collection_enforces_the_point_budget_across_pages() {
+    use nightink::export_layout::{MAX_SAMPLES_PER_STROKE, MAX_TOTAL_SAMPLES};
+    let t = Temp::new();
+    let path = t.file();
+    empty_fixture(&path);
+    let db = Db::open_existing(&path).unwrap();
+    db.exec("INSERT INTO node SELECT 100,id,2,'Full',1,0,'',0,0,NULL,'' FROM node WHERE kind=1;
+        INSERT INTO node VALUES (101,100,3,'A',1,0,'',0,0,NULL,''), (102,100,3,'B',2,0,'',0,0,NULL,'')").unwrap();
+    // Each page fits independently; neither the last stroke nor the last page may be omitted.
+    let mut remaining = MAX_TOTAL_SAMPLES;
+    let mut id = 1;
+    while remaining > 0 {
+        let n = remaining.min(MAX_SAMPLES_PER_STROKE);
+        fixture_item(&db, 101, id, id, (20., 25.), n);
+        remaining -= n;
+        id += 1;
+    }
+    fixture_item(&db, 102, id, id, (40., 25.), 1);
+    let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+    drop(db);
+    let (mut bridge, owner, _) = start(&path);
+    let tag = frame(&mut bridge, 0., 1);
+    let reason = bridge.try_pdf_collection(tag, 100, 2).unwrap().plan().err().unwrap();
+    assert_eq!(reason, format!("PDF limit: {MAX_TOTAL_SAMPLES} ink points; export pages separately"));
+    let reason = bridge.try_pdf_collection(tag, book, 3).unwrap().plan().err().unwrap();
+    assert_eq!(reason, "PDF limit: 1048576 ink points; export sections separately");
+    clean_close(bridge, owner, 4);
+}
+
+#[test]
+#[ignore = "measure separately: 40 handwritten pages through saved SQLite and PDF output"]
+fn measure_pdf_collection() {
+    measure_handwriting(10, 32, true);
+}
+
+#[test]
+#[ignore = "measure separately: 960,000 points across 40 densely handwritten pages"]
+fn measure_pdf_collection_dense() {
+    // This output is larger than the headless sandbox's 256 MiB per-file limit.
+    // Check the entire encoded document in memory; the ordinary case also writes it.
+    measure_handwriting(25, 48, false);
+}
+
+fn measure_handwriting(per_line: i64, points: i64, write_file: bool) {
+    let t = Temp::new();
+    let path = t.file();
+    empty_fixture(&path);
+    let db = Db::open_existing(&path).unwrap();
+    db.exec("INSERT INTO node SELECT 100,id,2,'Handwriting',1,0,'',0,0,NULL,'' FROM node WHERE kind=1;
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<40)
+        INSERT INTO node SELECT 100+i,100,3,'',i,0,'',0,0,NULL,'' FROM n;").unwrap();
+    // Twenty lines per page; vary stroke density within the same writing area.
+    let step = 500. / per_line as f32;
+    db.transaction(|db| {
+        for i in 0..20 * per_line {
+            let x = 50. + (i % per_line) as f32 * step;
+            let y = 55. + (i / per_line) as f32 * 38.;
+            let samples = (0..points).map(|k| {
+                let a = k as f32 * 0.6 + i as f32;
+                Sample { x: x + k as f32 * (step * 0.8 / points as f32), y: y + 6. * a.sin(), p: 0.6 + 0.3 * a.cos() }
+            }).collect();
+            let item = Item::ink(i + 1, i, Stroke { samples, width_pt: 1.5, color: [210,220,230], highlighter: false });
+            let data = encode_ink(item.stroke().unwrap());
+            let b = item.bounds;
+            db.run("INSERT INTO item SELECT id*1000+?,id,1,?,?,?,?,?,0,NULL,0,? FROM node WHERE parent=100",
+                &[i.into(),i.into(),f64::from(b.x0).into(),f64::from(b.y0).into(),f64::from(b.x1).into(),
+                  f64::from(b.y1).into(),data.as_slice().into()])?;
+        }
+        Ok(())
+    }).unwrap();
+    drop(db);
+    let (mut bridge, owner, _) = start(&path);
+    let tag = frame(&mut bridge, 0., 1);
+    let start = Instant::now();
+    let (_, plan) = bridge.try_pdf_collection(tag, 100, 2).unwrap().plan().unwrap();
+    let planned = start.elapsed();
+    assert_eq!((plan.pages().len(), plan.sheets().len()), (40, 40));
+    let bytes = plan.encode_pdf().unwrap();
+    let encoded = start.elapsed();
+    let strokes = 40 * 20 * per_line;
+    eprintln!("40 pages, {strokes} strokes, {} points: plan {planned:?}, encoded at {encoded:?}, {} bytes", strokes * points, bytes.len());
+    if write_file {
+        let output = t.0.join("Handwriting.pdf");
+        std::fs::write(&output, &bytes).unwrap();
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), bytes.len() as u64);
+        eprintln!("Written at {:?}", start.elapsed());
+    }
+    assert!(bytes.starts_with(b"%PDF-1.4") && bytes.ends_with(b"%%EOF\n"));
+    let trailer = std::str::from_utf8(&bytes[bytes.len() - 64..]).unwrap();
+    let start: usize = trailer.split_once("startxref\n").unwrap().1.lines().next().unwrap().parse().unwrap();
+    let mut xref = std::str::from_utf8(&bytes[start..]).unwrap().lines();
+    assert_eq!(xref.next(), Some("xref"));
+    let count: usize = xref.next().unwrap().strip_prefix("0 ").unwrap().parse().unwrap();
+    assert_eq!(xref.next(), Some("0000000000 65535 f "));
+    let mut pages = 0;
+    for id in 1..count {
+        let pos: usize = xref.next().unwrap()[..10].parse().unwrap();
+        let object = bytes[pos..].strip_prefix(format!("{id} 0 obj\n").as_bytes()).unwrap();
+        if object.starts_with(b"<< /Type /Page ") { pages += 1; }
+    }
+    assert_eq!(pages, 40);
+    assert_eq!(xref.next(), Some("trailer"));
+    clean_close(bridge, owner, 3);
 }

@@ -1,0 +1,189 @@
+//! A live WAL reader, not another editor. Pin the saved state in owner-command order,
+//! then do all enumeration and decoding on the PDF worker, one page at a time.
+use super::{read_item, read_picture, stacking_order};
+use crate::export_layout::{
+    plan, DocumentBuilder, ExportError, ExportMode, ExportPlan, Limit, MAX_ITEMS,
+    MAX_LOGICAL_PAGES, MAX_SAMPLES_PER_STROKE, MAX_STYLE_PER_PAGE, MAX_TOTAL_SAMPLES,
+};
+use crate::image_asset::{PAGE_IMAGES, PAGE_PIXELS};
+use crate::model::{Body, Id, Item, Kind, PageStyle};
+use crate::sqlite::{Db, Result as SqlResult};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+pub(crate) struct Snapshot {
+    db: Db,
+    root: Id,
+    kind: Kind,
+    title: String,
+}
+
+impl Snapshot {
+    pub(crate) fn open(path: &Path, root: Id) -> Result<Self, &'static str> {
+        let failed = |_| "Could not read the library for PDF";
+        let db = Db::open_reader(path).map_err(failed)?;
+        // BEGIN alone does not establish a snapshot. The indexed lookup below does.
+        db.exec("PRAGMA busy_timeout=0; BEGIN").map_err(failed)?;
+        let mut row = db.prepare(
+            "SELECT kind,substr(name,1,56) FROM node n WHERE id=? AND deleted IS NULL AND
+             ((kind=? AND parent IS NULL) OR (kind=? AND EXISTS
+                (SELECT 1 FROM node b WHERE b.id=n.parent AND b.kind=? AND b.deleted IS NULL AND b.parent IS NULL)))",
+        ).map_err(failed)?;
+        row.bind(&[root.into(), Kind::Notebook.code().into(), Kind::Section.code().into(),
+                   Kind::Notebook.code().into()]).map_err(failed)?;
+        if !row.next().map_err(failed)? {
+            return Err("Select a notebook or section again");
+        }
+        let kind = Kind::from_code(row.int(0));
+        let title = row.text(1);
+        drop(row);
+        Ok(Self { db, root, kind, title })
+    }
+
+    fn page_ids(&self) -> SqlResult<Vec<Id>> {
+        // Library::bounded_snapshot orders siblings by (pos,id); indented pages are
+        // siblings in this exact order, not another parent-child relationship.
+        let mut rows = self.db.prepare(
+            "SELECT p.id FROM node s JOIN node p ON p.parent=s.id
+             WHERE s.kind=? AND s.deleted IS NULL AND p.kind=? AND p.deleted IS NULL
+               AND ((s.parent=?) OR (s.id=?))
+             ORDER BY s.pos,s.id,p.pos,p.id LIMIT ?",
+        )?;
+        rows.bind(&[
+            Kind::Section.code().into(), Kind::Page.code().into(),
+            (self.kind == Kind::Notebook).then_some(self.root).into(),
+            (self.kind == Kind::Section).then_some(self.root).into(),
+            ((MAX_LOGICAL_PAGES + 1) as i64).into(),
+        ])?;
+        let mut ids = Vec::new();
+        while rows.next()? {
+            ids.push(rows.int(0));
+        }
+        Ok(ids)
+    }
+
+    fn read_page(&self, id: Id) -> Result<(PageStyle, Vec<Item>), ExportError> {
+        let invalid = ExportError::InvalidPage { page_id: id };
+        let mut style = self.db.prepare(
+            "SELECT style FROM node WHERE id=? AND length(CAST(style AS BLOB))<=?",
+        ).map_err(|_| invalid)?;
+        style.bind(&[id.into(), (MAX_STYLE_PER_PAGE as i64).into()]).map_err(|_| invalid)?;
+        // The id is known to exist in this same transaction.
+        if !style.next().map_err(|_| invalid)? { return Err(ExportError::Limit(Limit::StyleBytes)); }
+        let style = PageStyle::decode(&style.text(0));
+
+        // Bound raw data as well as decoded samples, including opaque trailing bytes.
+        // A v1 image reference is 25 bytes; ink uses a <=19-byte header and three
+        // <=10-byte varints per sample. The planner itself sorts by stacking order.
+        let max_body = 19 + 30 * MAX_SAMPLES_PER_STROKE;
+        let mut remaining = 25 * MAX_ITEMS + 30 * MAX_TOTAL_SAMPLES;
+        let mut rows = self.db.prepare(
+            "SELECT id,z,x0,y0,x1,y1,kind,CASE WHEN length(CAST(data AS BLOB))<=? THEN data END,asset
+             FROM item WHERE page=?",
+        ).map_err(|_| invalid)?;
+        rows.bind(&[(max_body as i64).into(), id.into()]).map_err(|_| invalid)?;
+        let mut items = Vec::new();
+        let mut samples = 0;
+        let mut images = 0;
+        while rows.next().map_err(|_| invalid)? {
+            if items.len() == MAX_ITEMS { return Err(ExportError::Limit(Limit::Items)); }
+            remaining = remaining.checked_sub(rows.blob(7).len()).ok_or(invalid)?;
+            let item = read_item(&mut rows);
+            if let Some(stroke) = item.stroke() {
+                if stroke.samples.len() > MAX_SAMPLES_PER_STROKE {
+                    return Err(ExportError::Limit(Limit::SamplesPerStroke));
+                }
+                samples += stroke.samples.len();
+                if samples > MAX_TOTAL_SAMPLES { return Err(ExportError::Limit(Limit::TotalSamples)); }
+            } else if let Body::Image { asset, .. } = item.body {
+                images += 1;
+                if images > PAGE_IMAGES || rows.opt_int(8) != Some(asset) { return Err(invalid); }
+            } else {
+                return Err(invalid);
+            }
+            items.push(item);
+        }
+        Ok((style, stacking_order(items)))
+    }
+
+    pub(crate) fn plan(self) -> Result<(String, CollectionPlan), String> {
+        let ids = self.page_ids().map_err(|_| "Could not list pages for PDF")?;
+        if ids.is_empty() {
+            return Err(if self.kind == Kind::Section { "This section has no pages" }
+                       else { "This notebook has no pages" }.into());
+        }
+        if ids.len() > MAX_LOGICAL_PAGES {
+            return Err(message(self.kind, ExportError::Limit(Limit::LogicalPages)));
+        }
+        let mut doc = DocumentBuilder::default();
+        for (index, &id) in ids.iter().enumerate() {
+            let describe = |error| match error {
+                ExportError::Limit(_) | ExportError::Allocation => message(self.kind, error),
+                _ => format!("Page {} could not be read or drawn", index + 1),
+            };
+            let (style, items) = self.read_page(id).map_err(describe)?;
+            doc = doc.push_page(id, &style, &items, None).map_err(describe)?;
+        }
+        let doc = doc.finish().map_err(ExportError::pdf_message)?;
+        let layout = plan(&doc, ExportMode::A4).map_err(|error| message(self.kind, error))?;
+        // Only collections with pictures need this same snapshot through encoding.
+        let pictures = (0..layout.sheets().len()).any(|i| layout.sheet_images(i).len() != 0);
+        let db = pictures.then_some(self.db);
+        Ok((self.title, CollectionPlan { layout, db, kind: self.kind }))
+    }
+}
+
+fn message(kind: Kind, error: ExportError) -> String {
+    let text = error.pdf_message();
+    match error {
+        ExportError::Limit(Limit::LogicalPages | Limit::TotalSamples | Limit::Items | Limit::Sheets
+            | Limit::StyleBytes | Limit::BreakHints | Limit::KeepMembers | Limit::PdfObjects | Limit::PdfBytes)
+        | ExportError::Allocation => {
+            let unit = if kind == Kind::Notebook { "sections" } else { "pages" };
+            format!("{text}; export {unit} separately")
+        }
+        _ => text,
+    }
+}
+
+/// Private read transaction; never shared with an open-page plan or the event thread.
+pub struct CollectionPlan {
+    layout: ExportPlan,
+    db: Option<Db>,
+    kind: Kind,
+}
+
+impl CollectionPlan {
+    pub fn pages(&self) -> &[crate::export_layout::LogicalPage] { self.layout.pages() }
+    pub fn sheets(&self) -> impl ExactSizeIterator<Item = &crate::export_layout::SheetLayout> {
+        self.layout.sheets()
+    }
+
+    pub fn encode_pdf(self) -> Result<Vec<u8>, String> {
+        let mut page = None;
+        let mut pictures = HashMap::new();
+        let mut remaining = PAGE_PIXELS;
+        crate::export_pdf::encode_with_pictures(&self.layout, |id, asset| {
+            // Sheets are emitted in logical page order. Copies can reuse pixels on
+            // this page, but never keep the preceding page alive while decoding.
+            if page != Some(id) {
+                pictures.clear();
+                remaining = PAGE_PIXELS;
+                page = Some(id);
+            }
+            if let Some(picture) = pictures.get(&asset) { return Some(Arc::clone(picture)); }
+            let picture = read_picture(self.db.as_ref()?, asset, remaining)?;
+            remaining -= picture.pixels().len();
+            pictures.insert(asset, picture.clone());
+            Some(picture)
+        }).map_err(|error| {
+            if let ExportError::InvalidPage { page_id } = error {
+                if let Some(index) = self.pages().iter().position(|p| p.page_id == page_id) {
+                    return format!("Page {} could not be read or drawn", index + 1);
+                }
+            }
+            message(self.kind, error)
+        })
+    }
+}

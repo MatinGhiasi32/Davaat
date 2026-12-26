@@ -4,8 +4,10 @@
 use crate::demo_lifecycle::History;
 use crate::demo_view::{ViewSample, MAX_SCALE, MIN_SCALE};
 use nightink::demo_presets::PenPalette;
-use nightink::library::{LibraryKind, LibraryRow, LibrarySnapshot, Placement};
+use nightink::library::{LibraryAction, LibraryKind, LibraryRow, LibrarySnapshot, Placement};
 use nightink::model::{hex, Id, PenKind};
+
+mod preset;
 
 pub(crate) const ROWS: usize = 5;
 const DPI_96: u32 = 96;
@@ -72,13 +74,26 @@ pub(crate) enum Act {
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
     Eraser, Lasso, CopyInk, DeleteInk,
-    Pen(usize), EditPen, ExportPdf, PanelPage(usize),
+    Pen(usize), EditPen, Preset(preset::Edit), ExportPdf(Option<Id>), PanelPage(usize),
 }
-#[derive(Clone, Copy)]
-pub(crate) enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen, Delete(Id) }
+pub(crate) enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen(PenPalette), Delete(Id) }
 pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16> }
 
-pub(crate) struct CellPaint { pub rect: Box2, pub text: String, pub action: Option<Act>, pub swatch: Option<[u8; 3]> }
+impl Form {
+    pub(crate) fn confirm(&self) -> Result<LibraryAction, &'static str> {
+        let name = || String::from_utf16(&self.text).map_err(|_| "Text is not valid Unicode");
+        Ok(match self.kind {
+            FormKind::New(kind, parent) => LibraryAction::Create { kind, parent, name: name()?, placement: Placement::End },
+            FormKind::Rename(id) => LibraryAction::Rename { id, name: name()? },
+            FormKind::Delete(id) => LibraryAction::SoftDelete { id },
+            FormKind::Pen(ref pens) => LibraryAction::SetPens { pens: pens.clone() },
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Swatch { Line([u8; 3]), Tile([u8; 3]) }
+pub(crate) struct CellPaint { pub rect: Box2, pub text: String, pub action: Option<Act>, pub swatch: Option<Swatch> }
 pub(crate) struct Chrome { pub geometry: Geometry, pub cells: Vec<CellPaint> }
 impl Chrome {
     pub(crate) fn hit(&self, x: f64, y: f64) -> Option<usize> {
@@ -94,7 +109,7 @@ impl Chrome {
     }
 }
 
-struct Cell { left: i32, right: i32, text: String, action: Option<Act>, swatch: Option<[u8; 3]> }
+struct Cell { left: i32, right: i32, text: String, action: Option<Act>, swatch: Option<Swatch> }
 struct Row { height: i32, cells: Vec<Cell> }
 impl Row {
     fn new(height: i32) -> Self { Self { height, cells: Vec::new() } }
@@ -130,7 +145,9 @@ impl Panel<'_> {
         let m = geometry.metrics;
         let mut out = Chrome { geometry, cells: Vec::new() };
         let mut header = Row::new(BUTTON_H);
-        let body = if let Some(form) = self.form {
+        let body = if let Some(Form { kind: FormKind::Pen(draft), .. }) = self.form {
+            preset::rows(&mut header, draft)
+        } else if let Some(form) = self.form {
             // Forms are modal in the original UI. Show the existing prompt, field and complete
             // Confirm/Cancel row together instead of leaving them below a long disabled list.
             header.put(8, 416, "NightInk", None);
@@ -184,7 +201,9 @@ impl Panel<'_> {
         heading.put(8, 138, &self.title, None);
         heading.put(144, 212, "Undo", (!controls_only).then_some(Act::History(History::Undo)));
         heading.put(218, 286, "Redo", (!controls_only).then_some(Act::History(History::Redo)));
-        heading.put(292, 416, "Export PDF", (!controls_only).then_some(Act::ExportPdf));
+        let collection = self.selected.filter(|row| row.kind != LibraryKind::Page);
+        let label = if collection.is_some() { "Export page" } else { "Export PDF" };
+        heading.put(292, 416, label, (!controls_only).then_some(Act::ExportPdf(None)));
         let mut rows = vec![heading];
         if let Some(snapshot) = self.snapshot {
             if snapshot.rows.is_empty() {
@@ -241,6 +260,8 @@ impl Panel<'_> {
                 if self.selected.is_some_and(|row| row.kind == LibraryKind::Page) {
                     management.put(205, 322, "Make subpage", Some(Act::Indent));
                     management.put(326, 416, "Make page", Some(Act::Outdent));
+                } else if let Some(row) = collection {
+                    management.put(205, 329, "Export PDF", Some(Act::ExportPdf(Some(row.id))));
                 }
             }
             rows.push(management);
@@ -258,7 +279,7 @@ impl Panel<'_> {
                 let x = 8 + col as i32 * 51;
                 let selected = if !self.eraser && !self.lasso && !self.ink_selected && palette.selected() == i { "*" } else { "" };
                 choices.put(x, x + 47, format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1), Some(Act::Pen(i)));
-                choices.cells.last_mut().expect("new swatch").swatch = Some(pen.color);
+                choices.cells.last_mut().expect("new swatch").swatch = Some(Swatch::Line(pen.color));
             }
             rows.push(choices);
         }
@@ -278,13 +299,10 @@ impl Panel<'_> {
     }
 
     fn form_rows(form: &Form) -> Vec<Row> {
-        let (hint, extra) = match form.kind {
-            FormKind::Pen => ("Type #RRGGBB WIDTH on the keyboard", Some("End with p (pen) or h (marker). Width is in mm.")),
-            FormKind::Delete(_) => ("Move this item and its contents to the recycle bin?", None),
-            _ => ("Keyboard required: type the new name", None),
-        };
+        let hint = if matches!(form.kind, FormKind::Delete(_)) {
+            "Move this item and its contents to the recycle bin?"
+        } else { "Keyboard required: type the new name" };
         let mut rows = vec![Row::info(hint)];
-        if let Some(extra) = extra { rows.push(Row::info(extra)); }
         if !matches!(form.kind, FormKind::Delete(_)) { rows.push(Row::info(String::from_utf16_lossy(&form.text))); }
         let mut buttons = Row::new(BUTTON_H);
         buttons.put(8, 110, "Confirm", Some(Act::Confirm));
@@ -299,7 +317,9 @@ mod tests {
     use super::*;
     use crate::demo_bitmap::BASE_PAGE_SCALE;
     use crate::demo_view::Viewport;
-    use nightink::demo_presets::MAX_PRESETS;
+    use super::preset::Edit;
+    use nightink::defaults::PENS;
+    use nightink::demo_presets::{MAX_PRESETS, MAX_WIDTH_MM, MIN_WIDTH_MM};
     use nightink::model::Pen;
     use std::collections::BTreeSet;
 
@@ -409,7 +429,7 @@ mod tests {
             });
             assert!(selected.contains("Copy") && selected.contains("Delete items") && !selected.contains("Delete"));
             let first = normal(&snap).scene(geometry, 0);
-            let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
+            let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf(None)))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));
             for (name, direction) in [("Undo", History::Undo), ("Redo", History::Redo)] {
                 let button = first.cells.iter().find(|c| c.text == name).unwrap();
@@ -425,6 +445,27 @@ mod tests {
             });
             for id in 1..=ROWS { assert!(moving.contains(&format!("Before {id}"))); }
             assert!(moving.contains("Move here at end") && moving.contains("Cancel move"));
+        }
+    }
+
+    #[test]
+    fn management_exports_the_selected_collection_not_the_open_page() {
+        let mut snap = fixture();
+        for kind in [LibraryKind::Section, LibraryKind::Notebook] {
+            snap.rows[1].kind = kind;
+            for &(dpi, width, height) in SCREENS {
+                let geo = Geometry::new(Metrics::new(dpi), width, height).unwrap();
+                let (_, count) = actions(|i| normal(&snap).scene(geo, i));
+                let mut targets = Vec::new();
+                for page in 0..count {
+                    for cell in normal(&snap).scene(geo, page).cells {
+                        if let Some(Act::ExportPdf(target)) = cell.action {
+                            targets.push((cell.text, target));
+                        }
+                    }
+                }
+                assert_eq!(targets, [("Export page".into(), None), ("Export PDF".into(), Some(2))]);
+            }
         }
     }
 
@@ -451,14 +492,19 @@ mod tests {
         snap.page = None;
         for &(dpi, width, height) in SCREENS {
             let geometry = Geometry::new(Metrics::new(dpi), width, height).unwrap();
-            for kind in [FormKind::New(LibraryKind::Page, Some(1)), FormKind::Rename(1), FormKind::Pen, FormKind::Delete(1)] {
+            for kind in [FormKind::New(LibraryKind::Page, Some(1)), FormKind::Rename(1), FormKind::Pen(snap.pens.clone()), FormKind::Delete(1)] {
                 let form = Form { kind, text: "a synthetic name".encode_utf16().collect() };
                 let (controls, _) = actions(|i| {
                     let mut panel = normal(&snap);
                     panel.form = Some(&form);
                     panel.scene(geometry, i)
                 });
-                assert_eq!(controls, ["Cancel".to_owned(), "Confirm".to_owned()].into());
+                if matches!(form.kind, FormKind::Pen(_)) {
+                    assert!(controls.contains("Done") && controls.contains("Cancel"));
+                    assert!(!controls.contains("Add") && !controls.contains("Move right"));
+                } else {
+                    assert_eq!(controls, ["Cancel".to_owned(), "Confirm".to_owned()].into());
+                }
             }
             let (recovery, _) = actions(|i| {
                 let mut panel = normal(&snap);
@@ -471,6 +517,110 @@ mod tests {
             assert!(!recovery.contains("Undo") && !recovery.contains("Redo") && !recovery.contains("Paper"));
             assert!(!recovery.contains("Eraser"));
             for id in 1..=ROWS { assert!(recovery.contains(&format!("Recover {id}"))); }
+        }
+    }
+
+    #[test]
+    fn preset_grid_and_every_editor_action_are_hittable_even_one_row_at_a_time() {
+        let snap = fixture();
+        let pens = PenPalette::new(snap.pens.presets()[1..].to_vec(), 2).unwrap();
+        let form = Form { kind: FormKind::Pen(pens), text: vec![] };
+        let narrow = [96, 120, 144, 168, 192].map(|dpi| (dpi, Metrics::new(dpi).px(320), Metrics::new(dpi).px(180)));
+        for &(dpi, width, height) in SCREENS.iter().chain(&narrow) {
+            let m = Metrics::new(dpi);
+            let geometry = Geometry::new(m, width, height).unwrap();
+            let mut edits = Vec::new();
+            actions(|page| {
+                let mut panel = normal(&snap);
+                panel.ink_selected = true;
+                panel.form = Some(&form);
+                let chrome = panel.scene(geometry, page);
+                for name in ["Done", "Cancel"] {
+                    assert!(chrome.cells.iter().any(|c| c.text == name && c.action.is_some()));
+                }
+                for c in &chrome.cells {
+                    if c.action.is_some() { assert!(c.rect.w >= m.px(46)); }
+                    match c.action {
+                        Some(Act::Preset(edit)) => { assert!(!edits.contains(&edit)); edits.push(edit); }
+                        Some(Act::Confirm | Act::Cancel | Act::PanelPage(_)) | None => {}
+                        _ => panic!("a browser action escaped into the modal editor"),
+                    }
+                }
+                chrome
+            });
+            for pen in PENS { assert!(edits.contains(&Edit::Colour(pen.color))); }
+            for i in 0..MAX_PRESETS - 1 { assert!(edits.contains(&Edit::Select(i))); }
+            // Colours, fine/coarse RGB, kind and width, management, and every slot.
+            assert_eq!(edits.len(), 24 + 12 + 4 + 4 + MAX_PRESETS - 1);
+        }
+    }
+
+    #[test]
+    fn preset_taps_edit_a_copy_until_done_and_reopen_in_order() {
+        let mut snap = fixture();
+        snap.pens = PenPalette::default();
+        let geometry = Geometry::new(Metrics::new(192), 2880, 1920).unwrap();
+        let browser = normal(&snap).scene(geometry, 0);
+        assert!(browser.cells.iter().any(|c| matches!(c.swatch, Some(Swatch::Line(rgb)) if rgb == PENS[0].color)));
+        let open = || Some(Form { kind: FormKind::Pen(snap.pens.clone()), text: vec![] });
+        let tap = |form: &mut Option<Form>, label: &str| {
+            let mut panel = normal(&snap);
+            panel.form = form.as_ref();
+            let chrome = panel.scene(geometry, 0);
+            let cell = chrome.cells.iter().find(|c| if label == "Blue" {
+                matches!(c.action, Some(Act::Preset(Edit::Colour(rgb))) if rgb == PENS[2].color)
+            } else { c.text == label }).unwrap();
+            let r = cell.rect;
+            let hit = chrome.hit((r.x + r.w / 2) as f64, (r.y + r.h / 2) as f64).unwrap();
+            match chrome.cells[hit].action {
+                Some(Act::Preset(edit)) => edit.apply(form.as_mut().unwrap()),
+                Some(Act::Cancel) => { form.take(); }
+                Some(Act::Confirm) => return Some(form.as_ref().unwrap().confirm().unwrap()),
+                _ => panic!("unexpected tap on {label}"),
+            }
+            None
+        };
+        let mut form = open();
+        for name in ["Add", "Blue", "+", "Highlighter", "Move right", "Cancel"] {
+            assert!(tap(&mut form, name).is_none());
+        }
+        assert!(form.is_none());
+        let mut form = open();
+        for name in ["Add", "Blue", "✓", "+16", "+", "Highlighter", "Move right", "Move left", "Move left", "Add", "Remove", "H1"] {
+            assert!(tap(&mut form, name).is_none());
+        }
+        let mut panel = normal(&snap);
+        panel.form = form.as_ref();
+        let preview = panel.scene(geometry, 0);
+        assert_eq!(preview.cells[0].text, "H1/11");
+        assert!(matches!(preview.cells[0].swatch, Some(Swatch::Tile([53, 71, 128]))));
+        let Some(LibraryAction::SetPens { pens }) = tap(&mut form, "Done") else { panic!() };
+        let setting = pens.encode();
+        assert!(setting.starts_with("v1:"));
+        let reopened = PenPalette::decode(&setting).unwrap();
+        assert_eq!(reopened.selected(), 0);
+        assert_eq!(&reopened.presets()[1..], PenPalette::default().presets());
+        assert_eq!(*reopened.active_pen(), Pen { kind: PenKind::Highlighter, color: [78, 120, 248], width_mm: 0.4 });
+    }
+
+    #[test]
+    fn preset_limits_and_custom_widths_survive_other_edits() {
+        let pen = Pen { kind: PenKind::Pen, color: [0, 1, 255], width_mm: 0.37123 };
+        let mut form = Form { kind: FormKind::Pen(PenPalette::new(vec![pen.clone()], 0).unwrap()), text: vec![] };
+        for edit in [Edit::Remove, Edit::Move(1), Edit::Width(0.0), Edit::Width(MAX_WIDTH_MM + 1.0)] {
+            edit.apply(&mut form);
+        }
+        for _ in 0..MAX_PRESETS { Edit::Add.apply(&mut form); }
+        let LibraryAction::SetPens { pens } = form.confirm().unwrap() else { panic!() };
+        assert_eq!(pens.presets(), vec![pen; MAX_PRESETS]);
+        assert_eq!(pens.selected(), MAX_PRESETS - 1);
+        for (limit, label) in [(MIN_WIDTH_MM, "−"), (MAX_WIDTH_MM, "+")] {
+            Edit::Width(limit).apply(&mut form);
+            let snap = fixture();
+            let mut panel = normal(&snap);
+            panel.form = Some(&form);
+            let chrome = panel.scene(Geometry::new(Metrics::new(96), 640, 800).unwrap(), 0);
+            assert!(chrome.cells.iter().any(|c| c.text == label && c.action.is_none()));
         }
     }
 

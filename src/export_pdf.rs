@@ -2,8 +2,10 @@
 use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
 use crate::export_layout::{ExportError, ExportPlan, Limit, SheetLayout};
 use crate::ink::{radius, Sample, Stroke};
-use crate::model::Lines;
+use crate::image_asset::Picture;
+use crate::model::{Id, Lines};
 use std::fmt::{self, Write};
+use std::sync::Arc;
 
 const MAX_PDF_BYTES: usize = 448 * 1024 * 1024; // fine A4 ink can take ~400 bytes per sample
 const HEADER: &[u8] = b"%PDF-1.4\n%\xd0\xd4\xc5\xd8\n";
@@ -19,8 +21,15 @@ const PATH_TOLERANCE: f64 = 0.015;
 // The plan already bounds the number of sheets, strokes and samples. Only the serialized
 // bytes need a separate cap; no intermediate content streams or geometry buffers.
 pub fn encode_pdf(plan: &ExportPlan) -> Result<Vec<u8>, ExportError> {
+    encode_with_pictures(plan, |_, _| None)
+}
+
+pub(crate) fn encode_with_pictures(
+    plan: &ExportPlan,
+    mut load: impl FnMut(Id, Id) -> Option<Arc<Picture>>,
+) -> Result<Vec<u8>, ExportError> {
     let mut buffer = Buffer::default();
-    match encode(plan, &mut buffer) {
+    match encode(plan, &mut buffer, &mut load) {
         Ok(()) => Ok(buffer.bytes),
         Err(_) => Err(buffer
             .failure
@@ -71,7 +80,7 @@ fn long_highlight(s: &Stroke) -> bool {
     s.highlighter && s.samples.len() > SAMPLES_PER_FILL
 }
 
-fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
+fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> Option<Arc<Picture>>) -> fmt::Result {
     let sheets = plan.sheets().len();
     let mut next = HOUSE_OBJECTS + 1;
     let mut page_ids = Vec::with_capacity(sheets);
@@ -161,7 +170,10 @@ fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
         }
         for image in plan.sheet_images(i) {
             out.object(&mut offsets)?;
-            let p = &image.picture;
+            let Some(p) = image.picture.clone().or_else(|| load(sheet.page_id, image.asset)) else {
+                out.failure = Some(ExportError::InvalidPage { page_id: sheet.page_id });
+                return Err(fmt::Error);
+            };
             writeln!(out, "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream",
                 p.width(), p.height(), p.pixels().len() * 3)?;
             out.add(p.pixels().as_flattened())?;

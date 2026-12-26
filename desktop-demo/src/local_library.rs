@@ -616,7 +616,7 @@ pub fn validate(request: RequestedLibrary) -> Check<LocalLibrary> {
     )?;
     check_acl(&marker, &ids, acl::Place::PrivateFile)?;
     marker.try_lock().map_err(|_| {
-        "Another demo is using this directory, or the ownership lock is unavailable"
+        "NightInk is already open or still finishing a PDF. Wait a few seconds and start it again."
     })?;
     if !fresh {
         let mut bytes = Vec::new();

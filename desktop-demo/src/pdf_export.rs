@@ -1,35 +1,49 @@
-//! One current-page export at a time. Neither the editor nor the window waits on PDF I/O.
+//! One PDF export at a time. Neither the editor nor the window waits on PDF I/O.
 use crate::demo_adapter::DesktopPort;
 use crate::demo_lifecycle::Life;
-use nightink::export_layout::{ExportError, Limit};
+use nightink::demo_bridge::PdfCollection;
+use nightink::export_layout::{ExportError, ExportPlan};
 use nightink::export_pdf::encode_pdf;
+use nightink::model::Id;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+enum Source {
+    Page((String, Arc<ExportPlan>)),
+    Collection(PdfCollection),
+}
+
+enum Update {
+    Pages(usize),
+    Done(String),
+}
+
 #[derive(Default)]
 pub struct PdfExport {
-    result: Option<Receiver<String>>,
+    active: Option<(Receiver<Update>, thread::JoinHandle<()>)>,
     status: String,
     updated: Option<Instant>,
 }
 
 impl PdfExport {
     #[cfg(all(windows, feature = "nightink_demo"))]
-    pub(crate) fn start(&mut self, life: &mut Life<impl DesktopPort>, generation: u64) {
-        self.start_with(life, generation, save_profile);
+    pub(crate) fn start(&mut self, life: &mut Life<impl DesktopPort>, generation: u64, root: Option<Id>) {
+        self.start_with(life, generation, root, save_profile);
     }
 
     pub(crate) fn start_with(
         &mut self,
         life: &mut Life<impl DesktopPort>,
         generation: u64,
+        root: Option<Id>,
         save: impl FnOnce(&str, &[u8]) -> Result<String, String> + Send + 'static,
     ) {
-        if self.result.is_some() {
+        if self.active.is_some() {
             return;
         }
         self.updated = Some(Instant::now());
@@ -37,8 +51,12 @@ impl PdfExport {
             self.status = "Wait for the page to save, then retry".into();
             return;
         }
-        let (name, plan) = match life.transport().pdf_page(generation) {
-            Ok(page) => page,
+        let source = match root {
+            Some(id) => life.transport().pdf_collection(generation, id).map(Source::Collection),
+            None => life.transport().pdf_page(generation).map(Source::Page),
+        };
+        let source = match source {
+            Ok(source) => source,
             Err(why) => {
                 self.status = why.into();
                 return;
@@ -48,34 +66,49 @@ impl PdfExport {
         let worker = thread::Builder::new()
             .name("nightink-pdf".into())
             .spawn(move || {
-                let message = match encode_pdf(&plan) {
-                    Ok(bytes) => match save(&name, &bytes) {
-                        Ok(file) => format!("Saved to NightInkExports\\{file}"),
-                        Err(why) => why,
-                    },
-                    Err(ExportError::Limit(Limit::InkGeometry)) => {
-                        "Ink too small at PDF scale".into()
-                    }
-                    Err(_) => "Page too large to export as PDF".into(),
+                let export = || {
+                    let (name, bytes) = match source {
+                        Source::Page((name, plan)) => (name, encode_pdf(&plan).map_err(ExportError::pdf_message)?),
+                        Source::Collection(collection) => {
+                            let (name, plan) = collection.plan()?;
+                            if plan.pages().len() > 1 {
+                                let _ = send.send(Update::Pages(plan.pages().len()));
+                            }
+                            (name, plan.encode_pdf()?)
+                        }
+                    };
+                    save(&name, &bytes).map(|file| format!("Saved to NightInkExports\\{file}"))
                 };
-                let _ = send.send(message);
+                let _ = send.send(Update::Done(export().unwrap_or_else(|why| why)));
             });
-        if worker.is_ok() {
-            self.status = "Exporting PDF…".into();
-            self.result = Some(receive);
+        if let Ok(worker) = worker {
+            self.status = if root.is_some() { "Exporting pages to PDF…" } else { "Exporting PDF…" }.into();
+            self.active = Some((receive, worker));
         } else {
             self.status = "Could not start PDF export".into();
         }
     }
 
+    /// Only the launcher waits, after a verified editor close. Export failure is not
+    /// an ink failure; the worker owns its read snapshot and needs no UI or owner reply.
+    pub(crate) fn finish_after_save(self) {
+        if let Some((_, worker)) = self.active {
+            let _ = worker.join();
+        }
+    }
+
     pub(crate) fn status(&mut self) -> &str {
-        if let Some(result) = &self.result {
+        if let Some((result, _)) = &self.active {
             self.status = match result.try_recv() {
-                Ok(message) => message,
+                Ok(Update::Done(message)) => message,
+                Ok(Update::Pages(n)) => {
+                    self.status = format!("Exporting {n} pages…");
+                    return &self.status;
+                }
                 Err(TryRecvError::Disconnected) => "PDF export stopped before completion".into(),
                 Err(TryRecvError::Empty) => return &self.status,
             };
-            self.result = None;
+            self.active = None;
             self.updated = Some(Instant::now());
         } else if self
             .updated
@@ -168,6 +201,16 @@ fn save_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_or_panicked_export_does_not_prevent_clean_close() {
+        let idle = PdfExport::default();
+        assert!(idle.active.is_none());
+        idle.finish_after_save();
+        let (_, receive) = mpsc::channel();
+        let worker = thread::spawn(|| panic!("synthetic PDF failure"));
+        PdfExport { active: Some((receive, worker)), ..Default::default() }.finish_after_save();
+    }
 
     #[test]
     fn unicode_names_collisions_and_one_failed_write() {

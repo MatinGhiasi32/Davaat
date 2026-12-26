@@ -3,7 +3,7 @@
 
 use super::Viewport;
 use crate::export_layout::{
-    plan, EndGuide, ExportDocument, ExportMode, ExportPageInput, ExportPlan, MAX_ITEMS,
+    plan, DocumentBuilder, EndGuide, ExportMode, ExportPlan, MAX_ITEMS,
     MAX_SAMPLES_PER_STROKE, MAX_TOTAL_SAMPLES,
 };
 use crate::model::{Id, Item, PageStyle};
@@ -120,12 +120,10 @@ impl Input {
             .try_reserve_exact(self.items.len())
             .map_err(|_| TOO_LARGE)?;
         items.extend(self.items.iter().map(|item| item.as_ref().clone()));
-        let doc = ExportDocument::with_pictures(&[ExportPageInput {
-            page_id: self.id,
-            style: &self.style,
-            items: &items,
-        }], &self.pictures)
-        .map_err(describe)?;
+        let doc = DocumentBuilder::default()
+            .push_page(self.id, &self.style, &items, Some(&self.pictures))
+            .and_then(DocumentBuilder::finish)
+            .map_err(describe)?;
         let output = plan(&doc, ExportMode::A4).map_err(describe)?;
         Ok(Planned {
             guides: PageGuides::from_plan(&output, self.id).ok_or(UNAVAILABLE)?,
@@ -292,6 +290,7 @@ fn drive(mailbox: &Mailbox) {
 
 #[cfg(test)]
 mod tests {
+    use crate::export_layout::{ExportDocument, ExportPageInput};
     use super::*;
     use crate::ink::{Sample, Stroke};
     use crate::model::{encode_body, Body};

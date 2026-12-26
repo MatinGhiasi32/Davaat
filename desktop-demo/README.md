@@ -15,7 +15,7 @@ The standalone package keeps the demo separate from NightInk’s legacy pen/grap
 
 ## Pens and library
 
-The left panel has editable colour/width presets, including translucent highlighters. Click or tap a preset to select it; **Edit preset** accepts `#RRGGBB WIDTH p` for a pen or `#RRGGBB WIDTH h` for a highlighter, with width in millimetres. A keyboard is required to enter names and preset values. Use Ctrl+A to replace the field and the painted Confirm or Cancel control. The selection and presets are saved in the current demo library; old ink keeps its original style.
+Tap a preset to select it. Tap **Edit preset** to choose **Pen** or **Highlighter**, change width with **−** and **+**, and pick a colour or adjust red, green and blue. You can also add, remove and reorder presets. Tap **Done** to save in this library or **Cancel** to discard changes. Existing ink keeps its original style. Use the keyboard to type names.
 
 Open a notebook, then a section, then a page. **New** creates a child at the current level; open a newly made page to write on it. Use **Manage** to rename, move or delete an item. For a move, browse to the destination and choose **Before** or **Move here at end**; choosing a position in the same list reorders it. Delete is recoverable from the **Recycle bin**, not permanent. Empty notebooks or sections are allowed, but the demo will not delete the last usable page. If the active page is deleted, the first remaining usable page becomes active. Only a verified original-owner save changes page or preset, and a switch needs a new displayed frame before drawing. Tap **Paper** to cycle the open page through ruled, grid and blank. Undo/redo works for ink and paper, not management or preset changes.
 
@@ -45,7 +45,9 @@ Faint dashed lines show where the A4 PDF planner ends each sheet, including the 
 
 Choose **Export PDF** at the top of the panel to save the **open page**, including ink outside the window. If necessary use **Panel back** first. The dark A4 PDF follows the dashed page breaks; panning and zooming do not change it. Finish the last stroke and let it save first. You can keep writing while the PDF is made; later strokes are not part of that copy.
 
-Watch the window title for **Saved to NightInkExports\…** or an error. Wait for confirmation before closing. Find the file in `%USERPROFILE%\NightInkExports` under the page name and Windows local date and time. A number is added when needed; earlier PDFs are not replaced.
+To export a section or notebook, choose **Manage** beside its name, then **Export PDF** next to **Delete**. The top button (**Export page**) still saves only the open page. One dark A4 PDF includes all its pages in library order, including blank pages and subpages but not deleted pages. Each page starts on a new sheet. If the notebook is too large, export sections separately.
+
+Watch the window title for **Saved to NightInkExports\…** or an error. If you close the window during export, NightInk saves your ink first, then finishes the PDF before exiting. Find the file in `%USERPROFILE%\NightInkExports` under the page, section or notebook name and Windows local date and time. A number is added when needed; earlier PDFs are not replaced.
 
 Normal close waits for the original writer, exact SQLite proof, and a clean owner result. If it says close is blocked, do not assume the edit was saved. Ctrl+Shift+Q requests a **nonclean** handoff. If a stroke is still in progress, finish it or explicitly cancel with Esc before retrying. If a preview was cancelled on input loss, acknowledge it with Esc first. An incomplete preview is not a completed edit and is never handed off or saved.
 

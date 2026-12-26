@@ -199,6 +199,11 @@ impl Db {
         Db::open_with(path, &file_name(path)?, 0x2)
     }
 
+    /// READONLY with normal SQLite locking: includes committed WAL data during editing.
+    pub(crate) fn open_reader(path: &Path) -> Result<Db> {
+        Db::open_with(path, &file_name(path)?, 0x1)
+    }
+
     /// Opens a file only to read it. Nothing on disk changes: no lock, no "-wal" or "-shm" file next to it. In
     /// return it does not see changes that are still in a "-wal" file, and nobody else may be writing.
     ///

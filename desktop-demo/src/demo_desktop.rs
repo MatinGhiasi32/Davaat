@@ -5,7 +5,7 @@ use crate::defaults::PAGE;
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::{Bitmap, Error as BitmapError, GuideRows, Renderer, BASE_PAGE_SCALE, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
-use crate::demo_ui::{Act, Box2, Chrome, Form, FormKind, Geometry, Metrics, Panel, ROWS};
+use crate::demo_ui::{Act, Box2, Chrome, Form, FormKind, Geometry, Metrics, Panel, Swatch, ROWS};
 use crate::demo_lifecycle::SelectionAction;
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Hold, Kind, Life, Loss, Missed, Notice, Owner, PaintProbe, PaintTag, PenDownVeto, PenFailure, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
 use crate::demo_view::{ViewSample, Viewport};
@@ -16,7 +16,7 @@ use crate::demo_lifecycle::control_list::{ControlList, ListReply};
 use nightink::demo_bridge::{LibraryResult, TryError};
 use nightink::demo_presets::PenPalette;
 use nightink::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryRow, Placement, MAX_LIBRARY_NAME_BYTES};
-use nightink::model::{hex, unhex, Id, Pen, PenKind};
+use nightink::model::Id;
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -117,17 +117,6 @@ impl Browser {
     }
 }
 
-fn parse_preset(palette: &PenPalette, text: &str) -> Option<PenPalette> {
-    let mut fields = text.split_whitespace();
-    let color = unhex(fields.next()?)?;
-    let width_mm = fields.next()?.parse().ok()?;
-    let kind = match fields.next()? { "p" => PenKind::Pen, "h" => PenKind::Highlighter, _ => return None };
-    if fields.next().is_some() { return None; }
-    let mut pens = palette.presets().to_vec();
-    pens[palette.selected()] = Pen { kind, color, width_mm };
-    PenPalette::new(pens, palette.selected())
-}
-
 /// The ordinary ink decoder deliberately omits out-of-contact points. Controls additionally
 /// require a verified Up position, never a guess from Down or the last sample. Re-read only
 /// this already retrieved pointer and compare its full occurrence identity.
@@ -165,7 +154,7 @@ fn library_error(error: &LibraryError) -> &'static str {
 
 #[must_use = "OwnerRequired keeps all unsaved custody; do not exit or drop it"]
 pub enum RunExit<P: DesktopPort> {
-    Clean(P),
+    Clean(P, crate::pdf_export::PdfExport),
     OwnerRequired { detail: &'static str, custody: Owner<P> },
 }
 
@@ -279,7 +268,7 @@ pub(crate) fn run<P: DesktopPort>(port: P) -> RunExit<P> {
     };
     match end {
         End::Clean => match shell.life.take_clean() {
-            Ok(port) => RunExit::Clean(port),
+            Ok(port) => RunExit::Clean(port, shell.pdf),
             Err(life) => RunExit::OwnerRequired {
                 detail: "Clean-close invariant not satisfied", custody: life.into_owner(ExitReason::LoopFailed),
             },
@@ -468,13 +457,13 @@ impl<P: DesktopPort> Shell<P> {
                 FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent)))),
             _ => false,
         } { return; }
-        if !matches!(action, Act::ExportPdf) { self.browser.status = ""; }
+        if !matches!(action, Act::ExportPdf(_)) { self.browser.status = ""; }
         let mut mutation = None;
         match action {
             Act::History(_) | Act::PanelPage(_) => unreachable!("handled above"),
-            Act::ExportPdf => {
+            Act::ExportPdf(root) => {
                 // No chrome redraw: exporting must not invalidate the next pen contact.
-                self.pdf.start(&mut self.life, hit.tag.generation);
+                self.pdf.start(&mut self.life, hit.tag.generation, root);
                 return;
             }
             Act::Books => { self.browser.chain.clear(); self.browser.trash = false; self.browser.clear_list(0); self.browser.panel_page = 0; }
@@ -529,20 +518,13 @@ impl<P: DesktopPort> Shell<P> {
                 self.life.eraser_selected = false;
                 mutation = Some(LibraryAction::SelectPen { slot });
             }
-            Act::EditPen => {
-                let pen = palette.active_pen();
-                self.browser.form(FormKind::Pen, &format!("#{} {} {}", hex(pen.color), pen.width_mm, if pen.kind == PenKind::Pen { 'p' } else { 'h' }));
-                self.browser.status = "Ctrl+A to replace the field";
-            }
+            Act::EditPen => self.browser.form(FormKind::Pen(palette), ""),
+            Act::Preset(edit) => if let Some(form) = self.browser.form.as_mut() { edit.apply(form); },
             Act::Confirm => if let Some(form) = self.browser.form.as_ref() {
-                let Ok(text) = String::from_utf16(&form.text) else { self.browser.status = "Text is not valid Unicode"; self.redraw_chrome(hwnd); return; };
-                mutation = match form.kind {
-                    FormKind::New(kind, parent) => Some(LibraryAction::Create { kind, parent, name: text, placement: Placement::End }),
-                    FormKind::Rename(id) => Some(LibraryAction::Rename { id, name: text }),
-                    FormKind::Delete(id) => Some(LibraryAction::SoftDelete { id }),
-                    FormKind::Pen => parse_preset(&palette, &text).map(|pens| LibraryAction::SetPens { pens }),
-                };
-                if mutation.is_none() { self.browser.status = "Enter a valid #RRGGBB width in mm and p or h"; }
+                match form.confirm() {
+                    Ok(action) => mutation = Some(action),
+                    Err(message) => self.browser.status = message,
+                }
             },
         }
         if let Some(action) = mutation {
@@ -748,7 +730,7 @@ impl<P: DesktopPort> Shell<P> {
             }
             WM_CHAR if self.browser.form.is_some() && self.life.close() == Close::Open && !self.browser.action_pending => {
                 let unit = msg.wParam.0 as u16;
-                if let Some(form) = self.browser.form.as_mut().filter(|f| !matches!(f.kind, FormKind::Delete(_))) {
+                if let Some(form) = self.browser.form.as_mut().filter(|f| matches!(f.kind, FormKind::New(..) | FormKind::Rename(_))) {
                     if unit == 8 {
                         if form.text.pop().is_some_and(|u| (0xdc00..=0xdfff).contains(&u))
                             && form.text.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) { form.text.pop(); }
@@ -1436,14 +1418,23 @@ fn draw_chrome(hdc: HDC, brush: HBRUSH, chrome: &Chrome) -> Result<(), ()> {
     if unsafe { SetBkMode(hdc, TRANSPARENT) } == 0 { return Err(()); }
     for cell in &chrome.cells {
         if cell.action.is_some() { solid(hdc, brush, &rect(cell.rect), [57,63,74])?; }
-        if let Some(color) = cell.swatch {
+        let mut foreground = [239,240,244];
+        if let Some(swatch) = cell.swatch {
             let inset = m.px(2);
-            solid(hdc, brush, &rect(Box2 { x: cell.rect.x + inset, y: cell.rect.y + inset, w: cell.rect.w - 2 * inset, h: m.px(4) }), color)?;
+            let (color, h) = match swatch {
+                Swatch::Line(c) => (c, m.px(4)),
+                Swatch::Tile(c) => {
+                    let [r, g, b] = c.map(u16::from);
+                    foreground = if 3 * r + 6 * g + b >= 1280 { [0; 3] } else { [255; 3] };
+                    (c, cell.rect.h - 2 * inset)
+                }
+            };
+            solid(hdc, brush, &rect(Box2 { x: cell.rect.x + inset, y: cell.rect.y + inset, w: cell.rect.w - 2 * inset, h }), color)?;
         }
         if cell.text.is_empty() { continue; }
         let mut text: Vec<u16> = cell.text.encode_utf16().collect();
         let mut text_rect = rect(cell.rect); text_rect.left += m.px(4); text_rect.right -= m.px(3);
-        if unsafe { SetTextColor(hdc, rgb([239,240,244])) }.0 == u32::MAX ||
+        if unsafe { SetTextColor(hdc, rgb(foreground)) }.0 == u32::MAX ||
             unsafe { DrawTextW(hdc, &mut text, &mut text_rect, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS) } == 0
         { return Err(()); }
     }

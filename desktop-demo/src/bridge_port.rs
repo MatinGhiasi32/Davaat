@@ -795,6 +795,10 @@ impl DesktopPort for BridgePort {
         let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
         self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")?.pdf_page()
     }
+    fn pdf_collection(&mut self, generation: u64, root: nightink::model::Id) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
+        let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
+        self.bridge.try_pdf_collection(tag, root, self.now()).map_err(|_| "Wait for the page to save, then retry")
+    }
     fn images(&self, navigating: bool) -> &[nightink::image_asset::PlacedImage] {
         let frame = if navigating { self.bridge.prepared_view() } else { self.bridge.frame() };
         frame.map_or(&[], |f| &f.images)
@@ -1269,7 +1273,7 @@ mod admission_tests {
         let mut export = PdfExport::default();
         let (started, ready) = mpsc::channel();
         let (release, held) = mpsc::channel();
-        export.start_with(&mut life, 1, move |_, bytes| {
+        export.start_with(&mut life, 1, None, move |_, bytes| {
             started.send(()).unwrap();
             held.recv_timeout(Duration::from_secs(8)).unwrap();
             assert_eq!(bytes, nightink::export_pdf::encode_pdf(&before).unwrap());
@@ -1298,6 +1302,136 @@ mod admission_tests {
         wait(|| (!export.status().starts_with("Exporting")).then_some(()));
         assert_eq!(export.status(), "Saved to NightInkExports\\First.pdf");
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
+    }
+
+    #[test]
+    fn pdf_collection_never_saves_a_prefix_or_mutates_the_library() {
+        use crate::demo_lifecycle::Life;
+        use crate::pdf_export::PdfExport;
+        use nightink::export_layout::MAX_LOGICAL_PAGES;
+        let tmp = Temp::new();
+        let path = tmp.path();
+        let editor = Editor::open(&path, 0).unwrap();
+        assert!(matches!(editor.close(0), CloseOutcome::Closed(r) if r.clean()));
+        let db = Db::open_existing(&path).unwrap();
+        let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+        let section = db.int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+        db.exec(&format!("INSERT INTO node VALUES
+            (100,{book},2,'Broken',1,0,'',0,0,NULL,''),
+            (101,100,3,'Blank',0,0,'',0,0,NULL,''),
+            (102,100,3,'Broken',1,0,'',0,0,NULL,''),
+            (103,{book},2,'Empty',2,0,'',0,0,NULL,''),
+            (104,{book},2,'Large',3,0,'',0,0,NULL,''),
+            (105,{section},3,'Blank',1,0,'',0,0,NULL,'');
+            INSERT INTO item VALUES(200,102,1,1,0,0,1,1,0,NULL,0,x'FF');
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<{MAX_LOGICAL_PAGES})
+            INSERT INTO node SELECT 300+i,104,3,'',i,0,'',0,0,NULL,'' FROM n")).unwrap();
+        drop(db);
+        let (mut port, owner) = open(&path);
+        let (paint, _, _) = frame(&mut port, 1, 800);
+        assert!(port.commit_presentation(paint));
+        let mut life = Life::new(port.scope().unwrap(), Viewport::new(4.0 / 3.0, 0.0).unwrap(), port);
+        life.show(1);
+        let mut export = PdfExport::default();
+        let db = Db::open_existing(&path).unwrap();
+        let version = || db.int("PRAGMA data_version", &[]).unwrap().unwrap();
+        let before = version();
+        for (root, message) in [(100, "Page 2 could not be read or drawn".to_owned()),
+                                (103, "This section has no pages".into()),
+                                (104, format!("PDF limit: {MAX_LOGICAL_PAGES} pages; export pages separately"))] {
+            export.start_with(&mut life, 1, Some(root), |_, _| panic!("must never attempt a write"));
+            wait(|| (!export.status().starts_with("Exporting")).then_some(()));
+            assert_eq!(export.status(), message);
+        }
+        export.start_with(&mut life, 1, Some(section), |title, bytes| {
+            assert_eq!(title, "Notes");
+            assert!(String::from_utf8_lossy(bytes).contains("/Count 2 "));
+            Ok("Notes.pdf".into())
+        });
+        let mut saw_count = false;
+        wait(|| {
+            let status = export.status();
+            saw_count |= status == "Exporting 2 pages…";
+            (!status.starts_with("Exporting")).then_some(())
+        });
+        assert_eq!(export.status(), "Saved to NightInkExports\\Notes.pdf");
+        assert!(saw_count);
+        assert_eq!(version(), before);
+        close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
+    }
+
+    #[test]
+    fn normal_close_saves_ink_before_waiting_for_a_large_pdf() {
+        use crate::demo_lifecycle::Life;
+        use crate::pdf_export::PdfExport;
+        use nightink::model::{encode_ink, Item};
+        use std::io::Write;
+        use std::sync::mpsc;
+        let tmp = Temp::new();
+        let path = tmp.path();
+        let editor = Editor::open(&path, 0).unwrap();
+        assert!(matches!(editor.close(0), CloseOutcome::Closed(r) if r.clean()));
+        let db = Db::open_existing(&path).unwrap();
+        let section = db.int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+        db.run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<39)
+            INSERT INTO node SELECT 100+i,?,3,'',i,0,'',0,0,NULL,'' FROM n", &[section.into()]).unwrap();
+        let item = Item::ink(1, 1, mark((0..32).map(|k| 90. + 10. * k as f32)));
+        let b = item.bounds;
+        let data = encode_ink(item.stroke().unwrap());
+        db.run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<12)
+            INSERT INTO item SELECT id*100+i,id,1,i,?,?,?,?,0,NULL,0,? FROM node,n WHERE id BETWEEN 101 AND 139",
+            &[f64::from(b.x0).into(), f64::from(b.y0).into(), f64::from(b.x1).into(),
+              f64::from(b.y1).into(), data.as_slice().into()]).unwrap();
+        drop(db);
+        let (mut port, owner) = open(&path);
+        let (paint, _, _) = frame(&mut port, 1, 800);
+        assert!(port.commit_presentation(paint));
+        let mut life = Life::new(port.scope().unwrap(), Viewport::new(4.0 / 3.0, 0.0).unwrap(), port);
+        life.show(1);
+        let mut export = PdfExport::default();
+        let (halfway, written) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let file = tmp.0.join("Notes.pdf");
+        let output = file.clone();
+        export.start_with(&mut life, 1, Some(section), move |_, bytes| {
+            let mut f = std::fs::File::create_new(output).unwrap();
+            let (head, tail) = bytes.split_at(bytes.len() / 2);
+            f.write_all(head).unwrap();
+            halfway.send(bytes.len()).unwrap();
+            paused.recv_timeout(Duration::from_secs(8)).unwrap();
+            f.write_all(tail).unwrap();
+            f.sync_all().unwrap();
+            Ok("Notes.pdf".into())
+        });
+
+        // The original owner must settle the next edit and close without waiting on the PDF.
+        let port = life.transport();
+        let edit = ticket(port, 1);
+        assert!(port.try_begin_contact(edit.token, 1));
+        wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
+        assert_eq!(port.try_submit(edit, &Edit::Ink(mark([150.0]))), Submit::Queued);
+        assert_eq!(ack(port), Ack::Offer(edit, Disposition::Adopted));
+        port.set_test_time(1_000);
+        assert_eq!(ack(port), Ack::Durable(edit));
+        life.begin_dispatch(true, false);
+        life.end_dispatch(true, false);
+        close(life.take_clean().ok().unwrap(), owner);
+        let size = written.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), (size / 2) as u64);
+        let reopened = Editor::open(&path, 13_000).unwrap();
+        assert_eq!(reopened.ink().len(), 1);
+        assert_eq!(reopened.ink()[0].stroke.samples[0].x, 150.);
+        assert!(matches!(reopened.close(13_001), CloseOutcome::Closed(r) if r.clean()));
+
+        let (finished, done) = mpsc::channel();
+        let launcher = std::thread::spawn(move || { export.finish_after_save(); finished.send(()).unwrap(); });
+        assert_eq!(done.recv_timeout(Duration::from_millis(25)), Err(mpsc::RecvTimeoutError::Timeout));
+        resume.send(()).unwrap();
+        launcher.join().unwrap();
+        let bytes = std::fs::read(file).unwrap();
+        assert_eq!(bytes.len(), size);
+        assert!(bytes.starts_with(b"%PDF-1.4") && bytes.ends_with(b"%%EOF\n"));
+        assert!(String::from_utf8_lossy(&bytes).contains("/Count 40 "));
     }
 
     #[test]
