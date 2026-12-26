@@ -1,6 +1,6 @@
 //! All editor taps change a private draft. In particular, picking a slot here must never
 //! dispatch the browser's Pen action, which can recolour a lasso selection.
-use super::{Act, Form, FormKind, Row, Swatch, BUTTON_H};
+use super::{Act, Form, FormKind, Role, Row, Swatch, BUTTON_H};
 use nightink::defaults::{PAGE, PENS};
 use nightink::demo_presets::{PenPalette, MAX_PRESETS, MAX_WIDTH_MM, MIN_WIDTH_MM};
 use nightink::model::{hex, PenKind, HIGHLIGHT_ALPHA};
@@ -39,9 +39,11 @@ impl Edit {
 }
 
 impl Row {
-    fn tile(&mut self, x: i32, width: i32, color: [u8; 3], text: &str, action: Option<Edit>) {
-        self.put(x, x + width, text, action.map(Act::Preset));
-        self.cells.last_mut().expect("new tile").swatch = Some(Swatch::Tile(color));
+    fn tile(&mut self, x: i32, width: i32, color: [u8; 3], text: &str, action: Option<Edit>, selected: bool) {
+        let tile = self.label(x, x + width, text, Role::Tile);
+        tile.action = action.map(Act::Preset);
+        tile.selected = selected;
+        tile.swatch = Some(Swatch::Tile(color));
     }
 }
 
@@ -56,20 +58,20 @@ pub(super) fn rows(header: &mut Row, draft: &PenPalette) -> Vec<Row> {
         let a = (HIGHLIGHT_ALPHA * 100.0).round() as u16;
         std::array::from_fn(|k| ((u16::from(pen.color[k]) * a + u16::from(PAGE[k]) * (100 - a) + 50) / 100) as u8)
     } else { pen.color };
-    header.tile(8, 102, preview, &format!("{}{}/{n}", if marker { "H" } else { "P" }, i + 1), None);
-    header.put(116, 230, format!("#{}", hex(pen.color)), None);
+    header.tile(8, 102, preview, &format!("{}{}/{n}", if marker { "H" } else { "P" }, i + 1), None, false);
+    header.label(116, 230, format!("#{}", hex(pen.color)), Role::Info);
     header.put(236, 316, "Done", Some(Act::Confirm));
     header.put(322, 416, "Cancel", Some(Act::Cancel));
 
     let mut kind = Row::new(BUTTON_H);
-    kind.put(8, 208, if marker { "Pen" } else { "* Pen" }, Some(Act::Preset(Edit::Kind(PenKind::Pen))));
-    kind.put(214, 416, if marker { "* Highlighter" } else { "Highlighter" }, Some(Act::Preset(Edit::Kind(PenKind::Highlighter))));
+    kind.put(8, 208, "Pen", Some(Act::Preset(Edit::Kind(PenKind::Pen)))).selected = !marker;
+    kind.put(214, 416, "Highlighter", Some(Act::Preset(Edit::Kind(PenKind::Highlighter)))).selected = marker;
     let mut width = Row::new(BUTTON_H);
     // A custom width from an older build stays exact until a width button is tapped.
     let smaller = WIDTHS.iter().copied().rev().find(|&v| v < pen.width_mm);
     let larger = WIDTHS.iter().copied().find(|&v| v > pen.width_mm);
     width.put(8, 78, "−", smaller.map(|v| Act::Preset(Edit::Width(v))));
-    width.put(84, 340, format!("Width: {} mm", pen.width_mm), None);
+    width.label(84, 340, format!("Width: {} mm", pen.width_mm), Role::Info);
     width.put(346, 416, "+", larger.map(|v| Act::Preset(Edit::Width(v))));
     let mut rows = vec![kind, width];
 
@@ -77,13 +79,13 @@ pub(super) fn rows(header: &mut Row, draft: &PenPalette) -> Vec<Row> {
     for group in colours.chunks(6) {
         let mut row = Row::new(BUTTON_H);
         for (col, &c) in group.iter().enumerate() {
-            row.tile(8 + col as i32 * 69, 63, c, if c == pen.color { "✓" } else { "" }, Some(Edit::Colour(c)));
+            row.tile(8 + col as i32 * 69, 63, c, if c == pen.color { "✓" } else { "" }, Some(Edit::Colour(c)), c == pen.color);
         }
         rows.push(row);
     }
     for (k, name) in ["R", "G", "B"].into_iter().enumerate() {
         let mut row = Row::new(BUTTON_H);
-        row.put(8, 98, format!("{name} {}", pen.color[k]), None);
+        row.label(8, 98, format!("{name} {}", pen.color[k]), Role::Info);
         for (x, delta) in [(104, -16), (183, -1), (262, 1), (341, 16)] {
             let mut c = pen.color;
             c[k] = c[k].saturating_add_signed(delta);
@@ -102,10 +104,9 @@ pub(super) fn rows(header: &mut Row, draft: &PenPalette) -> Vec<Row> {
         let mut row = Row::new(BUTTON_H);
         for (col, p) in pens.iter().enumerate() {
             let slot = group * 6 + col;
-            let selected = if i == slot { "*" } else { "" };
             let kind = if p.kind == PenKind::Highlighter { "H" } else { "" };
-            let label = format!("{selected}{kind}{}", slot + 1);
-            row.tile(8 + col as i32 * 69, 63, p.color, &label, Some(Edit::Select(slot)));
+            let label = format!("{kind}{}", slot + 1);
+            row.tile(8 + col as i32 * 69, 63, p.color, &label, Some(Edit::Select(slot)), slot == i);
         }
         rows.push(row);
     }

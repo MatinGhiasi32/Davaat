@@ -2149,7 +2149,7 @@ fn changing_paper_requires_paint_preserves_ink_and_survives_reopen() {
         let pixel = |x: usize, y: usize| &pixels[(96*y+x)*4..(96*y+x+1)*4];
         match expected {
             Grid => {
-                assert_eq!(pixel(33, 12), [0x57, 0x3b, 0x13, 0]);
+                assert_eq!(pixel(33, 12), [0x40, 0x3c, 0x30, 0]);
                 assert_eq!(pixel(12, 33), pixel(33, 12));
                 assert_eq!(pixel(37, 12), pixel(12, 12));
             }
@@ -2193,7 +2193,7 @@ fn spacing_is_one_undo_step_and_survives_paper_changes_and_reopen() {
         let paper = life.transport().paper();
         assert_eq!((paper.lines, paper.spacing), (lines, spacing));
         if action == Undo { assert_eq!(pixels, original); }
-        let rule = |x: usize, y: usize| pixels[(96*y+x)*4..(96*y+x+1)*4] == [0x57, 0x3b, 0x13, 0];
+        let rule = |x: usize, y: usize| pixels[(96*y+x)*4..(96*y+x+1)*4] == [0x40, 0x3c, 0x30, 0];
         for at in [24, 33, 42] {
             assert_eq!(rule(12, at), lines != Blank && at == spacing as usize);
             assert_eq!(rule(at, 12), lines == Grid && at == spacing as usize);

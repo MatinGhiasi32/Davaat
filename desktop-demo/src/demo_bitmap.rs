@@ -4,7 +4,7 @@
 //! highlighters. Binary coverage uses pixel centers; there is no production smoothing here.
 //! Highlighters blend once per stroke and all go behind opaque ink, including the draft overlay.
 
-use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_WIDTH_PT};
+use crate::defaults::{MARGIN_X_PT, PAGE, RULE_WIDTH_PT};
 use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
 use nightink::image_asset::{Picture, PlacedImage};
@@ -18,6 +18,8 @@ pub const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 pub use nightink::demo_bridge::{MAX_VISIBLE_SAMPLES as MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
 const MAX_BANDS: usize = 6; // includes the caller
 const MAX_INK_WIDTH_PT: f32 = 256.0;
+const SCREEN_RULE: [u8; 3] = [48, 60, 64];
+const SCREEN_MARGIN: [u8; 3] = [100, 70, 70];
 const PDF_END_COLOR: [u8; 3] = [67, 75, 92];
 const PDF_DASH: usize = 8;
 const PDF_DASH_PERIOD: usize = 14;
@@ -211,8 +213,8 @@ impl Band<'_> {
             pixels(margin_x - half_line, margin_x + half_line, w)
         } else { 0..0 };
         let paper = bgrx(PAGE);
-        let rule = bgrx(RULE);
-        let margin_color = bgrx(MARGIN);
+        let rule = bgrx(SCREEN_RULE);
+        let margin_color = bgrx(SCREEN_MARGIN);
         let on_rule = |scroll: f64, pixel: usize| {
             let pt = scroll + (pixel as f64 + 0.5) / scale;
             let phase = pt.rem_euclid(spacing) * scale;
@@ -1321,12 +1323,30 @@ mod tests {
         let frame = r.front().unwrap();
         assert_eq!((frame.width(), frame.height(), frame.stride(), frame.bytes().len()), (43, 40, 172, 6880));
         assert_eq!(pixel(&r, 12, 12), [0x1e, 0x1f, 0x20, 0]);
-        assert_eq!(pixel(&r, 12, 33), [0x57, 0x3b, 0x13, 0]);
-        assert_eq!(pixel(&r, 37, 33), [0, 0, 0x91, 0]);
+        assert_eq!(pixel(&r, 12, 33), [0x40, 0x3c, 0x30, 0]);
+        assert_eq!(pixel(&r, 37, 33), [0x46, 0x46, 0x64, 0]);
         assert!(frame.bytes().chunks_exact(4).all(|p| p[3] == 0));
         let expected = frame.bytes().to_vec();
         r.render(43, 40, view(0.0), &[], None).unwrap();
         assert_eq!(r.front().unwrap().bytes(), expected);
+    }
+
+    #[test]
+    fn quiet_screen_colours_leave_pdf_ruling_unchanged() {
+        use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        use nightink::model::PageStyle;
+        let mut r = Renderer::default();
+        r.render(43, 40, view(0.0), &[], None).unwrap();
+        assert_eq!(pixel(&r, 12, 33), bgrx([48, 60, 64]));
+        assert_eq!(pixel(&r, 37, 33), bgrx([100, 70, 70]));
+
+        let doc = ExportDocument::try_new(&[ExportPageInput {
+            page_id: 1, style: &PageStyle::default(), items: &[],
+        }]).unwrap();
+        let bytes = nightink::export_pdf::encode_pdf(&plan(&doc, ExportMode::A4).unwrap()).unwrap();
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("0.074509804 0.231372549 0.341176471 rg")); // #133B57
+        assert!(pdf.contains("0.568627451 0.000000000 0.000000000 rg")); // #910000
     }
 
     #[test]
@@ -1592,7 +1612,7 @@ mod tests {
         assert_eq!(pixel(&r, 11, 11), bgrx(INK));
         assert_eq!(pixel(&r, 0, 0), bgrx(INK));
         assert_eq!(pixel(&r, 63, 63), bgrx(INK));
-        assert_eq!(pixel(&r, 63, 0), bgrx(RULE));
+        assert_eq!(pixel(&r, 63, 0), bgrx(SCREEN_RULE));
         assert_eq!(pixel(&r, 0, 63), bgrx(PAGE));
     }
 
@@ -1639,8 +1659,8 @@ mod tests {
         let no_pressure = marker(&[a, Sample { p: 0.0, ..b }], 4.0, [200, 100, 20]);
         r.render(44, 40, view(0.0), &[&straight], None).unwrap();
         assert_eq!(pixel(&r, 12, 32), [26, 62, 108, 0]); // Page.
-        assert_eq!(pixel(&r, 12, 33), [57, 77, 100, 0]); // Rule.
-        assert_eq!(pixel(&r, 37, 33), [9, 45, 170, 0]); // Margin.
+        assert_eq!(pixel(&r, 12, 33), [44, 78, 116, 0]); // Rule.
+        assert_eq!(pixel(&r, 37, 33), [48, 84, 145, 0]); // Margin.
         assert_eq!(pixel(&r, 12, 31), [26, 62, 108, 0]); // Closed disk boundary.
         assert_eq!(pixel(&r, 12, 30), bgrx(PAGE));
         let expected = r.front().unwrap().bytes().to_vec();
@@ -1766,7 +1786,7 @@ mod tests {
         let outside = marker(&[pt(-extreme, -extreme, 0.5), pt(-extreme, extreme, 0.5)], 256.0, [0; 3]);
         let zoom = Viewport::new(MAX_SCALE, 0.0).unwrap();
         r.render(65, 65, zoom, &[&outside, &large, &right], None).unwrap();
-        assert_ne!(pixel(&r, 0, 0), bgrx(RULE));
+        assert_ne!(pixel(&r, 0, 0), bgrx(SCREEN_RULE));
         assert_ne!(pixel(&r, 63, 24), bgrx(PAGE));
         assert_ne!(pixel(&r, 64, 24), bgrx(PAGE));
         assert_ne!(pixel(&r, 64, 64), bgrx(PAGE));

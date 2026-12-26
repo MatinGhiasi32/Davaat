@@ -13,7 +13,7 @@ impl Panel<'_> {
         let (lasso, eraser) = self.tool_labels();
         if short {
             show.put(7, 78, "Show", Some(Act::TogglePanel));
-            if self.palette.is_some() { show.put(82, 153, lasso, Some(Act::Lasso)); }
+            if self.palette.is_some() { show.put(82, 153, lasso, Some(Act::Lasso)).selected = self.lasso.selected; }
         } else {
             show.put(7, 153, "Show panel", Some(Act::TogglePanel));
         }
@@ -34,12 +34,12 @@ impl Panel<'_> {
             out.push(y, pens);
         }
         let mut tools = Row::new(BUTTON_H);
-        tools.put(7, 153, eraser, Some(Act::Eraser));
+        tools.put(7, 153, eraser, Some(Act::Eraser)).selected = self.eraser.selected;
         y += pitch;
         out.push(y, tools);
         if !short {
             let mut select = Row::new(BUTTON_H);
-            select.put(7, 153, lasso, Some(Act::Lasso));
+            select.put(7, 153, lasso, Some(Act::Lasso)).selected = self.lasso.selected;
             y += pitch;
             out.push(y, select);
         }

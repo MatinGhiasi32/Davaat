@@ -5,7 +5,7 @@ use crate::defaults::PAGE;
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::{Bitmap, Error as BitmapError, GuideRows, Renderer, BASE_PAGE_SCALE, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
-use crate::demo_ui::{Act, Box2, Chrome, Form, FormKind, Geometry, Metrics, Panel, Swatch, ROWS};
+use crate::demo_ui::{Act, Box2, CellPaint, Chrome, Form, FormKind, Geometry, Metrics, Panel, Role, Status, Swatch, ROWS};
 use crate::demo_lifecycle::{Eraser, Lasso, SelectionAction};
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Kind, Life, Owner, PaintProbe, PaintTag, PenDownVeto, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
 use crate::demo_view::{ViewSample, Viewport};
@@ -13,7 +13,7 @@ use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePain
 use crate::demo_ui::paint::{Damage, PanelPaint};
 use crate::view_navigation::{bookmark, Limits, Navigation, Point, TouchPhase};
 use crate::demo_lifecycle::{PaintHit, Surface};
-use crate::demo_lifecycle::control_list::{action_status, library_error, ControlList, ListReply};
+use crate::demo_lifecycle::control_list::{action_status, ControlList, ListReply};
 use nightink::demo_bridge::{LibraryResult, TryError};
 use nightink::demo_presets::PenPalette;
 use nightink::export_layout::ExportMode;
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{
     GetStockObject, GetUpdateRect, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FW_NORMAL,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    SetBkMode, SetDCBrushColor, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+    SetBkMode, SetDCBrushColor, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
     StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DC_BRUSH, DIB_RGB_COLORS, GDI_ERROR,
     HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
@@ -71,8 +71,8 @@ struct Browser {
     selected: Option<LibraryRow>,
     moving: Option<LibraryRow>,
     form: Option<Form>,
-    status: &'static str,
-    query_status: &'static str,
+    status: Status,
+    query_status: Status,
 }
 impl Browser {
     fn parent(&self) -> Option<Id> { self.chain.last().map(|row| row.0) }
@@ -91,7 +91,7 @@ impl Browser {
     }
     fn retire_list(&mut self) {
         self.list.retire();
-        self.query_status = "";
+        self.query_status = Status::default();
     }
     fn moving_here(&self) -> bool { !self.trash && self.moving.as_ref().is_some_and(|r| r.kind == self.kind()) }
     fn form(&mut self, kind: FormKind, text: &str) {
@@ -101,7 +101,6 @@ impl Browser {
     fn controls_create(&self, current: Option<Id>) -> Option<(LibraryKind, Id)> {
         self.list.controls_create(self.query(), self.kind(), current)
     }
-    fn shown_status(&self) -> &'static str { if self.status.is_empty() { self.query_status } else { self.status } }
     fn scene(&self, geometry: Geometry, pdf_mode: ExportMode, palette: Option<&PenPalette>, paper: Look, eraser: Eraser, lasso: Lasso, ink_selected: bool, lost: usize, unavailable: Option<&'static str>) -> Chrome {
         let controls_only = palette.is_none();
         let controls_create = if controls_only && unavailable.is_none() { self.controls_create(None) }
@@ -116,13 +115,15 @@ impl Browser {
             FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent))));
         let showing_open = !controls_only && !self.trash && self.moving.is_none()
             && self.position.as_ref().is_some_and(|p| self.parent() == Some(p.section.0));
+        let status = if self.status.text().is_empty() { self.query_status } else { self.status };
+        let (text, warning) = status.panel();
         Panel {
             position: self.position.as_ref(),
             eraser, lasso, ink_selected, lost,
-            pdf_mode, title: if showing_open { String::new() } else { title }, snapshot: self.list.snapshot(), palette, paper, unavailable, status: self.shown_status(), form,
+            pdf_mode, title: if showing_open { String::new() } else { title }, snapshot: self.list.snapshot(), palette, paper, unavailable, status: text, form,
             trash: self.trash, can_create, prior_items: self.offset != 0, moving: self.moving.is_some(),
             moving_here: self.moving_here(), selected: self.selected.as_ref(),
-        }.scene(geometry, self.panel_page)
+        }.scene_with_warning(geometry, self.panel_page, warning)
     }
 }
 
@@ -330,8 +331,8 @@ impl<P: DesktopPort> Shell<P> {
             self.life.pump_after(After { close: false, lost: false, maintenance });
             self.life.finish_eraser();
             self.life.finish_lasso(self.pt_per_dip());
-            if self.life.take_clipboard_success() && self.browser.status == crate::demo_lifecycle::NOTHING_TO_PASTE {
-                self.browser.status = "";
+            if self.life.take_clipboard_success() && self.browser.status.text() == crate::demo_lifecycle::NOTHING_TO_PASTE {
+                self.browser.status = Status::default();
                 self.dirty = true;
             }
             if let Some((hit, action, controls_only)) = choice { self.choose(hwnd, hit, action, controls_only); }
@@ -379,7 +380,7 @@ impl<P: DesktopPort> Shell<P> {
             let previous = (self.life.scope(), self.life.viewport());
             let was_recovery = previous.0.is_none();
             let Some(scope) = next.filter(|&scope| self.life.change_scope(scope, viewport)) else {
-                self.browser.status = "Page not ready. Please wait.";
+                self.browser.status = Status::Warning("Page not ready. Please wait.");
                 self.hide(hwnd);
                 return false;
             };
@@ -415,13 +416,20 @@ impl<P: DesktopPort> Shell<P> {
             let new_page = std::mem::take(&mut self.browser.new_page_pending);
             let query = self.browser.query();
             match self.browser.list.receive(query, self.browser.revision, reply) {
-                ListReply::Refreshed => self.browser.query_status = "", // Never clear the action result.
+                ListReply::Refreshed => self.browser.query_status = Status::default(), // Never clear the action result.
                 ListReply::Retired => {} // Drain only: it was requested for an older scene.
-                ListReply::Failed(error) => self.browser.query_status = library_error(&error),
-                ListReply::Stale => self.browser.query_status = "List unavailable. Try again.",
+                ListReply::Failed(error) => self.browser.query_status = Status::library_error(&error),
+                ListReply::Stale => self.browser.query_status = Status::Warning("List unavailable. Try again."),
                 ListReply::Action(result) => {
                     if matches!(result, LibraryResult::Action(Ok(_))) { self.browser.form = None; }
-                    self.browser.status = action_status(&result, new_page);
+                    let text = action_status(&result, new_page);
+                    self.browser.status = match &result {
+                        LibraryResult::Uncertain => Status::Uncertain,
+                        LibraryResult::Action(Err(error)) => Status::library_error(error),
+                        LibraryResult::Snapshot(_) => Status::Brief { title: text, panel: "List changed. Check again." },
+                        LibraryResult::Action(Ok(receipt)) if !new_page || receipt.created == receipt.page => Status::Info(text),
+                        _ => Status::Warning(text),
+                    };
                 }
             }
             self.redraw_chrome(hwnd);
@@ -521,7 +529,7 @@ impl<P: DesktopPort> Shell<P> {
             },
             Act::Open(row) if self.browser.chain.len() < 2 => { self.browser.chain.push((row.id,row.name)); self.browser.clear_list(0); self.browser.panel_page = 0; }
             Act::Open(_) => return,
-            Act::Pick(row) => { self.browser.selected = Some(row); self.browser.status = "Choose an action for this item"; }
+            Act::Pick(row) => { self.browser.selected = Some(row); self.browser.status = Status::Info("Choose an action for this item"); }
             Act::New => {
                 let (kind, parent) = if let Some((kind, parent)) = controls_create { (kind, Some(parent)) }
                     else { (self.browser.kind(), self.browser.parent()) };
@@ -535,11 +543,11 @@ impl<P: DesktopPort> Shell<P> {
                 else { LibraryAction::RestoreGroup { id } }),
             Act::Indent => if let Some(row) = &self.browser.selected { mutation = Some(LibraryAction::Indent { id: row.id }); },
             Act::Outdent => if let Some(row) = &self.browser.selected { mutation = Some(LibraryAction::Outdent { id: row.id }); },
-            Act::Move => { self.browser.moving = self.browser.selected.take(); self.browser.status = "Browse to a destination, then choose Before or End"; }
+            Act::Move => { self.browser.moving = self.browser.selected.take(); self.browser.status = Status::Info("Browse to a destination, then choose Before or End"); }
             Act::Place(placement) => if let Some(row) = self.browser.moving.as_ref() {
                 mutation = Some(LibraryAction::Move { id: row.id, parent: self.browser.parent(), placement });
             },
-            Act::Cancel => { if self.browser.form.take().is_none() { self.browser.moving = None; } self.browser.status = "Cancelled"; }
+            Act::Cancel => { if self.browser.form.take().is_none() { self.browser.moving = None; } self.browser.status = Status::Info("Cancelled"); }
             Act::Eraser => {
                 self.life.selection = None;
                 self.life.lasso.selected = false;
@@ -564,7 +572,7 @@ impl<P: DesktopPort> Shell<P> {
             Act::Confirm => if let Some(form) = self.browser.form.as_ref() {
                 match form.confirm() {
                     Ok(action) => mutation = Some(action),
-                    Err(message) => self.browser.status = message,
+                    Err(message) => self.browser.status = Status::Warning(message),
                 }
             },
         }
@@ -593,10 +601,10 @@ impl<P: DesktopPort> Shell<P> {
                     self.browser.retire_list(); // The owner consumes the proof even if revision stays the same.
                     self.browser.action_pending = true;
                     self.browser.new_page_pending = new_page;
-                    self.browser.status = "Saving…";
+                    self.browser.status = Status::Info("Saving…");
                 }
-                Err(TryError::Busy | TryError::Full) => self.browser.status = "Busy. Nothing changed.",
-                Err(_) => self.browser.status = "Not ready. Nothing changed.",
+                Err(TryError::Busy | TryError::Full) => self.browser.status = Status::Warning("Busy. Nothing changed."),
+                Err(_) => self.browser.status = Status::Warning("Not ready. Nothing changed."),
             }
         }
         self.redraw_chrome(hwnd);
@@ -780,7 +788,7 @@ impl<P: DesktopPort> Shell<P> {
                         if form.text.pop().is_some_and(|u| (0xdc00..=0xdfff).contains(&u))
                             && form.text.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) { form.text.pop(); }
                     } else if unit >= 0x20 && unit != 0x7f && form.text.len() < MAX_LIBRARY_NAME_BYTES { form.text.push(unit); }
-                    self.browser.status = "";
+                    self.browser.status = Status::default();
                     self.redraw_chrome(hwnd);
                 }
                 true
@@ -802,10 +810,10 @@ impl<P: DesktopPort> Shell<P> {
             return true;
         }
         if self.browser.form.is_some() {
-            if key == usize::from(VK_ESCAPE.0) && !repeat { self.browser.form = None; self.browser.status = ""; self.redraw_chrome(hwnd); return true; }
+            if key == usize::from(VK_ESCAPE.0) && !repeat { self.browser.form = None; self.browser.status = Status::default(); self.redraw_chrome(hwnd); return true; }
             if key == usize::from(b'A') && ctrl {
                 if let Some(form) = &mut self.browser.form { form.text.clear(); }
-                self.browser.status = "";
+                self.browser.status = Status::default();
                 self.redraw_chrome(hwnd); return true;
             }
             // Ordinary keyboard text only; no clipboard, modal dialog, or nested pump.
@@ -833,7 +841,7 @@ impl<P: DesktopPort> Shell<P> {
             if key == usize::from(VK_S.0) {
                 if !repeat && self.life.close() == Close::Open && !self.browser.action_pending && !self.browser.list.awaiting_reply() {
                     self.browser.clear_list(self.browser.offset);
-                    self.browser.status = "";
+                    self.browser.status = Status::default();
                     self.canvas_refusal = None;
                     self.redraw_chrome(hwnd);
                 }
@@ -877,14 +885,19 @@ impl<P: DesktopPort> Shell<P> {
             || self.browser.action_pending || self.navigation.target.is_some() || unsafe { GetFocus() } != hwnd
         { return; }
         let generation = self.life.desired();
-        let Some(picture) = self.life.paste_or_read_picture(crate::clipboard_image::sequence(), || crate::clipboard_image::read(hwnd))
-        else { return; };
+        // Preserve the typed empty/refused distinction before the lifecycle returns a message.
+        let mut empty = false;
+        let Some(picture) = self.life.paste_or_read_picture(crate::clipboard_image::sequence(), || {
+            let picture = crate::clipboard_image::read(hwnd)?;
+            empty = picture.is_none();
+            Ok(picture)
+        }) else { return; };
         let focused = unsafe { GetFocus() } == hwnd;
         self.fold_sent_signals(hwnd);
         if focused && generation == self.life.desired() && self.life.idle_for_edit() {
             match picture {
                 Ok(picture) => { self.life.paste(picture); }
-                Err(why) => { self.browser.status = why; self.redraw_chrome(hwnd); }
+                Err(why) => { self.browser.status = Status::paste_error(why, empty); self.redraw_chrome(hwnd); }
             }
         }
     }
@@ -930,7 +943,7 @@ impl<P: DesktopPort> Shell<P> {
 
     fn withdraw_canvas_geometry(&mut self, hwnd: HWND) {
         self.canvas_refusal = None;
-        self.browser.query_status = "";
+        self.browser.query_status = Status::default();
         self.hide(hwnd);
         self.frame_message = "";
     }
@@ -1236,7 +1249,7 @@ impl<P: DesktopPort> Shell<P> {
             else if let Some(why) = self.canvas_refusal { why }
             else if self.life.is_current() { "" } else { self.frame_message };
         let library = if self.browser.action_pending { "" } else {
-            self.browser.list.title_status(self.browser.status, self.browser.query_status, self.browser.strip)
+            self.browser.list.title_status(self.browser.status.text(), self.browser.query_status.text(), self.browser.strip)
         };
         let title = self.life.window_title(readiness, library, self.pdf.status());
         if self.title != title {
@@ -1449,10 +1462,10 @@ fn solid(hdc: HDC, brush: HBRUSH, rect: &RECT, color: [u8;3]) -> Result<(), ()> 
         Err(())
     } else { Ok(()) }
 }
-struct SelectedFont { hdc: HDC, previous: HGDIOBJ, font: HGDIOBJ }
+struct SelectedFont { hdc: HDC, previous: HGDIOBJ, font: HGDIOBJ, height: i32, weight: i32 }
 impl SelectedFont {
-    fn new(hdc: HDC, height: i32) -> Result<Self, ()> {
-        let font = HGDIOBJ(unsafe { CreateFontW(-height, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
+    fn new(hdc: HDC, height: i32, weight: i32) -> Result<Self, ()> {
+        let font = HGDIOBJ(unsafe { CreateFontW(-height, 0, 0, 0, weight, 0, 0, 0,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             u32::from(DEFAULT_PITCH.0), w!("Segoe UI")) }.0);
         if font.0.is_null() { return Err(()); }
@@ -1461,7 +1474,7 @@ impl SelectedFont {
             let _ = unsafe { DeleteObject(font) };
             return Err(());
         }
-        Ok(Self { hdc, previous, font })
+        Ok(Self { hdc, previous, font, height, weight })
     }
 }
 impl Drop for SelectedFont {
@@ -1471,32 +1484,131 @@ impl Drop for SelectedFont {
     }
 }
 
-fn draw_chrome(hdc: HDC, brush: HBRUSH, chrome: &Chrome) -> Result<(), ()> {
-    let m = chrome.geometry.metrics;
-    solid(hdc, brush, &rect(chrome.geometry.panel), [32,34,41])?;
-    let _font = SelectedFont::new(hdc, m.font_px())?;
-    if unsafe { SetBkMode(hdc, TRANSPARENT) } == 0 { return Err(()); }
-    for cell in &chrome.cells {
-        if cell.action.is_some() { solid(hdc, brush, &rect(cell.rect), [57,63,74])?; }
-        let mut foreground = [239,240,244];
-        if let Some(swatch) = cell.swatch {
-            let inset = m.px(2);
-            let (color, h) = match swatch {
-                Swatch::Line(c) => (c, m.px(4)),
-                Swatch::Tile(c) => {
-                    let [r, g, b] = c.map(u16::from);
-                    foreground = if 3 * r + 6 * g + b >= 1280 { [0; 3] } else { [255; 3] };
-                    (c, cell.rect.h - 2 * inset)
-                }
-            };
-            solid(hdc, brush, &rect(Box2 { x: cell.rect.x + inset, y: cell.rect.y + inset, w: cell.rect.w - 2 * inset, h }), color)?;
+const BINDING: [u8; 3] = [22, 25, 27];
+const BUTTON: [u8; 3] = [36, 41, 44];
+const HAIRLINE: [u8; 3] = [52, 59, 62];
+const SELECTED: [u8; 3] = [32, 59, 54];
+const MINT: [u8; 3] = [166, 226, 208];
+const PRIMARY: [u8; 3] = [233, 233, 229];
+const SECONDARY: [u8; 3] = [179, 186, 189];
+const MUTED: [u8; 3] = [129, 137, 140];
+const WARNING: [u8; 3] = [255, 218, 209];
+const CORAL: [u8; 3] = [255, 154, 133];
+const REGULAR: i32 = FW_NORMAL.0 as i32;
+const SEMIBOLD: i32 = 600;
+
+fn inset(r: RECT, by: i32) -> RECT {
+    RECT { left: r.left + by, right: r.right - by, top: r.top + by, bottom: r.bottom - by }
+}
+
+// Return the caption's clip so no label can run onto a user-selected colour.
+fn draw_swatch(hdc: HDC, brush: HBRUSH, m: Metrics, cell: &CellPaint, swatch: Swatch) -> Result<RECT, ()> {
+    let r = rect(cell.rect);
+    let centre = (r.left + r.right) / 2;
+    match swatch {
+        Swatch::Line(color) => {
+            let mut sample = RECT { left: centre - m.px(12), right: centre + m.px(12),
+                top: r.top + m.px(27), bottom: r.top + m.px(33) };
+            if cell.swatch_rim() {
+                solid(hdc, brush, &sample, MUTED)?;
+                sample = inset(sample, m.px(1));
+            }
+            solid(hdc, brush, &sample, color)?;
+            Ok(RECT { left: r.left + m.px(4), right: r.right - m.px(4), bottom: r.top + m.px(30), ..r })
         }
-        if cell.text.is_empty() { continue; }
-        let mut text: Vec<u16> = cell.text.encode_utf16().collect();
-        let mut text_rect = rect(cell.rect); text_rect.left += m.px(4); text_rect.right -= m.px(3);
-        if unsafe { SetTextColor(hdc, rgb(foreground)) }.0 == u32::MAX ||
-            unsafe { DrawTextW(hdc, &mut text, &mut text_rect, DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS) } == 0
+        Swatch::Tile(color) => {
+            if cell.selected {
+                solid(hdc, brush, &r, MINT)?;
+                solid(hdc, brush, &inset(r, m.px(1)), BINDING)?;
+            }
+            let mut tile = inset(r, m.px(2));
+            if cell.swatch_rim() {
+                solid(hdc, brush, &tile, MUTED)?;
+                tile = inset(tile, m.px(1));
+            }
+            solid(hdc, brush, &tile, color)?;
+            if cell.text.is_empty() { return Ok(r); }
+            // Tile captions are short slot numbers, checks or the editor's slot counter.
+            let half = m.px(4 + 5 * cell.text.chars().count() as i32).min(cell.rect.w / 2 - m.px(2));
+            let plaque = RECT { left: centre - half, right: centre + half,
+                top: r.top + m.px(9), bottom: r.bottom - m.px(9) };
+            solid(hdc, brush, &plaque, BINDING)?;
+            Ok(plaque)
+        }
+    }
+}
+
+fn draw_chrome(hdc: HDC, brush: HBRUSH, chrome: &Chrome) -> Result<(), ()> {
+    let g = chrome.geometry;
+    let m = g.metrics;
+    let panel = rect(g.panel);
+    solid(hdc, brush, &panel, BINDING)?;
+    solid(hdc, brush, &RECT { left: panel.right - m.px(1), ..panel }, HAIRLINE)?;
+    if unsafe { SetBkMode(hdc, TRANSPARENT) } == 0 { return Err(()); }
+    let mut font: Option<SelectedFont> = None;
+    let mut label = |text: &str, mut bounds: RECT, color, size, weight, centred: bool, ellipsis: bool| {
+        let height = m.px(size);
+        if font.as_ref().is_none_or(|f| (f.height, f.weight) != (height, weight)) {
+            // Restore the original font before selecting a replacement, including on failure.
+            drop(font.take());
+            font = Some(SelectedFont::new(hdc, height, weight)?);
+        }
+        let mut flags = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER;
+        if centred { flags |= DT_CENTER; }
+        if ellipsis { flags |= DT_END_ELLIPSIS; }
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        if unsafe { SetTextColor(hdc, rgb(color)) }.0 == u32::MAX ||
+            unsafe { DrawTextW(hdc, &mut wide, &mut bounds, flags) } == 0
         { return Err(()); }
+        Ok(())
+    };
+    let loss = chrome.cells.first().is_some_and(|c| c.role == Role::Loss);
+    for cell in &chrome.cells {
+        let r = rect(cell.rect);
+        if cell.divider_after {
+            solid(hdc, brush, &RECT { left: g.panel_x(8), right: g.panel_x(416),
+                top: r.bottom + m.px(2), bottom: r.bottom + m.px(3) }, HAIRLINE)?;
+        }
+        if cell.role == Role::Loss {
+            // Two visual regions, one acknowledgement occurrence and one count.
+            let split = r.right - m.px(if g.strip { 44 } else { 60 });
+            solid(hdc, brush, &r, [69, 31, 29])?;
+            solid(hdc, brush, &RECT { right: r.left + m.px(3), ..r }, CORAL)?;
+            let ok = RECT { left: split, ..r };
+            solid(hdc, brush, &ok, CORAL)?;
+            label(&cell.text, RECT { left: r.left + m.px(12), right: split, ..r }, WARNING, 14, SEMIBOLD, false, false)?;
+            label("OK", ok, PAGE, 15, SEMIBOLD, true, false)?;
+            continue;
+        }
+        let disabled = cell.disabled(loss);
+        let active = cell.selected && !disabled;
+        if active && cell.role != Role::Tile {
+            solid(hdc, brush, &r, SELECTED)?;
+            solid(hdc, brush, &RECT { left: r.left, right: r.left + m.px(3),
+                top: r.top + m.px(8), bottom: r.bottom - m.px(8) }, MINT)?;
+        } else if !disabled && matches!(cell.role, Role::Page | Role::Button) {
+            solid(hdc, brush, &r, BUTTON)?;
+        }
+        let centred = !matches!(cell.role, Role::Name | Role::DisabledName | Role::Heading | Role::Info | Role::Warning);
+        let pad = m.px(if centred { 4 } else { 8 });
+        let bounds = if let Some(swatch) = cell.swatch.filter(|_| !disabled) {
+            draw_swatch(hdc, brush, m, cell, swatch)?
+        } else {
+            let bottom = if cell.role == Role::Pen { r.top + m.px(30) } else { r.bottom };
+            RECT { left: r.left + pad, right: r.right - pad, bottom, ..r }
+        };
+        if cell.text.is_empty() { continue; }
+        let colour = match cell.role {
+            _ if disabled => MUTED,
+            Role::Tile => PRIMARY,
+            Role::Heading => MINT,
+            _ if active => MINT,
+            Role::Quiet | Role::Info => SECONDARY,
+            Role::Warning => WARNING,
+            _ => PRIMARY,
+        };
+        let weight = if active || matches!(cell.role, Role::Heading | Role::Page | Role::Warning) { SEMIBOLD } else { REGULAR };
+        label(&cell.text, bounds, colour, cell.role.size(), weight, centred, cell.role != Role::Warning)?;
     }
     Ok(())
 }
