@@ -15,6 +15,8 @@ mod bridge_port_tests;
 pub mod demo_adapter;
 pub mod demo_bitmap;
 #[cfg(all(windows, feature = "nightink_demo"))]
+mod clipboard_image;
+#[cfg(all(windows, feature = "nightink_demo"))]
 mod demo_desktop;
 #[cfg(all(windows, feature = "nightink_demo"))]
 mod demo_input;

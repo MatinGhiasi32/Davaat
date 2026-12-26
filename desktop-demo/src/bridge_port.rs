@@ -332,6 +332,16 @@ impl BridgePort {
                         self.work = Work::Idle;
                         Some(Ack::NoChange(ticket))
                     }
+                    Err(nightink::demo_bridge::Reject::Editor(nightink::editor::EditError::PictureLimit)) => {
+                        self.save_warning = Some("Picture won't fit; check page width, 64 pictures or 32 megapixels per page");
+                        self.work = Work::Idle;
+                        Some(Ack::NoChange(ticket))
+                    }
+                    Err(nightink::demo_bridge::Reject::Editor(nightink::editor::EditError::PictureNotSaved)) => {
+                        self.save_warning = Some("Picture edit not saved; check disk space and try again");
+                        self.work = Work::Idle;
+                        Some(Ack::NoChange(ticket))
+                    }
                     Err(nightink::demo_bridge::Reject::HistoryNeedsTargetPage) => {
                         self.save_warning = Some("Open the original page to restore ink; nothing changed");
                         self.work = Work::Idle;
@@ -608,19 +618,26 @@ impl Port for BridgePort {
                     }
                 }
             }
-            (Edit::History(action), Work::Idle) if !self.failed => {
+            (Edit::History(_) | Edit::Paste(_), Work::Idle) if !self.failed => {
                 let Some((token, tag)) = self.history_offer else {
                     return Submit::Rejected;
                 };
                 if token != ticket.token || self.presented != Some(tag) {
                     return Submit::Rejected;
                 }
-                let dir = match action {
-                    History::Undo => Direction::Undo,
-                    History::Redo => Direction::Redo,
-                    History::CyclePaper => Direction::CyclePaper,
+                let sent = match edit {
+                    Edit::Paste(picture) => self.bridge.try_paste(picture.clone(), self.now()),
+                    Edit::History(action) => {
+                        let dir = match action {
+                            History::Undo => Direction::Undo,
+                            History::Redo => Direction::Redo,
+                            History::CyclePaper => Direction::CyclePaper,
+                        };
+                        self.bridge.try_history_checked(dir, self.now(), admit_history_frame)
+                    }
+                    Edit::Ink(_) => unreachable!(),
                 };
-                match self.bridge.try_history_checked(dir, self.now(), admit_history_frame) {
+                match sent {
                     Ok(key) => {
                         self.work = Work::History {
                             ticket,
@@ -777,6 +794,10 @@ impl DesktopPort for BridgePort {
         // A submitted lift/history retires the frame; Work becomes Idle only after proof.
         let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
         self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")?.pdf_page()
+    }
+    fn images(&self, navigating: bool) -> &[nightink::image_asset::PlacedImage] {
+        let frame = if navigating { self.bridge.prepared_view() } else { self.bridge.frame() };
+        frame.map_or(&[], |f| &f.images)
     }
     fn paper(&self) -> nightink::model::Look {
         self.bridge.frame().map(|frame| frame.paper).unwrap_or_default()
@@ -967,7 +988,7 @@ mod custody {
                     Edit::Ink(_) => {
                         say("A whole completed stroke from the window remains in memory.")
                     }
-                    Edit::History(_) => {
+                    Edit::History(_) | Edit::Paste(_) => {
                         say("A pending history request from the window remains in memory.")
                     }
                 }
@@ -1104,6 +1125,38 @@ mod admission_tests {
         assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Queued);
         assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Rejected);
         ack(port)
+    }
+
+    #[test]
+    fn paste_requires_a_painted_frame_and_settles_before_ink() {
+        let tmp = Temp::new();
+        let (mut port, owner) = open(&tmp.path());
+        let (first, _, _) = frame(&mut port, 1, 800);
+        let t = ticket(&port, 1);
+        assert!(!port.stage_history(t.token, 1));
+        assert!(port.commit_presentation(first));
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+        dib.extend([1, 2, 3, 0]);
+        let edit = Edit::Paste(nightink::image_asset::parse_dib(&dib).unwrap().into());
+        assert!(port.stage_history(t.token, 1));
+        assert_eq!(port.try_submit(t, &edit), Submit::Queued);
+        let pen = ticket(&port, 2);
+        assert!(!port.try_begin_contact(pen.token, 1));
+        assert_eq!(ack(&mut port), Ack::Offer(t, Disposition::Adopted));
+        assert_eq!(ack(&mut port), Ack::Durable(t));
+        let (second, _, _) = frame(&mut port, 2, 800);
+        assert!(port.commit_presentation(second));
+        assert_eq!(port.images(false)[0].picture.pixels(), &[[3, 2, 1]]);
+        assert!(port.try_begin_contact(pen.token, 2));
+        wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
+        assert_eq!(port.try_submit(pen, &Edit::Ink(mark([150.0]))), Submit::Queued);
+        assert_eq!(ack(&mut port), Ack::Offer(pen, Disposition::Adopted));
+        port.set_test_time(1_000);
+        assert_eq!(ack(&mut port), Ack::Durable(pen));
+        assert_eq!(frame(&mut port, 3, 800).1, 1);
+        assert_eq!(port.images(false).len(), 1);
+        close(port, owner);
     }
 
     #[test]

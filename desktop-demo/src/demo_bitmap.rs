@@ -9,6 +9,7 @@ use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
 use nightink::model::{quantize, Lines, Look, HIGHLIGHT_ALPHA};
 use std::ops::Range;
+use nightink::image_asset::PlacedImage;
 use std::thread;
 
 pub const MAX_DIMENSION: u32 = 4096;
@@ -232,10 +233,37 @@ impl Band<'_> {
         }
     }
 
-    fn draw<'a>(&mut self, view: Viewport, strokes: impl Iterator<Item = &'a Stroke> + Clone,
+    // Sample at pixel centers in absolute view coordinates; index bytes relative to this band.
+    fn image(&mut self, view: Viewport, image: &PlacedImage) {
+        let r = image.rect;
+        let scale = view.scale();
+        let left = (f64::from(r.x0) - view.scroll_x_pt()) * scale;
+        let top = view.guide_y(r.y0.into());
+        let width = f64::from(r.w()) * scale;
+        let height = f64::from(r.h()) * scale;
+        let cols = pixels(left, left + width, self.layout.w);
+        if cols.is_empty() { return; }
+        let rows = pixels(top, top + height, self.layout.h);
+        let p = &image.picture;
+        let sx = p.width() as f64 / width;
+        let sy = p.height() as f64 / height;
+        for y in rows.start.max(self.rows.start)..rows.end.min(self.rows.end) {
+            self.ink_rows.insert(y); // A late guide must not overwrite this picture.
+            let src = (((y as f64 + 0.5 - top) * sy) as usize).min(p.height() - 1) * p.width();
+            let start = (y - self.rows.start) * self.layout.stride;
+            let row = self.bytes[start..start + self.layout.stride].as_chunks_mut::<4>().0;
+            for x in cols.clone() {
+                let col = (((x as f64 + 0.5 - left) * sx) as usize).min(p.width() - 1);
+                row[x] = bgrx(p.pixels()[src + col]);
+            }
+        }
+    }
+
+    fn draw<'a>(&mut self, view: Viewport, images: &[PlacedImage], strokes: impl Iterator<Item = &'a Stroke> + Clone,
         coverage: &mut [CoverageWord], budget: usize, rows: &GuideRows,
     ) -> Result<usize, Error> {
         self.guides(view, rows);
+        for image in images { self.image(view, image); }
         coverage.fill(CoverageWord::default());
         let mut work = budget;
         for (i, stroke) in strokes.clone().filter(|s| s.highlighter).enumerate() {
@@ -523,6 +551,7 @@ fn raster_plan<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item =
 pub struct Renderer {
     // Same page while navigating. Refresh from the bridge before each new scene or draft.
     pub(crate) paper: Look,
+    pub(crate) images: Vec<PlacedImage>,
     front: Option<Bitmap>,
     scratch: Option<Bitmap>,
     coverage: Vec<CoverageWord>,
@@ -628,11 +657,11 @@ impl Renderer {
                 let bands = if used >= 1024 * 1024 {
                     thread::available_parallelism().map_or(1, |n| n.get().min(MAX_BANDS))
                 } else { 1 };
-                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper.lines)
+                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper.lines, &self.images)
             }
             RasterPlan::Legacy(legacy, legacy_view) => {
                 let mut low = Bitmap::new(legacy)?;
-                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper.lines)?;
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper.lines, &self.images)?;
                 target.expand_legacy(&low, view.scale() / BASE_PAGE_SCALE);
                 // Keep guide rows in client pixels even when the ink needed a lower-resolution
                 // pass. As with late updates, never paint over an occupied row.
@@ -647,7 +676,7 @@ impl Renderer {
     }
 
     fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
-        strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, lines: Lines,
+        strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, lines: Lines, images: &[PlacedImage],
     ) -> Result<usize, Error> {
         let layout = target.layout;
         target.ink_rows = GuideRows::default();
@@ -674,7 +703,7 @@ impl Renderer {
                     let strokes = strokes.clone();
                     let paint = move || {
                         let mut band = Band { layout, lines, rows: first..end, bytes, ink_rows };
-                        *result = band.draw(view, strokes, coverage, budget, rows);
+                        *result = band.draw(view, images, strokes, coverage, budget, rows);
                     };
                     if end == layout.h as usize {
                         paint();
@@ -696,7 +725,7 @@ impl Renderer {
             // background and mask before replaying on the caller, including partial bands.
         }
         Band { layout, lines, rows: 0..layout.h as usize, bytes: &mut target.bytes, ink_rows: &mut target.ink_rows }
-            .draw(view, strokes, mask, budget, rows)
+            .draw(view, images, strokes, mask, budget, rows)
     }
 
     pub(crate) fn publish_prepared(&mut self) { std::mem::swap(&mut self.front, &mut self.scratch); }
@@ -738,6 +767,61 @@ mod tests {
         assert_ne!(pixel(&r, 30, 30), cyan);
         draw(&mut r);
         assert_eq!(r.front().unwrap().bytes(), original);
+    }
+
+    #[test]
+    fn image_bands_match_one_pass_under_markers_ink_and_late_guides() {
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40;
+        dib[4] = 1;
+        dib[8] = 2;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib.extend([30, 60, 90, 0, 20, 40, 80, 0]);
+        let image = PlacedImage {
+            id: 7,
+            z: 9,
+            picture: nightink::image_asset::parse_dib(&dib).unwrap().into(),
+            rect: nightink::model::Rect::new((10., 10.), (110., 210.)),
+        };
+        let mark = marker(&[pt(50., 50., 0.5)], 10., [200, 140, 120]);
+        let line = pen(&[pt(70., 50., 0.5)], 5.);
+        let mut r = Renderer::default();
+        r.images.push(image);
+        r.render(113, 225, view(0.), &[&mark], Some(&line)).unwrap();
+        assert_eq!(pixel(&r, 50, 50), [65, 85, 134, 0]);
+        assert_eq!(pixel(&r, 70, 50), bgrx(INK));
+        assert_eq!(pixel(&r, 80, 90), [20, 40, 80, 0]);
+        assert_eq!(pixel(&r, 80, 190), [30, 60, 90, 0]);
+        let mut guide = GuideRows::default();
+        guide.insert(90);
+        guide.insert(5);
+        let patch = r.front().unwrap().late_guide_patch(&guide).unwrap();
+        assert_eq!(patch.rows().map(|(y, _)| y).collect::<Vec<_>>(), vec![5]);
+        for scale in [0.5, 1.0, 2.0, 4.0] {
+            let v = Viewport::with_offset(scale, 35., 30.).unwrap();
+            let layout = Layout::checked(133, 247).unwrap();
+            let mut parallel = Bitmap::new(layout).unwrap();
+            Renderer::draw(
+                &mut parallel,
+                &mut vec![],
+                v,
+                [&mark, &line].into_iter(),
+                MAX_INK_WORK,
+                &GuideRows::default(),
+                3,
+                r.paper.lines,
+                &r.images,
+            )
+            .unwrap();
+            r.render(133, 247, v, &[&mark, &line], None).unwrap();
+            assert_eq!(parallel.bytes(), r.front().unwrap().bytes());
+            assert_eq!(parallel.ink_rows, r.front().unwrap().ink_rows);
+            assert_eq!(pixel(&r, 0, 0), [20, 40, 80, 0]);
+        }
+        r.images.clear();
+        r.render(133, 247, view(0.), &[], None).unwrap();
+        assert_ne!(pixel(&r, 80, 90), [20, 40, 80, 0]);
     }
 
     #[test]
@@ -800,7 +884,7 @@ mod tests {
             for ink in [&[&line, &wash, &tap, &draft, &wash][..], &[&tap], &[&line, &draft], &[]] {
                 for (lines, bands) in [Lines::Ruled, Lines::Grid, Lines::Blank].into_iter().flat_map(|l| [1, 3, MAX_BANDS].map(|b| (l, b))) {
                     let expected = scalar(layout, v, ink, &rows, lines);
-                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, lines).unwrap();
+                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, lines, &[]).unwrap();
                     assert_eq!(used, candidate_work(layout, v, ink));
                     assert_eq!(frame.ink_rows, expected.ink_rows);
                     assert!(frame.bytes == expected.bytes, "{w}x{h}, {bands} bands, {} strokes", ink.len());

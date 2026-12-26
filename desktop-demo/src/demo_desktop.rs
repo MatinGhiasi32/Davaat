@@ -821,6 +821,24 @@ impl<P: DesktopPort> Shell<P> {
             }
             return true;
         }
+        if key == usize::from(b'V') && !shift {
+            if !repeat && self.life.idle_for_edit() && self.life.accepted().next().is_none()
+                && !self.browser.action_pending && self.navigation.target.is_none() && unsafe { GetFocus() } == hwnd
+            {
+                let generation = self.life.desired();
+                let picture = crate::clipboard_image::read(hwnd);
+                let focused = unsafe { GetFocus() } == hwnd;
+                self.fold_sent_signals(hwnd);
+                if focused && generation == self.life.desired() && self.life.idle_for_edit() {
+                    match picture {
+                        Ok(Some(picture)) => { if self.life.paste(picture) { self.browser.status = ""; } }
+                        Ok(None) => {}
+                        Err(why) => { self.browser.status = why; self.redraw_chrome(hwnd); }
+                    }
+                }
+            }
+            return true;
+        }
         if key == usize::from(VK_Z.0) || key == usize::from(VK_Y.0) {
             if !repeat && unsafe { GetFocus() } == hwnd {
                 self.fold_sent_signals(hwnd);
@@ -972,6 +990,7 @@ impl<P: DesktopPort> Shell<P> {
             let shown = cb.guides.shown_rows(query);
             self.life.snapshot(|port, preview| {
                 bitmap.paper = port.paper();
+                port.images(false).clone_into(&mut bitmap.images);
                 let frozen = busy || preview.is_some() || port.has_unverified_ink();
                 let ready = if frozen { None } else { port.page_guides(query) };
                 let rows = if frozen {

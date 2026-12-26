@@ -2,6 +2,7 @@
 //! Coordinates are points (1/72 in), positive down. Only this plan decides where to break.
 
 use crate::ink::{radius, Stroke};
+use crate::image_asset::{Picture, PlacedImage};
 use crate::model::{Body, Id, Item, Look, PageStyle, Size};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -12,7 +13,7 @@ pub const MAX_LOGICAL_PAGES: usize = 256;
 pub const MAX_SHEETS: usize = 1_024;
 pub const MAX_ITEMS: usize = 32_768;
 pub const MAX_SAMPLES_PER_STROKE: usize = 16_384;
-pub const MAX_TOTAL_SAMPLES: usize = 262_144;
+pub const MAX_TOTAL_SAMPLES: usize = 1_048_576; // 30 dense A4 heights at ~33k samples each
 pub const MAX_COORD_PT: f32 = 16_777_216.0;
 pub const MAX_WIDTH_PT: f32 = 512.0; // same upper bound as the editor
 pub const MIN_WIDTH_PT: f32 = 0.001; // reject unrepresentably fine ink rather than silently dropping it
@@ -94,8 +95,8 @@ pub struct ExportPageInput<'a> {
     pub items: &'a [Item],
 }
 
-/// A validated immutable snapshot (clones share it). No titles, unknown style text or asset
-/// payloads survive this seam. Ink is in deterministic stacking order regardless of input order.
+/// A validated immutable snapshot (clones share it). Only decoded RGB, not original
+/// asset bytes, survive this seam. Ink is in deterministic stacking order regardless of input order.
 #[derive(Clone)]
 pub struct ExportDocument {
     pages: Arc<[Page]>,
@@ -138,6 +139,7 @@ struct Page {
     // Closed, disjoint, vertically sorted protected intervals (entire strokes and groups).
     protected: Vec<Bounds>,
     ink: Vec<Ink>,
+    images: Vec<PlacedImage>,
 }
 
 #[derive(Debug)]
@@ -156,6 +158,10 @@ fn budget(used: &mut usize, add: usize, cap: usize, limit: Limit) -> Result<(), 
 
 impl ExportDocument {
     pub fn try_new(inputs: &[ExportPageInput<'_>]) -> Result<Self, ExportError> {
+        Self::with_pictures(inputs, &Default::default())
+    }
+
+    pub(crate) fn with_pictures(inputs: &[ExportPageInput<'_>], pictures: &std::collections::HashMap<Id, Arc<Picture>>) -> Result<Self, ExportError> {
         if inputs.is_empty() {
             return Err(ExportError::EmptyScope);
         }
@@ -224,6 +230,7 @@ impl ExportDocument {
             let mut ordered: Vec<_> = input.items.iter().collect();
             ordered.sort_unstable_by_key(|i| (!i.is_highlighter(), i.z, i.id));
             let mut ink = Vec::with_capacity(ordered.len());
+            let mut images = Vec::new();
             let mut by_id = BTreeMap::new();
             for item in ordered {
                 let item_id = item.id;
@@ -236,8 +243,14 @@ impl ExportDocument {
                 }
                 let stroke = match &item.body {
                     Body::Ink(s) => s,
-                    Body::Image { .. } => {
-                        return Err(ExportError::UnsupportedImage { page_id, item_id })
+                    Body::Image { asset, rect, .. } => {
+                        let picture = pictures.get(asset).ok_or(ExportError::UnsupportedImage { page_id, item_id })?;
+                        if rect.w() <= 0.0 || rect.h() <= 0.0 || !item.bounds.contains(rect)
+                            || ![rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD_PT)
+                        { return Err(invalid); }
+                        by_id.insert(item_id, Bounds { x0: rect.x0.into(), y0: rect.y0.into(), x1: rect.x1.into(), y1: rect.y1.into() });
+                        images.push(PlacedImage { id: item_id, z: item.z, rect: *rect, picture: picture.clone() });
+                        continue;
                     }
                     Body::Unknown { .. } => {
                         return Err(ExportError::UnknownItem { page_id, item_id })
@@ -289,7 +302,7 @@ impl ExportDocument {
                 });
             }
 
-            let mut spans: Vec<Bounds> = ink.iter().map(|i| i.bounds).collect();
+            let mut spans: Vec<Bounds> = by_id.values().copied().collect();
             for mut group in input.style.groups() {
                 group.sort_unstable();
                 group.dedup();
@@ -318,6 +331,7 @@ impl ExportDocument {
                 malformed_hints,
                 protected,
                 ink,
+                images,
             });
         }
         Ok(Self {
@@ -372,6 +386,7 @@ struct Sheet {
     layout: SheetLayout,
     page_index: usize,
     ink: Vec<usize>,
+    images: Vec<usize>,
 }
 
 /// Can only be created by planning an immutable export snapshot. The encoder has read-only
@@ -416,6 +431,12 @@ impl ExportPlan {
         )
     }
 
+    pub(crate) fn sheet_images(&self, index: usize) -> impl ExactSizeIterator<Item = &PlacedImage> {
+        let s = &self.sheets[index];
+        let page = &self.document.pages[s.page_index];
+        s.images.iter().map(|&i| &page.images[i])
+    }
+
     fn push(&mut self, layout: SheetLayout, page_index: usize) -> Result<(), ExportError> {
         if self.sheets.len() == MAX_SHEETS {
             return Err(ExportError::Limit(Limit::Sheets));
@@ -438,6 +459,7 @@ impl ExportPlan {
             layout,
             page_index,
             ink: Vec::new(),
+            images: Vec::new(),
         });
         Ok(())
     }
@@ -505,6 +527,13 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
         }
         let past = out.sheets.len();
         let sheets = &mut out.sheets[first..past];
+        for (i, image) in page.images.iter().enumerate() {
+            let b = image.rect;
+            let idx = sheets.partition_point(|s| s.layout.end_y_pt <= f64::from(b.y0));
+            let s = sheets.get_mut(idx).ok_or(ExportError::InvalidPage { page_id: page.id })?;
+            if f64::from(b.y1) > s.layout.end_y_pt { return Err(ExportError::InvalidPage { page_id: page.id }); }
+            s.images.push(i);
+        }
         for (i, ink) in page.ink.iter().enumerate() {
             let b = ink.bounds;
             let idx = sheets.partition_point(|s| s.layout.end_y_pt <= b.y0);

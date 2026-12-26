@@ -29,7 +29,7 @@ pub struct Ticket { pub token: Token, pub attempt: u32 }
 pub enum History { Undo, Redo, CyclePaper }
 
 #[derive(Debug, PartialEq)]
-pub enum Edit { Ink(Stroke), History(History) }
+pub enum Edit { Ink(Stroke), History(History), Paste(std::sync::Arc<nightink::image_asset::Picture>) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Submit { Queued, Full, Rejected, InkNotDrawable(crate::demo_bitmap::Error) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,7 +849,11 @@ impl<P: Port> Life<P> {
         }
     }
 
-    pub fn history(&mut self, action: History) -> bool {
+    pub fn history(&mut self, action: History) -> bool { self.stage_edit(Edit::History(action)) }
+
+    pub fn paste(&mut self, picture: nightink::image_asset::Picture) -> bool { self.stage_edit(Edit::Paste(picture.into())) }
+
+    fn stage_edit(&mut self, edit: Edit) -> bool {
         if !self.idle_for_edit() || self.discard_retrieved {
             self.notice = if self.closing { Notice::Closing } else { Notice::NotReady };
             return false;
@@ -858,7 +862,7 @@ impl<P: Port> Life<P> {
         if !self.wanted.is_some_and(|generation| self.port.stage_history(token, generation)) {
             self.notice = Notice::NotReady; return false;
         }
-        self.pending = Some(Pending { ticket: Ticket { token, attempt: 0 }, edit: Edit::History(action), hold: Hold::Retryable });
+        self.pending = Some(Pending { ticket: Ticket { token, attempt: 0 }, edit, hold: Hold::Retryable });
         self.history_in_dispatch |= self.dispatching;
         true
     }
@@ -917,7 +921,7 @@ impl<P: Port> Life<P> {
                 }
             }
             Ack::NoChange(ticket) if self.matches(ticket, Hold::InFlight)
-                && self.pending.as_ref().is_some_and(|p| matches!(p.edit, Edit::History(_))) => {
+                && self.pending.as_ref().is_some_and(|p| matches!(p.edit, Edit::History(_) | Edit::Paste(_))) => {
                 self.pending = None;
                 self.invalidate(); // The real bridge retires its frame even for a no-op history request.
                 self.notice = Notice::Idle;
@@ -941,7 +945,7 @@ impl<P: Port> Life<P> {
     }
     fn set_hold(&mut self, hold: Hold) { if let Some(p) = &mut self.pending { p.hold = hold; } }
     fn reject(&mut self) {
-        if self.pending.as_ref().is_some_and(|p| matches!(p.edit, Edit::History(_))) { self.pending = None; }
+        if self.pending.as_ref().is_some_and(|p| matches!(p.edit, Edit::History(_) | Edit::Paste(_))) { self.pending = None; }
         else { self.set_hold(Hold::Rejected); }
         self.notice = Notice::Invalid;
     }

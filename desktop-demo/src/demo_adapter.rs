@@ -67,6 +67,7 @@ pub trait DesktopPort: Port {
     }
     /// The frame supplying committed ink, including the base beneath an unverified lift.
     fn paper(&self) -> nightink::model::Look;
+    fn images(&self, _navigating: bool) -> &[nightink::image_asset::PlacedImage] { &[] }
     /// Optional display metadata for the exact authoritative frame. This lookup must not request
     /// a frame, consume a paint receipt, or change contact admission.
     fn page_guides(&self, _wanted: Visible) -> Option<&PageGuides> { None }

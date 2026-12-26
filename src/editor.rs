@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 
+mod images;
+
 pub const RETRY_MS: i64 = 500;
 pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep NightInk open until they are saved.";
 pub const BACKUP_MS: i64 = 20 * 60 * 60 * 1_000;
@@ -109,6 +111,8 @@ pub enum EditError {
     IdsExhausted,
     ZOrderExhausted,
     StoreUnavailable,
+    PictureLimit,
+    PictureNotSaved,
 }
 
 #[derive(Debug)]
@@ -300,10 +304,10 @@ impl Editor {
             })?;
             library.apply(&edit);
             opened.starter_created = true;
-            Some(loaded_page(id, vec![]))
+            Some(loaded_page(&store, id, vec![]))
         } else {
             library.opening_page().map(|id| match store.read_page(id) {
-                Ok(items) => loaded_page(id, items),
+                Ok(items) => loaded_page(&store, id, items),
                 Err(e) => { read_error = Some(e.to_string()); Page::new(id) }
             })
         };
@@ -360,11 +364,14 @@ impl Editor {
         out
     }
 
-    /// The demo cannot display these items (including images and ink it cannot safely draw).
+    /// The demo cannot display these items (including unreadable pictures and invalid ink).
     /// Nothing on this list is deleted or re-encoded by the editor.
     pub fn undisplayable_items(&self) -> Vec<Id> {
-        let mut ids: Vec<_> = self.page.iter().flat_map(|p| p.items.values())
-            .filter(|item| display_ink(item).is_none()).map(|item| item.id).collect();
+        let Some(page) = &self.page else { return vec![] };
+        let mut ids: Vec<_> = page.items.values().filter(|item| match item.body {
+            Body::Image { asset, .. } => !page.pictures.contains_key(&asset),
+            _ => display_ink(item).is_none(),
+        }).map(|item| item.id).collect();
         ids.sort_unstable();
         ids
     }
@@ -447,7 +454,7 @@ impl Editor {
                     hold.why = "the original Store returned an incomplete active page proof".into();
                     return Err(LibraryError::Uncertain(hold.why.clone()));
                 }
-                if let Some(items) = items { self.page = Some(loaded_page(plan.receipt.page.expect("checked page"), items)); }
+                if let Some(items) = items { self.page = Some(loaded_page(&self.store, plan.receipt.page.expect("checked page"), items)); }
                 self.library.apply(&plan.edit);
                 for setting in &plan.settings { self.library.settings.insert(setting.key.into(), setting.after.clone()); }
                 let receipt = plan.receipt.clone();
@@ -943,7 +950,7 @@ impl Editor {
         let restored = selected.map(|id| {
             self.call_store(|store| store.read_page(id))
                 .unwrap_or_else(|| Err(Error { code: -5, message: "the writer disconnected during reload".into() }))
-                .map(|items| loaded_page(id, items))
+                .map(|items| loaded_page(&self.store, id, items))
         }).transpose()?;
         self.library.nodes = disk.nodes;
         self.library.settings = disk.settings;
@@ -1033,6 +1040,7 @@ impl Editor {
     }
 
     fn apply_history(&mut self, edit: &Edit, ops: Vec<Op>) -> Result<(), EditError> {
+        if images::touches_picture(edit) { return self.replay_picture(edit, ops); }
         if ops.len() > 1 {
             check_atomic_ink(&ops)?;
             self.commit_ink(ops)?;
@@ -1171,8 +1179,11 @@ fn display_ink(item: &Item) -> Option<&Stroke> {
 }
 
 
-fn loaded_page(id: Id, items: Vec<Item>) -> Page {
+fn loaded_page(store: &Store, id: Id, items: Vec<Item>) -> Page {
     let mut p = Page::new(id);
+    for item in &items {
+        if let Body::Image { asset, .. } = item.body { images::load(&mut p, store, asset); }
+    }
     p.load(items);
     p.loaded = true;
     p.log.clear();
@@ -1181,6 +1192,7 @@ fn loaded_page(id: Id, items: Vec<Item>) -> Page {
 
 #[cfg(test)]
 mod tests {
+    mod pictures;
     use super::*;
     use crate::model::Rect;
     use std::sync::atomic::{AtomicUsize, Ordering};

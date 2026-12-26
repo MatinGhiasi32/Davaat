@@ -59,6 +59,7 @@ impl<P: DesktopPort> Shell<P> {
         let visible = Visible { scope, generation, viewport: target, width: canvas.w as u32, height: canvas.h as u32 };
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
+            self.life.transport().images(true).clone_into(&mut bitmap.images);
             self.life.transport().try_navigation(visible, |strokes, guides| {
                 let rows = guides.map_or_else(GuideRows::default, |g| GuideRows::from_plan(g, target, visible.height));
                 bitmap.raster(visible.width, visible.height, target, strokes, None, &rows)

@@ -28,7 +28,7 @@ impl Port for Fake {
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit {
         assert!(self.out.len() < 12);
         if self.response == Submit::Queued {
-            self.out.push((ticket, match edit { Edit::Ink(s) => s.samples.len(), Edit::History(_) => 0 }));
+            self.out.push((ticket, match edit { Edit::Ink(s) => s.samples.len(), Edit::History(_) | Edit::Paste(_) => 0 }));
         }
         self.response
     }
@@ -296,4 +296,20 @@ fn geometry_over_editor_range_keeps_whole_rejected_lift_and_never_reserves() {
     assert_eq!(inks(p).samples[0].y, 1_000_001.0);
     life.drive();
     assert!(life.transport().out.is_empty());
+}
+
+#[test]
+fn paste_clears_the_previous_selection_on_adoption() {
+    let mut life = ready();
+    life.selection = Some(crate::demo_view::Selection {
+        ids: vec![27], bounds: nightink::model::Rect::new((10., 10.), (20., 20.)),
+    });
+    let mut dib = vec![0u8; 44];
+    dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+    assert!(life.paste(nightink::image_asset::parse_dib(&dib).unwrap()));
+    let t = offer(&mut life);
+    life.transport().ack(Ack::Offer(t, Disposition::Adopted));
+    life.drive();
+    assert!(life.selection.is_none());
+    assert!(!life.is_current());
 }

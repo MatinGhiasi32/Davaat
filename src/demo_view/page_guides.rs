@@ -75,6 +75,7 @@ struct Input {
     id: Id,
     style: Arc<PageStyle>,
     items: Vec<Arc<Item>>,
+    pictures: std::collections::HashMap<Id, Arc<crate::image_asset::Picture>>,
 }
 
 impl Input {
@@ -87,7 +88,11 @@ impl Input {
         // Preflight lengths before any deep copy or retaining an unsupported body's payload.
         let mut samples = 0;
         for item in page.items.values() {
-            let count = item.stroke()?.samples.len();
+            let count = match &item.body {
+                crate::model::Body::Ink(s) => s.samples.len(),
+                crate::model::Body::Image { asset, more, .. } if more.is_empty() && page.pictures.contains_key(asset) => 0,
+                _ => return None,
+            };
             if count > MAX_SAMPLES_PER_STROKE || count > MAX_TOTAL_SAMPLES - samples {
                 return None;
             }
@@ -98,6 +103,7 @@ impl Input {
             id: page.id,
             style,
             items,
+            pictures: page.pictures.clone(),
         })
     }
 
@@ -114,11 +120,11 @@ impl Input {
             .try_reserve_exact(self.items.len())
             .map_err(|_| TOO_LARGE)?;
         items.extend(self.items.iter().map(|item| item.as_ref().clone()));
-        let doc = ExportDocument::try_new(&[ExportPageInput {
+        let doc = ExportDocument::with_pictures(&[ExportPageInput {
             page_id: self.id,
             style: &self.style,
             items: &items,
-        }])
+        }], &self.pictures)
         .map_err(describe)?;
         let output = plan(&doc, ExportMode::A4).map_err(describe)?;
         Ok(Planned {
@@ -504,12 +510,42 @@ mod tests {
     }
 
     #[test]
+    fn full_pdf_keeps_the_last_sheet_picture_above_the_old_sample_limit() {
+        let mut page = Page::new(1);
+        let mut items = Vec::new();
+        for id in 1..=17 {
+            let y = 50. + (id - 1) as f32 * 840.;
+            let samples = (0..MAX_SAMPLES_PER_STROKE).map(|i| Sample {
+                x: 50. + i as f32 / 64., y, p: 0.5,
+            }).collect();
+            items.push(Item::ink(id, id, Stroke { samples, width_pt: 2., color: [210; 3], highlighter: false }));
+        }
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+        dib.extend([1, 2, 3, 0]);
+        page.pictures.insert(18, crate::image_asset::parse_dib(&dib).unwrap().into());
+        items.push(Item::image(18, 18, 18, crate::model::Rect::new((25., 13480.), (200., 13520.))));
+        page.load(items);
+        let plan = Input::capture(&page, Arc::new(PageStyle::default())).unwrap().compute().unwrap().plan;
+        assert_eq!(plan.sheets().len(), 17);
+        assert_eq!(plan.sheet_images(16).len(), 1);
+        let pdf = crate::export_pdf::encode_pdf(&plan).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/Type /Page ").count(), 17);
+        assert_eq!(text.matches("/I0 Do").count(), 1);
+        assert!(text.ends_with("%%EOF\n"));
+    }
+
+    #[test]
     fn capped_or_unsupported_source_is_not_partially_planned() {
         let mut worker = GuidePlanner::default();
         let mut page = Page::new(1);
         let style = PageStyle::default();
         let ys = vec![10.0; MAX_SAMPLES_PER_STROKE];
-        page.load((1..=17).map(|id| ink(id, &ys)).collect());
+        let full = (MAX_TOTAL_SAMPLES / MAX_SAMPLES_PER_STROKE) as Id;
+        page.load((1..=full).map(|id| ink(id, &ys)).collect());
+        assert!(Input::capture(&page, Arc::new(style.clone())).is_some());
+        page.load(vec![ink(full + 1, &[10.0])]);
         assert!(Input::capture(&page, Arc::new(style.clone())).is_none());
         let ticket = worker.for_page(&page, &style);
         assert!(ticket.ready().is_none() && worker.mailbox.is_none());

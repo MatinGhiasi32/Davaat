@@ -5,7 +5,7 @@ use crate::ink::{radius, Sample, Stroke};
 use crate::model::Lines;
 use std::fmt::{self, Write};
 
-const MAX_PDF_BYTES: usize = 128 * 1024 * 1024; // room for every plan within MAX_TOTAL_SAMPLES
+const MAX_PDF_BYTES: usize = 448 * 1024 * 1024; // fine A4 ink can take ~400 bytes per sample
 const HEADER: &[u8] = b"%PDF-1.4\n%\xd0\xd4\xc5\xd8\n";
 const HOUSE_OBJECTS: usize = 3; // catalog, flat page tree, highlight graphics state
 const OBJECTS_PER_SHEET: usize = 3; // page, content stream, indirect stream length
@@ -79,7 +79,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
         let strokes = plan.sheet_parts(i).2;
         let forms = strokes.filter(|s| long_highlight(s)).count();
         page_ids.push((next, forms));
-        next += OBJECTS_PER_SHEET + forms * OBJECTS_PER_FORM;
+        next += OBJECTS_PER_SHEET + forms * OBJECTS_PER_FORM + plan.sheet_images(i).len();
     }
     let count = next - 1;
     // At most one extra form per 129 highlighter samples, in addition to the page objects.
@@ -111,10 +111,13 @@ fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
             ),
             sheet.width_pt, sheet.height_pt
         )?;
-        if forms > 0 {
+        if forms > 0 || plan.sheet_images(i).len() > 0 {
             out.write_str(" /XObject <<")?;
             for k in 0..forms {
                 write!(out, " /H{k} {} 0 R", first_form + k * OBJECTS_PER_FORM)?;
+            }
+            for k in 0..plan.sheet_images(i).len() {
+                write!(out, " /I{k} {} 0 R", first_form + forms * OBJECTS_PER_FORM + k)?;
             }
             out.write_str(" >>")?;
         }
@@ -130,6 +133,12 @@ fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
         writeln!(out, "<< /Length {} 0 R >>\nstream", stream + 1)?;
         let start = out.bytes.len();
         paper(out, sheet, look.lines)?;
+        for (k, image) in plan.sheet_images(i).enumerate() {
+            let r = image.rect;
+            let (x, y) = xy(sheet, r.x0.into(), r.y1.into());
+            let (right, top) = xy(sheet, r.x1.into(), r.y0.into());
+            writeln!(out, "q {:.9} 0 0 {:.9} {x:.9} {y:.9} cm /I{k} Do Q", right - x, top - y)?;
+        }
         let mut group_count = 0;
         for s in strokes {
             if long_highlight(s) {
@@ -149,6 +158,14 @@ fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
         debug_assert_eq!(group_count, forms);
         for s in plan.sheet_parts(i).2.filter(|s| long_highlight(s)) {
             highlight_form(out, &mut offsets, sheet, s)?;
+        }
+        for image in plan.sheet_images(i) {
+            out.object(&mut offsets)?;
+            let p = &image.picture;
+            writeln!(out, "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream",
+                p.width(), p.height(), p.pixels().len() * 3)?;
+            out.add(p.pixels().as_flattened())?;
+            out.write_str("\nendstream\nendobj\n")?;
         }
     }
     debug_assert_eq!(offsets.len(), count + 1);

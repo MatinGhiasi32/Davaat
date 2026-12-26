@@ -19,6 +19,7 @@ use crate::editor::{
 };
 use crate::demo_presets::PenPalette;
 use crate::ink::{radius, Stroke};
+use crate::image_asset::{Picture, PlacedImage};
 use crate::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryReceipt, LibrarySnapshot, Placement};
 use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Lines, Look, Rect};
 use crate::page_edit::PageEdit;
@@ -76,6 +77,7 @@ pub enum Direction {
     Undo,
     Redo,
     CyclePaper,
+    Paste,
     PageEdit,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +105,7 @@ pub struct Frame {
     pub tag: FrameTag,
     pub paper: Look,
     pub ink: Vec<VisibleInk>,
+    pub images: Vec<PlacedImage>,
     pub samples: usize,
     index_visits: usize,
     guides: Option<GuideTicket>,
@@ -410,7 +413,7 @@ struct Request {
     now: i64,
 }
 enum LibraryPayload { Query(LibraryQuery), Action(LibraryAction) }
-enum Payload { Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), PageEdit(PageEdit, fn(&Frame) -> bool) }
+enum Payload { Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
 struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
     Frame(Result<Frame, FrameIssue>),
@@ -906,6 +909,10 @@ impl Bridge {
         self.send_history(direction, now, Some(Payload::HistoryAdmission(admit)))
     }
 
+    pub fn try_paste(&mut self, picture: Arc<Picture>, now: i64) -> Result<HistoryKey, TryError> {
+        self.send_history(Direction::Paste, now, Some(Payload::Paste(picture)))
+    }
+
     pub fn try_page_edit(&mut self, edit: PageEdit, now: i64, admit: fn(&Frame) -> bool) -> Result<HistoryKey, TryError> {
         self.send_history(Direction::PageEdit, now, Some(Payload::PageEdit(edit, admit)))
     }
@@ -927,6 +934,7 @@ impl Bridge {
             serial: self.next,
             direction,
         };
+        if direction == Direction::Paste && !matches!(payload, Some(Payload::Paste(_))) { return Err(TryError::WrongPhase); }
         if direction == Direction::PageEdit && !matches!(payload, Some(Payload::PageEdit(..))) { return Err(TryError::WrongPhase); }
         self.send_with(Kind::History(key), payload, now)?;
         self.duplicate_ids.clear();
@@ -1646,6 +1654,7 @@ fn owner_loop(
                 let (result, ids) = match payload {
                     None => (live.history(key, now, None), vec![]),
                     Some(Payload::HistoryAdmission(admit)) => (live.history(key, now, Some(admit)), vec![]),
+                    Some(Payload::Paste(picture)) => (live.paste(key, now, picture), vec![]),
                     Some(Payload::PageEdit(edit, admit)) => match live.page_edit(key, now, edit, admit) {
                         Ok((applied, ids)) => (Ok(applied), ids),
                         Err(e) => (Err(e), vec![]),
@@ -1945,6 +1954,18 @@ impl Live {
         if !verified_save(&status.save) { return Err(Reject::Busy); }
         Ok(())
     }
+    fn paste(&mut self, key: HistoryKey, now: i64, picture: Arc<Picture>) -> Result<bool, Reject> {
+        self.begin_history(key, now)?;
+        let frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+        if frame.index_visits >= MAX_INDEX_VISITS { return Err(Reject::HistoryNotDrawable); }
+        let spec = key.frame.spec;
+        let a = spec.viewport.to_page(0.0, 0.0).map_err(|_| Reject::HistoryNotDrawable)?;
+        let b = spec.viewport.to_page(spec.width.into(), spec.height.into()).map_err(|_| Reject::HistoryNotDrawable)?;
+        let applied = self.editor.paste(picture, Rect::new(a, b), now).map_err(Reject::Editor)?;
+        self.lease = None;
+        self.history = applied.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
+        Ok(applied)
+    }
     fn page_edit(&mut self, key: HistoryKey, now: i64, edit: PageEdit, admit: fn(&Frame) -> bool)
         -> Result<(bool, Vec<Id>), Reject>
     {
@@ -1981,7 +2002,7 @@ impl Live {
                 }
                 if key.direction == Direction::Undo { self.editor.undo(now) } else { self.editor.redo(now) }
             }
-            Direction::PageEdit => return Err(Reject::Protocol),
+            Direction::PageEdit | Direction::Paste => return Err(Reject::Protocol),
         }
         .map_err(Reject::Editor)?;
         self.lease = None;
@@ -2104,7 +2125,7 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut out = Frame { tag, paper, ink: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new() };
+    let mut out = Frame { tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new() };
     // Overlay only the history entry's touched IDs, not the page. Unchanged items use the
     // original index; additions join its candidate stream according to their stored bounds.
     let base = page.view_candidates(rect).ok_or(FrameIssue::Unlocatable)?
@@ -2117,6 +2138,18 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
         if out.index_visits == MAX_INDEX_VISITS { return Err(FrameIssue::Density); }
         out.index_visits += 1;
         if !item.bounds.intersects(&rect) {
+            continue;
+        }
+        if let crate::model::Body::Image { asset, rect, .. } = item.body {
+            if rect.w() <= 0.0 || rect.h() <= 0.0 || !item.bounds.contains(&rect) {
+                return Err(FrameIssue::Unsupported(item.id));
+            }
+            if let Some(picture) = page.pictures.get(&asset) {
+                out.images.push(PlacedImage { id: item.id, z: item.z, rect, picture: picture.clone() });
+            } else if !delta.contains_key(&item.id) {
+                // A redo after switching pages reloads its asset before committing.
+                return Err(FrameIssue::Unsupported(item.id));
+            }
             continue;
         }
         let stroke = item.stroke().ok_or(FrameIssue::Unsupported(item.id))?;
@@ -2139,6 +2172,7 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
         out.samples += stroke.samples.len();
         out.ink.push(VisibleInk(item.clone()));
     }
+    out.images.sort_unstable_by_key(|i| (i.z, i.id));
     out.ink.sort_unstable_by_key(|i| (i.z(), i.id()));
     Ok(out)
 }

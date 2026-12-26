@@ -1461,3 +1461,118 @@ fn page_edit_needs_settled_paint_and_admits_the_result_before_writing() {
     assert_eq!(ids, [b.frame().unwrap().ink[1].id()]);
     clean_close(b, owner, 612);
 }
+
+#[test]
+fn paste_rolls_back_as_one_change_and_preserves_ink_through_history_and_recovery() {
+    use nightink::editor::EditError;
+    use nightink::library::{LibraryAction, LibraryKind, Placement};
+    let t = Temp::new();
+    let path = t.file();
+    let mut e = Editor::open(&path, 0).unwrap();
+    let page = e.page_id().unwrap();
+    let token = e.reserve_contact(1, 0).unwrap();
+    e.accept_stroke(
+        token,
+        Stroke {
+            color: [15, 45, 75],
+            highlighter: true,
+            width_pt: 9.,
+            samples: vec![Sample { x: 50., y: 1000., p: 0.55 }],
+        },
+        1,
+    )
+    .unwrap();
+    assert_eq!(e.flush(4).waiting_ops, 0);
+    let parent = e.nodes().find(|n| n.id == page).unwrap().parent;
+    let other = e
+        .apply_library_action(
+            LibraryAction::Create {
+                kind: LibraryKind::Page,
+                parent,
+                name: "Other".into(),
+                placement: Placement::End,
+            },
+            5,
+        )
+        .unwrap()
+        .created
+        .unwrap();
+    assert!(matches!(e.close(6), CloseOutcome::Closed(r) if r.clean()));
+    let ink = || {
+        let db = Db::open_existing(&path).unwrap();
+        let mut st = db.prepare("SELECT data FROM item WHERE kind=1").unwrap();
+        assert!(st.next().unwrap());
+        st.blob(0).to_vec()
+    };
+    let original = ink();
+    let mut dib = vec![0u8; 40];
+    dib[0] = 40;
+    dib[4] = 2;
+    dib[8] = 1;
+    dib[12] = 1;
+    dib[14] = 32;
+    dib.extend([9, 8, 7, 0, 6, 5, 4, 0]);
+    let picture = std::sync::Arc::new(nightink::image_asset::parse_dib(&dib).unwrap());
+    let (mut b, owner, _) = start(&path);
+    assert_eq!(b.try_paste(picture.clone(), 1), Err(TryError::Stale));
+    let db = Db::open_existing(&path).unwrap();
+    db.exec("CREATE TRIGGER refuse BEFORE INSERT ON item WHEN NEW.kind=2 BEGIN SELECT RAISE(ABORT,'full'); END")
+        .unwrap();
+    frame(&mut b, 950., 1);
+    b.try_paste(picture.clone(), 2).unwrap();
+    assert!(matches!(next(&mut b), Update::History(_, Err(Reject::Editor(EditError::PictureNotSaved)))));
+    assert_eq!((count(&path, "item"), count(&path, "asset")), (1, 0));
+    assert!(!status(&mut b, 3).can_undo);
+    frame(&mut b, 950., 4);
+    assert!(b.frame().unwrap().images.is_empty());
+    db.exec("DROP TRIGGER refuse").unwrap();
+    drop(db);
+    let key = b.try_paste(picture.clone(), 5).unwrap();
+    assert!(matches!(next(&mut b),Update::History(k,Ok(true)) if k==key));
+    assert_eq!(status(&mut b, 6).history.unwrap().phase, SavePhase::Durable);
+    frame(&mut b, 950., 7);
+    let pasted = &b.frame().unwrap().images[0];
+    assert!(std::sync::Arc::ptr_eq(&pasted.picture, &picture));
+    let id = pasted.id;
+    assert_eq!(ink(), original);
+    history(&mut b, Direction::Undo, 8);
+    frame(&mut b, 950., 610);
+    assert!(b.frame().unwrap().images.is_empty());
+    assert_eq!(ink(), original);
+    history(&mut b, Direction::Redo, 611);
+    frame(&mut b, 950., 1212);
+    assert_eq!(b.frame().unwrap().images[0].id, id);
+    assert_eq!(ink(), original);
+    clean_close(b, owner, 1300);
+
+    let mut e = Editor::open(&path, 0).unwrap();
+    e.select_page(other, 1).unwrap();
+    e.apply_library_action(LibraryAction::SoftDelete { id: page }, 2).unwrap();
+    e.apply_library_action(LibraryAction::Restore { id: page }, 3).unwrap();
+    e.select_page(page, 4).unwrap();
+    assert!(matches!(e.close(5), CloseOutcome::Closed(r) if r.clean()));
+    let (mut b, owner, _) = start(&path);
+    frame(&mut b, 0., 0);
+    assert!(b.frame().unwrap().images.is_empty());
+    // The full page plan includes the offscreen picture on sheet two, below the marker.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let plan = loop {
+        if let Ok((_, plan)) = b.frame().unwrap().pdf_page() {
+            break plan;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let bytes = nightink::export_pdf::encode_pdf(&plan).unwrap();
+    let pdf = String::from_utf8_lossy(&bytes);
+    let pages: Vec<_> = pdf.split("/Type /Page ").skip(1).collect();
+    assert_eq!(pages.len(), 2);
+    assert!(!pages[0].contains("/I0"));
+    assert!(pages[1].find("/I0 Do").unwrap() < pages[1].find("/HL gs").unwrap());
+    assert!(pages[1].contains("/Subtype /Image /Width 2 /Height 1"));
+    assert!(bytes.windows(6).any(|p| p == [7, 8, 9, 4, 5, 6]));
+    frame(&mut b, 950., 1);
+    assert_eq!(b.frame().unwrap().images[0].picture, picture);
+    assert_eq!(ink(), original);
+    clean_close(b, owner, 5);
+}

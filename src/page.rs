@@ -29,6 +29,7 @@ fn locatable(b: Rect) -> bool {
 pub struct Page {
     pub id: Id,
     pub items: HashMap<Id, Arc<Item>>,
+    pub(crate) pictures: HashMap<Id, Arc<crate::image_asset::Picture>>,
     /// A disposable, in-memory identity of this page instance and its current items.
     pub(crate) guide_stamp: Arc<()>,
     bands: BTreeMap<i32, BTreeSet<(i64, Id)>>,

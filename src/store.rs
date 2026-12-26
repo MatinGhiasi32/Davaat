@@ -7,6 +7,7 @@
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
 use crate::backup;
+use crate::image_asset::{Picture, MIME};
 use crate::library::{LibraryPlan, PageOrder, SiblingGrowth, MAX_LIBRARY_ROW_BYTES, MAX_ORDERED_SIBLINGS};
 use crate::lock::{how_to_rescue, preserve_set, try_lock, Lock};
 use crate::model::*;
@@ -134,6 +135,8 @@ fn op_of(change: &Change, undo: bool) -> Op {
 
 enum Request {
     Save(Vec<Op>),
+    ImageEdit { ops: Vec<Op>, reply: Sender<Result<()>> },
+    Picture { id: Id, remaining: usize, reply: Sender<Option<Arc<Picture>>> },
     AtomicInk { ops: Vec<Op>, reply: Sender<Result<bool>> },
     Open { page: Id, ticket: u64, top: f32, bottom: f32 },
     ReadPage { page: Id, reply: Sender<Result<Vec<Item>>> },
@@ -971,7 +974,10 @@ fn preload_library_page(db: &Db, proof: &LibraryProof) -> Result<Option<Vec<Item
 /// Startup, selection, and recovery use the same complete item decoder. Never clip a valid
 /// page (including opaque items) to a switch-only budget.
 fn read_full_page(db: &Db, page: Id) -> Result<Vec<Item>> {
-    read_items(db, "page=? ORDER BY z,id", &[page.into()])
+    // Sort decoded items, not whole ink blobs in SQLite's temporary ORDER BY tree.
+    let mut items = read_items(db, "page=?", &[page.into()])?;
+    items.sort_unstable_by_key(|i| (i.z, i.id));
+    Ok(items)
 }
 
 fn library_refusal(e: Error) -> LibraryWriteResult {
@@ -1248,6 +1254,18 @@ impl Store {
         self.send(Request::ConfirmInk { intents, reply });
         r.recv().unwrap_or_else(|_| Err(Error { code: -5, message: "the saving thread stopped".into() }))
     }
+    pub(crate) fn image_edit(&self, ops: Vec<Op>) -> Result<()> {
+        let (reply, result) = channel();
+        self.send(Request::ImageEdit { ops, reply });
+        result.recv().unwrap_or_else(|_| Err(library_db_error("image save interrupted")))
+    }
+
+    pub(crate) fn picture(&self, id: Id, remaining: usize) -> Option<Arc<Picture>> {
+        let (reply, result) = channel();
+        self.send(Request::Picture { id, remaining, reply });
+        result.recv().ok().flatten()
+    }
+
     pub fn request_asset(&self, id: Id) {
         self.send(Request::Asset { id, reply: None });
     }
@@ -1432,6 +1450,29 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
                 let verified = if unsaved.is_empty() && refused.is_empty() { confirm_ink_intents(&db, &intents) }
                     else { Err(Error { code: -8, message: "ink proof requires a drained saver and collected refusals".into() }) };
                 let _ = reply.send(verified);
+            }
+            Ok(Request::Picture { id, remaining, reply }) => {
+                // Limit the SQLite read too, not only the decoded pixel allocation.
+                let picture = (|| {
+                    let mut st = db.prepare("SELECT data FROM asset WHERE id=? AND mime=? AND length(data)<=64000018").ok()?;
+                    st.bind(&[id.into(), MIME.into()]).ok()?;
+                    if !st.next().ok()? { return None; }
+                    Picture::decode(st.blob(0), remaining).map(Arc::new)
+                })();
+                let _ = reply.send(picture);
+            }
+            Ok(Request::ImageEdit { ops, reply }) => {
+                // Unlike the streaming saver, never split a failed paste into individual ops.
+                let result = if unsaved.is_empty() && refused.is_empty() {
+                    db.transaction(|db| {
+                        let changes = || db.int("SELECT total_changes()", &[])?.ok_or_else(|| library_db_error("missing write count"));
+                        let before = changes()?;
+                        for op in &ops { save_one(db, op)?; }
+                        if changes()? - before != ops.len() as i64 { return Err(library_db_error("unexpected picture edits")); }
+                        Ok(())
+                    })
+                } else { Err(library_db_error("earlier writes not drained")) };
+                let _ = reply.send(result);
             }
             Ok(Request::Asset { id, reply }) => {
                 let data = (|| {
