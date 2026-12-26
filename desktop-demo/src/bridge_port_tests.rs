@@ -1942,3 +1942,89 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         quit(reopened, owner);
     }
 }
+
+#[test]
+fn lasso_side_and_panel_copy_move_resize_recolor_delete_and_undo() {
+    use crate::demo_lifecycle::{PenMessage, PenRead, SelectionAction};
+    fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame(life);
+        paint(life, tag, false);
+        ink
+    }
+    fn gesture(life: &mut Life<BridgePort>, t: u32, points: &[(f64, f64)], side: bool, cancel: bool) {
+        for (i, &(x, y)) in points.iter().chain(points.last()).enumerate() {
+            let tick = t + i as u32;
+            let kind = if i == 0 { Kind::Down } else if i == points.len() { Kind::Up } else { Kind::Move };
+            life.pump_before(Before::default());
+            let mut p = mouse(kind, tick, x);
+            p.point.as_mut().unwrap().y = y;
+            if side {
+                p.device = Device::Pen { id: 7, native_device: 9 };
+                p.frame = tick;
+                p.counter = tick.into();
+                p.captured_mouse = false;
+                p.buttons.barrel = kind != Kind::Up;
+                if kind == Kind::Up { p.point = None; }
+                life.pen_retrieved(PenMessage { id: 7, kind, queued_ms: tick }, PenRead::Decoded(p));
+            } else { life.packet(p); }
+            life.pump_after(After { lost: cancel && kind == Kind::Up, ..After::default() });
+            life.finish_lasso(1.);
+        }
+    }
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    display(&mut life);
+    genuine_lift(&mut life, 10);
+    let start = display(&mut life);
+    let circle = &[(2., 12.), (42., 12.), (42., 29.), (2., 29.)];
+    gesture(&mut life, 20, circle, true, false);
+    assert_eq!(display(&mut life), start);
+    let original = life.selection.as_ref().unwrap().ids.clone();
+    assert_eq!(original.len(), 1);
+    gesture(&mut life, 30, &[(22., 22.), (32., 42.)], false, true);
+    assert_eq!(display(&mut life), start);
+    assert_eq!(life.selection.as_ref().unwrap().ids, original);
+    life.selection_action(SelectionAction::Copy);
+    let copies = display(&mut life);
+    assert_eq!(copies.len(), 2);
+    assert_ne!(life.selection.as_ref().unwrap().ids, original);
+    gesture(&mut life, 40, &[(30., 34.), (40., 54.)], false, false);
+    let moved = display(&mut life);
+    assert!(life.selection.is_none());
+    assert_eq!(moved[0], start[0]);
+    assert_eq!(moved[1].samples[0].y, copies[1].samples[0].y + 20.);
+    life.lasso_selected = true;
+    gesture(&mut life, 50, circle, false, false);
+    display(&mut life);
+    let (r, _) = life.selection_box(1.).unwrap();
+    let (x, y) = (f64::from(r.x1), f64::from(r.y1));
+    gesture(&mut life, 60, &[(x,y), (x+10.,y+3.)], false, false);
+    let resized = display(&mut life);
+    assert!(resized[0].width_pt > start[0].width_pt);
+    assert_eq!(resized[1], moved[1]);
+    gesture(&mut life, 70, circle, false, false);
+    display(&mut life);
+    life.selection_action(SelectionAction::Recolor([3,5,7]));
+    let colored = display(&mut life);
+    assert_eq!(colored[0].color, [3,5,7]);
+    assert_eq!(colored[1], moved[1]);
+    assert!(!life.lasso_selected && life.selection.is_none());
+    gesture(&mut life, 80, circle, true, false);
+    display(&mut life);
+    life.selection_action(SelectionAction::Delete);
+    assert_eq!(display(&mut life), colored[1..]);
+    gesture(&mut life, 90, &[(20., 45.), (65., 45.), (65., 64.), (20., 64.)], true, false);
+    display(&mut life);
+    assert!(life.selection.is_some() && life.history(History::Undo));
+    assert_eq!(display(&mut life), colored);
+    assert!(life.selection.is_none());
+    genuine_lift(&mut life, 100);
+    let final_ink = display(&mut life);
+    assert_eq!(final_ink.len(), 3);
+    quit(life, owner);
+    let (mut reopened, owner, _) = open(&t.path());
+    assert_eq!(frame(&mut reopened).1, final_ink);
+    quit(reopened, owner);
+}

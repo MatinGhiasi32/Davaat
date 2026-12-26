@@ -1,5 +1,5 @@
 //! A complete gesture in page points. Plan it on a scratch index; unchanged strokes stay shared.
-use crate::editor::{EditError, MAX_COORD, MAX_OUTSTANDING_OPS};
+use crate::editor::{EditError, MAX_COORD, MAX_ATOMIC_ITEMS};
 use crate::model::{Body, Edit, Id, Xform};
 use crate::page::{Gather, Page};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ impl PageEdit {
                 let segments = if path.len() == 1 { &path[..] } else { &path[1..] };
                 for &to in segments {
                     let part = page.erase(from, to, *radius_pt, *whole, &mut new_id);
-                    if part.len() > MAX_OUTSTANDING_OPS { return Err(EditError::QueueFull); }
+                    if part.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
                     page.apply(&part);
                     changes.add(part);
                     from = to;
@@ -38,7 +38,7 @@ impl PageEdit {
             Self::Delete { ids } | Self::Transform { ids, .. } | Self::Recolor { ids, .. }
                 | Self::Duplicate { ids, .. } => ids,
         };
-        if ids.len() > MAX_OUTSTANDING_OPS { return Err(EditError::QueueFull); }
+        if ids.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
         let mut selected = Vec::with_capacity(ids.len());
         for (index, id) in ids.iter().enumerate() {
             let item = page.items.get(id).filter(|i| i.stroke().is_some()).ok_or(EditError::InvalidInk)?;

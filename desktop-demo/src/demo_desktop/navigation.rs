@@ -97,6 +97,9 @@ impl<P: DesktopPort> Shell<P> {
         let key = GuideKey { view: visible, tag };
         CB.with(|cb| {
             cb.bitmap.borrow_mut().publish_prepared();
+            if let Some((r, _)) = self.life.selection_box(self.pt_per_dip()) {
+                cb.bitmap.borrow_mut().selection_box(target, r, self.px_per_dip());
+            }
             cb.guides.stage(key, rows, awaiting);
             cb.painted.set(None);
             cb.chrome_painted.set(None);

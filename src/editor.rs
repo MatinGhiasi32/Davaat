@@ -28,7 +28,9 @@ pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A har
 pub const BACKUP_MS: i64 = 20 * 60 * 60 * 1_000;
 const BACKUP_ERROR_MS: i64 = 60 * 1_000;
 pub const MAX_STROKE_SAMPLES: usize = 16_384;
-pub(crate) const MAX_OUTSTANDING_OPS: usize = 256;
+const MAX_OUTSTANDING_OPS: usize = 256;
+// One verified transaction, not 4,096 outstanding queue entries.
+pub(crate) const MAX_ATOMIC_ITEMS: usize = 4096;
 const MAX_OUTSTANDING_BYTES: usize = 8 * 1024 * 1024;
 // One complete Held lift always fits once the earlier shadow has drained.
 const _: () = assert!(std::mem::size_of::<Op>() + std::mem::size_of::<Item>()
@@ -564,9 +566,9 @@ impl Editor {
                 }
             }
         }
-        self.check_submission(&crate::store::undo_ops_of(&edit))?;
+        check_atomic_ink(&crate::store::undo_ops_of(&edit))?;
         let ops = ops_of(&edit);
-        self.check_submission(&ops)?;
+        check_atomic_ink(&ops)?;
         if !admit(&preview) { return Err(EditError::InvalidInk); }
         self.commit_ink(ops)?;
         self.remaining_ids -= used;
@@ -594,8 +596,7 @@ impl Editor {
         let Some(source) = self.history.peek_undo() else { return Ok(false); };
         let edit = self.history_for_write(source.iter().rev().map(Change::reversed))?;
         let ops = ops_of(&edit);
-        let bytes = self.check_submission(&ops)?;
-        self.apply_history(&edit, ops, bytes)?;
+        self.apply_history(&edit, ops)?;
         let _ = self.history.undo().expect("peeked undo");
         Ok(true)
     }
@@ -606,8 +607,7 @@ impl Editor {
         let Some(source) = self.history.peek_redo() else { return Ok(false); };
         let edit = self.history_for_write(source.iter().cloned())?;
         let ops = ops_of(&edit);
-        let bytes = self.check_submission(&ops)?;
-        self.apply_history(&edit, ops, bytes)?;
+        self.apply_history(&edit, ops)?;
         let _ = self.history.redo().expect("peeked redo");
         Ok(true)
     }
@@ -1032,11 +1032,13 @@ impl Editor {
         queue_bytes(self.submitted.len(), self.submitted_bytes, ops)
     }
 
-    fn apply_history(&mut self, edit: &Edit, ops: Vec<Op>, bytes: usize) -> Result<(), EditError> {
+    fn apply_history(&mut self, edit: &Edit, ops: Vec<Op>) -> Result<(), EditError> {
         if ops.len() > 1 {
+            check_atomic_ink(&ops)?;
             self.commit_ink(ops)?;
             self.apply_changes(edit);
         } else {
+            let bytes = self.check_submission(&ops)?;
             self.apply(edit, ops, bytes);
         }
         Ok(())
@@ -1090,10 +1092,20 @@ impl Editor {
     }
 }
 
+fn check_atomic_ink(ops: &[Op]) -> Result<(), EditError> {
+    if ops.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
+    // Same 8 MiB estimate per direction as queued work, priced independently of the queue.
+    checked_bytes(0, ops).map(|_| ())
+}
+
 // Limit the count and aggregate byte estimate, including an entire prospective batch. A
 // successful Store barrier releases the shadow estimate; background progress alone does not.
 fn queue_bytes(existing_ops: usize, existing_bytes: usize, ops: &[Op]) -> Result<usize, EditError> {
     existing_ops.checked_add(ops.len()).filter(|&n| n <= MAX_OUTSTANDING_OPS).ok_or(EditError::QueueFull)?;
+    checked_bytes(existing_bytes, ops)
+}
+
+fn checked_bytes(existing_bytes: usize, ops: &[Op]) -> Result<usize, EditError> {
     if existing_bytes > MAX_OUTSTANDING_BYTES { return Err(EditError::QueueFull); }
     ops.iter().try_fold(existing_bytes, |total, op|
         total.checked_add(estimated_op_bytes(op)).filter(|&n| n <= MAX_OUTSTANDING_BYTES).ok_or(EditError::QueueFull))

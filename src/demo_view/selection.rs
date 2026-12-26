@@ -1,0 +1,78 @@
+//! Transient, page-space ink selection. No item or history mutation here.
+use crate::model::{Id, Rect, Xform};
+use crate::page::Page;
+
+#[derive(Debug, PartialEq)]
+pub struct Selection {
+    pub ids: Vec<Id>,
+    pub bounds: Rect,
+}
+
+impl Selection {
+    pub fn lasso(page: &Page, path: &[(f32, f32)]) -> Option<Self> {
+        if !(3..=super::MAX_DRAFT_SAMPLES).contains(&path.len())
+            || path.iter().any(|&(x, y)| super::check_page_point(x.into(), y.into()).is_err())
+        { return None; }
+        // Bound the polygon work per ink segment, retaining the last sample at closure.
+        let step = path.len().div_ceil(256);
+        let mut polygon: Vec<_> = path.iter().copied().step_by(step).collect();
+        if polygon.last() != path.last() { polygon.push(path[path.len() - 1]); }
+        let mut ids = page.lasso(&polygon);
+        ids.retain(|id| page.items[id].stroke().is_some());
+        if ids.is_empty() { return None; }
+        let bounds = page.bounds_of(&ids.iter().copied().collect());
+        Some(Self { ids, bounds })
+    }
+
+    /// Fixed screen padding leaves room to grab even a single dot at low zoom.
+    pub fn outline(&self, pt_per_dip: f32) -> Rect { self.bounds.grow(12.0 * pt_per_dip) }
+
+    /// Outside starts a fresh loop. A tap inside the box leaves it selected. Project
+    /// handle travel onto the diagonal, fixing the opposite corner of the actual ink.
+    pub fn drag(&self, path: &[(f32, f32)], pt_per_dip: f32) -> Option<Xform> {
+        let &(x, y) = path.first()?;
+        let &(end_x, end_y) = path.last()?;
+        let r = self.outline(pt_per_dip);
+        let handle = (x - r.x1).abs().max((y - r.y1).abs()) <= 10.0 * pt_per_dip;
+        if !handle && !r.has(x, y) { return None; }
+        let (dx, dy) = (end_x - x, end_y - y);
+        if dx.hypot(dy) < 2.0 * pt_per_dip { return Some(Xform::ID); }
+        if !handle { return Some(Xform::shift(dx, dy)); }
+        let b = self.bounds;
+        let (w, h) = (b.w(), b.h());
+        let diag2 = (w * w + h * h).max(0.001);
+        let scale = (1.0 + (dx * w + dy * h) / diag2).clamp(0.1, 10.0);
+        Some(Xform { sx: scale, sy: scale, dx: b.x0 * (1.0 - scale), dy: b.y0 * (1.0 - scale) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ink::{Sample, Stroke};
+    use crate::model::Item;
+
+    #[test]
+    fn loop_only_selects_enclosed_ink_and_tap_clears() {
+        let mut page = Page::new(1);
+        let ink = |id, x| Item::ink(id, id, Stroke {
+            samples: vec![Sample { x, y: 4.0, p: 0.5 }], color: [1, 2, 3], width_pt: 2.0, highlighter: false,
+        });
+        page.load(vec![ink(2, 4.0), ink(3, 10.0), ink(4, 20.0), Item::image(5, 5, 6, Rect::new((2., 2.), (6., 6.)))]);
+        let s = Selection::lasso(&page, &[(0., 0.), (12., 0.), (12., 8.), (0., 8.)]).unwrap();
+        assert_eq!(s.ids, [2, 3]);
+        assert_eq!(s.bounds, Rect::new((3., 3.), (11., 5.)));
+        assert_eq!(Selection::lasso(&page, &[(4., 4.)]), None);
+    }
+
+    #[test]
+    fn move_tap_and_proportional_resize_use_the_visible_handle() {
+        let s = Selection { ids: vec![1], bounds: Rect::new((20., 30.), (60., 50.)) };
+        assert_eq!(s.drag(&[(20., 30.), (22., 26.)], 0.5), Some(Xform::shift(2., -4.)));
+        assert_eq!(s.drag(&[(20., 30.), (20.5, 30.)], 0.5), Some(Xform::ID));
+        assert_eq!(s.drag(&[(0., 0.)], 0.5), None);
+        let t = s.drag(&[(66., 56.), (106., 76.)], 0.5).unwrap();
+        assert_eq!(t.rect(s.bounds), Rect::new((20., 30.), (100., 70.)));
+        assert_eq!(s.drag(&[(66., 56.), (-20., -30.)], 0.5).unwrap().sx, 0.1);
+    }
+}

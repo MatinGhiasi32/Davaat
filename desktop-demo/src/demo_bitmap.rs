@@ -531,6 +531,36 @@ pub struct Renderer {
 impl Renderer {
     pub fn front(&self) -> Option<&Bitmap> { self.front.as_ref() }
 
+    /// Last layer on a fresh raster, including one prepared by touch navigation. Work is
+    /// bounded by the bitmap edges even when most of the selected ink is off screen.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn selection_box(&mut self, view: Viewport, r: nightink::model::Rect, px_per_dip: f64) {
+        let Some(b) = self.front.as_mut() else { return };
+        let (Ok((x0, y0)), Ok((x1, y1))) = (view.to_view(r.x0, r.y0), view.to_view(r.x1, r.y1)) else { return };
+        let (x0, x1) = (x0.round() as i32, x1.round() as i32);
+        let (y0, y1) = (y0.round() as i32, y1.round() as i32);
+        let (w, h) = (b.width() as i32, b.height() as i32);
+        let px = |dip: f64| (dip * px_per_dip).round().max(1.0) as i32;
+        let (line, period, dash, handle) = (px(1.5), px(12.), px(7.), px(6.));
+        let mut fill = |x: i32, y: i32, width: i32, height: i32| {
+            for row in y.max(0)..(y + height).min(h) {
+                let offset = row as usize * b.stride();
+                for col in x.max(0)..(x + width).min(w) {
+                    let i = offset + col as usize * 4;
+                    b.bytes[i..i+4].copy_from_slice(&bgrx([91, 211, 255]));
+                    b.ink_rows.insert(row as usize);
+                }
+            }
+        };
+        for x in x0.max(0)..x1.min(w) {
+            if (x - x0) % period < dash { fill(x, y0, 1, line); fill(x, y1, 1, line); }
+        }
+        for y in y0.max(0)..y1.min(h) {
+            if (y - y0) % period < dash { fill(x0, y, line, 1); fill(x1, y, line, 1); }
+        }
+        fill(x1 - handle, y1 - handle, 2 * handle, 2 * handle);
+    }
+
     /// Committed strokes must already be culled and ordered back-to-front by the caller. Markers
     /// form a layer behind opaque ink, preserving input order within each layer. The overlay, if
     /// present, is last in its own layer. Refuse oversized input without publishing a partial frame.
@@ -692,6 +722,22 @@ mod tests {
         let frame = r.front().unwrap();
         let i = frame.stride() * y + x * 4;
         frame.bytes()[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn selection_is_dashed_clipped_and_disappears_on_fresh_raster() {
+        let mut r = Renderer::default();
+        let draw = |r: &mut Renderer| r.render(80, 60, view(0.), &[], None).unwrap();
+        draw(&mut r);
+        let original = r.front().unwrap().bytes().to_vec();
+        let cyan = bgrx([91, 211, 255]);
+        r.selection_box(view(0.), nightink::model::Rect::new((-12., 10.), (60., 40.)), 1.);
+        assert_eq!(pixel(&r, 0, 10), cyan);
+        assert_ne!(pixel(&r, 9, 10), cyan);
+        assert_eq!(pixel(&r, 64, 44), cyan);
+        assert_ne!(pixel(&r, 30, 30), cyan);
+        draw(&mut r);
+        assert_eq!(r.front().unwrap().bytes(), original);
     }
 
     #[test]

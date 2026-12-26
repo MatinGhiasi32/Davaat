@@ -37,6 +37,10 @@ pub trait DesktopPort: Port {
         Err(TryError::NotReady)
     }
 
+    /// Read only the bounded page image on which this gesture started.
+    fn lasso(&self, _generation: u64, _path: &[(f32, f32)]) -> Result<Option<crate::demo_view::Selection>, TryError> {
+        Err(TryError::NotReady)
+    }
     fn try_page_edit(&mut self, _generation: u64, _edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
         Err(TryError::NotReady)
     }

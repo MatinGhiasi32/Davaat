@@ -71,7 +71,7 @@ pub(crate) enum Act {
     History(History),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
-    Eraser,
+    Eraser, Lasso, CopyInk, DeleteInk,
     Pen(usize), EditPen, ExportPdf, PanelPage(usize),
 }
 #[derive(Clone, Copy)]
@@ -110,6 +110,8 @@ impl Row {
 
 pub(crate) struct Panel<'a> {
     pub eraser: bool,
+    pub lasso: bool,
+    pub ink_selected: bool,
     pub title: String,
     pub snapshot: Option<&'a LibrarySnapshot>,
     pub palette: Option<&'a PenPalette>,
@@ -227,7 +229,7 @@ impl Panel<'_> {
             }
             return rows;
         };
-        if self.moving || self.selected.is_some() {
+        if self.moving || (self.selected.is_some() && !self.ink_selected) {
             let mut management = Row::new(BUTTON_H);
             if self.moving {
                 management.put(8, 187, "Move here at end", self.moving_here.then_some(Act::Place(Placement::End)));
@@ -244,7 +246,8 @@ impl Panel<'_> {
             rows.push(management);
         }
         let mut pens = Row::new(BUTTON_H);
-        pens.put(8, 185, "Pens and highlighters", None);
+        pens.put(8, 88, if self.ink_selected { "Recolour" } else { "Pens" }, None);
+        pens.put(94, 184, if self.lasso { "*Lasso" } else { "Lasso" }, Some(Act::Lasso));
         pens.put(190, 294, if self.eraser { "*Eraser" } else { "Eraser" }, Some(Act::Eraser));
         pens.put(300, 416, "Edit preset", Some(Act::EditPen));
         rows.push(pens);
@@ -253,7 +256,7 @@ impl Panel<'_> {
             for (col, pen) in presets.iter().enumerate() {
                 let i = group * 8 + col;
                 let x = 8 + col as i32 * 51;
-                let selected = if !self.eraser && palette.selected() == i { "*" } else { "" };
+                let selected = if !self.eraser && !self.lasso && !self.ink_selected && palette.selected() == i { "*" } else { "" };
                 choices.put(x, x + 47, format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1), Some(Act::Pen(i)));
                 choices.cells.last_mut().expect("new swatch").swatch = Some(pen.color);
             }
@@ -261,8 +264,14 @@ impl Panel<'_> {
         }
         let active = palette.active_pen();
         let mut selected = Row::new(BUTTON_H);
-        selected.put(8, 294, if self.eraser { "Eraser on — choose a pen to write".into() }
-            else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
+        if self.ink_selected {
+            selected.put(8, 146, "Copy", Some(Act::CopyInk));
+            selected.put(152, 294, "Delete ink", Some(Act::DeleteInk));
+        } else {
+            selected.put(8, 294, if self.eraser { "Eraser on — choose a pen to write".into() }
+                else if self.lasso { "Lasso — circle ink to select".into() }
+                else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
+        }
         selected.put(300, 416, "Paper", Some(Act::History(History::CyclePaper)));
         rows.push(selected);
         rows
@@ -313,7 +322,7 @@ mod tests {
 
     fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
-            eraser: false,
+            eraser: false, lasso: false, ink_selected: false,
             title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
             can_create: true, prior_items: true, moving: false, moving_here: false, selected: Some(&s.rows[1]),
@@ -391,7 +400,14 @@ mod tests {
             for slot in 0..MAX_PRESETS { assert!(all.contains(&format!("Pen {slot}"))); }
             assert!(all.contains("Eraser"));
             assert!(all.contains("Make subpage") && all.contains("Make page"));
-            assert_eq!(all.len(), 17 + 2 * ROWS + MAX_PRESETS);
+            assert!(all.contains("Lasso"));
+            assert_eq!(all.len(), 18 + 2 * ROWS + MAX_PRESETS);
+            let (selected, _) = actions(|i| {
+                let mut panel = normal(&snap);
+                panel.ink_selected = true;
+                panel.scene(geometry, i)
+            });
+            assert!(selected.contains("Copy") && selected.contains("Delete ink") && !selected.contains("Delete"));
             let first = normal(&snap).scene(geometry, 0);
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));

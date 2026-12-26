@@ -109,6 +109,15 @@ pub struct Frame {
     page_name: String,
 }
 impl Frame {
+    /// Lasso only ink in this exact, bounded frame. Index shared items without copying samples.
+    pub fn lasso(&self, path: &[(f32, f32)]) -> Option<crate::demo_view::Selection> {
+        let mut page = Page::new(self.tag.scope.page);
+        for ink in &self.ink {
+            page.apply(&[page.change(ink.id(), Some(ink.0.clone()))]);
+        }
+        crate::demo_view::Selection::lasso(&page, path)
+    }
+
     /// Optional exact-page A4 display data. Pending/refused guides are not a frame error.
     pub fn page_guides(&self) -> Option<&PageGuides> {
         self.guides.as_ref()?.ready()
@@ -803,7 +812,7 @@ impl Bridge {
                     Err(InputError::State(TryError::Disconnected))
                 }
             }
-            Lift::Unsupported(_) => {
+            Lift::Lasso(_) | Lift::Unsupported(_) => {
                 c.phase = FrontPhase::Discard;
                 Ok(LiftResult::DiscardRequired)
             }

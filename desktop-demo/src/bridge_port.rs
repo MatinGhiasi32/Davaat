@@ -687,6 +687,12 @@ impl Port for BridgePort {
 }
 
 impl DesktopPort for BridgePort {
+    fn lasso(&self, generation: u64, path: &[(f32, f32)]) -> Result<Option<crate::demo_view::Selection>, TryError> {
+        // A late side-button press can still be retiring the original ink reservation.
+        let (view, _, FrameState::Ready) = self.frame.ok_or(TryError::NotReady)? else { return Err(TryError::NotReady) };
+        if view.generation != generation { return Err(TryError::Stale); }
+        Ok(self.ready_page_frame(view).ok_or(TryError::Stale)?.lasso(path))
+    }
     fn try_page_edit(&mut self, generation: u64, edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
         self.available(generation).ok_or(TryError::NotReady)?;
         if self.history_offer.is_some() || self.library_reply.is_some() { return Err(TryError::Busy); }

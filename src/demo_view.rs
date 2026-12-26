@@ -10,6 +10,9 @@ use crate::ink::{mm_to_pt, Sample, Stroke};
 use crate::model::{Pen, PenKind};
 use crate::tool::{Contact, PenButtons, Step, Tool};
 
+mod selection;
+pub use selection::Selection;
+
 mod page_guides;
 pub use page_guides::PageGuides;
 pub(crate) use page_guides::{GuidePlanner, GuideTicket};
@@ -121,19 +124,20 @@ pub struct ViewSample {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsupported {
-    Lasso,
     Eraser,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
     Draft,
+    Lasso,
     Unsupported(Unsupported),
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Lift {
     Finished(Stroke),
+    Lasso(Vec<(f32, f32)>),
     Unsupported(Unsupported),
 }
 
@@ -152,6 +156,7 @@ pub struct Draft<'a> {
 
 enum Phase {
     Ink { stroke: Stroke, error: Option<Error> },
+    Lasso { stroke: Stroke, error: Option<Error>, closed: bool },
     Unsupported(Unsupported),
 }
 
@@ -204,13 +209,24 @@ impl DemoView {
     pub fn draft(&self) -> Option<Draft<'_>> {
         match &self.active.as_ref()?.phase {
             Phase::Ink { stroke, error } => Some(Draft { stroke, error: *error }),
-            Phase::Unsupported(_) => None,
+            Phase::Lasso { .. } | Phase::Unsupported(_) => None,
+        }
+    }
+
+    pub fn lasso_trail(&self) -> Option<&Stroke> {
+        match &self.active.as_ref()?.phase {
+            Phase::Lasso { stroke, error: None, .. } => Some(stroke),
+            _ => None,
         }
     }
 
     /// `now_ms` is caller-supplied, finite and nonnegative. It must not go backwards during
-    /// contact. Geometry is used only when drawing; unsupported gestures ignore it.
+    /// contact. Lasso geometry can only finish as a selection path, never as ink.
     pub fn begin(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64) -> Result<Progress, Error> {
+        self.begin_with_lasso(point, buttons, now_ms, false)
+    }
+
+    pub fn begin_with_lasso(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64, select: bool) -> Result<Progress, Error> {
         if self.active.is_some() {
             return Err(Error::ContactActive);
         }
@@ -219,7 +235,7 @@ impl DemoView {
         }
         let (contact, tool) = Contact::down(buttons, now_ms);
         let (phase, progress) = match tool {
-            Tool::Draw => {
+            Tool::Draw if !select => {
                 let sample = self.viewport.sample(point)?;
                 let mut samples = Vec::new();
                 push_sample(&mut samples, sample)?;
@@ -232,7 +248,10 @@ impl DemoView {
                 };
                 (Phase::Ink { stroke, error: None }, Progress::Draft)
             }
-            Tool::Lasso => (Phase::Unsupported(Unsupported::Lasso), Progress::Unsupported(Unsupported::Lasso)),
+            Tool::Draw | Tool::Lasso => {
+                let (x, y) = self.viewport.to_page(point.x, point.y)?;
+                (lasso_phase(vec![Sample { x, y, p: 0.5 }], self.viewport), Progress::Lasso)
+            }
             Tool::Erase => (Phase::Unsupported(Unsupported::Eraser), Progress::Unsupported(Unsupported::Eraser)),
         };
         self.active = Some(Active { contact, last_ms: now_ms, phase });
@@ -250,6 +269,14 @@ impl DemoView {
                 }
                 Ok(Progress::Draft)
             }
+            Phase::Lasso { stroke, error, closed } => {
+                if !*closed {
+                    viewport.to_page(point.x, point.y).and_then(|(x, y)|
+                        push_sample(&mut stroke.samples, Sample { x, y, p: 0.5 }))
+                        .inspect_err(|cause| *error = Some(*cause))?;
+                }
+                Ok(Progress::Lasso)
+            }
             Phase::Unsupported(kind) => Ok(Progress::Unsupported(*kind)),
         }
     }
@@ -261,6 +288,7 @@ impl DemoView {
         self.advance(buttons, now_ms)?;
         match self.active.take().ok_or(Error::NoContact)?.phase {
             Phase::Ink { stroke, .. } => Ok(Lift::Finished(stroke)),
+            Phase::Lasso { stroke, .. } => Ok(Lift::Lasso(stroke.samples.into_iter().map(|p| (p.x, p.y)).collect())),
             Phase::Unsupported(kind) => Ok(Lift::Unsupported(kind)),
         }
     }
@@ -268,46 +296,40 @@ impl DemoView {
     pub fn cancel(&mut self) -> Result<Cancelled, Error> {
         let draft = match self.active.take().ok_or(Error::NoContact)?.phase {
             Phase::Ink { stroke, .. } => Some(stroke),
-            Phase::Unsupported(_) => None,
+            Phase::Lasso { .. } | Phase::Unsupported(_) => None,
         };
         Ok(Cancelled { draft })
     }
 
     fn advance(&mut self, buttons: PenButtons, now_ms: f64) -> Result<&mut Phase, Error> {
         let active = self.active.as_mut().ok_or(Error::NoContact)?;
-        if let Phase::Ink { error: Some(cause), .. } = &active.phase {
+        if let Phase::Ink { error: Some(cause), .. } | Phase::Lasso { error: Some(cause), .. } = &active.phase {
             return Err(*cause);
         }
         if !now_ms.is_finite() || now_ms < active.last_ms {
-            if let Phase::Ink { error, .. } = &mut active.phase {
+            if let Phase::Ink { error, .. } | Phase::Lasso { error, .. } = &mut active.phase {
                 *error = Some(Error::InvalidTime);
             }
             return Err(Error::InvalidTime);
         }
         active.last_ms = now_ms;
         let step = active.contact.update(buttons, now_ms);
-        if matches!(active.phase, Phase::Ink { .. }) {
-            // Contact picks the button timing. Also suppress an eraser signal during a draw:
-            // Contact keeps its original tool in that case, but the demo must not draw with it.
-            let unsupported = if buttons.eraser {
-                Some(Unsupported::Eraser)
-            } else {
-                match step {
-                    Step::Use(Tool::Draw) => None,
-                    Step::Use(Tool::Erase) => Some(Unsupported::Eraser),
-                    Step::Use(Tool::Lasso) | Step::TurnIntoLasso | Step::FinishLasso | Step::Idle => {
-                        Some(Unsupported::Lasso)
-                    }
-                }
-            };
-            if let Some(kind) = unsupported {
-                // A tool conversion intentionally retracts the preview. Latch it through lift,
-                // even when Contact reports FinishLasso or Idle after button release.
-                active.phase = Phase::Unsupported(kind);
+        match &mut active.phase {
+            Phase::Ink { .. } if buttons.eraser => active.phase = Phase::Unsupported(Unsupported::Eraser),
+            Phase::Ink { stroke, .. } if step == Step::TurnIntoLasso => {
+                // Preserve the short prefix, but withdraw it from ink publication.
+                active.phase = lasso_phase(std::mem::take(&mut stroke.samples), self.viewport);
             }
+            Phase::Lasso { closed, .. } if step == Step::FinishLasso => *closed = true,
+            _ => {}
         }
         Ok(&mut active.phase)
     }
+}
+
+fn lasso_phase(samples: Vec<Sample>, viewport: Viewport) -> Phase {
+    let stroke = Stroke { samples, color: [91, 211, 255], width_pt: 2.0 / viewport.scale() as f32, highlighter: false };
+    Phase::Lasso { stroke, error: None, closed: false }
 }
 
 fn push_sample(samples: &mut Vec<Sample>, point: Sample) -> Result<(), Error> {
@@ -468,7 +490,19 @@ mod tests {
     #[test]
     fn initial_lasso_and_eraser_do_not_draw_after_releasing_buttons() {
         let both = PenButtons { barrel: true, eraser: true };
-        for (buttons, kind) in [(SIDE, Unsupported::Lasso), (BACK, Unsupported::Eraser), (both, Unsupported::Eraser)] {
+        let mut d = demo();
+        assert_eq!(d.begin(point(f64::NAN, 0.0, 0.5), SIDE, 1.0), Err(Error::NonFinitePoint));
+        assert_eq!(d.begin(point(2., 2., 0.5), SIDE, 1.0), Ok(Progress::Lasso));
+        assert_eq!(d.set_viewport(Viewport::new(1.0, 0.0).unwrap()), Err(Error::ContactActive));
+        assert_eq!(d.update(point(20., 2., 0.5), SIDE, 2.0), Ok(Progress::Lasso));
+        assert_eq!(d.update(point(40., 4., 0.5), TIP, 3.0), Ok(Progress::Lasso));
+        assert_eq!(d.update(point(80., 8., 0.5), TIP, 4.0), Ok(Progress::Lasso));
+        assert_eq!(d.finish(TIP, 5.0), Ok(Lift::Lasso(vec![(1.,101.), (10.,101.)])));
+        d.begin(point(4., 2., 0.5), SIDE, 6.0).unwrap();
+        assert_eq!(d.finish(TIP, f64::NAN), Err(Error::InvalidTime));
+        assert_eq!(d.cancel(), Ok(Cancelled { draft: None }));
+        assert_eq!(d.begin(point(4., 2., 0.5), TIP, 7.0), Ok(Progress::Draft));
+        for (buttons, kind) in [(BACK, Unsupported::Eraser), (both, Unsupported::Eraser)] {
             let mut d = demo();
             assert_eq!(d.begin(point(f64::NAN, 0.0, f32::NAN), buttons, 1.0), Ok(Progress::Unsupported(kind)));
             assert_eq!(d.update(point(3.0, 2.0, 0.5), TIP, 2.0), Ok(Progress::Unsupported(kind)));
@@ -489,11 +523,11 @@ mod tests {
         let p = point(2.0, 3.0, 0.5);
         d.begin(p, TIP, 4.0).unwrap();
         d.update(p, TIP, 23.0).unwrap();
-        assert_eq!(d.update(p, SIDE, 124.0), Ok(Progress::Unsupported(Unsupported::Lasso)));
+        assert_eq!(d.update(p, SIDE, 124.0), Ok(Progress::Lasso));
         assert!(d.draft().is_none());
-        assert_eq!(d.update(p, TIP, 125.0), Ok(Progress::Unsupported(Unsupported::Lasso)));
-        assert_eq!(d.update(p, TIP, 126.0), Ok(Progress::Unsupported(Unsupported::Lasso)));
-        assert_eq!(d.finish(TIP, 127.0), Ok(Lift::Unsupported(Unsupported::Lasso)));
+        assert_eq!(d.update(p, TIP, 125.0), Ok(Progress::Lasso));
+        assert_eq!(d.update(p, TIP, 126.0), Ok(Progress::Lasso));
+        assert_eq!(d.finish(TIP, 127.0), Ok(Lift::Lasso(vec![(1., 101.5); 3])));
         d.begin(p, TIP, 130.0).unwrap();
         assert_eq!(d.update(p, SIDE, 251.0), Ok(Progress::Draft)); // Outside Contact's grace period.
         assert_eq!(finished(d.finish(TIP, 252.0).unwrap()).samples.len(), 2);
@@ -508,9 +542,9 @@ mod tests {
         assert!(d.draft().is_none());
         assert_eq!(d.update(p, TIP, 301.0), Ok(Progress::Unsupported(Unsupported::Eraser)));
         assert_eq!(d.finish(TIP, 302.0), Ok(Lift::Unsupported(Unsupported::Eraser)));
-        for (buttons, kind) in [(SIDE, Unsupported::Lasso), (BACK, Unsupported::Eraser)] {
+        for (buttons, lift) in [(SIDE, Lift::Lasso(vec![(1., 101.5)])), (BACK, Lift::Unsupported(Unsupported::Eraser))] {
             d.begin(p, TIP, 310.0).unwrap();
-            assert_eq!(d.finish(buttons, 320.0), Ok(Lift::Unsupported(kind)));
+            assert_eq!(d.finish(buttons, 320.0), Ok(lift));
             assert!(d.draft().is_none());
         }
     }

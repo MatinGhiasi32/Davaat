@@ -5,6 +5,14 @@ use crate::input_epoch::{older, strictly_after, Epochs, HALF};
 pub use crate::paint_receipt::{PaintProbe, PaintTag, ReceiptAction};
 use crate::paint_receipt::Provisional;
 use crate::tool::PenButtons;
+use crate::demo_view::Selection;
+use nightink::model::{Rect, Xform};
+use nightink::page_edit::PageEdit;
+
+const COPY_OFFSET_PT: f32 = 12.0;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SelectionAction { Copy, Delete, Recolor([u8; 3]), Transform(Xform) }
 
 pub const DEMO_COORD_PT: f32 = 1_000_000.0;
 use nightink::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT;
@@ -107,7 +115,7 @@ pub(crate) struct PaintHit { pub tag: PaintTag, pub index: usize }
 pub(crate) enum Surface { Canvas, Controls(Option<PaintHit>) }
 
 #[derive(Clone, Copy)]
-enum Binding { Canvas(Token), Eraser, Control(PaintHit) }
+enum Binding { Canvas(Option<Token>), Eraser, Control(PaintHit) }
 #[derive(Clone, Copy)]
 struct Bound {
     binding: Binding, start: Packet, last: Packet, last_turn: u64,
@@ -165,6 +173,10 @@ pub struct Life<P: Port> {
     contact: Option<Bound>,
     pub(crate) eraser_selected: bool,
     eraser_trail: Option<Stroke>,
+    pub(crate) lasso_selected: bool,
+    pub(crate) selection: Option<Selection>,
+    lasso_lift: Option<Vec<(f32, f32)>>,
+    recoloring: bool,
     /// Queue-clock high water for future starts, not validation of a currently bound packet.
     /// A tie cannot start another contact, including after a queue-only orphan observation.
     fence: Option<u32>,
@@ -204,6 +216,7 @@ impl<P: Port> Life<P> {
         Self {
             port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
             eraser_selected: false, eraser_trail: None,
+            lasso_selected: false, selection: None, lasso_lift: None, recoloring: false,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, incomplete_cancelled: false,
@@ -257,15 +270,28 @@ impl<P: Port> Life<P> {
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
     pub fn transport(&mut self) -> &mut P { &mut self.port }
     pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>) -> R) -> R {
-        let preview = self.eraser_trail.as_ref().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
+        let preview = self.eraser_trail.as_ref().or_else(|| self.view.lasso_trail()).or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
             .or_else(|| completed_overlay(self.pending.as_ref()));
         work(&mut self.port, preview)
     }
     pub fn has_local_overlay(&self) -> bool { self.preview().is_some() || completed_overlay(self.pending.as_ref()).is_some() }
     pub fn preview(&self) -> Option<&Stroke> {
-        self.eraser_trail.as_ref().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
+        self.eraser_trail.as_ref().or_else(|| self.view.lasso_trail()).or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
     }
-    pub(crate) fn erasing(&self) -> bool { self.eraser_trail.is_some() }
+    pub(crate) fn editing_overlay(&self) -> bool { self.eraser_trail.is_some() || self.view.lasso_trail().is_some() }
+
+    /// Only the moving outline is painted while moving/resizing, never speculative ink.
+    pub(crate) fn selection_box(&self, pt_per_dip: f32) -> Option<(Rect, bool)> {
+        let selected = self.selection.as_ref()?;
+        if let Some(trail) = self.view.lasso_trail() {
+            let a = trail.samples.first()?;
+            let b = trail.samples.last()?;
+            if let Some(by) = selected.drag(&[(a.x, a.y), (b.x, b.y)], pt_per_dip) {
+                return Some((by.rect(selected.bounds).grow(12.0 * pt_per_dip), true));
+            }
+        }
+        Some((selected.outline(pt_per_dip), false))
+    }
     /// Only a settled owner transition may replace the page scope; native clocks and fences live on.
     pub(crate) fn change_scope(&mut self, next: Scope, viewport: Viewport) -> bool {
         if Some(next) == self.scope { return true; }
@@ -278,6 +304,7 @@ impl<P: Port> Life<P> {
         if !same_opening || self.dispatching || self.contact.is_some() || self.pending.is_some() || self.accepted().next().is_some() {
             return false;
         }
+        self.selection = None;
         self.scope = Some(next);
         self.recovery_opening = None;
         self.view = DemoView::new(viewport);
@@ -466,6 +493,8 @@ impl<P: Port> Life<P> {
     /// Explicit operator acknowledgement (Escape), not implicit close/capture loss.
     pub fn acknowledge_cancel(&mut self) {
         self.lose_contact();
+        self.selection = None;
+        self.lasso_selected = false;
         self.loss = None;
         if matches!(self.notice, Notice::Cancelled | Notice::HandoffBlocked) { self.notice = Notice::Idle; }
     }
@@ -663,7 +692,16 @@ impl<P: Port> Life<P> {
             return;
         }
         match self.view.finish(p.buttons, f64::from(age)) {
+            Ok(Lift::Lasso(path)) => {
+                self.epochs.record_tail(p);
+                self.contact = None;
+                if let Some(token) = token { self.port.retire_contact(token); }
+                self.lift_in_dispatch = Some(p.device);
+                self.lasso_lift = Some(path);
+                self.notice = Notice::Idle;
+            }
             Ok(Lift::Finished(stroke)) => {
+                let Some(token) = token else { self.lose_contact(); return };
                 self.epochs.record_tail(p);
                 self.contact = None;
                 self.lift_in_dispatch = Some(p.device);
@@ -675,7 +713,7 @@ impl<P: Port> Life<P> {
                 if !valid { self.port.retire_contact(token); }
                 self.notice = if valid { Notice::LiftHeld } else { Notice::Invalid };
             }
-            Ok(Lift::Unsupported(_)) => { self.epochs.record_tail(p); self.contact = None; self.port.retire_contact(token); self.notice = Notice::Unsupported; }
+            Ok(Lift::Unsupported(_)) => { self.epochs.record_tail(p); self.contact = None; if let Some(token) = token { self.port.retire_contact(token); } self.notice = Notice::Unsupported; }
             Err(_) => { self.lose_contact(); self.notice = Notice::Invalid; }
         }
     }
@@ -728,7 +766,7 @@ impl<P: Port> Life<P> {
             return;
         }
         // A destructive tool is fixed at Down. Do not reserve an ink ID or send its preview as ink.
-        if p.buttons.eraser || (self.eraser_selected && !p.buttons.barrel) {
+        if p.buttons.eraser || (self.eraser_selected && self.selection.is_none() && !p.buttons.barrel) {
             if !self.idle_for_library() { self.miss(Missed::EditorBusy, Notice::Busy); return; }
             self.eraser_trail = Some(Stroke { samples: vec![], color: crate::defaults::PAGE, width_pt: 12.0, highlighter: false });
             if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
@@ -739,9 +777,16 @@ impl<P: Port> Life<P> {
             return;
         }
         let Some(token) = self.next_token() else { self.miss(Missed::EditorBusy, Notice::Busy); return };
-        match self.view.begin(point, p.buttons, 0.0) {
+        let select = self.lasso_selected || self.selection.is_some();
+        match self.view.begin_with_lasso(point, p.buttons, 0.0, select) {
             Ok(progress) => {
-                if !self.wanted.is_some_and(|generation| self.port.try_begin_contact(token, generation)) {
+                // No reservation for a lasso. Only a late side-button conversion had one.
+                let token = (progress != Progress::Lasso).then_some(token);
+                let admitted = match token {
+                    None => self.idle_for_library(),
+                    Some(t) => self.wanted.is_some_and(|generation| self.port.try_begin_contact(t, generation)),
+                };
+                if !admitted {
                     let _ = self.view.cancel();
                     self.miss(Missed::EditorBusy, Notice::Busy);
                     return;
@@ -772,19 +817,20 @@ impl<P: Port> Life<P> {
         Some(Token { scope, serial: self.seq })
     }
     fn progress(&mut self, p: Progress) {
-        self.notice = match p { Progress::Draft => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
+        self.notice = match p { Progress::Draft | Progress::Lasso => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
     }
     fn lose_contact(&mut self) { self.lose_with(Loss::Contact); }
     fn lose_with(&mut self, reason: Loss) {
         let preview = self.contact.take();
-        if self.eraser_trail.take().is_some() {
+        if self.eraser_trail.take().is_some() || self.lasso_lift.take().is_some() {
             self.lift_in_dispatch = None;
             self.notice = Notice::Idle;
             return;
         }
         let lost_preview = if let Some(Binding::Canvas(token)) = preview.map(|contact| contact.binding) {
-            self.incomplete_cancelled = true;
             let _ = self.view.cancel();
+            let Some(token) = token else { self.notice = Notice::Idle; return };
+            self.incomplete_cancelled = true;
             self.port.retire_contact(token);
             true
         } else { false };
@@ -905,6 +951,7 @@ impl<P: Port> Life<P> {
         // A slot was reserved by serialization: only one offer exists and a submit needs capacity.
         if let Some(slot) = self.accepted.iter_mut().find(|s| s.is_none()) {
             *slot = Some(ticket);
+            self.selection = None;
             self.pending = None;
             self.invalidate();
             self.notice = Notice::Idle;
@@ -958,7 +1005,52 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             radius_pt: trail.width_pt / 2.0,
             whole: false,
         };
+        self.submit_page_edit(edit);
+    }
+
+    /// Called after dispatch. Only a complete, uncancelled lift can act on its painted page.
+    pub(crate) fn finish_lasso(&mut self, pt_per_dip: f32) {
+        if self.dispatching { return; }
+        if let Some(result) = self.port.take_page_edit_reply() {
+            if let Ok(ids) = result {
+                // A failed save leaves the original selection and tool untouched.
+                if self.recoloring { self.lasso_selected = false; self.eraser_selected = false; }
+                if ids.is_empty() { self.selection = None; }
+                else if let Some(s) = &mut self.selection {
+                    s.ids = ids;
+                    s.bounds = Xform::shift(COPY_OFFSET_PT, COPY_OFFSET_PT).rect(s.bounds);
+                }
+            }
+            self.recoloring = false;
+        }
+        let Some(path) = self.lasso_lift.take() else { return };
+        if self.closing || !self.is_current() { return; }
+        if let Some(by) = self.selection.as_ref().and_then(|s| s.drag(&path, pt_per_dip)) {
+            if by != Xform::ID { self.selection_action(SelectionAction::Transform(by)); }
+        } else if let Some(g) = self.shown {
+            match self.port.lasso(g, &path) {
+                Ok(selection) => { self.selection = selection; self.invalidate(); }
+                Err(_) => self.notice = Notice::Busy,
+            }
+        }
+    }
+
+    pub(crate) fn selection_action(&mut self, action: SelectionAction) {
+        let Some(selected) = &self.selection else { return };
+        let ids = selected.ids.clone();
+        let edit = match action {
+            SelectionAction::Copy => PageEdit::Duplicate { ids, dx: COPY_OFFSET_PT, dy: COPY_OFFSET_PT },
+            SelectionAction::Delete => PageEdit::Delete { ids },
+            SelectionAction::Recolor(color) => PageEdit::Recolor { ids, color },
+            SelectionAction::Transform(by) => PageEdit::Transform { ids, by },
+        };
+        self.submit_page_edit(edit);
+    }
+
+    fn submit_page_edit(&mut self, edit: PageEdit) {
+        let recolor = matches!(edit, PageEdit::Recolor { .. });
         self.notice = if self.idle_for_library() && self.wanted.is_some_and(|g| self.port.try_page_edit(g, edit).is_ok()) {
+            self.recoloring = recolor;
             self.invalidate();
             Notice::Idle
         } else { Notice::Busy };

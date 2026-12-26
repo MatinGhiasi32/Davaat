@@ -58,6 +58,127 @@ fn text(path: &Path, sql: &str) -> String {
 fn exec(path: &Path, sql: &str) { Db::open_existing(path).unwrap().exec(sql).unwrap(); }
 
 #[test]
+fn lasso_edits_are_atomic_undoable_and_leave_other_ink_byte_identical() {
+    use nightink::demo_view::Selection;
+    use nightink::page::Page;
+    use nightink::page_edit::PageEdit;
+
+    let temp = Temp::new();
+    let path = temp.path();
+    let mut e = Editor::open(&path, 1).unwrap();
+    let a = stroke(&mut e, 10., 2);
+    let b = stroke(&mut e, 20., 3);
+    let outside = stroke(&mut e, 300., 4);
+    let other = || text(&path, &format!("SELECT hex(data) FROM item WHERE id={outside}"));
+    let original = other();
+    let snapshot = |e: &Editor| e.ink().iter().map(|i| (i.id, i.z, i.stroke.clone())).collect::<Vec<_>>();
+    let mut page = Page::new(e.page_id().unwrap());
+    page.load(snapshot(&e).into_iter().map(|(id, z, s)| Item::ink(id, z, s)).collect());
+    let selected = Selection::lasso(&page, &[(0., 80.), (40., 80.), (40., 120.), (0., 120.)]).unwrap();
+    assert_eq!(selected.ids, [a, b]);
+    let ids = selected.ids.clone();
+    let color = PageEdit::Recolor { ids: ids.clone(), color: [5, 7, 9] };
+    let before = snapshot(&e);
+    exec(&path, &format!("CREATE TRIGGER stop_b BEFORE INSERT ON item WHEN NEW.id={b} BEGIN SELECT RAISE(ABORT,'full'); END;"));
+    assert_eq!(e.page_edit(color.clone(), 5, |_| true), Err(EditError::SaveBlocked));
+    assert_eq!(snapshot(&e), before);
+    exec(&path, "DROP TRIGGER stop_b");
+    assert!(close(e, 6).clean());
+    let mut e = Editor::open(&path, 7).unwrap();
+    assert_eq!(snapshot(&e), before);
+    let by = selected.drag(&[(14., 100.), (18., 104.)], 1.).unwrap();
+    let r = selected.outline(1.);
+    let resize = selected.drag(&[(r.x1, r.y1), (r.x1 + 10., r.y1 + 5.)], 1.).unwrap();
+    for (n, edit) in [color, PageEdit::Transform { ids: ids.clone(), by },
+        PageEdit::Transform { ids: ids.clone(), by: resize },
+        PageEdit::Duplicate { ids: ids.clone(), dx: 12., dy: 12. }, PageEdit::Delete { ids }].into_iter().enumerate()
+    {
+        let now = 10 + n as i64 * 10;
+        let old = snapshot(&e);
+        assert!(e.page_edit(edit, now, |_| true).unwrap().0);
+        let new = snapshot(&e);
+        assert_ne!(old, new);
+        assert!(e.undo(now + 1).unwrap());
+        assert_eq!(e.flush(now + 2).waiting_ops, 0);
+        assert_eq!(snapshot(&e), old);
+        assert!(e.redo(now + 3).unwrap());
+        assert_eq!(e.flush(now + 4).waiting_ops, 0);
+        assert_eq!(snapshot(&e), new);
+        assert_eq!(other(), original);
+    }
+    let next = stroke(&mut e, 50., 60);
+    let final_ink = snapshot(&e);
+    assert_eq!(final_ink.last().unwrap().0, next);
+    assert!(close(e, 61).clean());
+    let e = Editor::open(&path, 62).unwrap();
+    assert_eq!(snapshot(&e), final_ink);
+    assert_eq!(other(), original);
+    assert!(close(e, 63).clean());
+}
+
+#[test]
+fn moving_a_sharp_corner_preserves_every_stored_sample_and_pressure() {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 1).unwrap();
+    let token = e.reserve_contact(1, 2).unwrap();
+    let mut stroke = payload(0.);
+    stroke.samples = vec![
+        Sample { x: 8., y: 30., p: 0.2 }, Sample { x: 16., y: 4., p: 0.9 },
+        Sample { x: 24., y: 30., p: 0.1 }, Sample { x: 28., y: 12., p: 0.65 },
+    ];
+    e.accept_stroke(token, stroke, 2).unwrap();
+    assert_eq!(e.flush(3).contact.unwrap().phase, ContactPhase::Durable);
+    let original = e.ink()[0].stroke.clone();
+    let mut moved = original.clone();
+    for p in &mut moved.samples { p.x += 12.; p.y -= 3.; }
+    let by = nightink::model::Xform::shift(12., -3.);
+    let edit = nightink::page_edit::PageEdit::Transform { ids: vec![token.id()], by };
+    assert!(e.page_edit(edit, 4, |_| true).unwrap().0);
+    assert_eq!(e.ink()[0].stroke, &moved);
+    assert!(e.undo(5).unwrap());
+    assert_eq!(e.flush(6).waiting_ops, 0);
+    assert_eq!(e.ink()[0].stroke, &original);
+    assert!(close(e, 7).clean());
+}
+
+#[test]
+fn thousand_stroke_move_is_one_transaction_and_one_undo_step() {
+    use nightink::model::Xform;
+    use nightink::page_edit::PageEdit;
+    use std::time::Instant;
+    let t = Temp::new();
+    let path = t.path();
+    let mut e = Editor::open(&path, 1).unwrap();
+    let ids = (0..1000).map(|i| stroke(&mut e, i as f32, i + 2)).collect();
+    let snapshot = |e: &Editor| e.ink().iter().map(|i| (i.id, i.z, i.stroke.clone())).collect::<Vec<_>>();
+    let old = snapshot(&e);
+    let edit = PageEdit::Transform { ids, by: Xform::shift(4., 8.) };
+    let start = Instant::now();
+    assert!(e.page_edit(edit, 1002, |_| true).unwrap().0);
+    let moved = start.elapsed();
+    let new = snapshot(&e);
+    assert_eq!(new.len(), 1000);
+    for (before, after) in old.iter().zip(&new) {
+        assert_eq!(after.2.samples[0].x, before.2.samples[0].x + 4.);
+        assert_eq!(after.2.samples[0].y, before.2.samples[0].y + 8.);
+    }
+    let t1 = Instant::now();
+    assert!(e.undo(1003).unwrap());
+    let undone = t1.elapsed();
+    assert_eq!(snapshot(&e), old);
+    let t2 = Instant::now();
+    assert!(e.redo(1004).unwrap());
+    let redone = t2.elapsed();
+    assert_eq!(snapshot(&e), new);
+    assert!(close(e, 1005).clean());
+    let t3 = Instant::now();
+    let e = Editor::open(&path, 1006).unwrap();
+    assert_eq!(snapshot(&e), new);
+    eprintln!("1000 strokes: move {moved:?}, undo {undone:?}, redo {redone:?}, reopen+verify {:?}", t3.elapsed());
+    assert!(close(e, 1007).clean());
+}
+
+#[test]
 fn writing_paper_and_history_round_trip_with_durable_ids() {
     let t = Temp::new();
     let path = t.path();
