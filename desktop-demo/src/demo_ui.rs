@@ -251,7 +251,10 @@ impl Panel<'_> {
             rows.push(choices);
         }
         let active = palette.active_pen();
-        rows.push(Row::info(format!("Selected: #{}   {} mm", hex(active.color), active.width_mm)));
+        let mut selected = Row::new(BUTTON_H);
+        selected.put(8, 294, format!("Selected: #{}   {} mm", hex(active.color), active.width_mm), None);
+        selected.put(300, 416, "Paper", Some(Act::History(History::CyclePaper)));
+        rows.push(selected);
         rows
     }
 
@@ -367,7 +370,7 @@ mod tests {
             assert_eq!(m.font_px(), (16 * dpi / 96) as i32);
             assert_eq!(m.min_client(), (m.px(584), m.px(232)));
             let (all, pages) = actions(|i| normal(&snap).scene(geometry, i));
-            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Export PDF"] {
+            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Export PDF"] {
                 assert!(all.contains(name), "missing {name} at {dpi} DPI");
             }
             for id in 1..=ROWS {
@@ -375,7 +378,7 @@ mod tests {
                 assert!(all.contains(&format!("Manage {id}")));
             }
             for slot in 0..MAX_PRESETS { assert!(all.contains(&format!("Pen {slot}"))); }
-            assert_eq!(all.len(), 13 + 2 * ROWS + MAX_PRESETS);
+            assert_eq!(all.len(), 14 + 2 * ROWS + MAX_PRESETS);
             let first = normal(&snap).scene(geometry, 0);
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));
@@ -420,7 +423,7 @@ mod tests {
                 panel.scene(geometry, i)
             });
             assert!(!recovery.contains("Export PDF"));
-            assert!(!recovery.contains("Undo") && !recovery.contains("Redo"));
+            assert!(!recovery.contains("Undo") && !recovery.contains("Redo") && !recovery.contains("Paper"));
             for id in 1..=ROWS { assert!(recovery.contains(&format!("Recover {id}"))); }
         }
     }

@@ -271,3 +271,21 @@ fn actual_pdf_covers_original_ink_within_twenty_millipoints() {
         }
     }
 }
+
+#[test]
+fn each_sheet_uses_its_own_paper_without_changing_the_dark_background() {
+    let doc = ExportDocument::try_new(&[
+        ExportPageInput { page_id: 1, style: &PageStyle::default(), items: &[] },
+        ExportPageInput { page_id: 2, style: &PageStyle::decode("lines=grid"), items: &[] },
+        ExportPageInput { page_id: 3, style: &PageStyle::decode("lines=blank"), items: &[] },
+    ]).unwrap();
+    let pdf = check(&plan(&doc, ExportMode::A4).unwrap(), "paper.pdf");
+    let mut sheets = pdf.split("\nstream\n").skip(1).map(|s| s.split("endstream").next().unwrap());
+    let ruled = sheets.next().unwrap();
+    let grid = sheets.next().unwrap();
+    let blank = sheets.next().unwrap();
+    assert_eq!(ruled.matches(" rg\n").count(), 3); // page, lines, margin
+    assert_eq!(grid.matches(" rg\n").count(), 2);
+    assert!(grid.matches("0.750000000 841.890000000 re f").count() > 1);
+    assert_eq!(blank.matches(" re f").count(), 1);
+}

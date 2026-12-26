@@ -575,6 +575,7 @@ impl Port for BridgePort {
                 let dir = match action {
                     History::Undo => Direction::Undo,
                     History::Redo => Direction::Redo,
+                    History::CyclePaper => Direction::CyclePaper,
                 };
                 match self.bridge.try_history_checked(dir, self.now(), admit_history_frame) {
                     Ok(key) => {
@@ -714,6 +715,9 @@ impl DesktopPort for BridgePort {
         // A submitted lift/history retires the frame; Work becomes Idle only after proof.
         let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
         self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")?.pdf_page()
+    }
+    fn paper(&self) -> nightink::model::Look {
+        self.bridge.frame().map(|frame| frame.paper).unwrap_or_default()
     }
     fn page_guides(&self, wanted: Visible) -> Option<&PageGuides> {
         self.ready_page_frame(wanted)?.page_guides()

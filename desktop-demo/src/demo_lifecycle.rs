@@ -20,7 +20,7 @@ pub struct Token { pub scope: Scope, pub serial: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket { pub token: Token, pub attempt: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum History { Undo, Redo }
+pub enum History { Undo, Redo, CyclePaper }
 
 #[derive(Debug, PartialEq)]
 pub enum Edit { Ink(Stroke), History(History) }

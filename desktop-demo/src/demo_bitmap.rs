@@ -7,7 +7,7 @@
 use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
 use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
-use nightink::model::{quantize, HIGHLIGHT_ALPHA};
+use nightink::model::{quantize, Lines, Look, HIGHLIGHT_ALPHA};
 use std::ops::Range;
 
 pub const MAX_DIMENSION: u32 = 4096;
@@ -134,7 +134,7 @@ impl Bitmap {
         Ok(())
     }
 
-    fn guides(&mut self, view: Viewport) {
+    fn guides(&mut self, view: Viewport, lines: Lines) {
         self.ink_rows = GuideRows::default();
         let scale = view.scale();
         let spacing = f64::from(RULE_SPACING_PT);
@@ -142,20 +142,33 @@ impl Bitmap {
         let half_line = (f64::from(RULE_WIDTH_PT) * scale).max(1.0) / 2.0;
         let margin_x = (f64::from(MARGIN_X_PT) - view.scroll_x_pt()) * scale;
         let w = self.width();
-        let margin = pixels(margin_x - half_line, margin_x + half_line, w);
+        let margin = if lines == Lines::Ruled {
+            pixels(margin_x - half_line, margin_x + half_line, w)
+        } else { 0..0 };
         let paper = bgrx(PAGE);
         let rule = bgrx(RULE);
         let margin_color = bgrx(MARGIN);
+        let on_rule = |scroll: f64, pixel: usize| {
+            let pt = scroll + (pixel as f64 + 0.5) / scale;
+            let phase = pt.rem_euclid(spacing) * scale;
+            step >= 4.0 && phase.min(step - phase) <= half_line
+        };
         for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
-            let y_pt = view.scroll_y_pt() + (y as f64 + 0.5) / scale;
-            let phase = y_pt.rem_euclid(spacing) * scale;
-            let ruled = step >= 4.0 && phase.min(step - phase) <= half_line;
+            let ruled = lines != Lines::Blank && on_rule(view.scroll_y_pt(), y);
             let line_color = if ruled { rule } else { paper };
             for x in row.chunks_exact_mut(4) {
                 x.copy_from_slice(&line_color);
             }
             for x in row[margin.start * 4..margin.end * 4].chunks_exact_mut(4) {
                 x.copy_from_slice(&margin_color);
+            }
+        }
+        if lines == Lines::Grid {
+            for x in 0..w as usize {
+                if !on_rule(view.scroll_x_pt(), x) { continue; }
+                for row in self.bytes.chunks_exact_mut(self.layout.stride) {
+                    row[x * 4..x * 4 + 4].copy_from_slice(&rule);
+                }
             }
         }
     }
@@ -449,6 +462,8 @@ fn raster_plan<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item =
 /// changes the pixels or dimensions the consumer can read. The reusable work buffer is private.
 #[derive(Default)]
 pub struct Renderer {
+    // Same page while navigating. Refresh from the bridge before each new scene or draft.
+    pub(crate) paper: Look,
     front: Option<Bitmap>,
     scratch: Option<Bitmap>,
     coverage: Vec<CoverageWord>,
@@ -518,10 +533,10 @@ impl Renderer {
             None => self.scratch.insert(Bitmap::new(layout)?),
         };
         match plan {
-            RasterPlan::Native(work) => Self::draw(target, &mut self.coverage, view, strokes(), work, rows),
+            RasterPlan::Native(work) => Self::draw(target, &mut self.coverage, view, strokes(), work, rows, self.paper.lines),
             RasterPlan::Legacy(legacy, legacy_view) => {
                 let mut low = Bitmap::new(legacy)?;
-                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default())?;
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), self.paper.lines)?;
                 target.expand_legacy(&low, view.scale() / BASE_PAGE_SCALE);
                 // Keep guide rows in client pixels even when the ink needed a lower-resolution
                 // pass. As with late updates, never paint over an occupied row.
@@ -536,10 +551,10 @@ impl Renderer {
     }
 
     fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
-        strokes: impl Iterator<Item = &'a Stroke> + Clone, budget: usize, rows: &GuideRows,
+        strokes: impl Iterator<Item = &'a Stroke> + Clone, budget: usize, rows: &GuideRows, lines: Lines,
     ) -> Result<usize, Error> {
         let mut work = budget;
-        target.guides(view);
+        target.guides(view, lines);
         target.page_ends(rows);
         let mut markers = strokes.clone().filter(|s| s.highlighter).peekable();
         if markers.peek().is_some() {

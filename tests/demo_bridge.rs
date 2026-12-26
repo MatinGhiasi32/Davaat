@@ -1414,3 +1414,20 @@ fn checked_cross_page_history_only_allows_removal_until_target_is_painted() {
     clean_close(bridge, owner, 1_916);
     assert_eq!(count(&path, "item"), 1);
 }
+
+#[test]
+fn refusing_prospective_paper_leaves_the_page_and_history_unchanged() {
+    use nightink::model::Lines;
+    let temp = Temp::new();
+    let (mut bridge, owner, _) = start(&temp.file());
+    frame(&mut bridge, 0.0, 0);
+    let key = bridge.try_history_checked(Direction::CyclePaper, 1, |f| {
+        assert_eq!(f.paper.lines, Lines::Grid);
+        false
+    }).unwrap();
+    assert!(matches!(next(&mut bridge), Update::History(k, Err(Reject::HistoryNotDrawable)) if k == key));
+    frame(&mut bridge, 0.0, 2);
+    assert_eq!(bridge.frame().unwrap().paper.lines, Lines::Ruled);
+    assert!(!status(&mut bridge, 3).can_undo);
+    clean_close(bridge, owner, 4);
+}

@@ -930,6 +930,7 @@ impl<P: DesktopPort> Shell<P> {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
             let shown = cb.guides.shown_rows(query);
             self.life.snapshot(|port, preview| {
+                bitmap.paper = port.paper();
                 let frozen = busy || preview.is_some() || port.has_unverified_ink();
                 let ready = if frozen { None } else { port.page_guides(query) };
                 let rows = if frozen {

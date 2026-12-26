@@ -130,9 +130,11 @@ fn frame_for(life: &mut Life<BridgePort>, width: u32, height: u32) -> (PaintTag,
     let q = Visible { width, height, ..query(life) };
     let (strokes, bytes) = await_result(|| {
         life.drive();
+        let paper = life.transport().paper();
         match life.transport().try_snapshot(q, |actual, strokes| {
             assert_eq!(actual, q);
             let mut r = Renderer::default();
+            r.paper = paper;
             r.render(q.width, q.height, q.viewport, strokes, None)
                 .unwrap();
             (
@@ -1817,4 +1819,48 @@ fn pen_down_uses_last_painted_page_during_and_after_pan_or_pinch() {
             quit(life, supervisor);
         }
     }
+}
+
+#[test]
+fn changing_paper_requires_paint_preserves_ink_and_survives_reopen() {
+    use nightink::model::Lines::*;
+    use History::*;
+    let temp = Temp::new();
+    let (mut life, owner, _) = open(&temp.path());
+    let (tag, _, _) = frame(&mut life);
+    assert!(!life.history(CyclePaper));
+    paint(&mut life, tag, false);
+    genuine_lift(&mut life, 10);
+    assert!(!life.history(CyclePaper));
+    settle(&mut life);
+    let (mut tag, ink, ruled) = frame(&mut life);
+    assert_eq!(ink.len(), 1);
+    let mut now = 2_000;
+    for (action, expected) in [(CyclePaper, Grid), (CyclePaper, Blank), (CyclePaper, Ruled),
+        (Undo, Blank), (Redo, Ruled), (CyclePaper, Grid)] {
+        paint(&mut life, tag, false);
+        assert!(life.history(action));
+        life.drive();
+        now += 1_000;
+        settle_at(&mut life, now);
+        let (fresh, strokes, pixels) = frame(&mut life);
+        tag = fresh;
+        assert_eq!(strokes, ink);
+        assert_eq!(life.transport().paper().lines, expected);
+        let pixel = |x: usize, y: usize| &pixels[(96*y+x)*4..(96*y+x+1)*4];
+        match expected {
+            Grid => {
+                assert_eq!(pixel(33, 12), [0x57, 0x3b, 0x13, 0]);
+                assert_eq!(pixel(12, 33), pixel(33, 12));
+                assert_eq!(pixel(37, 12), pixel(12, 12));
+            }
+            Blank => assert_eq!(pixel(12, 33), pixel(12, 12)),
+            Ruled => assert_eq!(pixels, ruled),
+        }
+    }
+    quit(life, owner);
+    let (mut reopened, owner, _) = open(&temp.path());
+    assert_eq!(frame(&mut reopened).1, ink);
+    assert_eq!(reopened.transport().paper().lines, Grid);
+    quit(reopened, owner);
 }

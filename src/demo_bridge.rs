@@ -20,7 +20,7 @@ use crate::editor::{
 use crate::demo_presets::PenPalette;
 use crate::ink::{radius, Stroke};
 use crate::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryReceipt, LibrarySnapshot, Placement};
-use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Look, Rect};
+use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Lines, Look, Rect};
 use crate::page::{band_of, bands_for, Page, TALL_BAND};
 use crate::sqlite;
 use crate::tool::PenButtons;
@@ -74,6 +74,7 @@ pub struct ContactKey {
 pub enum Direction {
     Undo,
     Redo,
+    CyclePaper,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HistoryKey {
@@ -1914,15 +1915,29 @@ impl Live {
             return Err(Reject::Busy);
         }
         self.retire_frames(); // Even a refused operation requires a fresh painted proof.
-        if admit.is_some() && history_adds_ink_off_page(&self.editor, key) {
-            return Err(Reject::HistoryNeedsTargetPage);
-        }
-        if let Some(frame) = history_frame(&self.editor, key).map_err(|_| Reject::HistoryNotDrawable)? {
-            if admit.is_some_and(|check| !check(&frame)) { return Err(Reject::HistoryNotDrawable); }
-        }
         let applied = match key.direction {
-            Direction::Undo => self.editor.undo(now),
-            Direction::Redo => self.editor.redo(now),
+            Direction::CyclePaper => {
+                // A new edit, not a replay of whatever is on the redo stack.
+                if !verified_save(&status.save) { return Err(Reject::Busy); }
+                let check = admit.ok_or(Reject::Protocol)?;
+                let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                frame.paper.lines = match frame.paper.lines {
+                    Lines::Ruled => Lines::Grid,
+                    Lines::Grid => Lines::Blank,
+                    Lines::Blank => Lines::Ruled,
+                };
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.set_lines(frame.paper.lines, now)
+            }
+            Direction::Undo | Direction::Redo => {
+                if admit.is_some() && history_adds_ink_off_page(&self.editor, key) {
+                    return Err(Reject::HistoryNeedsTargetPage);
+                }
+                if let Some(frame) = history_frame(&self.editor, key).map_err(|_| Reject::HistoryNotDrawable)? {
+                    if admit.is_some_and(|check| !check(&frame)) { return Err(Reject::HistoryNotDrawable); }
+                }
+                if key.direction == Direction::Undo { self.editor.undo(now) } else { self.editor.redo(now) }
+            }
         }
         .map_err(Reject::Editor)?;
         self.lease = None;

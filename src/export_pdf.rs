@@ -2,6 +2,7 @@
 use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
 use crate::export_layout::{ExportError, ExportPlan, Limit, SheetLayout};
 use crate::ink::{radius, Sample, Stroke};
+use crate::model::Lines;
 use std::fmt::{self, Write};
 
 const MAX_PDF_BYTES: usize = 128 * 1024 * 1024; // room for every plan within MAX_TOTAL_SAMPLES
@@ -97,7 +98,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
     out.write_str("<< /Type /ExtGState /ca 0.45 /BM /Normal >>\nendobj\n")?;
 
     for (i, (page_id, forms)) in page_ids.into_iter().enumerate() {
-        let (sheet, _, strokes) = plan.sheet_parts(i);
+        let (sheet, look, strokes) = plan.sheet_parts(i);
         let stream = page_id + 1;
         let first_form = page_id + OBJECTS_PER_SHEET;
         debug_assert_eq!(offsets.len(), page_id);
@@ -128,7 +129,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
         out.object(&mut offsets)?;
         writeln!(out, "<< /Length {} 0 R >>\nstream", stream + 1)?;
         let start = out.bytes.len();
-        paper(out, sheet)?;
+        paper(out, sheet, look.lines)?;
         let mut group_count = 0;
         for s in strokes {
             if long_highlight(s) {
@@ -233,11 +234,14 @@ fn xy(sheet: &SheetLayout, x: f64, y: f64) -> (f64, f64) {
     (x, sheet.height_pt - y_down)
 }
 
-// Use the desktop's dark ruled paper, not the dashed end-guide overlay. Keep the ruling
+// Use the desktop's dark paper, not the dashed end-guide overlay. Keep the ruling
 // aligned with written y=0 after an early cut. The unused part of each sheet stays dark.
-fn paper(out: &mut Buffer, s: &SheetLayout) -> fmt::Result {
+fn paper(out: &mut Buffer, s: &SheetLayout, lines: Lines) -> fmt::Result {
     color(out, PAGE)?;
     rect(out, 0.0, 0.0, s.width_pt, s.height_pt)?;
+    if lines == Lines::Blank {
+        return Ok(());
+    }
     let (left, top, bottom) = (s.source_left_pt, s.source_top_pt, s.end_y_pt);
     let spacing = f64::from(RULE_SPACING_PT);
     let half = f64::from(RULE_WIDTH_PT) * 0.5;
@@ -249,6 +253,17 @@ fn paper(out: &mut Buffer, s: &SheetLayout) -> fmt::Result {
         let y1 = (y + half).min(bottom);
         rect(out, 0.0, xy(s, left, y1).1, width, (y1 - y0) * s.scale)?;
         y += spacing;
+    }
+    if lines == Lines::Grid {
+        let mut x = ((left - half) / spacing).ceil() * spacing;
+        while x - half < s.source_right_pt {
+            let x0 = (x - half).max(left);
+            let x1 = (x + half).min(s.source_right_pt);
+            let (x_pt, y_pt) = xy(s, x0, bottom);
+            rect(out, x_pt, y_pt, (x1 - x0) * s.scale, (bottom - top) * s.scale)?;
+            x += spacing;
+        }
+        return Ok(());
     }
     color(out, MARGIN)?;
     let (x, y) = xy(s, f64::from(MARGIN_X_PT) - half, bottom);
