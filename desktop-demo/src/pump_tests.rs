@@ -346,7 +346,7 @@ fn guide_ready_without_normal_refresh_keeps_the_proved_control_down_and_up() {
     // No normal refresh: readiness is only data. There was no stage, raster swap, invalidate,
     // or change to the already-proved panel hit map. A real existing damage gate is unchanged.
     let probe = PaintProbe { receipt: None, front: Some(tag), damaged: false };
-    let hit = (!probe.damaged && probe.front == Some(tag)).then_some(PaintHit { tag, index: 4 });
+    let hit = (!probe.damaged && probe.front == Some(tag)).then_some(PaintHit { tag, index: 4, lost: 0 });
     assert!(state.shown_rows(view).is_empty());
     assert!(!state.begin_late(key, true)); // no plan stage or ordinary receipt
     state.defer(); // retrieved Down; only optional guide state is affected
@@ -462,7 +462,7 @@ fn controls_require_the_same_proved_target_and_never_reserve_or_leave_ink() {
     let mut t = Trace::new();
     t.paint();
     let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
-    let hit = PaintHit { tag, index: 4 };
+    let hit = PaintHit { tag, index: 4, lost: 0 };
     t.life.pump_before(Before::default());
     t.life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
     assert!(t.life.bound_to_control());
@@ -550,7 +550,7 @@ fn recovery_requires_whole_paint_and_occurrence_fence_survives_page_activation()
     assert!(!life.set_pen(nightink::demo_presets::PenPalette::default().active_pen().clone()));
     let tag = PaintTag { generation: life.desired().unwrap(), raster: 91 };
     let full = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
-    let hit = PaintHit { tag, index: 4 };
+    let hit = PaintHit { tag, index: 4, lost: 0 };
     life.pump_before(Before::default());
     life.presentation_before(full);
     life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
@@ -622,4 +622,58 @@ fn geometry_only_scroll_waits_for_contact_and_durability_and_rejects_close() {
     assert!(!t.life.can_scroll_page() && !t.life.scroll_page(72.0));
     assert_eq!(t.life.viewport().scroll_y_pt(), 72.0);
     assert_eq!(t.life.desired(), after_scroll);
+}
+
+#[test]
+fn loss_button_needs_a_fresh_idle_hit_and_matches_escape_even_during_close() {
+    for input in ["Esc", "touch", "pen"] {
+        let mut t = Trace::new();
+        t.paint();
+        t.event(pen(Kind::Down, 1, 21, 100));
+        t.turn(Before { lost: true, ..Before::default() }, None, After::default());
+        let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
+        let hit = PaintHit { tag, index: 0, lost: 1 };
+        assert_eq!(t.life.lost_strokes(), 1);
+        if input == "touch" {
+            // A late tap cannot cancel a later live stroke or acknowledge the next loss.
+            t.event(pen(Kind::Down, 2, 22, 101));
+            t.life.pump_before(Before::default());
+            t.life.stage_touch_control(hit);
+            assert_eq!(t.life.finish_control(Some(tag)), None);
+            assert_eq!(t.life.bound(), Some(PEN));
+            t.life.pump_after(After { lost: true, ..After::default() });
+        }
+        let count = t.life.lost_strokes();
+        t.life.pump_before(Before { close: true, ..Before::default() });
+        t.life.pump_after(After::default());
+        assert_eq!(t.life.close(), Close::ConfirmCancellation);
+        t.life.pump_before(Before::default());
+        for lost in [0, count + 1] {
+            t.life.stage_touch_control(PaintHit { lost, ..hit });
+            assert_eq!(t.life.finish_control(Some(tag)), None);
+        }
+        let hit = PaintHit { lost: count, ..hit };
+        if input == "Esc" { t.life.acknowledge_cancel(); }
+        else {
+            if input == "pen" {
+                t.life.packet_on(pen(Kind::Down, 3, 23, 102), Surface::Controls(Some(hit)));
+                t.life.pump_after(After::default());
+                assert!(t.life.bound_to_control());
+                t.life.pump_before(Before::default());
+                t.life.packet_on(pen(Kind::Up, 4, 24, 103), Surface::Controls(Some(hit)));
+            } else {
+                t.life.stage_touch_control(hit);
+                assert_eq!(t.life.finish_control(None), None);
+                assert_eq!(t.life.lost_strokes(), count);
+                t.life.stage_touch_control(hit);
+            }
+            t.life.during_dispatch(false, false);
+            let proved = t.life.finish_control(Some(tag)).unwrap();
+            t.life.acknowledge_loss(proved.lost);
+        }
+        t.life.pump_after(After::default());
+        assert_eq!(t.life.lost_strokes(), 0);
+        assert_eq!(t.life.close(), Close::Clean);
+        assert_eq!(t.life.transport().calls, 0);
+    }
 }

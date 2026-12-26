@@ -86,7 +86,7 @@ impl PdfExport {
                             (name, plan.encode_pdf()?)
                         }
                     };
-                    save(&name, &bytes).map(|file| format!("Saved to NightInkExports\\{file}"))
+                    save(&name, &bytes).map(|file| format!("PDF: NightInkExports\\{file}"))
                 };
                 let _ = send.send(Update::Done(export().unwrap_or_else(|why| why)));
             });

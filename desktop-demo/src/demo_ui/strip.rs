@@ -17,7 +17,7 @@ impl Panel<'_> {
         } else {
             show.put(7, 153, "Show panel", Some(Act::TogglePanel));
         }
-        out.push(y, show);
+        out.push(y, self.header(show, STRIP_W));
         let Some(palette) = self.palette else { return out };
         let count = palette.presets().len();
         let pairs = count.div_ceil(2);

@@ -50,6 +50,8 @@ enum FrameState {
     Rejected,
 }
 
+const SAVE_REFUSED: &str = "Could not save. Keep NightInk open.";
+
 pub struct BridgePort {
     bridge: Bridge,
     scope: Option<Scope>,
@@ -177,6 +179,7 @@ impl BridgePort {
             (_, Update::Idle | Update::StaleFrame(_)) => None,
             (Work::PageEdit { key, adopted: false }, Update::History(reply, result)) if key == reply => {
                 if result == Ok(true) {
+                    self.save_warning = None;
                     self.work = Work::PageEdit { key, adopted: true };
                     return None;
                 }
@@ -184,7 +187,7 @@ impl BridgePort {
                     Ok(_) => None,
                     Err(Reject::Editor(nightink::editor::EditError::StoreUnavailable)) => {
                         self.failed = true;
-                        Some("Page change unverified; do not retry")
+                        Some(crate::demo_lifecycle::SAVE_UNCONFIRMED)
                     }
                     Err(Reject::Editor(nightink::editor::EditError::QueueFull)) => Some("Edit too large (4,096 items or 8 MiB)"),
                     Err(Reject::Editor(nightink::editor::EditError::PictureLimit)) => Some("Check pictures: 64 or 32 megapixels per page"),
@@ -206,7 +209,7 @@ impl BridgePort {
                     Some(SavePhase::Pending) => None,
                     _ => {
                         self.failed = true;
-                        self.save_warning = Some("Page change unverified; do not retry");
+                        self.save_warning = Some(crate::demo_lifecycle::SAVE_UNCONFIRMED);
                         None
                     }
                 }
@@ -291,6 +294,7 @@ impl BridgePort {
             ) if key == r.key => {
                 let disposition = match r.phase {
                     SavePhase::Adopted => {
+                        self.save_warning = None;
                         self.work = Work::Ink {
                             token,
                             key,
@@ -319,6 +323,7 @@ impl BridgePort {
             ) if key == reply => {
                 match result {
                     Ok(true) => {
+                        self.save_warning = None;
                         self.work = Work::History {
                             key,
                             ticket,
@@ -446,16 +451,12 @@ impl BridgePort {
             }
             Some(SavePhase::Pending | SavePhase::Adopted) => {
                 self.save_warning =
-                    blocked.then_some("Save blocked; original owner keeps retrying");
+                    blocked.then_some("Save delayed. Retrying… Keep NightInk open.");
                 None
             }
             _ => {
                 self.failed = true;
-                self.save_warning = Some(if phase == Some(SavePhase::Refused) {
-                    "Permanent save refusal; handoff is not a save"
-                } else {
-                    "Canonical save unverified; no replay"
-                });
+                self.save_warning = (phase == Some(SavePhase::Refused)).then_some(SAVE_REFUSED);
                 Some(Ack::DrainFailed(ticket))
             }
         }
@@ -767,6 +768,7 @@ impl DesktopPort for BridgePort {
         let result = self.bridge.try_recovery_action(proof, action, self.now());
         self.forget_frame();
         let key = result?;
+        self.save_warning = None;
         self.work = Work::Library { key, action: true };
         Ok(())
     }
@@ -790,6 +792,7 @@ impl DesktopPort for BridgePort {
         if self.library_reply.is_some() { return Err(TryError::Busy); }
         let tag = self.available(generation).ok_or(TryError::NotReady)?;
         let key = self.bridge.try_library_action(revision, tag, action, self.now())?;
+        self.save_warning = None;
         self.work = Work::Library { key, action: true };
         self.forget_frame();
         Ok(())
@@ -799,10 +802,11 @@ impl DesktopPort for BridgePort {
         self.bridge.held_ink().is_some()
     }
     fn save_warning(&self) -> Option<&'static str> {
-        self.save_warning.or_else(|| {
-            self.failed
-                .then_some("Editor connection or proof failed; no replay")
-        })
+        // An older no-op hint must not hide a new failure.
+        if self.failed && self.save_warning != Some(SAVE_REFUSED) {
+            return Some(crate::demo_lifecycle::SAVE_UNCONFIRMED);
+        }
+        self.save_warning
     }
     fn try_unverified<R>(
         &self,
@@ -1344,7 +1348,7 @@ mod admission_tests {
         assert!(String::from_utf8_lossy(&pdf).contains("/HL gs"));
         release.send(()).unwrap();
         wait(|| (!export.status().starts_with("Exporting")).then_some(()));
-        assert_eq!(export.status(), "Saved to NightInkExports\\First.pdf");
+        assert_eq!(export.status(), "PDF: NightInkExports\\First.pdf");
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
     }
 
@@ -1385,7 +1389,7 @@ mod admission_tests {
                 Ok("Long.pdf".into())
             });
             wait(|| (!export.status().starts_with("Exporting")).then_some(()));
-            assert_eq!(export.status(), "Saved to NightInkExports\\Long.pdf");
+            assert_eq!(export.status(), "PDF: NightInkExports\\Long.pdf");
         }
         assert_eq!(life.transport().pdf_page(1).unwrap().1.end_guides(), a4.end_guides());
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
@@ -1441,7 +1445,7 @@ mod admission_tests {
             saw_count |= status == "Exporting 2 pages…";
             (!status.starts_with("Exporting")).then_some(())
         });
-        assert_eq!(export.status(), "Saved to NightInkExports\\Notes.pdf");
+        assert_eq!(export.status(), "PDF: NightInkExports\\Notes.pdf");
         assert!(saw_count);
         assert_eq!(version(), before);
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);

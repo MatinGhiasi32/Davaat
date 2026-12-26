@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn only_a_short_tap_on_the_same_painted_button_acts() {
         let mut n = Navigation::default();
-        let hit = PaintHit { tag: PaintTag { generation: 1, raster: 2 }, index: 1 };
+        let hit = PaintHit { tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
         let mut send = |phase, x, hit, contact| n.touch(event(5, phase, x, 20.0),
             Viewport::new(2.0, 0.0).unwrap(), Limits::new(900, 600, 2.0), false, Some(hit), contact);
         assert_eq!(send(Down, 10.0, hit, false), None);

@@ -85,7 +85,7 @@ impl Geometry {
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Act {
-    History(History), TogglePanel, Jump(Jump),
+    History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow), Page(LibraryAction),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
     Eraser, Lasso, CopyInk, CutInk, PasteInk, DeleteInk,
@@ -155,6 +155,7 @@ pub(crate) struct Panel<'a> {
     pub paper: Look,
     pub lasso: Lasso,
     pub ink_selected: bool,
+    pub lost: usize,
     pub pdf_mode: ExportMode,
     pub title: String,
     pub position: Option<&'a PagePosition>,
@@ -171,6 +172,15 @@ pub(crate) struct Panel<'a> {
     pub selected: Option<&'a LibraryRow>,
 }
 impl Panel<'_> {
+    // Use the same top row at every height, even on a paged panel or a four-row strip.
+    fn header(&self, normal: Row, width: i32) -> Row {
+        if self.lost == 0 { return normal; }
+        let mut row = Row::new(BUTTON_H);
+        let label = if self.lost == 1 { "OK — stroke lost".into() } else { format!("OK — {} lost", self.lost) };
+        row.put(PAD, width - PAD, label, Some(Act::Acknowledge(self.lost)));
+        row
+    }
+
     pub(crate) fn scene(self, geometry: Geometry, panel_page: usize) -> Chrome {
         let m = geometry.metrics;
         let mut out = Chrome { geometry, cells: Vec::new(), has_bitmap: self.palette.is_some() };
@@ -190,7 +200,7 @@ impl Panel<'_> {
             header.put(316, 416, "New", self.can_create.then_some(Act::New));
             self.browser_rows()
         };
-        out.push(m.px(PAD), header);
+        out.push(m.px(PAD), self.header(header, PANEL_W));
         let mut body_top = m.px(PAD) + m.px(BUTTON_H) + m.px(GAP);
         let status_y = geometry.panel.h - m.px(PAD) - m.px(INFO_H);
         let body_bottom = status_y - m.px(GAP);
@@ -278,7 +288,7 @@ impl Panel<'_> {
     fn pen(&self, row: &mut Row, left: i32, right: i32, palette: &PenPalette, i: usize, next: bool) {
         let pen = &palette.presets()[i];
         let selected = if !self.eraser.selected && !self.lasso.selected && !self.ink_selected && palette.selected() == i { "*" } else { "" };
-        let text = if next { "Next pen".into() } else {
+        let text = if next && self.ink_selected { "Recolor".into() } else if next { "Next pen".into() } else {
             format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1)
         };
         row.put(left, right, text, Some(Act::Pen(i)));
@@ -368,7 +378,7 @@ impl Panel<'_> {
         jumps.put(306, 416, "100%", Some(Act::Jump(Jump::Normal)));
         rows.push(jumps);
         let mut pens = Row::new(BUTTON_H);
-        pens.put(8, 80, if self.ink_selected { "Recolour" } else { "Pens" }, None);
+        pens.put(8, 80, if self.ink_selected { "Recolor" } else { "Pens" }, None);
         let (lasso, eraser) = self.tool_labels();
         pens.put(84, 154, lasso, Some(Act::Lasso));
         pens.put(158, 302, eraser, Some(Act::Eraser));
@@ -460,7 +470,7 @@ mod tests {
 
     fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
-            eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), ink_selected: false,
+            eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), ink_selected: false, lost: 0,
             pdf_mode: ExportMode::default(),
             position: None, title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
@@ -486,14 +496,14 @@ mod tests {
         let view = Viewport::new(limits.normal, 0.).unwrap();
         let s = fixture();
         let mut page = normal(&s);
-        page.status = "Library change saved";
+        page.status = "Library updated";
         let old = page.scene(g, 0);
         let panel = PanelPaint::default();
         panel.painted(repaint(g, None), Some(PaintTag { generation: 1, raster: 1 }));
         for jump in [Jump::Top, Jump::Normal] {
             assert_eq!(limits.jump(view, jump, None), view);
             let mut preview = normal(&s);
-            preview.status = Act::Jump(jump).panel_status("Library change saved");
+            preview.status = Act::Jump(jump).panel_status("Library updated");
             let next = preview.scene(g, 0);
             let request = panel.set(Some((&old, &next)));
             assert_eq!(request, Some(g.canvas));
@@ -957,6 +967,17 @@ mod tests {
             });
             assert!(buttons.contains("Paste"));
             let strip = Geometry::layout(m, w, h, true).unwrap();
+            for g in [full, strip] {
+                for lost in [1, 2] {
+                    let mut page = normal(&snap);
+                    page.lost = lost;
+                    let scene = page.scene(g, 99);
+                    validate(&scene);
+                    let ok = &scene.cells[0];
+                    assert!(matches!(ok.action, Some(Act::Acknowledge(n)) if n == lost));
+                    assert!(ok.text.starts_with("OK") && ok.rect.w - m.px(4) - m.px(3) >= m.px(136));
+                }
+            }
             let edge = strip.canvas.x;
             assert_eq!(edge, m.px(160));
             assert_eq!(strip.canvas.w, w - edge);
@@ -982,6 +1003,13 @@ mod tests {
                 }
                 let Some(i) = next else { break };
                 assert_eq!(i, (snap.pens.selected() + 1) % MAX_PRESETS);
+                let mut selected = normal(&snap);
+                selected.ink_selected = true;
+                let recolor = selected.scene(strip, 99);
+                validate(&recolor);
+                let button = recolor.cells.iter().find(|c| c.text == "Recolor").unwrap();
+                assert!(matches!(button.action, Some(Act::Pen(slot)) if slot == i));
+                assert!(button.rect.w - m.px(4) - m.px(3) >= m.px(63));
                 assert!(snap.pens.select(i));
             }
             assert_eq!(seen.len(), MAX_PRESETS);

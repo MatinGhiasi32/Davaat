@@ -374,6 +374,10 @@ fn history_is_paint_bound_and_noop_is_not_mislabeled_as_an_adopted_edit() {
     let (tag, _, _) = frame(&mut life);
     paint(&mut life, tag, false);
     genuine_lift(&mut life, 10);
+    assert_eq!(life.window_title("", "", ""), "Saving… — NightInk");
+    await_result(|| { life.drive(); life.accepted().next() });
+    assert_eq!(life.transport().save_warning(), None, "no stale Undo hint before the first save reply");
+    assert_eq!(life.window_title("", "", ""), "Saving… — NightInk");
     settle(&mut life);
     assert!(!life.history(History::Undo)); // adoption invalidated the earlier presentation
     let (tag, ink, _) = frame(&mut life);
@@ -535,9 +539,12 @@ fn waiting_and_mismatched_store_proof_have_distinct_nonclean_status_and_keep_exa
             life.transport().set_test_time(now);
             life.drive();
             let status = life.transport().save_warning();
-            if is_mismatch { (status == Some("Canonical save unverified; no replay")).then_some(()) }
-            else { (status == Some("Save blocked; original owner keeps retrying")).then_some(()) }
+            if is_mismatch { (status == Some("Save not confirmed. Keep NightInk open. Do not retry.")).then_some(()) }
+            else { (status == Some("Save delayed. Retrying… Keep NightInk open.")).then_some(()) }
         });
+        let title = life.window_title("", "", "Exporting PDF…");
+        assert!(title.starts_with(if is_mismatch { "Save not confirmed." } else { "Save delayed." }));
+        assert!(!title.contains("Saved"));
         assert_eq!(life.save_failed(), is_mismatch);
         assert_eq!(life.accepted().count(), 1);
         life.pump_before(Before { close: true, ..Before::default() });
@@ -919,7 +926,7 @@ fn pageless_recovery_gesture_through_real_port_restores_ancestors_and_original_f
         assert_eq!(read_ink(&db), ink);
         drop(db);
         let tag = PaintTag { generation: life.desired().unwrap(), raster: 110 + i as u64 };
-        let hit = PaintHit { tag, index };
+        let hit = PaintHit { tag, index, lost: 0 };
         let restore = || LibraryAction::Restore { id };
         assert!(life.transport().stage_recovery_presentation(tag, proof));
         assert_eq!(life.transport().try_recovery_action(tag, proof, restore()), Err(TryError::Stale));
@@ -1028,7 +1035,7 @@ fn exact_marker_budget_refuses_only_the_extra_lift_and_keeps_history_usable() {
 
 fn choose_control(life: &mut Life<BridgePort>, tag: PaintTag, tick: u32) -> PaintTag {
     use crate::demo_lifecycle::{PaintHit, Surface};
-    let hit = PaintHit { tag, index: 0 };
+    let hit = PaintHit { tag, index: 0, lost: 0 };
     life.pump_before(Before::default());
     life.packet_on(mouse(Kind::Down, tick, 10.0), Surface::Controls(Some(hit)));
     assert!(life.bound_to_control());
@@ -2283,6 +2290,7 @@ fn rectangle_drag_in_every_direction_and_cut_paste_on_the_same_page() {
     life.selection_action(SelectionAction::Cut(7));
     assert_eq!(display(&mut life), ink);
     assert_eq!(life.notice(), Notice::Cut);
+    assert!(life.take_clipboard_success());
     assert!(life.paste_internal(7) && !life.paste_internal(8));
     assert!(life.paste_or_read_picture(7, || panic!("a matching Cut uses the app copy")).is_none());
     let moved = display(&mut life);
@@ -2473,6 +2481,8 @@ fn paste_button_uses_the_shortcut_sequence_rule_for_selection_picture_and_empty(
     assert!(life.pending().is_none());
     life.selection_action(SelectionAction::Remember(7));
     assert_eq!(display(&mut life), ink); // Ctrl+C does not duplicate.
+    assert!(life.take_clipboard_success());
+    assert!(!life.take_clipboard_success());
     assert_eq!(life.selection.as_ref().unwrap().ids, original);
     assert!(life.paste_internal(7) && !life.paste_internal(8));
     life.selection_action(SelectionAction::Remember(8));
@@ -2498,14 +2508,18 @@ fn paste_button_uses_the_shortcut_sequence_rule_for_selection_picture_and_empty(
     life.paste_selection();
     assert_eq!(display(&mut life).len(), 2);
     assert_ne!(life.selection.as_ref().unwrap().ids, first);
+    assert!(life.take_clipboard_success());
     // A changed sequence takes precedence over the remembered selection, even if empty.
     assert_eq!(life.paste_or_read_picture(9, || Ok(None)), Some(Err("Nothing to paste")));
+    assert!(!life.take_clipboard_success());
     let mut dib = [0; 44];
     dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
     dib[40..].copy_from_slice(&[1, 2, 3, 0]);
     let picture = life.paste_or_read_picture(9, || nightink::image_asset::parse_dib(&dib).map(Some)).unwrap().unwrap();
     assert!(life.paste(picture));
+    assert!(!life.take_clipboard_success()); // staging is not acceptance
     assert_eq!(display(&mut life).len(), 2);
+    assert!(life.take_clipboard_success());
     assert_eq!(life.transport().images(false)[0].picture.pixels(), &[[3, 2, 1]]);
     quit(life, owner);
 }
@@ -2563,8 +2577,9 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
         let scene = |life: &mut Life<BridgePort>| {
             let (eraser, lasso, ink_selected) = (life.eraser, life.lasso, life.selection.is_some());
             let paper = life.transport().paper();
+            let lost = life.lost_strokes();
             let v = life.transport().library_version().unwrap();
-            Panel { eraser, lasso, ink_selected, paper, palette: Some(&v.palette), position: v.position.as_ref(),
+            Panel { eraser, lasso, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
                 snapshot: list.snapshot(), title: String::new(), pdf_mode: Default::default(), status: "",
                 unavailable: None, form: None, trash: false, can_create: true, prior_items: false,
                 moving: false, moving_here: false, selected: None }.scene(g, 0)
@@ -2596,9 +2611,11 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
                 paint(life, tag, false);
             }
         };
+        assert_eq!(life.window_title("", "", ""), "Saved — NightInk");
         let xs = [10., 33., 52.];
         for (i, &x) in xs.iter().enumerate() {
             quick_lift(&mut life, 1 + 3 * i as u32, x, i == 1);
+            assert_eq!(life.window_title("", "", ""), "Saving… — NightInk");
             assert!(!life.history(undo)); // first save or a queued stroke still holds the page
             assert!(!life.can_toggle_panel(first) && !life.idle_for_library());
             refresh(&mut life, None);
@@ -2609,6 +2626,7 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             let (tag, ink, _) = frame_for(&mut life, c.w as u32, c.h as u32);
             assert_eq!(ink.iter().map(|s| f64::from(s.samples[0].x)).collect::<Vec<_>>(), xs[..n]);
             refresh(&mut life, Some(tag));
+            assert_eq!(life.window_title("", "", "").starts_with("Saved"), n == 3);
             assert_eq!(life.idle_for_library(), n == 3);
             assert_eq!(life.can_toggle_panel(tag), n == 3);
             if n < 3 { assert!(!life.history(undo)); }
@@ -2622,6 +2640,19 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             refresh(&mut life, Some(tag));
         }
         assert_eq!(life.transport().save_warning(), None);
+        // A live preview changes the title, not a single panel pixel or button.
+        life.begin_dispatch(false, false);
+        quick_packet(&mut life, Kind::Down, 20, 66.);
+        life.pump_after(After::default());
+        assert_eq!(life.window_title("", "", ""), "Writing… — NightInk");
+        refresh(&mut life, None);
+        life.begin_dispatch(false, false);
+        quick_packet(&mut life, Kind::Up, 21, 66.);
+        life.pump_after(After::default());
+        refresh(&mut life, None);
+        quick_durable(&mut life);
+        let tag = frame_for(&mut life, c.w as u32, c.h as u32).0;
+        refresh(&mut life, Some(tag));
         quit(life, owner);
     }
 }
@@ -2753,7 +2784,7 @@ fn quick_failed_first_save_retains_both_waiting_lifts_through_refresh_and_retry(
         life.pump_before(Before::default());
         life.pump_after(After { maintenance: true, ..After::default() });
         assert!(!life.is_current() && !life.loss_needs_ack() && life.save_failed());
-        assert_eq!(life.transport().save_warning(), Some("Permanent save refusal; handoff is not a save"));
+        assert_eq!(life.transport().save_warning(), Some("Could not save. Keep NightInk open."));
     }
     life.pump_before(Before { close: true, ..Before::default() });
     life.pump_after(After { maintenance: true, ..After::default() });
@@ -2817,5 +2848,91 @@ fn quick_same_turn_loss_vetoes_only_the_latest_lift_and_resize_requires_acknowle
     assert_eq!(life.close(), Close::ConfirmCancellation);
     life.acknowledge_cancel();
     assert_eq!(frame(&mut life).1, ink);
+    quit(life, owner);
+}
+
+#[test]
+fn cancelled_waiting_lifts_add_to_a_pending_loss_but_never_count_the_first_save() {
+    for prior_loss in [false, true] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let tag = frame(&mut life).0;
+        paint(&mut life, tag, false);
+        quick_lift(&mut life, 1, 10., true);
+        quick_lift(&mut life, 4, 20., true);
+        for (tick, kind) in [(7, Kind::Down), (8, Kind::Up)] {
+            life.begin_dispatch(false, false);
+            quick_packet(&mut life, kind, tick, 30.);
+            life.pump_after(After { lost: prior_loss && kind == Kind::Up, ..After::default() });
+        }
+        assert_eq!(life.lost_strokes(), usize::from(prior_loss));
+        life.resize_or_presentation_lost();
+        life.resize_or_presentation_lost(); // the same loss is not reported twice
+        assert_eq!(life.lost_strokes(), 2);
+        assert!(life.window_title("", "", "").starts_with("2 strokes were not saved."));
+        quick_durable(&mut life);
+        assert!(life.window_title("", "", "").starts_with("2 strokes were not saved."));
+        assert_eq!(frame(&mut life).1.len(), 1);
+        life.acknowledge_cancel();
+        assert_eq!(life.lost_strokes(), 0);
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn refused_library_action_survives_list_refresh_in_both_titles() {
+    use crate::demo_lifecycle::control_list::{action_status, ControlList, ListReply};
+    use bridge::LibraryResult;
+    use nightink::library::{LibraryAction, LibraryError, LibraryQuery};
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut list = ControlList::default();
+    let query = LibraryQuery::Children { parent: None, offset: 0, limit: 5 };
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    let rev = life.transport().library_version().unwrap().revision;
+    life.transport().try_library_action(rev, tag.generation, LibraryAction::SelectPen { slot: usize::MAX }).unwrap();
+    let ListReply::Action(result) = list.receive(query, rev, owner_list_reply(&mut life)) else { panic!() };
+    assert!(matches!(result, LibraryResult::Action(Err(LibraryError::InvalidPens))));
+    let refused = action_status(&result, false);
+    let stale = action_status(&LibraryResult::Rejected(bridge::Reject::Stale), true);
+    ask_list(&mut life, &mut list, query);
+    for strip in [false, true] {
+        assert_eq!(list.title_status(refused, "", strip), refused);
+    }
+    assert!(matches!(list.receive(query, rev, owner_list_reply(&mut life)), ListReply::Refreshed));
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    assert_eq!(life.window_title("", "", ""), "Saved — NightInk"); // otherwise fully settled
+    for strip in [false, true] {
+        for action in [refused, stale] {
+            let title = life.window_title("", list.title_status(action, "", strip), "");
+            assert!(title.starts_with("Nothing changed.") && !title.contains("Saved"));
+        }
+        let uncertain = action_status(&LibraryResult::Uncertain, false);
+        assert!(life.window_title("", list.title_status(uncertain, "", strip), "").starts_with("Save not confirmed."));
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn empty_undo_does_not_hide_pdf_success_or_write_failure() {
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    assert!(life.history(History::Undo));
+    settle(&mut life);
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    await_result(|| life.transport().pdf_page(tag.generation).ok());
+    let mut export = crate::pdf_export::PdfExport::default();
+    for (outcome, expected) in [(Ok("Notes.pdf".into()), "PDF: NightInkExports\\Notes.pdf"),
+        (Err("PDF write failed: disk full".into()), "PDF write failed: disk full")] {
+        export.start_with(&mut life, tag.generation, None, move |_, _| outcome);
+        await_result(|| (!export.status().starts_with("Exporting")).then_some(()));
+        assert_eq!(export.status(), expected);
+        assert_eq!(life.window_title("", "", export.status()), format!("Nothing to undo on this page — {expected} — NightInk"));
+    }
     quit(life, owner);
 }
