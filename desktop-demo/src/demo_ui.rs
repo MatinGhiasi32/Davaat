@@ -9,6 +9,7 @@ use nightink::export_layout::ExportMode;
 use nightink::library::{LibraryAction, LibraryKind, LibraryRow, LibrarySnapshot, Placement};
 use nightink::model::{hex, Id, Lines, Look, PenKind};
 
+pub(crate) mod paint;
 mod preset;
 
 pub(crate) const ROWS: usize = 5;
@@ -70,7 +71,7 @@ impl Geometry {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Act {
     History(History),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
@@ -93,11 +94,17 @@ impl Form {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Swatch { Line([u8; 3]), Tile([u8; 3]) }
+#[derive(PartialEq)]
 pub(crate) struct CellPaint { pub rect: Box2, pub text: String, pub action: Option<Act>, pub swatch: Option<Swatch> }
-pub(crate) struct Chrome { pub geometry: Geometry, pub cells: Vec<CellPaint> }
+#[derive(PartialEq)]
+pub(crate) struct Chrome { pub geometry: Geometry, pub cells: Vec<CellPaint>, pub has_bitmap: bool }
 impl Chrome {
+    // The target may already permit a canvas again while the displayed scene is recovery.
+    pub(crate) fn retain_bitmap(&self, controls_only: bool, geometry: Option<Geometry>) -> bool {
+        self.has_bitmap && !controls_only && geometry == Some(self.geometry)
+    }
     pub(crate) fn hit(&self, x: f64, y: f64) -> Option<usize> {
         self.cells.iter().position(|c| c.action.is_some() && c.rect.contains(x, y))
     }
@@ -148,7 +155,7 @@ pub(crate) struct Panel<'a> {
 impl Panel<'_> {
     pub(crate) fn scene(self, geometry: Geometry, panel_page: usize) -> Chrome {
         let m = geometry.metrics;
-        let mut out = Chrome { geometry, cells: Vec::new() };
+        let mut out = Chrome { geometry, cells: Vec::new(), has_bitmap: self.palette.is_some() };
         let mut header = Row::new(BUTTON_H);
         let body = if let Some(Form { kind: FormKind::Pen(draft), .. }) = self.form {
             preset::rows(&mut header, draft)
@@ -385,6 +392,190 @@ mod tests {
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
             can_create: true, prior_items: true, moving: false, moving_here: false, selected: Some(&s.rows[1]),
         }
+    }
+
+    use super::paint::{Damage, PanelPaint};
+    use crate::demo_lifecycle::{PaintProbe, PaintTag};
+    use crate::guide_paint::PaintRect;
+
+    fn repaint(g: Geometry, request: Option<Box2>) -> Damage {
+        let c = g.canvas;
+        let area = PaintRect { left: request.map_or(0, |r| r.x), top: 0, right: c.x + c.w, bottom: c.h };
+        Damage::new(area, c, true)
+    }
+
+    #[test]
+    fn panel_static_through_previews_lifts_saves_and_navigation() {
+        let g = Geometry::new(Metrics::new(192), 2880, 1920).unwrap();
+        let s = fixture();
+        let mut scene = normal(&s).scene(g, 0);
+        let panel = PanelPaint::default();
+        assert_eq!(panel.set(None), None);
+        let mut tag = PaintTag { generation: 1, raster: 1 };
+        assert_eq!(panel.painted(repaint(g, None), Some(tag)), Some(tag));
+        let tap = |tag: PaintTag, damaged| {
+            let probe = PaintProbe { front: Some(tag), damaged, receipt: None };
+            panel.permits(probe, tag, Some(tag.generation))
+        };
+        let (mut invalidations, mut paints) = (0, 0);
+        for _ in 0..250 {
+            assert!(tap(tag, false));
+            for authoritative in [false, false, false, false, true] {
+                if authoritative {
+                    assert!(scene.retain_bitmap(false, Some(g)));
+                    panel.withdraw(); // Lift/save wait, still showing old pixels.
+                    assert!(!tap(tag, false));
+                    tag.generation += 1;
+                }
+                let next = normal(&s).scene(g, 0);
+                assert!(scene == next);
+                let request = panel.set(Some((&scene, &next)));
+                invalidations += usize::from(request.is_none());
+                assert_eq!(request, Some(g.canvas));
+                assert!(!tap(tag, false));
+                tag.raster += 1;
+                let damage = repaint(g, request);
+                paints += usize::from(damage.panel);
+                let receipt = authoritative.then_some(tag);
+                assert_eq!(panel.painted(damage, receipt), receipt);
+                if authoritative { assert!(!panel.request_retry(tag)); }
+                assert_eq!(tap(tag, false), authoritative);
+                scene = next;
+            }
+        }
+        assert_eq!((invalidations, paints), (0, 0));
+        assert!(tap(tag, false));
+        panel.withdraw();
+        assert!(!tap(tag, false));
+        assert_eq!(panel.navigation(g.canvas), Some(g.canvas));
+        assert!(!tap(tag, false));
+    }
+
+    #[test]
+    fn panel_changes_and_windows_damage_repaint_once_without_stale_hits() {
+        let g = Geometry::new(Metrics::new(96), 1920, 1080).unwrap();
+        let s = fixture();
+        let old = normal(&s).scene(g, 0);
+        let mut next = normal(&s);
+        next.can_paste = true;
+        let mut new = next.scene(g, 0);
+        let panel = PanelPaint::default();
+        let a = PaintTag { generation: 1, raster: 1 };
+        let b = PaintTag { generation: 2, raster: 2 };
+        panel.painted(repaint(g, None), Some(a));
+        let change = panel.set(Some((&old, &new)));
+        assert_eq!(change, None);
+        assert_eq!(panel.get(), None);
+        assert_eq!(panel.set(Some((&new, &new))), None); // staged, not painted
+        let damage = repaint(g, change);
+        assert!(damage.panel);
+        assert_eq!(panel.painted(damage, Some(b)), Some(b));
+        let probe = PaintProbe { front: Some(b), damaged: true, receipt: None };
+        assert!(!panel.permits(probe, b, Some(b.generation)));
+        let exposed = Damage::new(PaintRect { left: 8, top: 9, right: 80, bottom: 40 }, g.canvas, true);
+        assert!(exposed.panel);
+        assert_eq!(panel.painted(exposed, Some(b)), None);
+        assert_eq!(panel.get(), Some(b)); // successful repair, no new receipt
+        let repaired = PaintProbe { damaged: false, ..probe };
+        assert!(!panel.permits(repaired, a, Some(a.generation)));
+        assert!(!panel.permits(repaired, b, Some(a.generation)));
+        assert!(panel.permits(repaired, b, Some(b.generation)));
+        assert_eq!(panel.set(Some((&new, &new))), Some(g.canvas));
+        assert!(!repaint(g, Some(g.canvas)).panel);
+        let mut other = normal(&s);
+        other.can_paste = true;
+        new.cells[0].action = Some(Act::Trash); // identical text, different destination
+        assert_eq!(panel.set(Some((&new, &other.scene(g, 0)))), None);
+    }
+
+    #[test]
+    fn panel_refused_page_retry_cannot_present_previous_page_on_damage() {
+        let g = Geometry::new(Metrics::new(96), 1920, 1080).unwrap();
+        let mut s = fixture();
+        let panel = PanelPaint::default();
+        let a = PaintTag { generation: 1, raster: 1 };
+        let refused = PaintTag { generation: 2, raster: 2 };
+        let b = PaintTag { generation: 3, raster: 3 };
+        let page_a = normal(&s).scene(g, 0);
+        assert!(page_a.retain_bitmap(false, Some(g)));
+        assert!(!page_a.retain_bitmap(false, Geometry::new(Metrics::new(96), 1910, 1080)));
+        assert_eq!(panel.painted(repaint(g, None), Some(a)), Some(a));
+
+        panel.clear(); // Scope switch hides A but the renderer still owns its last good bitmap.
+        s.page = Some(3);
+        let mut controls = normal(&s);
+        controls.palette = None;
+        controls.unavailable = Some("Page cannot be displayed safely");
+        let recovery = controls.scene(g, 0);
+        for already_painted in [false, true] {
+            assert_eq!(panel.set(None), None);
+            if already_painted { assert_eq!(panel.painted(repaint(g, None), Some(refused)), Some(refused)); }
+            // Ctrl+S has cleared canvas_refusal before withdrawal. The scene itself vetoes reuse.
+            assert!(!recovery.has_bitmap);
+            assert!(!recovery.retain_bitmap(false, Some(g)));
+            panel.clear();
+            // Either a queued first whole-window paint or a later canvas exposure during retry.
+            let damage = repaint(g, already_painted.then_some(g.canvas));
+            assert_eq!(panel.painted(damage, None), None);
+            assert!(!panel.permits(PaintProbe::default(), refused, Some(refused.generation)));
+            assert_eq!(panel.get(), None);
+        }
+
+        let page_b = normal(&s).scene(g, 0);
+        assert!(page_b.has_bitmap);
+        assert_eq!(panel.set(None), None);
+        assert_eq!(panel.painted(repaint(g, None), Some(b)), Some(b));
+        let probe = PaintProbe { front: Some(b), ..PaintProbe::default() };
+        assert!(panel.permits(probe, b, Some(b.generation)));
+    }
+
+    #[test]
+    fn panel_and_canvas_complex_damage_gets_one_whole_retry_per_raster() {
+        let g = Geometry::new(Metrics::new(96), 1920, 1080).unwrap();
+        let panel = PanelPaint::default();
+        let mut tag = PaintTag { generation: 1, raster: 1 };
+        assert_eq!(panel.painted(repaint(g, None), Some(tag)), Some(tag));
+        let mixed = || Damage::new(PaintRect { left: 8, top: 0, right: 1920, bottom: 1080 }, g.canvas, false);
+        for retry_succeeds in [true, false] {
+            tag.raster += 1;
+            assert_eq!(panel.navigation(g.canvas), Some(g.canvas));
+            assert_eq!(panel.painted(mixed(), Some(tag)), None);
+            assert_eq!(panel.get(), None);
+            assert!(panel.request_retry(tag));
+            assert!(panel.retry_pending(tag));
+            let retry = if retry_succeeds { repaint(g, None) } else { mixed() };
+            assert_eq!(panel.painted(retry, Some(tag)), retry_succeeds.then_some(tag));
+            assert!(!panel.request_retry(tag));
+            assert_eq!(panel.get(), retry_succeeds.then_some(tag));
+        }
+    }
+
+    #[test]
+    fn panel_partial_failed_changed_page_resize_dpi_and_recovery_need_full_proof() {
+        let s = fixture();
+        let g = Geometry::new(Metrics::new(96), 1920, 1080).unwrap();
+        let scene = normal(&s).scene(g, 0);
+        let tag = PaintTag { generation: 1, raster: 1 };
+        let panel = PanelPaint::default();
+        for (dpi, width) in [(96, 1910), (144, 1920)] {
+            panel.painted(repaint(g, None), Some(tag));
+            let resized = normal(&s).scene(Geometry::new(Metrics::new(dpi), width, 1080).unwrap(), 0);
+            assert_eq!(panel.set(Some((&scene, &resized))), None);
+            assert_eq!(panel.get(), None);
+        }
+        panel.painted(repaint(g, None), Some(tag));
+        panel.clear(); // Page switch or failed draw/EndPaint.
+        assert_eq!(panel.set(Some((&scene, &scene))), None);
+        for (bottom, covered) in [(1079, true), (1080, false)] {
+            let area = PaintRect { left: 0, top: 0, right: 1920, bottom };
+            assert_eq!(panel.painted(Damage::new(area, g.canvas, covered), Some(tag)), None);
+            assert_eq!(panel.painted(repaint(g, Some(g.canvas)), Some(tag)), None);
+            assert_eq!(panel.get(), None);
+        }
+        assert_eq!(panel.painted(repaint(g, None), Some(tag)), Some(tag));
+        assert_eq!(panel.set(None), None); // Controls-only never inherits the prior hit map.
+        assert_eq!(panel.painted(repaint(g, Some(g.canvas)), Some(tag)), None);
+        assert_eq!(panel.get(), None);
     }
 
     fn validate(chrome: &Chrome) {

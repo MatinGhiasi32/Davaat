@@ -96,21 +96,25 @@ impl<P: DesktopPort> Shell<P> {
         self.raster = raster;
         let tag = PaintTag { generation, raster };
         let key = GuideKey { view: visible, tag };
-        CB.with(|cb| {
+        let damage = CB.with(|cb| {
             cb.bitmap.borrow_mut().publish_prepared();
             if let Some((r, _)) = self.life.selection_box(self.pt_per_dip()) {
                 cb.bitmap.borrow_mut().selection_box(target, r, self.px_per_dip());
             }
             cb.guides.stage(key, rows, awaiting);
             cb.painted.set(None);
-            cb.chrome_painted.set(None);
             cb.front.set(Some(Frame { tag, preview: false, authoritative: true, canvas,
                 controls_only: false, guide_key: Some(key) }));
+            cb.chrome_painted.navigation(canvas)
         });
         // Synchronous paint only, never a nested input pump. New ink needs the full
         // receipt before the next queued message, not just a successful CPU raster.
-        let invalidated = unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool();
-        let painted = invalidated && unsafe { UpdateWindow(hwnd) }.as_bool();
+        let invalidated = invalidate_frame(hwnd, damage);
+        let mut painted = invalidated && unsafe { UpdateWindow(hwnd) }.as_bool();
+        // If this raster requested a full repair, settle it before probing the navigation.
+        if painted && CB.with(|cb| !cb.paint_failed.get() && cb.chrome_painted.retry_pending(tag)) {
+            painted = unsafe { UpdateWindow(hwnd) }.as_bool();
+        }
         let probe = self.probe_presentation(hwnd);
         let signal = self.fold_sent_signals(hwnd);
         if painted && !signal.lost() && !signal.close && self.life.settle_navigation_paint(tag, probe) {

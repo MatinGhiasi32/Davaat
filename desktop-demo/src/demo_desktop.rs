@@ -10,6 +10,7 @@ use crate::demo_lifecycle::{Eraser, Lasso, SelectionAction};
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Hold, Kind, Life, Loss, Missed, Notice, Owner, PaintProbe, PaintTag, PenDownVeto, PenFailure, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
 use crate::demo_view::{ViewSample, Viewport};
 use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
+use crate::demo_ui::paint::{Damage, PanelPaint};
 use crate::view_navigation::{Limits, Navigation, Point, TouchPhase};
 use crate::demo_lifecycle::{PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{ControlList, ListReply};
@@ -173,7 +174,7 @@ struct Callbacks {
     touch_losses: Cell<[u32; 4]>,
     focus_lost: Cell<bool>,
     chrome: RefCell<Option<Chrome>>,
-    chrome_painted: Cell<Option<PaintTag>>,
+    chrome_painted: PanelPaint,
     controls_full_paint: Cell<Option<PaintTag>>,
     painted: Cell<Option<PaintTag>>,
     painting: Cell<bool>,
@@ -370,6 +371,7 @@ impl<P: DesktopPort> Shell<P> {
         let Some(version) = self.life.transport().library_version().cloned() else { return false };
         let changed_scope = next != self.life.scope();
         if changed_scope {
+            self.hide(hwnd); // Even a withdrawn frame may still have pixels from the previous page.
             self.stop_navigation();
             self.scroll = 0.0; // A wheel from the preceding page cannot cross activation.
             let viewport = Viewport::new(self.normal_scale, 0.0).expect("valid DPI scale");
@@ -419,7 +421,7 @@ impl<P: DesktopPort> Shell<P> {
     fn redraw_chrome(&mut self, hwnd: HWND) {
         self.stop_navigation();
         self.life.invalidate();
-        self.hide(hwnd);
+        self.withdraw_content(hwnd);
         self.dirty = true;
     }
 
@@ -608,9 +610,9 @@ impl<P: DesktopPort> Shell<P> {
         { return Surface::Controls(None); }
         Surface::Controls(CB.with(|cb| {
             let frame = cb.front.get()?;
-            if !frame.authoritative || frame.controls_only != controls_only || probe.damaged || probe.front != Some(frame.tag)
+            if !frame.authoritative || frame.controls_only != controls_only
                 || (controls_only && (self.browser.list.proof().is_none() || probe.receipt.is_some()))
-                || cb.chrome_painted.get() != Some(frame.tag) || self.life.shown() != Some(frame.tag.generation) { return None; }
+                || !cb.chrome_painted.permits(probe, frame.tag, self.life.shown()) { return None; }
             let scene = cb.chrome.try_borrow().ok()?;
             let index = scene.as_ref()?.hit(p.x, p.y)?;
             Some(PaintHit { tag: frame.tag, index })
@@ -912,14 +914,27 @@ impl<P: DesktopPort> Shell<P> {
 
     fn controls_only(&self) -> bool { self.life.scope().is_none() || self.canvas_refusal.is_some() }
 
-    fn hide(&self, hwnd: HWND) {
-        let had_frame = CB.with(|cb| {
+    fn withdraw_content(&self, hwnd: HWND) {
+        let keep = CB.with(|cb| cb.chrome.borrow().as_ref().is_some_and(|scene|
+            scene.retain_bitmap(self.controls_only(), self.geometry)));
+        if keep { self.withdraw(); } else { self.hide(hwnd); }
+    }
+
+    // Keep only display data for Windows damage while waiting on the same page. The
+    // front, guide staging and both input receipts are retired before returning.
+    fn withdraw(&self) {
+        CB.with(|cb| {
             cb.guides.withdraw();
-            cb.painted.set(None); cb.chrome_painted.set(None); cb.controls_full_paint.set(None); cb.front.take().is_some()
+            cb.painted.set(None); cb.chrome_painted.withdraw(); cb.controls_full_paint.set(None);
+            cb.front.set(None);
         });
-        // Clear a withdrawn image once. A failed paint on an already empty window must not
-        // invalidate itself again and spin a persistent GDI failure.
-        if had_frame { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
+    }
+
+    fn hide(&self, hwnd: HWND) {
+        self.withdraw();
+        let had_pixels = CB.with(|cb| { cb.chrome_painted.clear(); cb.chrome.take().is_some() });
+        // Clear even if the front was already withdrawn. Never spin on a failed empty paint.
+        if had_pixels { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
     }
 
     fn px_per_dip(&self) -> f64 { self.normal_scale / crate::demo_bitmap::BASE_PAGE_SCALE }
@@ -931,7 +946,7 @@ impl<P: DesktopPort> Shell<P> {
         if Some(front.tag.generation) != self.life.desired() || (front.preview && !overlay) {
             if Some(front.tag.generation) == self.life.desired() { self.life.invalidate(); }
             self.stop_navigation();
-            self.hide(hwnd);
+            self.withdraw_content(hwnd);
             self.dirty = true;
             self.frame_message = "Waiting for displayed frame";
         }
@@ -1035,9 +1050,9 @@ impl<P: DesktopPort> Shell<P> {
                 // The overlay itself never creates a paint receipt.
                 if !self.life.editing_overlay() { self.life.transport().revoke_presentation(); }
                 self.dirty |= waiting_fresh; // ask for an exact committed frame as saving finishes
-                CB.with(|cb| {
+                let damage = CB.with(|cb| {
                     cb.painted.set(None);
-                    cb.chrome_painted.set(None);
+                    let previous = cb.chrome.take();
                     cb.controls_full_paint.set(None);
                     *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, Some(&palette), paper, self.life.eraser,
                         self.life.lasso, self.life.selection.is_some(), self.life.can_paste(), None));
@@ -1046,8 +1061,9 @@ impl<P: DesktopPort> Shell<P> {
                     if let Some(key) = guide_key { cb.guides.stage(key, rows, awaiting); }
                     else { cb.guides.withdraw(); }
                     cb.front.set(Some(Frame { tag, preview, authoritative, canvas, controls_only: false, guide_key }));
+                    cb.chrome_painted.set(previous.as_ref().zip(cb.chrome.borrow().as_ref()))
                 });
-                if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() {
+                if !invalidate_frame(hwnd, damage) {
                     self.frame_failure(hwnd, "Cannot invalidate frame");
                 }
             }
@@ -1348,6 +1364,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     LRESULT(0)
 }
 
+fn invalidate_frame(hwnd: HWND, canvas: Option<Box2>) -> bool {
+    let area = canvas.map(rect);
+    unsafe { InvalidateRect(Some(hwnd), area.as_ref().map(std::ptr::from_ref), false) }.as_bool()
+}
+
 fn paint(hwnd: HWND) {
     let _ = CB.try_with(|cb| {
         cb.guides.defer(); // Any reentrant normal draw wins over an optional late row batch.
@@ -1359,7 +1380,7 @@ fn paint(hwnd: HWND) {
         let armed = cb.controls_full_paint.take();
         if controls.is_some() {
             cb.painted.set(None);
-            cb.chrome_painted.set(None);
+            cb.chrome_painted.clear();
         }
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -1368,41 +1389,49 @@ fn paint(hwnd: HWND) {
         };
         let ended = unsafe { EndPaint(hwnd, &ps) }.as_bool();
         cb.painting.set(false);
-        match (painted, ended) {
-            (Ok(_), true) if controls.is_some_and(|frame| armed != Some(frame.tag)) => cb.rebuild.set(true),
-            (Ok(Some(tag)), true) => {
-                if let Some(key) = cb.front.get().filter(|f| f.tag == tag).and_then(|f| f.guide_key) {
-                    cb.guides.painted(key);
-                }
-                cb.painted.set(Some(tag)); cb.chrome_painted.set(Some(tag));
-            }
-            (Ok(None), true) if controls.is_none() => {},
-            _ => { cb.painted.set(None); cb.chrome_painted.set(None); cb.paint_failed.set(true); }
+        let (Ok(damage), true) = (painted, ended) else {
+            cb.painted.set(None); cb.chrome_painted.clear(); cb.paint_failed.set(true);
+            return;
+        };
+        if controls.is_some_and(|frame| armed != Some(frame.tag)) { cb.rebuild.set(true); return; }
+        let authoritative = cb.front.get().filter(|f| f.authoritative);
+        if let Some(tag) = cb.chrome_painted.painted(damage, authoritative.map(|f| f.tag)) {
+            if let Some(key) = authoritative.and_then(|f| f.guide_key) { cb.guides.painted(key); }
+            cb.painted.set(Some(tag));
+        } else if controls.is_some() {
+            cb.paint_failed.set(true);
+        } else if authoritative.is_some_and(|f| cb.chrome_painted.request_retry(f.tag)) {
+            if !invalidate_frame(hwnd, None) { cb.paint_failed.set(true); }
         }
     });
 }
 
-fn paint_pixels(cb: &Callbacks, hdc: HDC, area: RECT) -> Result<Option<PaintTag>, ()> {
-    if area.right <= area.left || area.bottom <= area.top { return Ok(None); }
+fn paint_pixels(cb: &Callbacks, hdc: HDC, area: RECT) -> Result<Damage, ()> {
+    if area.right <= area.left || area.bottom <= area.top { return Ok(Damage::default()); }
     let stock = unsafe { GetStockObject(DC_BRUSH) };
     if stock.0.is_null() { return Err(()); }
     let brush = HBRUSH(stock.0);
-    solid(hdc, brush, &area, PAGE)?;
-    let Some(frame) = cb.front.get() else { return Ok(None) };
-    let copied = if frame.controls_only { true } else {
-        let owner = cb.bitmap.try_borrow().map_err(|_| ())?;
-        let bitmap = owner.front().ok_or(())?;
-        present(hdc, area, bitmap, frame.canvas)?
+    let scene = cb.chrome.try_borrow().map_err(|_| ())?;
+    let Some(scene) = scene.as_ref() else {
+        solid(hdc, brush, &area, PAGE)?;
+        return Ok(Damage::default());
     };
-    if area.left < frame.canvas.x {
-        let scene = cb.chrome.try_borrow().map_err(|_| ())?;
-        draw_chrome(hdc, brush, scene.as_ref().ok_or(())?)?;
+    let canvas = scene.geometry.canvas;
+    // The panel and bitmap tile the client. Only controls-only scenes lack a bitmap.
+    if area.right > canvas.x {
+        if !scene.has_bitmap {
+            solid(hdc, brush, &rect(canvas), PAGE)?;
+        } else {
+            let owner = cb.bitmap.try_borrow().map_err(|_| ())?;
+            present(hdc, area, owner.front().ok_or(())?, canvas)?;
+        }
     }
-    let full = area.left <= 0 && area.top <= 0 && area.right >= frame.canvas.x + frame.canvas.w
-        && area.bottom >= frame.canvas.h;
-    // An authoritative scene starts with a whole-window invalidate/paint. Later damage paints
-    // may retain an already-proved hit map, but have no authority to mint a new one.
-    Ok((copied && full && frame.authoritative).then_some(frame.tag))
+    // rcPaint alone can bound a complex region with holes.
+    let covered = canvas_clip_covered(hdc, Box2 { x: area.left, y: area.top,
+        w: area.right - area.left, h: area.bottom - area.top });
+    let damage = Damage::new(PaintRect { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, canvas, covered);
+    if damage.panel { draw_chrome(hdc, brush, scene)?; }
+    Ok(damage)
 }
 
 fn rgb([r,g,b]: [u8;3]) -> COLORREF { COLORREF(u32::from_le_bytes([r,g,b,0])) }
@@ -1486,10 +1515,10 @@ fn present_guide_row(hdc: HDC, canvas: Box2, row: usize, bytes: &[u8]) -> i32 {
         Some(bytes.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY) }
 }
 
-fn present(hdc: HDC, area: RECT, bitmap: &Bitmap, canvas: Box2) -> Result<bool, ()> {
+fn present(hdc: HDC, area: RECT, bitmap: &Bitmap, canvas: Box2) -> Result<(), ()> {
     let w = i32::try_from(bitmap.width()).map_err(|_| ())?;
     let h = i32::try_from(bitmap.height()).map_err(|_| ())?;
-    if area.left >= canvas.x + w || area.top >= canvas.y + h || area.right <= canvas.x || area.bottom <= canvas.y { return Ok(false); }
+    if area.left >= canvas.x + w || area.top >= canvas.y + h || area.right <= canvas.x || area.bottom <= canvas.y { return Err(()); }
     if (w,h) != (canvas.w,canvas.h) { return Err(()); }
 
     let image = u32::try_from(bitmap.bytes().len()).map_err(|_| ())?;
@@ -1503,5 +1532,6 @@ fn present(hdc: HDC, area: RECT, bitmap: &Bitmap, canvas: Box2) -> Result<bool, 
     let rows = unsafe {
         StretchDIBits(hdc, canvas.x, canvas.y, canvas.w, canvas.h, 0, 0, w, h, Some(bitmap.bytes().as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY)
     };
-    if rows == GDI_ERROR || rows <= 0 { Err(()) } else { Ok(true) }
+    let full_height = area.top <= canvas.y && area.bottom >= canvas.y + h;
+    if rows == GDI_ERROR || rows <= 0 || (full_height && rows != h) { Err(()) } else { Ok(()) }
 }
