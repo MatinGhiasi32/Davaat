@@ -680,7 +680,14 @@ impl Library {
     fn placement_edit(&self, parent: Option<Id>, destination: &[&Node], at: usize, moving: Vec<Node>) -> Result<Edit, LibraryError> {
         let lo = at.checked_sub(1).map(|i| destination[i].pos);
         let hi = destination.get(at).map(|n| n.pos);
-        if let Some(positions) = ordered_positions(lo, hi, moving.len()) {
+        // Go after deleted pages in the same gap. Between a deleted page and its subpages, a
+        // new page would take over those subpages when they are recovered.
+        let past_trash = self.nodes.values()
+            .filter(|n| n.kind == Kind::Page && n.parent == parent && n.deleted.is_some()
+                && hi.is_none_or(|hi| n.pos < hi) && moving.iter().all(|m| m.kind == n.kind && m.id != n.id))
+            .map(|n| n.pos).chain(lo).max_by(f64::total_cmp);
+        if let Some(positions) = ordered_positions(past_trash, hi, moving.len())
+            .or_else(|| ordered_positions(lo, hi, moving.len())) {
             return Ok(moving.into_iter().zip(positions).filter_map(|(mut n, p)| {
                 n.parent = parent;
                 n.pos = p;

@@ -1273,6 +1273,30 @@ mod library_action {
     }
 
     #[test]
+    fn new_page_never_takes_over_a_deleted_pages_subpage() {
+        for (separately, before_tail) in [(false, false), (true, false), (false, true), (true, true)] {
+            let t = Temp::new();
+            let path = t.path();
+            let mut e = Editor::open(&path, 0).unwrap();
+            let (_, home, a) = starter(&e);
+            let [b, c, tail] = ["B", "C", "Tail"].map(|name| create(&mut e, K::Page, Some(home), name, P::End));
+            e.apply_library_action(A::Indent { id: c }, 1).unwrap();
+            if !before_tail { e.apply_library_action(A::SoftDelete { id: tail }, 2).unwrap(); }
+            if separately { e.apply_library_action(A::SoftDelete { id: c }, 3).unwrap(); }
+            e.apply_library_action(A::SoftDelete { id: b }, 4).unwrap();
+            let d = create(&mut e, K::Page, Some(home), "D", if before_tail { P::Before(tail) } else { P::End });
+            assert_eq!(e.apply_library_action(A::Restore { id: c }, 6), Err(E::ParentDeleted));
+            e.apply_library_action(A::Restore { id: b }, 7).unwrap();
+            e.apply_library_action(A::Restore { id: c }, 8).unwrap();
+            let mut expected = vec![(a, 0), (b, 0), (c, 1), (d, 0)];
+            if before_tail { expected.push((tail, 0)); }
+            assert_eq!(levels(&e, home), expected);
+            assert_eq!(e.apply_library_action(A::SoftDelete { id: d }, 9).unwrap().affected, [d]);
+            assert!(close(e, 10).clean());
+        }
+    }
+
+    #[test]
     fn child_first_recovery_can_restore_parent_without_adoption() {
         recover_parent_and_child(true, false);
     }

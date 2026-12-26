@@ -9,8 +9,6 @@ use crate::demo_view::Selection;
 use nightink::model::{Rect, Xform};
 use nightink::page_edit::PageEdit;
 
-const COPY_OFFSET_PT: f32 = 12.0;
-
 #[derive(Clone, Copy)]
 pub(crate) enum SelectionAction { Copy, Delete, Recolor([u8; 3]), Transform(Xform) }
 
@@ -1018,7 +1016,8 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                 if ids.is_empty() { self.selection = None; }
                 else if let Some(s) = &mut self.selection {
                     s.ids = ids;
-                    s.bounds = Xform::shift(COPY_OFFSET_PT, COPY_OFFSET_PT).rect(s.bounds);
+                    let (dx, dy) = s.copy_offset();
+                    s.bounds = Xform::shift(dx, dy).rect(s.bounds);
                 }
             }
             self.recoloring = false;
@@ -1038,8 +1037,9 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
     pub(crate) fn selection_action(&mut self, action: SelectionAction) {
         let Some(selected) = &self.selection else { return };
         let ids = selected.ids.clone();
+        let (dx, dy) = selected.copy_offset();
         let edit = match action {
-            SelectionAction::Copy => PageEdit::Duplicate { ids, dx: COPY_OFFSET_PT, dy: COPY_OFFSET_PT },
+            SelectionAction::Copy => PageEdit::Duplicate { ids, dx, dy },
             SelectionAction::Delete => PageEdit::Delete { ids },
             SelectionAction::Recolor(color) => PageEdit::Recolor { ids, color },
             SelectionAction::Transform(by) => PageEdit::Transform { ids, by },

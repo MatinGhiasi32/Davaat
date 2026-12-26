@@ -22,6 +22,8 @@ pub const MAX_SCALE: f64 = 64.0;
 /// Numeric guard for f32 ink geometry and its downstream conversions, not a paper height.
 /// Page precision decreases at large offsets. PDF guides never clamp the writing surface.
 pub const MAX_PAGE_POINT_PT: f64 = 16_777_216.0;
+/// How far right the view can scroll. Keeps the widest old 4096-pixel canvas reachable at 96 DPI.
+pub const PAGE_WIDTH_PT: f64 = 3072.0;
 pub const MAX_DRAFT_SAMPLES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

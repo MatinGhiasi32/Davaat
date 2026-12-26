@@ -2,10 +2,8 @@
 //! No touch routed here can produce an ink packet; the panel gets only a qualified tap.
 
 use crate::demo_lifecycle::{PaintHit, DEMO_COORD_PT};
-use crate::demo_view::{Viewport, MAX_SCALE, MIN_SCALE};
+use crate::demo_view::{Viewport, MAX_SCALE, MIN_SCALE, PAGE_WIDTH_PT};
 
-// Keep the widest old 4096-pixel canvas reachable at its 96 DPI opening scale.
-const PAGE_WIDTH_PT: f64 = 3072.0;
 const WHEEL_STEP: f64 = 120.0;
 const WHEEL_ZOOM: f64 = 1.15;
 // A reclassified or resting palm never becomes a finger without a fresh Down.

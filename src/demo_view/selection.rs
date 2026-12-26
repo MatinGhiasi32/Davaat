@@ -38,12 +38,22 @@ impl Selection {
         let (dx, dy) = (end_x - x, end_y - y);
         if dx.hypot(dy) < 2.0 * pt_per_dip { return Some(Xform::ID); }
         let b = self.bounds;
-        // The view cannot scroll left of or above the page. Ink moved there would be lost to sight.
-        if !handle { return Some(Xform::shift(dx.max(-b.x0.max(0.0)), dy.max(-b.y0.max(0.0)))); }
+        // The view cannot scroll past the page's left, top or right edge. Ink moved there would be lost to sight.
+        if !handle {
+            let right = (super::PAGE_WIDTH_PT as f32 - b.x1).max(0.0);
+            return Some(Xform::shift(dx.max(-b.x0.max(0.0)).min(right), dy.max(-b.y0.max(0.0))));
+        }
         let (w, h) = (b.w(), b.h());
         let diag2 = (w * w + h * h).max(0.001);
-        let scale = (1.0 + (dx * w + dy * h) / diag2).clamp(0.1, 10.0);
+        let widest = ((super::PAGE_WIDTH_PT as f32 - b.x0) / w.max(0.001)).clamp(1.0, 10.0);
+        let scale = (1.0 + (dx * w + dy * h) / diag2).clamp(0.1, widest);
         Some(Xform { sx: scale, sy: scale, dx: b.x0 * (1.0 - scale), dy: b.y0 * (1.0 - scale) })
+    }
+
+    /// Where a copy lands, relative to the original: left of it at the page's right edge.
+    pub fn copy_offset(&self) -> (f32, f32) {
+        let fits = self.bounds.x1 + 12.0 <= super::PAGE_WIDTH_PT as f32;
+        (if fits { 12.0 } else { -12.0 }, 12.0)
     }
 }
 
@@ -76,6 +86,13 @@ mod tests {
         assert_eq!(s.drag(&[(60., 50.), (1., 2.)], 0.5), Some(Xform::shift(-20., -30.)));
         let edge = Selection { ids: vec![1], bounds: Rect::new((-1., -1.), (30., 30.)) };
         assert_eq!(edge.drag(&[(20., 20.), (5., 25.)], 0.5), Some(Xform::shift(0., 5.)));
+        // Nor past the right edge, by moving, enlarging or copying.
+        let right = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3060., 60.)) };
+        assert_eq!(right.drag(&[(3000., 40.), (3070., 50.)], 0.5), Some(Xform::shift(12., 10.)));
+        assert!(right.drag(&[(3066., 66.), (3200., 200.)], 0.5).unwrap().rect(right.bounds).x1 <= 3072.01);
+        assert_eq!((right.copy_offset(), s.copy_offset()), ((12., 12.), (12., 12.)));
+        let full = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3072., 60.)) };
+        assert_eq!(full.copy_offset(), (-12., 12.));
         let t = s.drag(&[(66., 56.), (106., 76.)], 0.5).unwrap();
         assert_eq!(t.rect(s.bounds), Rect::new((20., 30.), (100., 70.)));
         assert_eq!(s.drag(&[(66., 56.), (-20., -30.)], 0.5).unwrap().sx, 0.1);
