@@ -121,6 +121,72 @@ struct Finger { id: u32, at: Point, from: Point }
 #[derive(Clone, Copy)]
 struct Tap { finger: Finger, hit: PaintHit }
 
+// A moving frame is only a projection of the last verified bitmap. Crop the
+// source as well as the destination: even a large zoom never spills into the
+// panel, reads beyond the DIB, or allocates another full-screen pixel buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub src: i32,
+    pub count: i32,
+    pub dst: i32,
+    pub size: i32,
+}
+
+impl Span {
+    fn project(length: i32, shift: f64, zoom: f64) -> Self {
+        let n = f64::from(length);
+        let edge = |v: f64| v.round().clamp(0., n) as i32;
+        let src = edge(-shift / zoom);
+        let dst = edge(shift);
+        Self { src, count: edge((n - shift) / zoom) - src, dst, size: edge(shift + n * zoom) - dst }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Preview { pub x: Span, pub y: Span, pub zoom: bool }
+
+impl Preview {
+    fn project(old: Viewport, next: Viewport, w: i32, h: i32) -> Option<Self> {
+        let ratio = next.scale() / old.scale();
+        let x = Span::project(w, (old.scroll_x_pt() - next.scroll_x_pt()) * next.scale(), ratio);
+        let y = Span::project(h, (old.scroll_y_pt() - next.scroll_y_pt()) * next.scale(), ratio);
+        // Refresh exposed edges during long pans or substantial zoom-outs.
+        // Zooming in normally needs no new ink until the fingers stop.
+        let fraction = if ratio == 1. { 8 } else { 3 };
+        (x.count > 0 && y.count > 0 && (w - x.size) * fraction <= w && (h - y.size) * fraction <= h)
+            .then_some(Self { x, y, zoom: ratio != 1. })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MotionFrame { Wait, Preview(Preview), Sharp }
+
+// Numbers only, printed after a clean exit. Columns: kind (0 pan, 1 zoom,
+// 2 sharp, 3 restore), interval/wait/raster/copy in microseconds, stroke count.
+// Intervals are between completed window copies, not display scan-out times.
+#[derive(Default)]
+pub(crate) struct NavTimings {
+    last: Option<Instant>,
+    samples: Vec<[u64; 6]>,
+}
+
+impl NavTimings {
+    pub fn record(&mut self, kind: u64, wait: Duration, raster: Duration, copy: Duration, count: usize) {
+        if self.samples.len() >= 900 { return; }
+        let now = Instant::now();
+        let interval = self.last.replace(now).map_or(Duration::ZERO, |last| now - last);
+        let us = |d: Duration| d.as_micros() as u64;
+        self.samples.push([kind, us(interval), us(wait), us(raster), us(copy), count as u64]);
+    }
+
+    pub fn write(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
+        for [kind, interval, wait, raster, copy, count] in &self.samples {
+            writeln!(out, "{kind} {interval} {wait} {raster} {copy} {count}")?;
+        }
+        Ok(())
+    }
+}
+
 /// One latest target and at most one owner request; neither can replace the exact base until
 /// the target raster succeeds. Cancel/loss/pen arrival discards the unpainted tail of a gesture.
 #[derive(Default)]
@@ -135,6 +201,9 @@ pub(crate) struct Navigation {
     pub target: Option<Viewport>,
     pub request: Option<Viewport>,
     started: Option<Instant>,
+    motion: Option<Instant>,
+    last_copy: Option<Instant>,
+    pub timings: Option<NavTimings>,
 }
 
 impl Navigation {
@@ -165,6 +234,7 @@ impl Navigation {
         self.fingers = [None; 2];
         self.tap = None;
         self.moved = false;
+        self.motion = None;
         self.target = None;
         self.request = None;
     }
@@ -176,8 +246,34 @@ impl Navigation {
         self.fingers.iter().flatten().any(|f| f.id == id) || self.tap.is_some_and(|t| t.finger.id == id)
     }
     pub(crate) fn set_target(&mut self, view: Viewport, exact: Viewport) {
+        self.motion = None;
         self.target = (view != exact).then_some(view);
     }
+    pub(crate) fn set_motion(&mut self, view: Viewport, exact: Viewport) {
+        if self.target == Some(view) { return; }
+        self.set_target(view, exact);
+        self.motion = self.target.map(|_| Instant::now());
+    }
+
+    pub(crate) fn motion_frame(&mut self, now: Instant, old: Viewport, w: i32, h: i32, shown: Option<Preview>) -> MotionFrame {
+        let (Some(target), Some(moved)) = (self.target, self.motion) else { return MotionFrame::Sharp };
+        // Finish a sharp request before showing any successor: no jump backwards
+        // when a late reply replaces a more recent preview. Finger Up clears motion.
+        if self.request.is_some() || now.duration_since(moved) >= Duration::from_millis(48) {
+            return MotionFrame::Sharp;
+        }
+        let Some(next) = Preview::project(old, target, w, h) else { return MotionFrame::Sharp };
+        // Input drives these copies, not the 15 ms fallback timer. Collapse the two
+        // halves of a pinch and leave a little jitter around a 120 Hz period.
+        if shown == Some(next) || (shown.is_some() && self.last_copy.is_some_and(|t| now.duration_since(t) < Duration::from_millis(7))) {
+            return MotionFrame::Wait;
+        }
+        self.last_copy = Some(now);
+        MotionFrame::Preview(next)
+    }
+
+    pub(crate) fn request_age(&self) -> Duration { self.started.map_or(Duration::ZERO, |t| t.elapsed()) }
+
     /// Apply the rate limit once, at submission. A reply is never gated a second time.
     /// Finish the one outstanding frame even under continuous motion. Coalesce only
     /// its successor: replacing the in-flight request can outrun every owner reply.
@@ -240,7 +336,7 @@ impl Navigation {
             (TouchPhase::Up, Some(slot)) => {
                 // No transform on membership changes. Rebase on the survivor's latest point.
                 self.fingers[slot] = None;
-                if !self.active() { self.moved = false; }
+                if !self.active() { self.moved = false; self.motion = None; }
             }
             (TouchPhase::Move, Some(slot)) => {
                 let f = self.fingers[slot].unwrap();
@@ -255,7 +351,7 @@ impl Navigation {
                     let ratio = if old >= MIN_SPAN_PX && new >= MIN_SPAN_PX { new / old } else { 1.0 };
                     (f.at.midpoint(other.at), point.midpoint(other.at), view.scale() * ratio)
                 } else { (f.at, point, view.scale()) };
-                self.set_target(limits.anchor(view, before, after, scale), exact);
+                self.set_motion(limits.anchor(view, before, after, scale), exact);
             }
             _ => {} // A third, cancelled or palm Down never joins via an Update.
         }
@@ -268,6 +364,68 @@ mod tests {
     use super::*;
     use crate::demo_lifecycle::PaintTag;
     use TouchPhase::*;
+
+    #[test]
+    fn project_exact_overlap_for_diagonal_pan_and_centered_pinch() {
+        let old = Viewport::with_offset(2., 80., 120.).unwrap();
+        let pan = Viewport::with_offset(2., 92., 114.).unwrap();
+        let p = Preview::project(old, pan, 800, 600).unwrap();
+        assert_eq!(p.x, Span { src: 24, count: 776, dst: 0, size: 776 });
+        assert_eq!(p.y, Span { src: 0, count: 588, dst: 12, size: 588 });
+        let pinch = Viewport::with_offset(4., 180., 195.).unwrap();
+        let z = Preview::project(old, pinch, 800, 600).unwrap();
+        assert_eq!(z.x, Span { src: 200, count: 400, dst: 0, size: 800 });
+        assert_eq!(z.y, Span { src: 150, count: 300, dst: 0, size: 600 });
+        let out = Preview::project(old, Viewport::with_offset(1.5, 80., 120.).unwrap(), 800, 600).unwrap();
+        assert_eq!(out.x, Span { src: 0, count: 800, dst: 0, size: 600 });
+        assert_eq!(out.y, Span { src: 0, count: 600, dst: 0, size: 450 });
+        assert!(Preview::project(old, Viewport::new(1., 0.).unwrap(), 800, 600).is_none());
+        assert!(Preview::project(old, Viewport::with_offset(2., 80., 170.).unwrap(), 800, 600).is_none());
+    }
+
+    #[test]
+    fn motion_is_local_until_lift_pause_or_exposed_edge_and_never_outruns_a_sharp_request() {
+        let old = Viewport::with_offset(2., 100., 120.).unwrap();
+        let mut n = Navigation::default();
+        page(&mut n, event(1, Down, 200., 200.));
+        page(&mut n, event(1, Move, 190., 180.));
+        let start = n.motion.unwrap();
+        assert_eq!(n.request_age(), Duration::ZERO);
+        let MotionFrame::Preview(first) = n.motion_frame(start, old, 900, 600, None) else { panic!() };
+        assert!(n.request.is_none());
+        page(&mut n, event(1, Move, 180., 170.));
+        let next = n.motion.unwrap();
+        n.last_copy = Some(next);
+        assert_eq!(n.motion_frame(next, old, 900, 600, Some(first)), MotionFrame::Wait);
+        let at = |ms| next + Duration::from_millis(ms);
+        let MotionFrame::Preview(second) = n.motion_frame(at(8), old, 900, 600, Some(first)) else { panic!() };
+        assert_eq!(second.x.src, 20);
+        assert_eq!(second.y.src, 30);
+        assert_eq!(n.motion_frame(at(24), old, 900, 600, Some(second)), MotionFrame::Wait);
+        assert_eq!(n.motion_frame(at(48), old, 900, 600, Some(second)), MotionFrame::Sharp);
+        page(&mut n, event(1, Up, 180., 170.));
+        assert_eq!(n.motion_frame(at(9), old, 900, 600, Some(second)), MotionFrame::Sharp);
+        let request = n.next_frame(at(9)).unwrap();
+        n.set_motion(Viewport::with_offset(2., 105., 122.).unwrap(), old);
+        assert_eq!(n.motion_frame(at(19), old, 900, 600, Some(second)), MotionFrame::Sharp);
+        assert_eq!(n.next_frame(at(19)), Some(request));
+    }
+
+    #[test]
+    fn timings_are_bounded_numeric_rows_without_page_or_position() {
+        let mut nav = Navigation::default();
+        assert!(nav.timings.is_none());
+        let log = nav.timings.insert(NavTimings::default());
+        for _ in 0..1000 {
+            log.record(2, Duration::from_micros(100), Duration::from_millis(5), Duration::from_micros(452), 82);
+        }
+        let mut out = vec![];
+        log.write(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 900);
+        assert_eq!(text.lines().next(), Some("2 0 100 5000 452 82"));
+        assert!(text.bytes().all(|b| b.is_ascii_digit() || b == b' ' || b == b'\n'));
+    }
 
     #[test]
     fn navigation_fake_clock_counts_ticks_and_stops_on_exact_target() {

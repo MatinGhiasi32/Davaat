@@ -1044,6 +1044,7 @@ fn navigation_copy_vetoes_only_the_queued_start_and_not_the_next_stroke() {
                     else { t.event(mouse(Kind::Up, 11, 8., false)); }
                     assert!(t.life.pending().is_none() && t.life.transport().submitted.is_empty());
                     assert_eq!(t.life.lost_strokes(), 0);
+                    queued.retain(CopyDowns::default()); // post-dispatch peek found no further Down
                     assert!(queued == CopyDowns::default());
                     start(&mut t, &mut queued, 12);
                 }
@@ -1067,11 +1068,13 @@ fn navigation_copy_vetoes_only_the_queued_start_and_not_the_next_stroke() {
 #[test]
 fn navigation_copy_marks_are_exact_single_use_and_expire_with_the_event() {
     let raw = envelope(Kind::Down, u32::MAX);
-    let marks = CopyDowns { pointer: Some(raw), mouse: Some(0) };
+    let marks = CopyDowns::queued(Some(raw), Some(0));
     let mut q = marks;
     assert!(!q.take_pointer(PenMessage { id: 9, ..raw }));
     assert!(!q.take_pointer(raw)); // first Down consumed the pointer slot even on mismatch
     assert!(q.take_mouse(0) && !q.take_mouse(0));
+    q.retain(CopyDowns::queued(Some(raw), Some(1)));
+    assert!(q.take_mouse(1) && !q.take_pointer(raw)); // only the matching class advances
     q = marks;
     assert!(!q.take_pointer(envelope(Kind::Down, 0))); // same ID, later queue time
     assert!(!q.take_mouse(1));
@@ -1082,7 +1085,7 @@ fn navigation_copy_marks_are_exact_single_use_and_expire_with_the_event() {
     q.retain(CopyDowns::default()); // event disappeared on cancellation, capture loss or switch
     assert!(!q.take_pointer(raw) && !q.take_mouse(0));
     q = marks;
-    q.retain(CopyDowns { pointer: Some(PenMessage { id: 9, ..raw }), mouse: Some(1) });
+    q.retain(CopyDowns::queued(Some(PenMessage { id: 9, ..raw }), Some(1)));
     assert!(q == CopyDowns::default()); // no replacement inherits either mark
     let mut t = Trace::new();
     t.paint();
@@ -1090,4 +1093,50 @@ fn navigation_copy_marks_are_exact_single_use_and_expire_with_the_event() {
     assert!(!t.life.veto_copy_start(12, Surface::Controls(None)));
     assert_eq!(t.life.missed(), None);
     t.life.pump_after(After::default());
+}
+
+#[test]
+fn navigation_touch_before_queued_pen_and_eraser_keeps_the_copy_veto_until_drained() {
+    let mut t = Trace::new();
+    t.paint();
+    let viewport = Viewport::with_offset(2., 20., 31.).unwrap();
+    assert!(t.life.set_viewport(viewport));
+    let (tag, receipt) = probe(&mut t, 3);
+    assert!(t.life.settle_navigation_paint(tag, receipt));
+    let palm = PenMessage { id: 17, ..envelope(Kind::Down, 9) };
+    let head = |pointer| CopyDowns::queued(Some(pointer), None);
+    let mut q = head(palm);
+    assert!(q.take_pointer(palm)); // raw touch, even when later rejected as a palm
+    assert!(q != CopyDowns::default()); // the pump must still run its safe post-dispatch peek
+    q.retain(head(envelope(Kind::Down, 10)));
+    for (ms, erase) in [(10, false), (12, true), (15, false)] {
+        let raw = envelope(Kind::Down, ms);
+        if ms == 15 {
+            // After a drain, even a new palm immediately before the pen cannot
+            // start another chain. Ordinary fast writing has no copy mark.
+            assert!(q == CopyDowns::default());
+            assert!(!q.take_pointer(PenMessage { queued_ms: 14, ..palm }));
+            q.retain(head(raw));
+        }
+        t.life.pump_before(Before::default());
+        let mut packet = pen(Kind::Down, ms, ms, ms.into());
+        packet.buttons.eraser = erase;
+        if !q.take_pointer(raw) || !t.life.veto_copy_start(ms, Surface::Canvas) {
+            t.life.pen_retrieved_candidate(raw, PenRead::Decoded(packet), PenDownVeto::for_retrieval(raw, true));
+        }
+        let next = if ms == 10 { head(envelope(Kind::Down, 12)) } else { CopyDowns::default() };
+        q.retain(next);
+        t.life.pump_after(After::default());
+        if ms < 15 {
+            assert!(t.life.bound().is_none() && t.life.eraser_path().is_none());
+            assert_eq!(t.life.missed(), Some(Missed::FrameNotReady));
+            t.event(pen(Kind::Up, ms + 1, ms + 1, u64::from(ms + 1)));
+            q.retain(next); // unrelated Up must not clear a still-queued start
+            assert!(t.life.pending().is_none() && t.life.transport().submitted.is_empty());
+        }
+    }
+    assert_eq!(t.life.bound(), Some(PEN));
+    assert_eq!(t.life.missed(), None);
+    let sample = t.life.preview().unwrap().samples[0];
+    assert_eq!((sample.x, sample.y), viewport.to_page(8., 7.).unwrap());
 }

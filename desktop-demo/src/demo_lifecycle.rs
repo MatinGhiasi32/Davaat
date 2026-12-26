@@ -187,23 +187,39 @@ pub fn pen_callback_loss(published: Option<u32>, sent_id: u32) -> bool { publish
 #[derive(Clone, Copy, Debug)]
 pub enum SentPenKind { CaptureChanged, Update, Up }
 
-/// Downs already queued when the navigation copy finished. Each slot is consumed
-/// by the first raw Down of that class, even a finger or promoted mouse message.
+/// One exact queue head per class. A matching Down, even a palm or promoted
+/// mouse message, keeps the post-dispatch peek armed for that class only.
 /// Unlike a sent PenDownVeto these are queue identities, not capture notifications.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CopyDowns {
     pub pointer: Option<PenMessage>,
     pub mouse: Option<u32>,
+    advance_pointer: bool,
+    advance_mouse: bool,
 }
 impl CopyDowns {
-    pub fn take_pointer(&mut self, down: PenMessage) -> bool { self.pointer.take() == Some(down) }
-    pub fn take_mouse(&mut self, queued_ms: u32) -> bool { self.mouse.take() == Some(queued_ms) }
+    pub fn queued(pointer: Option<PenMessage>, mouse: Option<u32>) -> Self {
+        Self { pointer, mouse, ..Self::default() }
+    }
+    pub fn take_pointer(&mut self, down: PenMessage) -> bool {
+        let matched = self.pointer.take() == Some(down);
+        self.advance_pointer |= matched;
+        matched
+    }
+    pub fn take_mouse(&mut self, queued_ms: u32) -> bool {
+        let matched = self.mouse.take() == Some(queued_ms);
+        self.advance_mouse |= matched;
+        matched
+    }
 
     // Cancel/lost capture or a nested loop can remove an event without routing it.
     // Never mark its replacement, nor forget a still-queued start on a page switch.
     pub fn retain(&mut self, queued: Self) {
-        if self.pointer != queued.pointer { self.pointer = None; }
-        if self.mouse != queued.mouse { self.mouse = None; }
+        // Only a consumed match advances. An empty peek ends the chain.
+        if std::mem::take(&mut self.advance_pointer) { self.pointer = queued.pointer; }
+        else if self.pointer != queued.pointer { self.pointer = None; }
+        if std::mem::take(&mut self.advance_mouse) { self.mouse = queued.mouse; }
+        else if self.mouse != queued.mouse { self.mouse = None; }
     }
 }
 

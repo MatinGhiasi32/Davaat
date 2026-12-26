@@ -38,6 +38,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
         Ok(request) => request,
         Err(error) => return refused(mode, error.message()),
     };
+    let mut timings = request.timings.then(crate::view_navigation::NavTimings::default);
     let library = match local_library::validate(request) {
         Ok(library) => library,
         Err(reason) => return refused(mode, reason),
@@ -98,7 +99,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
         match thread::Builder::new()
             .name("nightink-demo-window".into())
             .spawn_scoped(scope, || {
-                demo_desktop::run(slot.take().expect("launcher installed a port"))
+                demo_desktop::run(slot.take().expect("launcher installed a port"), &mut timings)
             }) {
             Ok(window) => window.join().ok(),
             Err(_) => None,
@@ -149,6 +150,9 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
     {
         if let Some(pdf) = pdf { pdf.finish_after_save(); }
         recovery_notice.finish_after_save();
+        // Never put an extra file in the strictly checked library directory.
+        // Only the explicit launcher can request this numeric stdout stream.
+        if let Some(log) = timings { let _ = log.write(io::stdout().lock()); }
         return ExitCode::SUCCESS;
     }
     retain(library, collected, front, detail, mode, recovery_notice);

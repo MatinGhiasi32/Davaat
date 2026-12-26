@@ -118,6 +118,7 @@ impl LateGuidePatch {
 pub struct Bitmap {
     // Only an unadorned native render can supply rows to the same committed page.
     scroll: Option<(Viewport, Look, GuideRows)>,
+    pub(crate) stroke_count: usize,
     layout: Layout,
     bytes: Vec<u8>,
     ink_rows: GuideRows,
@@ -132,7 +133,7 @@ impl Bitmap {
     fn new(layout: Layout) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         overwrite_size(&mut bytes, layout.bytes)?;
-        Ok(Self { layout, bytes, scroll: None, ink_rows: GuideRows::default() })
+        Ok(Self { layout, bytes, scroll: None, stroke_count: 0, ink_rows: GuideRows::default() })
     }
 
     fn resize(&mut self, layout: Layout) -> Result<(), Error> {
@@ -796,6 +797,7 @@ impl Renderer {
             Some(frame) => { frame.resize(layout)?; frame }
             None => self.scratch.insert(Bitmap::new(layout)?),
         };
+        target.stroke_count = committed.len();
         match plan {
             RasterPlan::Native { budget, used } => {
                 let plain = overlay.is_none() && self.images.is_empty();
@@ -1388,6 +1390,56 @@ mod tests {
         assert!(source.scroll_strip(source.layout, old, next, r.paper, &rows).is_some());
         r.raster_navigation(2880, 1920, old, next, ink, &rows).unwrap();
         r.publish_prepared();
+    }
+
+    #[test]
+    #[ignore = "manual release-profile CPU comparison; excludes all GDI and owner work"]
+    fn measure_ui_scale_raster_at_surface_resolution_motion() {
+        use crate::view_navigation::{MotionFrame, Navigation};
+        use std::{hint::black_box, time::Instant};
+        let (w, h) = (2880, 1920);
+        let start = Viewport::new(BASE_PAGE_SCALE * 2., 0.).unwrap();
+        for strokes in [handwriting(82, 50), highlighted_handwriting(), short_strokes(8192, 64)] {
+            let ink = strokes.iter().collect::<Vec<_>>();
+            let mut r = Renderer::default();
+            for zoom in [false, true] {
+                for local in [false, true] {
+                    let mut times = [0.; 7];
+                    let mut sharp = 0;
+                    for ms in &mut times {
+                        r.render(w, h, start, &ink, None).unwrap();
+                        let mut old = start;
+                        let mut nav = Navigation::default();
+                        sharp = 0;
+                        let began = Instant::now();
+                        // Twenty spaced moves, then settle the final target. No rate limiting
+                        // or queue simulation. Both paths use the same fixed stroke candidates.
+                        for i in 1..=20 {
+                            let v = if zoom {
+                                let scale = start.scale() * (1. + 0.01 * i as f64);
+                                let d = 1. / start.scale() - 1. / scale;
+                                Viewport::with_offset(scale, 1440. * d, 960. * d).unwrap()
+                            } else { Viewport::new(start.scale(), (i * 24) as f64 / start.scale()).unwrap() };
+                            if local {
+                                nav.set_motion(v, old);
+                                if let MotionFrame::Preview(p) = nav.motion_frame(Instant::now(), old, w as i32, h as i32, None) {
+                                    black_box(p);
+                                    if i < 20 { continue; }
+                                }
+                            }
+                            r.raster_navigation(w, h, old, v, &ink, &GuideRows::default()).unwrap();
+                            r.publish_prepared();
+                            black_box(r.front().unwrap().bytes());
+                            old = v;
+                            sharp += 1;
+                        }
+                        *ms = began.elapsed().as_secs_f64() * 1_000. / 20.;
+                    }
+                    times.sort_by(f64::total_cmp);
+                    eprintln!("{} strokes zoom={zoom} local={local} sharp={sharp}/20 median CPU path {:.3} ms/move", ink.len(), times[3]);
+                }
+            }
+        }
     }
 
     #[test]

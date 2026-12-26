@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Usage;
-pub struct RequestedLibrary(PathBuf);
+pub struct RequestedLibrary { path: PathBuf, pub(crate) timings: bool }
 impl RequestedLibrary {
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
@@ -18,10 +18,15 @@ pub fn gated_path(mut args: impl Iterator<Item = OsString>) -> Result<RequestedL
         return Err(Usage);
     }
     let path = PathBuf::from(args.next().filter(|p| !p.is_empty()).ok_or(Usage)?);
+    let timings = match args.next() {
+        None => false,
+        Some(flag) if flag == "--nav-timings" => true,
+        _ => return Err(Usage),
+    };
     if args.next().is_some() {
         return Err(Usage);
     }
-    Ok(RequestedLibrary(path))
+    Ok(RequestedLibrary { path, timings })
 }
 
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
@@ -47,7 +52,7 @@ pub(crate) enum StartupArgError { Usage, LocalAppData }
 impl StartupArgError {
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Usage => r"Usage: nightink_demo --allow-cpu-demo --library <LocalAppData\NightInkCpuDemoV1\notes.db>",
+            Self::Usage => r"Usage: nightink_demo --allow-cpu-demo --library <LocalAppData\NightInkCpuDemoV1\notes.db> [--nav-timings]",
             Self::LocalAppData => "LOCALAPPDATA is missing or not an ordinary demo path. No library was opened.",
         }
     }
@@ -65,7 +70,7 @@ pub(crate) fn startup_path(
     }
     let local = local_app_data().and_then(|path| path.into_string().ok()).ok_or(StartupArgError::LocalAppData)?;
     let path = crate::local_policy::demo_path(&local).ok_or(StartupArgError::LocalAppData)?;
-    Ok(RequestedLibrary(PathBuf::from(path)))
+    Ok(RequestedLibrary { path: PathBuf::from(path), timings: false })
 }
 
 #[cfg(test)]
@@ -95,6 +100,16 @@ mod tests {
         ] {
             assert!(parse(&args).is_err());
         }
+    }
+
+    #[test]
+    fn timing_records_require_one_trailing_flag_and_the_existing_gate() {
+        let path = r"C:\Users\Demo\AppData\Local\NightInkCpuDemoV1\notes.db";
+        let flag = "--nav-timings";
+        assert!(!parse(&["--allow-cpu-demo", "--library", path]).ok().unwrap().timings);
+        assert!(parse(&["--allow-cpu-demo", "--library", path, flag]).ok().unwrap().timings);
+        assert!(parse(&["--allow-cpu-demo", "--library", path, flag, flag]).is_err());
+        assert!(parse(&[flag]).is_err());
     }
 
     #[test]

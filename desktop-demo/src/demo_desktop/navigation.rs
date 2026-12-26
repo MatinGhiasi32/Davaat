@@ -2,7 +2,7 @@
 use super::*;
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use crate::view_navigation::WakeWindow;
+use crate::view_navigation::{MotionFrame, Preview, WakeWindow};
 use std::sync::Arc;
 
 thread_local! { static WINDOW: Arc<WakeWindow> = Arc::default(); }
@@ -19,6 +19,37 @@ pub(super) fn attach(hwnd: HWND, port: &impl crate::bridge_port::NavigationRepli
 }
 
 pub(super) fn detach() { let _ = WINDOW.try_with(|window| window.detach()); }
+
+pub(super) fn preview_visible() -> bool { CB.with(|cb| cb.motion.get().is_some()) }
+
+// The projection is paint-only. Never resample a previous preview. Fill just the
+// exposed paper and pass the overlapping rows directly from the sharp front DIB.
+pub(super) fn paint_preview(hdc: HDC, brush: HBRUSH, area: RECT, canvas: Box2, bitmap: &Bitmap,
+    mut info: BITMAPINFO, preview: Preview,
+) -> Result<(), ()> {
+    let Preview { x, y, .. } = preview;
+    let left = canvas.x + x.dst;
+    let top = canvas.y + y.dst;
+    let right = left + x.size;
+    let bottom = top + y.size;
+    let full = rect(canvas);
+    for edge in [
+        RECT { bottom: top, ..full }, RECT { top: bottom, ..full },
+        RECT { top, bottom, right: left, ..full }, RECT { top, bottom, left: right, ..full },
+    ] {
+        if edge.right > edge.left && edge.bottom > edge.top { solid(hdc, brush, &edge, PAGE)?; }
+    }
+    if area.right <= left || area.bottom <= top || area.left >= right || area.top >= bottom { return Ok(()); }
+    let stride = bitmap.stride();
+    let bytes = &bitmap.bytes()[y.src as usize * stride..(y.src + y.count) as usize * stride];
+    info.bmiHeader.biHeight = -y.count;
+    info.bmiHeader.biSizeImage = bytes.len() as u32;
+    let rows = unsafe {
+        StretchDIBits(hdc, left, top, x.size, y.size, x.src, 0, x.count, y.count,
+            Some(bytes.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY)
+    };
+    if rows == GDI_ERROR || rows <= 0 { Err(()) } else { Ok(()) }
+}
 
 fn queued(hwnd: HWND, first: u32, last: u32) -> bool {
     unsafe { PeekMessageW(&mut MSG::default(), Some(hwnd), first, last, PM_NOREMOVE) }.as_bool()
@@ -37,10 +68,10 @@ pub(super) fn pending_downs(hwnd: HWND) -> CopyDowns {
         let found = unsafe { PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_NOREMOVE) }.as_bool();
         (found && msg.hwnd == hwnd && msg.message == kind).then_some(msg)
     };
-    CopyDowns {
-        pointer: peek(WM_POINTERDOWN).map(|msg| demo_input::pen_message(&msg)),
-        mouse: peek(WM_LBUTTONDOWN).map(|msg| msg.time),
-    }
+    CopyDowns::queued(
+        peek(WM_POINTERDOWN).map(|msg| demo_input::pen_message(&msg)),
+        peek(WM_LBUTTONDOWN).map(|msg| msg.time),
+    )
 }
 
 fn down_queued(hwnd: HWND) -> bool {
@@ -95,7 +126,34 @@ impl<P: DesktopPort> Shell<P> {
         self.life.transport().cancel_navigation();
     }
 
-    /// Keep the exact, writable bitmap on screen while the owner prepares the next one.
+    fn show_preview(&mut self, hwnd: HWND, canvas: Box2, preview: Preview) {
+        CB.with(|cb| {
+            cb.painted.set(None);
+            cb.motion.set(Some(preview));
+        });
+        let copy = Instant::now();
+        let painted = invalidate_frame(hwnd, Some(canvas)) && unsafe { UpdateWindow(hwnd) }.as_bool();
+        let elapsed = copy.elapsed();
+        let signal = self.fold_sent_signals(hwnd);
+        if signal.lost() || signal.close { return; }
+        if !painted {
+            self.frame_failure(hwnd, "Navigation preview failed; resize or Ctrl+S to retry");
+            return;
+        }
+        // Every Down is guarded while this projection is visible. The final
+        // sharp copy catches any Down queued during the transition back out.
+        self.record_navigation(u64::from(preview.zoom), Duration::ZERO, Duration::ZERO, elapsed);
+    }
+
+    fn record_navigation(&mut self, kind: u64, wait: Duration, raster: Duration, copy: Duration) {
+        if let Some(log) = self.navigation.timings.as_mut() {
+            let strokes = CB.with(|cb| cb.bitmap.borrow().front().map_or(0, |b| b.stroke_count));
+            log.record(kind, wait, raster, copy, strokes);
+        }
+    }
+
+    /// Keep the verified front immutable. On cancellation, rejection or a drag
+    /// back to the origin, re-prove that exact copy before allowing ink again.
     pub(super) fn drive_navigation(&mut self, hwnd: HWND) {
         let pending = self.navigation.request.is_some();
         self.advance_navigation(hwnd);
@@ -104,6 +162,13 @@ impl<P: DesktopPort> Shell<P> {
         if pending && self.navigation.request.is_none() && self.navigation.target.is_some()
             && !motion_queued(hwnd)
         { self.advance_navigation(hwnd); }
+        if self.navigation.target.is_none() && preview_visible() && self.life.navigation_generation().is_some()
+            && !down_queued(hwnd) && !interrupted()
+        {
+            if let Some(frame) = CB.with(|cb| cb.front.get()) {
+                self.copy_sharp(hwnd, frame.tag, frame.canvas, None);
+            }
+        }
     }
 
     fn advance_navigation(&mut self, hwnd: HWND) {
@@ -115,13 +180,22 @@ impl<P: DesktopPort> Shell<P> {
         let Some(generation) = self.life.navigation_generation() else { self.stop_navigation(); return };
         let Some(scope) = self.life.scope() else { return };
         if down_queued(hwnd) || interrupted() { return; }
-        let Some(target) = self.navigation.next_frame(Instant::now()) else { return };
-        let visible = Visible { scope, generation, viewport: target, width: canvas.w as u32, height: canvas.h as u32 };
         let old = self.life.viewport();
+        let now = Instant::now();
+        let shown = CB.with(|cb| cb.motion.get());
+        match self.navigation.motion_frame(now, old, canvas.w, canvas.h, shown) {
+            MotionFrame::Wait => return,
+            MotionFrame::Preview(preview) => return self.show_preview(hwnd, canvas, preview),
+            MotionFrame::Sharp => {}
+        }
+        let Some(target) = self.navigation.next_frame(now) else { return };
+        let visible = Visible { scope, generation, viewport: target, width: canvas.w as u32, height: canvas.h as u32 };
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
             self.life.transport().images(true).clone_into(&mut bitmap.images);
             self.life.transport().try_navigation(visible, |strokes, guides| {
+                let wait = self.navigation.request_age();
+                let raster = Instant::now();
                 let rows = guides.map_or_else(GuideRows::default, |g| GuideRows::from_plan(g, target, visible.height));
                 // While a guide plan is outstanding, rebuild its conservative row mask
                 // from this exact candidate set (edge strokes can enter or leave it).
@@ -129,10 +203,10 @@ impl<P: DesktopPort> Shell<P> {
                     bitmap.raster_navigation(visible.width, visible.height, old, target, strokes, &rows)
                 } else {
                     bitmap.raster(visible.width, visible.height, target, strokes, None, &rows)
-                }.map(|_| (rows, guides.is_none()))
+                }.map(|_| (rows, guides.is_none(), wait, raster.elapsed()))
             })
         });
-        let (rows, awaiting) = match result {
+        let (rows, awaiting, wait, raster_time) = match result {
             Snapshot::Pending => return,
             Snapshot::Rejected | Snapshot::Ready(Err(_)) => {
                 // Generic rejections include stale requests. Only a current raster can prove a limit.
@@ -145,7 +219,7 @@ impl<P: DesktopPort> Shell<P> {
             Snapshot::Ready(Ok(ready)) => ready,
         };
         // A pen Down may have queued during a dense raster. Leave it in the queue, with
-        // the original view still on screen. The normal retrieval path will cancel navigation.
+        // the previous pixels still on screen. A projected frame continues to veto starts.
         if down_queued(hwnd) || interrupted() { return; }
         let Some(raster) = self.raster.checked_add(1) else {
             self.frame_failure(hwnd, "Paint raster sequence exhausted");
@@ -161,17 +235,25 @@ impl<P: DesktopPort> Shell<P> {
         self.raster = raster;
         let tag = PaintTag { generation, raster };
         let key = GuideKey { view: visible, tag };
-        let damage = CB.with(|cb| {
+        CB.with(|cb| {
             cb.bitmap.borrow_mut().publish_prepared();
             if let Some((r, _)) = self.life.selection_box(self.pt_per_dip()) {
                 cb.bitmap.borrow_mut().selection_box(target, r, self.px_per_dip());
             }
             cb.guides.stage(key, rows, awaiting);
-            cb.painted.set(None);
             cb.front.set(Some(Frame { tag, preview: false, authoritative: true, canvas,
                 controls_only: false, guide_key: Some(key) }));
+        });
+        self.copy_sharp(hwnd, tag, canvas, Some((wait, raster_time)));
+    }
+
+    fn copy_sharp(&mut self, hwnd: HWND, tag: PaintTag, canvas: Box2, fresh: Option<(Duration, Duration)>) {
+        let damage = CB.with(|cb| {
+            cb.motion.set(None);
+            cb.painted.set(None);
             cb.chrome_painted.navigation(canvas)
         });
+        let copy = Instant::now();
         // Synchronous paint only, never a nested input pump. New ink needs the full
         // receipt before the next queued message, not just a successful CPU raster.
         let invalidated = invalidate_frame(hwnd, damage);
@@ -180,6 +262,7 @@ impl<P: DesktopPort> Shell<P> {
         if painted && CB.with(|cb| !cb.paint_failed.get() && cb.chrome_painted.retry_pending(tag)) {
             painted = unsafe { UpdateWindow(hwnd) }.as_bool();
         }
+        let elapsed = copy.elapsed();
         // The pre-adoption peek cannot see a Down that arrived during UpdateWindow.
         // Observe the queue before the final probe/fold: peeking can dispatch sent signals.
         self.copy_downs = pending_downs(hwnd);
@@ -187,8 +270,13 @@ impl<P: DesktopPort> Shell<P> {
         let signal = self.fold_sent_signals(hwnd);
         if painted && !signal.lost() && !signal.close && self.life.settle_navigation_paint(tag, probe) {
             retire_receipt(ReceiptAction::Retire(tag));
-            self.dirty = false;
-            self.frame_message = "";
+            if let Some((wait, raster)) = fresh {
+                self.dirty = false;
+                self.frame_message = "";
+                self.record_navigation(2, wait, raster, elapsed);
+            } else {
+                self.record_navigation(3, Duration::ZERO, Duration::ZERO, elapsed);
+            }
         } else if !signal.lost() && !signal.close {
             self.frame_failure(hwnd, "Navigation paint unverified; resize or Ctrl+S to retry");
         } else if !signal.rebuild && !signal.paint_failed && !signal.close {

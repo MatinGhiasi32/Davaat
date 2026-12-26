@@ -161,6 +161,7 @@ struct Callbacks {
     bitmap: RefCell<Renderer>,
     guides: GuidePaint,
     front: Cell<Option<Frame>>,
+    motion: Cell<Option<crate::view_navigation::Preview>>,
     touch_losses: Cell<[u32; 4]>,
     focus_lost: Cell<bool>,
     chrome: RefCell<Option<Chrome>>,
@@ -211,6 +212,7 @@ struct Shell<P: DesktopPort> {
     title: String,
     frame_message: &'static str,
     geometry: Option<Geometry>,
+    client_size: (i32, i32),
     page_dpi: Metrics,
     canvas_refusal: Option<&'static str>,
     capture_fault: bool,
@@ -220,7 +222,9 @@ struct Shell<P: DesktopPort> {
 }
 
 /// The private launcher has validated the local library and retains the actual Supervisor.
-pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(port: P) -> RunExit<P> {
+pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
+    port: P, timings: &mut Option<crate::view_navigation::NavTimings>,
+) -> RunExit<P> {
     let viewport = Viewport::new(BASE_PAGE_SCALE, 0.0).expect("fixed demo constants");
     let life = if let Some(scope) = port.scope() {
         Life::new(scope, viewport, port)
@@ -232,9 +236,10 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(port: 
     };
     let mut shell = Shell {
         life, dirty: true, scroll: 0.0, last_frame: None,
-        last_drive: None, title: String::new(), frame_message: "", geometry: None, page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
+        last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
         navigation: Navigation::default(), copy_downs: CopyDowns::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
     };
+    shell.navigation.timings = timings.take();
     shell.navigation.restore = shell.life.transport().library_version().and_then(|v| v.resume);
     let mut window = None;
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -260,6 +265,7 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(port: 
         (Ok(end), Ok(())) => end,
         _ => End::Owner(ExitReason::LoopFailed, "Window lane unwound; custody must be checked"),
     };
+    *timings = shell.navigation.timings.take();
     match end {
         End::Clean => match shell.life.take_clean() {
             Ok(port) => RunExit::Clean(port, shell.pdf),
@@ -293,9 +299,14 @@ impl<P: DesktopPort> Shell<P> {
             // TLS-only provisional veto state must precede every post-retrieval native query.
             self.arm_pen_down(hwnd, &msg);
             // Do not let a reentrant paint first show new guide pixels after a retrieved Down.
-            // This veto touches no paint evidence and does not change how the Down is routed.
             if msg.hwnd == hwnd && matches!(msg.message, WM_POINTERDOWN | WM_LBUTTONDOWN) {
                 CB.with(|cb| cb.guides.defer());
+                // Mark the raw occurrence before preflight can withdraw the projection.
+                // The normal single-use copy veto still distinguishes canvas from controls.
+                if navigation::preview_visible() {
+                    if msg.message == WM_POINTERDOWN { self.copy_downs.pointer = Some(demo_input::pen_message(&msg)); }
+                    else { self.copy_downs.mouse = Some(msg.time); }
+                }
             }
             self.touch_control_id = None;
             // Capture message-local promotion metadata before other user32 operations.
@@ -359,9 +370,13 @@ impl<P: DesktopPort> Shell<P> {
             // The loss button changes pixels, not geometry. Never invalidate waiting lifts.
             self.dirty |= lost != self.life.lost_strokes() && CB.with(|cb| cb.front.get().is_some());
             self.sync_frame(hwnd);
-            if self.dirty && self.navigation.target.is_none() && !self.life.bound_to_control() && self.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY) {
-                self.refresh(hwnd);
-            } else if maintenance && !self.dirty && self.navigation.target.is_none() {
+            let settled = self.navigation.target.is_none() && !navigation::preview_visible();
+            if self.dirty && settled && !self.life.bound_to_control() {
+                // A missing post-save base can be requested before the next raster slot.
+                let due = self.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY);
+                let size = self.geometry.map(|g| (g.canvas.w as u32, g.canvas.h as u32));
+                if crate::bridge_port::pen_frame_due(&mut self.life, size, due) { self.refresh(hwnd); }
+            } else if maintenance && !self.dirty && settled {
                 self.refresh_late_guides(hwnd);
             }
             // Close is evaluated only AFTER disposing of the retrieved event and observing losses.
@@ -661,7 +676,12 @@ impl<P: DesktopPort> Shell<P> {
         let Some(p) = point else { return if controls_only || self.life.bound_to_control() { Surface::Controls(None) } else { Surface::Canvas } };
         let Some(geometry) = self.geometry else { return Surface::Controls(None) };
         if self.life.editing_overlay() && !geometry.canvas.contains(p.x, p.y) { return Surface::Controls(None); }
-        let on_canvas_side = p.x >= f64::from(geometry.canvas.x);
+        // A captured stroke may leave the client across a canvas edge. Test
+        // that edge, not the sidebar position; never clamp the actual sample.
+        let (x, y) = if self.life.bound().is_some() && !self.life.bound_to_control() {
+            (p.x.clamp(0., f64::from(self.client_size.0 - 1)), p.y.clamp(0., f64::from(self.client_size.1 - 1)))
+        } else { (p.x, p.y) };
+        let on_canvas_side = geometry.canvas.contains(x, y);
         if on_canvas_side && !controls_only && self.browser.form.is_none() { return Surface::Canvas; }
         if on_canvas_side || self.browser.action_pending || self.browser.list.awaiting_reply() || unsafe { GetFocus() } != hwnd
             || self.life.transport().library_version().map(|v| v.revision) != Some(self.browser.revision)
@@ -749,12 +769,12 @@ impl<P: DesktopPort> Shell<P> {
                         if let Some((canvas, limits)) = self.navigation_canvas() {
                             let anchor = if ctrl {
                                 demo_input::screen_point(hwnd, msg.lParam.0).filter(|p| canvas.contains(p.x, p.y))
-                                    .map(|p| Point { x: p.x - f64::from(canvas.x), y: p.y })
+                                    .map(|p| Point { x: p.x - f64::from(canvas.x), y: p.y - f64::from(canvas.y) })
                             } else { None };
                             if !ctrl || anchor.is_some() {
                                 let exact = self.life.viewport();
                                 let wanted = self.navigation.target.unwrap_or(exact);
-                                self.navigation.set_target(limits.wheel(wanted, delta, anchor), exact);
+                                self.navigation.set_motion(limits.wheel(wanted, delta, anchor), exact);
                             }
                         } else if !ctrl {
                             let limit = f64::from(DEMO_COORD_PT);
@@ -997,6 +1017,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             cb.guides.withdraw();
             cb.painted.set(None); cb.chrome_painted.withdraw(); cb.controls_full_paint.set(None);
+            cb.motion.set(None);
             cb.front.set(None);
         });
     }
@@ -1012,6 +1033,9 @@ impl<P: DesktopPort> Shell<P> {
     fn pt_per_dip(&self) -> f32 { (self.px_per_dip() / self.life.viewport().scale()) as f32 }
 
     fn sync_frame(&mut self, hwnd: HWND) {
+        if navigation::preview_visible() && self.life.withdraw_failed_snapshot() {
+            self.stop_navigation(); self.hide(hwnd); self.frame_message = "Editor unavailable"; return;
+        }
         let Some(front) = CB.with(|cb| cb.front.get()) else { return };
         let overlay = self.life.has_local_overlay() || self.life.transport().has_unverified_ink();
         // The exact base has authorized a queued lift. Refresh when it enters transport.
@@ -1036,7 +1060,7 @@ impl<P: DesktopPort> Shell<P> {
         let dpi = window_metrics(hwnd);
         self.normal_scale = dpi.page_scale();
         let width = client.right - client.left;
-        if self.geometry.is_none_or(|old| old.metrics != dpi || old.canvas.x + old.canvas.w != width) {
+        if self.geometry.is_none_or(|old| old.metrics != dpi || self.client_size.0 != width) {
             // Leave an open form or recovery controls visible. Otherwise Show can borrow
             // canvas space until the next width or DPI change, even on a narrow client.
             self.browser.strip = self.life.scope().is_some() && self.browser.form.is_none()
@@ -1047,6 +1071,7 @@ impl<P: DesktopPort> Shell<P> {
             self.frame_failure(hwnd, "Make the window larger.");
             return;
         };
+        self.client_size = (width, client.bottom - client.top);
         let resized = self.geometry.replace(geometry).is_some_and(|old| old != geometry);
         if resized {
             self.life.resize_or_presentation_lost();
@@ -1449,7 +1474,7 @@ fn paint(hwnd: HWND) {
             return;
         };
         if controls.is_some_and(|frame| armed != Some(frame.tag)) { cb.rebuild.set(true); return; }
-        let authoritative = cb.front.get().filter(|f| f.authoritative);
+        let authoritative = cb.front.get().filter(|f| f.authoritative && cb.motion.get().is_none());
         if let Some(tag) = cb.chrome_painted.painted(damage, authoritative.map(|f| f.tag)) {
             if let Some(key) = authoritative.and_then(|f| f.guide_key) { cb.guides.painted(key); }
             cb.painted.set(Some(tag));
@@ -1472,13 +1497,13 @@ fn paint_pixels(cb: &Callbacks, hdc: HDC, area: RECT) -> Result<Damage, ()> {
         return Ok(Damage::default());
     };
     let canvas = scene.geometry.canvas;
-    // The panel and bitmap tile the client. Only controls-only scenes lack a bitmap.
-    if area.right > canvas.x {
+    let bounds = rect(canvas);
+    if area.right > bounds.left && area.left < bounds.right && area.bottom > bounds.top && area.top < bounds.bottom {
         if !scene.has_bitmap {
-            solid(hdc, brush, &rect(canvas), PAGE)?;
+            solid(hdc, brush, &bounds, PAGE)?;
         } else {
             let owner = cb.bitmap.try_borrow().map_err(|_| ())?;
-            present(hdc, area, owner.front().ok_or(())?, canvas)?;
+            present(hdc, brush, area, owner.front().ok_or(())?, canvas, cb.motion.get())?;
         }
     }
     // rcPaint alone can bound a complex region with holes.
@@ -1669,7 +1694,9 @@ fn present_guide_row(hdc: HDC, canvas: Box2, row: usize, bytes: &[u8]) -> i32 {
         Some(bytes.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY) }
 }
 
-fn present(hdc: HDC, area: RECT, bitmap: &Bitmap, canvas: Box2) -> Result<(), ()> {
+fn present(hdc: HDC, brush: HBRUSH, area: RECT, bitmap: &Bitmap, canvas: Box2,
+    motion: Option<crate::view_navigation::Preview>,
+) -> Result<(), ()> {
     let w = i32::try_from(bitmap.width()).map_err(|_| ())?;
     let h = i32::try_from(bitmap.height()).map_err(|_| ())?;
     if area.left >= canvas.x + w || area.top >= canvas.y + h || area.right <= canvas.x || area.bottom <= canvas.y { return Err(()); }
@@ -1683,6 +1710,9 @@ fn present(hdc: HDC, area: RECT, bitmap: &Bitmap, canvas: Box2) -> Result<(), ()
         },
         ..Default::default()
     };
+    if let Some(preview) = motion {
+        return navigation::paint_preview(hdc, brush, area, canvas, bitmap, info, preview);
+    }
     let rows = unsafe {
         StretchDIBits(hdc, canvas.x, canvas.y, canvas.w, canvas.h, 0, 0, w, h, Some(bitmap.bytes().as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY)
     };

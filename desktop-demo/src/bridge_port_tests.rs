@@ -3386,3 +3386,58 @@ fn quick_draft_must_not_replace_newly_saved_ink_with_a_stale_base() {
     assert_eq!(frame(&mut life).1.len(), 2);
     quit(life, owner);
 }
+
+#[test]
+fn saved_base_is_prefetched_under_the_next_pen_without_packet_rate_rasters() {
+    for period in [1u32, 15] {
+        let tmp = Temp::new();
+        let (mut life, owner, _) = open(&tmp.path());
+        let tag = frame(&mut life).0;
+        paint(&mut life, tag, false);
+        quick_lift(&mut life, 1, 10., false);
+        life.begin_dispatch(false, false);
+        quick_packet(&mut life, Kind::Down, 4, 30.);
+        life.pump_after(After::default());
+        quick_durable(&mut life); // Stroke one saved; stroke two is still in contact.
+        let q = query(&life);
+        let mut bitmap = Renderer::default();
+        bitmap.paper = life.transport().paper();
+        let mut shown = vec![];
+        let mut last = 0;
+        for ms in (period..=60).step_by(period as usize) {
+            life.pump_before(Before::default());
+            quick_packet(&mut life, Kind::Move, ms + 4, 30. + f64::from(ms) / 10.);
+            life.pump_after(After::default());
+            if crate::bridge_port::pen_frame_due(&mut life, Some((96, 96)), ms - last >= 34) {
+                life.snapshot(|port, draft, rest| {
+                    assert!(draft.is_some());
+                    let frame = port.try_snapshot(q, |actual, base| {
+                        assert_eq!(actual, q);
+                        assert_eq!(base.len(), 1);
+                        bitmap.render_with_preview(96, 96, q.viewport, base, draft, rest, &Default::default()).unwrap();
+                    });
+                    assert!(matches!(frame, Snapshot::Ready(())));
+                });
+                shown.push(ms);
+                last = ms;
+            }
+            if ms == period {
+                // Model a reply before the next tick. This read-only lookup cannot
+                // request a frame: the first packet must already have submitted it.
+                await_result(|| { life.drive(); life.transport().erase_frame(q).map(|_| ()) });
+            }
+        }
+        assert_eq!(shown, [if period == 1 { 34 } else { 45 }]);
+        assert!(!life.is_current()); // drawing a draft never mints a receipt
+        life.begin_dispatch(false, false);
+        quick_packet(&mut life, Kind::Up, 65, 36.);
+        life.pump_after(After::default());
+        let (tag, first, only_first) = frame(&mut life);
+        assert_eq!(first.len(), 1);
+        assert!(bitmap.front().unwrap().bytes() != only_first, "next stroke missing from preview");
+        paint(&mut life, tag, false);
+        quick_durable(&mut life);
+        assert_eq!(frame(&mut life).1.len(), 2);
+        quit(life, owner);
+    }
+}

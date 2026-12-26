@@ -742,12 +742,23 @@ impl Port for BridgePort {
 pub(crate) trait NavigationReplies {
     fn set_navigation_wake(&self, wake: impl Fn() + Send + Sync + 'static);
     fn poll_navigation(&mut self) -> bool;
+    fn draft_base_pending(&mut self, view: Visible) -> bool;
 }
 
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 impl NavigationReplies for BridgePort {
     fn set_navigation_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
         self.bridge.set_navigation_wake(wake);
+    }
+
+    fn draft_base_pending(&mut self, view: Visible) -> bool {
+        // While saving, the normal refresh can still show the held lift.
+        if self.owner_needs_settlement() { return false; }
+        if let Some((current, _, state)) = self.frame {
+            if current == view && state != FrameState::Wanted { return state == FrameState::Sent; }
+        }
+        // Missing or not yet sent. No ready stroke list is built or rasterized here.
+        matches!(self.try_snapshot(view, |_, _| ()), Snapshot::Pending)
     }
 
     fn poll_navigation(&mut self) -> bool {
@@ -757,6 +768,19 @@ impl NavigationReplies for BridgePort {
         self.settle_reply(update);
         prepared
     }
+}
+
+// After a save, request the new base for the next pen stroke without spending
+// a raster slot. Normal pump preflight checks the reply; only refresh draws.
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+pub(crate) fn pen_frame_due<P: DesktopPort + NavigationReplies>(
+    life: &mut crate::demo_lifecycle::Life<P>, size: Option<(u32, u32)>, due: bool,
+) -> bool {
+    if life.is_current() || !matches!(life.bound(), Some(crate::demo_lifecycle::Device::Pen { .. }))
+        || life.editing_overlay() || life.preview().is_none() { return due; }
+    let (Some((width, height)), Some(scope), Some(generation)) = (size, life.scope(), life.desired()) else { return due };
+    let view = Visible { scope, generation, viewport: life.viewport(), width, height };
+    !life.transport().draft_base_pending(view) && due
 }
 
 impl DesktopPort for BridgePort {
