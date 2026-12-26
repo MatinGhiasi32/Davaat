@@ -29,9 +29,11 @@ If an older library has no active page, the window shows library controls only. 
 
 If the active page cannot be drawn safely (for example it already exceeds the CPU drawing limit), the window keeps the current library controls available. Scroll to another part of the same page or open another page; ink, undo/redo, and pens stay disabled until the current view has its own verified paint. If the only living page exceeds the index limit at every scroll position, open its section’s Pages list, choose **New**, type a name, and choose **Confirm**. Open the new blank page to write. The original page and its ink are kept; to recover a deleted page, use the normal **Recycle bin → Recover** after the new page displays. A new lift that would exceed the current page’s drawing budget is not saved; it leaves the last committed page intact.
 
+In a narrow window NightInk switches to the tool strip; widening restores your last **Show** or **Hide** choice. **Show panel** still opens all controls in a narrow window, leaving less room for writing.
+
 Tap a control with a finger, pen or mouse. Tap **Hide panel** for more writing room with a tool strip, then **Show panel** (**Show** in the shortest windows) to bring the list back. In a short window, use **Panel next** and **Panel back** to reach the other controls. Press and release on the same button; a stale, moving, busy, or uncertain control occurrence never starts canvas ink. Wait for the owner's confirmation; an uncertain save is not permission to repeat it.
 
-The viewport is bounded: the bitmap can show up to 4,096 committed strokes and one separate unfinished or unverified overlay, subject to its sample and work limits. If a pan or zoom would exceed the limit, the last working view stays on screen. Changing the view does not change saved ink.
+The viewport is bounded: the bitmap can show up to 8,192 committed strokes and one separate unfinished or unverified overlay, subject to its sample and work limits. If a pan or zoom would exceed the limit, the last working view stays on screen. Changing the view does not change saved ink.
 
 ## Writing and leaving
 

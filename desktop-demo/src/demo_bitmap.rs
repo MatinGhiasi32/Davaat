@@ -15,8 +15,7 @@ use std::thread;
 
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
-pub const MAX_VISIBLE_STROKES: usize = 4096;
-pub const MAX_FRAME_SAMPLES: usize = 131_072;
+pub use nightink::demo_bridge::{MAX_VISIBLE_SAMPLES as MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
 const MAX_BANDS: usize = 6; // includes the caller
 const MAX_INK_WIDTH_PT: f32 = 256.0;
 const PDF_END_COLOR: [u8; 3] = [67, 75, 92];
@@ -505,7 +504,7 @@ fn check_counts(committed: &[&Stroke], overlay: Option<&Stroke>, becoming_commit
     Ok(())
 }
 
-/// Count the exact work of this view with the completed lift spelled as the store will quantize
+/// Check the work of this view with the completed lift spelled as the store will quantize
 /// it. No raster, allocation, or partially published pixels are needed for admission.
 pub(crate) fn check_committed_lift(
     width: u32, height: u32, view: Viewport, committed: &[&Stroke], lift: &Stroke,
@@ -523,7 +522,22 @@ pub fn check_committed_frame(width: u32, height: u32, view: Viewport, committed:
     raster_plan(layout, view, committed.iter().map(|s| (*s, false))).map(drop)
 }
 
-fn check_work<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)>, budget: usize) -> Result<usize, Error> {
+fn check_work<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item = (&'a Stroke, bool)> + Clone, budget: usize) -> Result<usize, Error> {
+    // Dense handwriting: try bounding each sweep by its entire unclipped rectangle
+    // before walking every candidate row. Allow a pixel for inclusive endpoints and
+    // one for rounding on both axes, plus the row charge. Never refuse on an estimate.
+    if strokes.size_hint().0 >= 1024 {
+        let mut left = budget;
+        let fits = strokes.clone().all(|(stroke, committing)| {
+            segments(view, stroke, committing, |a, b| {
+                let diameter = 2.0 * a.r.max(b.r);
+                let cols = (b.x - a.x).abs() + diameter + 3.0;
+                let rows = (b.y - a.y).abs() + diameter + 2.0;
+                spend(&mut left, (cols * rows) as usize)
+            }).is_ok()
+        });
+        if fits { return Ok(budget - left); }
+    }
     let mut work = budget;
     for (stroke, committing) in strokes {
         segments(view, stroke, committing, |a, b| segment_rows(layout, a, b, &mut work, |_, _| {}))?;
@@ -723,8 +737,8 @@ impl Renderer {
         };
         match plan {
             RasterPlan::Native { budget, used } => {
-                // Small writing updates stay serial; only fan out after admission has
-                // counted at least a million candidate pixels and rows.
+                // Small writing updates stay serial; only fan out when admission has
+                // estimated at least a million candidate pixels and rows.
                 let bands = if used >= 1024 * 1024 {
                     thread::available_parallelism().map_or(1, |n| n.get().min(MAX_BANDS))
                 } else { 1 };
@@ -1170,6 +1184,87 @@ mod tests {
             eprintln!("{label}: {w}x{h}, scale {:.6}, strokes={}, samples={}, work={work}, plan={}, min/median/max={:.2}/{:.2}/{:.2} ms",
                 view.scale(), ink.len(), ink.iter().map(|s| s.samples.len()).sum::<usize>(),
                 if uses_fallback { "legacy" } else { "native" }, times[0], times[3], times[6]);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "manual release-profile CPU raster and lift measurement"]
+    fn measure_ui_scale_raster_at_surface_resolution_dense() {
+        use std::{hint::black_box, time::Instant};
+        let (w, h) = (2880, 1920);
+        let view = Viewport::new(BASE_PAGE_SCALE * 2.0, 0.0).unwrap();
+        let layout = Layout::checked(w, h).unwrap();
+        // Linux x86_64 /proc: user and system ticks (100 Hz), including raster workers.
+        fn cpu() -> f64 {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            stat.rsplit_once(')').unwrap().1.split_whitespace().skip(11).take(2)
+                .map(|t| t.parse::<f64>().unwrap()).sum::<f64>() * 10.0
+        }
+        fn time(label: &str, mut run: impl FnMut()) {
+            run(); run();
+            let start_cpu = cpu();
+            let mut wall = [0.0; 11];
+            for ms in &mut wall {
+                let start = Instant::now();
+                run();
+                *ms = start.elapsed().as_secs_f64() * 1_000.0;
+            }
+            let mean_cpu = (cpu() - start_cpu) / wall.len() as f64;
+            wall.sort_by(f64::total_cmp);
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let memory: Vec<_> = status.lines().filter(|s| s.starts_with("VmRSS:") || s.starts_with("VmHWM:")).collect();
+            eprintln!("{label}: median={:.2} ms CPU={mean_cpu:.1} ms {memory:?}", wall[5]);
+        }
+        let mut r = Renderer::default();
+        for (count, n) in [(4096, 32), (4096, 50), (MAX_VISIBLE_STROKES, 50), (MAX_VISIBLE_STROKES, 64)] {
+            let strokes: Vec<_> = (0..count).map(|i| {
+                let samples: Vec<_> = (0..n).map(|j| {
+                    let t = j as f32 / n as f32;
+                    let x = 4.0 + 6.5 * ((i * 97) % 164) as f32 + 5.5 * t;
+                    let y = 5.0 + 7.0 * (i % 101) as f32 + (t * 13.0).sin() * 2.7;
+                    pt(x, y, 0.45 + 0.35 * (t * 6.0).cos())
+                }).collect();
+                pen(&samples, 1.3)
+            }).collect();
+            let ink = strokes.iter().collect::<Vec<_>>();
+            let (lift, before) = ink.split_last().unwrap();
+            eprintln!("{count} x {n}: work={}", candidate_work(layout, view, &ink));
+            time("full", || r.render(w, h, view, black_box(&ink), None).unwrap());
+            time("admit", || check_committed_lift(w, h, view, black_box(before), lift).unwrap());
+            time("admit + redraw", || {
+                check_committed_lift(w, h, view, black_box(before), lift).unwrap();
+                r.render(w, h, view, &ink, None).unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn dense_lift_bound_and_exact_row_walk_agree_on_admission() {
+        for (scale, budget) in [(BASE_PAGE_SCALE, MAX_INK_WORK), (crate::demo_view::MAX_SCALE, MAX_NATIVE_INK_WORK)] {
+            let view = Viewport::new(scale, 0.0).unwrap();
+            for (width, highlighter) in [(0.1, false), (256.0, false), (256.0, true)] {
+                let mut lift = pen(&[pt(0.015, 0.01, 0.3), pt(0.043, 0.04, 0.99)], width);
+                lift.highlighter = highlighter;
+                let mut stored = lift.clone();
+                stored.samples.iter_mut().for_each(quantize);
+                let ink = vec![&stored; 1024];
+                let before = &ink[..ink.len() - 1];
+                // The small canvas clips even the wide pens to a cheap raster. The larger
+                // one also exercises outright rejection, without a lower-DPI fallback.
+                for side in [8, 320] {
+                    let layout = Layout::checked(side, side).unwrap();
+                    let exact = candidate_work(layout, view, &ink);
+                    let check = |limit| check_work(layout, view,
+                        before.iter().map(|s| (*s, false)).chain([(&lift, true)]), limit);
+                    assert!(check(usize::MAX).unwrap() >= exact);
+                    assert_eq!(check(exact - 1), Err(Error::WorkLimit));
+                    assert_eq!(check(exact), Ok(exact));
+                    let expected = if exact <= budget { Ok(()) } else { Err(Error::WorkLimit) };
+                    assert_eq!(check_committed_lift(side, side, view, before, &lift), expected);
+                    assert_eq!(Renderer::default().render(side, side, view, &ink, None), expected);
+                }
+            }
         }
     }
 
@@ -1711,7 +1806,11 @@ mod tests {
         }
         let long = marker(&vec![pt(0.0, 0.0, 0.5); MAX_DRAFT_SAMPLES], 1.0, [0; 3]);
         let count = MAX_FRAME_SAMPLES / MAX_DRAFT_SAMPLES;
-        assert_eq!(r.render(10, 10, view(0.0), &vec![&long; count], Some(&long)), Err(Error::SampleLimit));
+        let full = vec![&long; count];
+        let tap = pen(&[pt(1., 1., 0.5)], 1.);
+        assert_eq!(check_counts(&full, None, false), Ok(()));
+        assert_eq!(check_committed_lift(10, 10, view(0.0), &full, &tap), Err(Error::SampleLimit));
+        assert_eq!(r.render(10, 10, view(0.0), &full, Some(&long)), Err(Error::SampleLimit));
         assert!(r.front().is_none());
     }
 }

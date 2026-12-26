@@ -43,7 +43,10 @@ impl Metrics {
         // DPI changes the physical base; an independent runtime zoom factor is preserved.
         (actual_scale * (self.page_scale() / old.page_scale())).clamp(MIN_SCALE, MAX_SCALE)
     }
-    pub(crate) fn min_client(self) -> (i32, i32) { (self.px(PANEL_W + MIN_CANVAS_W), self.px(MIN_CLIENT_H)) }
+    pub(crate) fn min_client(self) -> (i32, i32) { (self.px(STRIP_W + MIN_CANVAS_W), self.px(MIN_CLIENT_H)) }
+    pub(crate) fn strip_for(self, width: i32, prefer_strip: bool) -> bool {
+        prefer_strip || width < self.px(PANEL_W + MIN_CANVAS_W)
+    }
     pub(crate) fn font_px(self) -> i32 { self.px(16) }
 }
 
@@ -64,9 +67,9 @@ impl Geometry {
         Self::layout(metrics, width, height, false)
     }
     pub(crate) fn layout(metrics: Metrics, width: i32, height: i32, strip: bool) -> Option<Self> {
-        // Below tracking minimum, a forced snap can still show the full panel, with fewer rows
-        // per panel page and a narrower canvas. Each body page always has room for a full row.
-        if width < metrics.px(320) || height < metrics.px(180) { return None; }
+        // Show panel may borrow canvas space. Forced snaps may also be shorter than the
+        // tracking minimum, but each panel page must still fit a full body row.
+        if width < metrics.min_client().0 || height < metrics.px(180) { return None; }
         let panel_width = metrics.px(if strip { STRIP_W } else { PANEL_W }).min(width - 1);
         Some(Self { metrics, strip,
             panel: Box2 { x: 0, y: 0, w: panel_width, h: height },
@@ -515,7 +518,18 @@ mod tests {
 
     #[test]
     fn panel_static_through_previews_lifts_saves_and_navigation() {
-        let g = Geometry::new(Metrics::new(192), 2880, 1920).unwrap();
+        check_static_panel(Geometry::new(Metrics::new(192), 2880, 1920).unwrap());
+    }
+
+    #[test]
+    fn automatic_strip_stays_static_through_previews_lifts_saves_and_navigation() {
+        let m = Metrics::new(192);
+        let g = Geometry::layout(m, 960, 2880 - SURFACE_BARS, m.strip_for(960, false)).unwrap();
+        assert_eq!((g.strip, g.canvas.x, g.canvas.w), (true, 320, 640));
+        check_static_panel(g);
+    }
+
+    fn check_static_panel(g: Geometry) {
         let s = fixture();
         let mut scene = normal(&s).scene(g, 0);
         let panel = PanelPaint::default();
@@ -805,7 +819,7 @@ mod tests {
             let geometry = Geometry::new(m, width, height).unwrap();
             assert_eq!(m.dpi(), dpi);
             assert_eq!(m.font_px(), (16 * dpi / 96) as i32);
-            assert_eq!(m.min_client(), (m.px(584), m.px(232)));
+            assert_eq!(m.min_client(), (m.px(320), m.px(232)));
             let (all, pages) = actions(|i| normal(&snap).scene(geometry, i));
             for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Spacing: Normal", "Export PDF"] {
                 assert!(all.contains(name), "missing {name} at {dpi} DPI");
@@ -949,6 +963,68 @@ mod tests {
             panel.position = Some(&p);
             let chrome = panel.scene(geo, FOLLOW_PAGE);
             assert!(chrome.cells.iter().any(|c| c.text == disabled && c.action.is_none()));
+        }
+    }
+
+    #[test]
+    fn narrow_client_fits_the_strip_then_returns_to_the_preferred_layout() {
+        let snap = fixture();
+        // 240% is 230.4 DPI; exercise both adjacent integer DPIs as well as 240 DPI.
+        for (dpi, w, h, full) in [(96, 320, 232, 584), (144, 480, 348, 876), (192, 640, 464, 1168),
+            (230, 767, 556, 1399), (231, 770, 558, 1405), (240, 800, 580, 1460)] {
+            let m = Metrics::new(dpi);
+            assert_eq!(m.min_client(), (w, h));
+            for prefer_strip in [false, true] {
+                let fit = |width| Geometry::layout(m, width, h, m.strip_for(width, prefer_strip)).unwrap();
+                let before = fit(full);
+                assert_eq!(before.strip, prefer_strip);
+                assert!(fit(full - 1).strip);
+                let narrow = fit(w);
+                assert!(narrow.strip && narrow.canvas.w >= m.px(160));
+                let strip = normal(&snap).scene(narrow, 0);
+                validate(&strip);
+                assert!(matches!(strip.cells[0].action, Some(Act::TogglePanel)));
+                assert_eq!(fit(full), before);
+            }
+            // Explicit Show borrows canvas space. Hide is reachable on every panel page.
+            let opened = Geometry::layout(m, w, h, false).unwrap();
+            assert!(!opened.strip && opened.canvas.w > 0);
+            let (buttons, _) = actions(|i| {
+                let scene = normal(&snap).scene(opened, i);
+                assert!(scene.cells.iter().any(|c| matches!(c.action, Some(Act::TogglePanel))));
+                scene
+            });
+            for name in ["Notebooks", "Export PDF", "Edit preset", "New"] { assert!(buttons.contains(name)); }
+        }
+    }
+
+    #[test]
+    fn portrait_switch_keeps_zoom_and_requires_fresh_paint_for_each_layout() {
+        use crate::view_navigation::Limits;
+        let m = Metrics::new(192);
+        let fit = |width, show: bool| Geometry::layout(m, width, 2880 - SURFACE_BARS, !show && m.strip_for(width, false)).unwrap();
+        let view = Viewport::with_offset(m.page_scale() * 1.5, 73., 47.).unwrap();
+        let snap = fixture();
+        let paint = PanelPaint::default();
+        let mut old = normal(&snap).scene(fit(1920, false), 0);
+        let mut tag = PaintTag { generation: 1, raster: 1 };
+        assert_eq!(paint.painted(repaint(old.geometry, None), Some(tag)), Some(tag));
+        for g in [fit(960, false), fit(960, true), fit(960, false), fit(1920, false)] {
+            let limits = Limits::new(g.canvas.w, g.canvas.h, m.page_scale());
+            assert_eq!(limits.bound(view.scale(), view.scroll_x_pt(), view.scroll_y_pt()), view);
+            let next = normal(&snap).scene(g, 0);
+            validate(&next);
+            assert_ne!(g.strip, old.geometry.strip);
+            assert_eq!(paint.set(Some((&old, &next))), None);
+            assert_eq!(paint.get(), None);
+            tag.generation += 1;
+            tag.raster += 1;
+            let probe = PaintProbe { front: Some(tag), ..PaintProbe::default() };
+            assert_eq!(paint.painted(repaint(g, Some(g.canvas)), Some(tag)), None);
+            assert!(!paint.permits(probe, tag, Some(tag.generation)));
+            assert_eq!(paint.painted(repaint(g, None), Some(tag)), Some(tag));
+            assert!(paint.permits(probe, tag, Some(tag.generation)));
+            old = next;
         }
     }
 

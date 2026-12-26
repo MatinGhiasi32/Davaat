@@ -62,6 +62,7 @@ struct Browser {
     offset: usize,
     panel_page: usize,
     strip: bool,
+    prefer_strip: bool, // Only an explicit Show/Hide changes the user's choice.
     revision: u64,
     list: ControlList,
     action_pending: bool,
@@ -385,7 +386,10 @@ impl<P: DesktopPort> Shell<P> {
             self.navigation.switched(previous.0, previous.1, self.page_dpi.page_scale(), scope);
             if let Some(geometry) = self.geometry { self.page_dpi = geometry.metrics; }
             self.canvas_refusal = None;
-            if was_recovery { self.browser = Browser::default(); }
+            if was_recovery {
+                self.browser = Browser::default();
+                self.geometry = None; // Fit the first writable page after controls-only recovery.
+            }
         }
         if changed_scope || version.revision != self.browser.revision {
             if next.is_some() && !self.life.set_pen(version.palette.active_pen().clone()) { self.hide(hwnd); return false; }
@@ -458,6 +462,7 @@ impl<P: DesktopPort> Shell<P> {
         if let Act::TogglePanel = action {
             if self.life.can_toggle_panel(hit.tag) {
                 self.browser.strip = !self.browser.strip;
+                self.browser.prefer_strip = self.browser.strip;
                 // Withdraw the old receipt now. Refresh compares the new geometry
                 // with the last one and runs the normal resize path before paint.
                 self.redraw_chrome(hwnd);
@@ -995,7 +1000,14 @@ impl<P: DesktopPort> Shell<P> {
         }
         let dpi = window_metrics(hwnd);
         self.normal_scale = dpi.page_scale();
-        let Some(geometry) = Geometry::layout(dpi, client.right - client.left, client.bottom - client.top, self.browser.strip) else {
+        let width = client.right - client.left;
+        if self.geometry.is_none_or(|old| old.metrics != dpi || old.canvas.x + old.canvas.w != width) {
+            // Leave an open form or recovery controls visible. Otherwise Show can borrow
+            // canvas space until the next width or DPI change, even on a narrow client.
+            self.browser.strip = self.life.scope().is_some() && self.browser.form.is_none()
+                && dpi.strip_for(width, self.browser.prefer_strip);
+        }
+        let Some(geometry) = Geometry::layout(dpi, width, client.bottom - client.top, self.browser.strip) else {
             self.geometry = None;
             self.frame_failure(hwnd, "Make the window larger.");
             return;

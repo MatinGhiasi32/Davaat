@@ -1,4 +1,5 @@
 //! Pure traces through the shell's pump_before / routed packet / pump_after policy.
+use crate::demo_adapter::{Snapshot, Visible};
 use crate::demo_bitmap::Renderer;
 include!("pen_evidence_tests.rs");
 include!("occurrence_tests.rs");
@@ -13,13 +14,14 @@ const SCOPE: Scope = Scope { session: 11, library: 22, page: 33, activation: 1 }
 const PEN: Device = Device::Pen { id: 8, native_device: 90 };
 const TIP: PenButtons = PenButtons { barrel: false, eraser: false };
 
-struct Fake { replies: VecDeque<Ack>, submitted: Vec<Ticket>, calls: usize, drains: usize, submit: Submit }
+struct Fake { replies: VecDeque<Ack>, submitted: Vec<Ticket>, calls: usize, drains: usize, submit: Submit, basis: Option<InkBasis> }
 impl Default for Fake {
     fn default() -> Self {
-        Self { replies: VecDeque::new(), submitted: Vec::new(), calls: 0, drains: 0, submit: Submit::Queued }
+        Self { replies: VecDeque::new(), submitted: Vec::new(), calls: 0, drains: 0, submit: Submit::Queued, basis: None }
     }
 }
 impl Port for Fake {
+    fn ink_basis(&self) -> Option<InkBasis> { self.basis }
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit {
         assert_eq!(ticket.token.scope, SCOPE);
         assert!(self.submitted.len() < 12);
@@ -32,6 +34,14 @@ impl Port for Fake {
     }
     fn try_drain(&mut self) { self.drains += 1; }
     fn try_ack(&mut self) -> Option<Ack> { self.replies.pop_front() }
+}
+
+impl crate::demo_adapter::DesktopPort for Fake {
+    fn scope(&self) -> Option<Scope> { Some(SCOPE) }
+    fn paper(&self) -> nightink::model::Look { Default::default() }
+    fn try_snapshot<R>(&mut self, _: Visible, _: impl FnOnce(Visible, &[&crate::ink::Stroke]) -> R) -> Snapshot<R> {
+        Snapshot::Rejected
+    }
 }
 
 struct Trace { life: Life<Fake>, renderer: Renderer }
@@ -622,6 +632,69 @@ fn geometry_only_scroll_waits_for_contact_and_durability_and_rejects_close() {
     assert!(!t.life.can_scroll_page() && !t.life.scroll_page(72.0));
     assert_eq!(t.life.viewport().scroll_y_pt(), 72.0);
     assert_eq!(t.life.desired(), after_scroll);
+}
+
+#[test]
+fn navigation_limit_is_title_only_and_yields_to_ink_and_new_views() {
+    let mut t = Trace::new();
+    t.paint();
+    t.life.navigation_limited = true;
+    assert!(t.life.window_title("", "", "").starts_with("Too much ink to show at this zoom."));
+    assert_eq!(t.life.window_title("", SAVE_UNCONFIRMED, ""), format!("{SAVE_UNCONFIRMED} — NightInk"));
+    assert_eq!(t.life.window_title("", "Nothing changed. Try again.", "Saved to example.pdf"),
+        "Nothing changed. Try again. — Saved to example.pdf — NightInk");
+    assert!(t.life.is_current());
+    assert!(t.life.set_viewport(Viewport::new(1.0, 10.).unwrap()));
+    t.paint();
+    assert_eq!(t.life.window_title("", "", ""), "Saved — NightInk");
+    t.life.navigation_limited = true;
+    t.event(pen(Kind::Down, 1, 21, 100));
+    assert_eq!(t.life.window_title("", "", ""), "Writing… — NightInk");
+    t.event(pen(Kind::Up, 2, 22, 101));
+    assert_eq!(t.life.window_title("", "", ""), "Saving… — NightInk");
+    let first = t.life.pending().unwrap().ticket;
+    t.ack(Ack::Offer(first, Disposition::Adopted));
+    t.turn(Before::default(), None, After::default());
+    assert!(!t.life.navigation_limited);
+}
+
+#[test]
+fn resize_into_strip_warns_for_live_or_waiting_ink_and_keeps_the_first_offer() {
+    use crate::demo_ui::{Geometry, Metrics};
+    use nightink::demo_bridge::ViewSpec;
+    let dpi = Metrics::new(192);
+    let full = Geometry::layout(dpi, 1200, 480, dpi.strip_for(1200, false)).unwrap();
+    let narrow = Geometry::layout(dpi, 960, 480, dpi.strip_for(960, false)).unwrap();
+    assert!(!full.strip && narrow.strip);
+    for waiting in [false, true] {
+        let mut t = Trace::new();
+        let view = ViewSpec { viewport: t.life.viewport(), width: full.canvas.w as u32, height: full.canvas.h as u32 };
+        t.life.transport().basis = Some(InkBasis { scope: SCOPE, view, revision: 1 });
+        t.renderer.render(view.width, view.height, view.viewport, &[], None).unwrap();
+        t.turn(Before { presented: t.life.desired(), ..Before::default() }, None, After::default());
+        t.event(pen(Kind::Down, 1, 21, 100));
+        t.event(pen(Kind::Up, 2, 22, 101));
+        let first = t.life.pending().unwrap().ticket;
+        let original = samples(&t.life).to_vec();
+        t.event(pen(Kind::Down, 3, 23, 102));
+        assert!(t.life.preview().is_some());
+        if waiting {
+            t.event(pen(Kind::Up, 4, 24, 103));
+            assert!(t.life.preview().is_none());
+            t.life.snapshot(|_, _, following| assert_eq!(following.len(), 1));
+        }
+        // The size signal and then the new geometry both withdraw the old presentation.
+        t.life.resize_or_presentation_lost();
+        t.life.resize_or_presentation_lost();
+        assert!(!t.life.is_current() && t.life.preview().is_none());
+        assert!(t.life.loss_needs_ack());
+        assert_eq!(t.life.lost_strokes(), 1);
+        assert!(t.life.window_title("", "", "").contains("1 stroke was not saved."));
+        assert_eq!(t.life.transport().submitted, [first]);
+        assert_eq!(t.life.pending().unwrap().ticket, first);
+        assert_eq!(samples(&t.life), original);
+        t.life.snapshot(|_, _, following| assert!(following.is_empty()));
+    }
 }
 
 #[test]

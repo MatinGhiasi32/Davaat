@@ -37,8 +37,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-pub const MAX_VISIBLE_STROKES: usize = 4096;
-pub const MAX_VISIBLE_SAMPLES: usize = 131_072;
+pub const MAX_VISIBLE_STROKES: usize = 8192;
+pub const MAX_VISIBLE_SAMPLES: usize = 524_288; // 64 samples per stroke at the stroke ceiling
 pub const MAX_VISIBLE_STROKE_SAMPLES: usize = MAX_DRAFT_SAMPLES;
 pub const MAX_VIEW_SIDE: u32 = 8192;
 const MAX_INDEX_VISITS: usize = 32_768;

@@ -516,6 +516,8 @@ fn dense_case(strokes: usize, n: usize, expected: bool) {
 
 #[test]
 fn exact_stroke_and_sample_limits_succeed_and_excess_is_never_truncated() {
+    dense_case(MAX_VISIBLE_STROKES - 1, 1, true);
+    dense_case(MAX_VISIBLE_STROKES, 50, true);
     dense_case(MAX_VISIBLE_STROKES, 1, true);
     dense_case(MAX_VISIBLE_STROKES + 1, 1, false);
     dense_case(
@@ -860,10 +862,11 @@ fn review_rejected_density_frame_also_blocks_history_without_affecting_close() {
     let page = empty_fixture(&path);
     let db = Db::open_existing(&path).unwrap();
     fixture_item(&db, page, 90, 1, (20.0, 245.0), 1);
-    db.exec(
-        "WITH RECURSIVE seq(id) AS (SELECT 91 UNION ALL SELECT id+1 FROM seq WHERE id < 4186) \
+    db.run(
+        "WITH RECURSIVE seq(id) AS (SELECT 91 UNION ALL SELECT id+1 FROM seq WHERE id < ?) \
         INSERT INTO item SELECT seq.id,item.page,item.kind,seq.id,x0,y0,x1,y1,tall,asset,modified,data \
         FROM seq CROSS JOIN item WHERE item.id=90;",
+        &[(90 + MAX_VISIBLE_STROKES as i64).into()],
     )
     .unwrap();
     drop(db);
@@ -880,7 +883,7 @@ fn review_rejected_density_frame_also_blocks_history_without_affecting_close() {
     assert_eq!(bridge.frame().unwrap().tag, open_frame);
     assert_eq!(bridge.try_history(Direction::Undo, 605), Err(TryError::Stale));
     clean_close(bridge, owner, 606);
-    assert_eq!(count(&path, "item"), 4098);
+    assert_eq!(count(&path, "item"), MAX_VISIBLE_STROKES as i64 + 2);
 }
 
 

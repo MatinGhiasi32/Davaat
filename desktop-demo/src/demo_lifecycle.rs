@@ -245,6 +245,7 @@ pub struct Life<P: Port> {
     shown: Option<u64>,
     provisional: Option<Provisional>,
     save_failed: bool,
+    pub(crate) navigation_limited: bool,
     notice: Notice,
     missed: Option<Missed>,
 }
@@ -268,7 +269,7 @@ impl<P: Port> Life<P> {
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, lost_strokes: 0, incomplete_cancelled: false,
             handoff: false, pending: None, waiting: Vec::new(), ink_run: None, accepted: [None; MAX_ACCEPTED], wanted: Some(1),
-            shown: None, provisional: None, save_failed: false, notice: Notice::NotReady, missed: None,
+            shown: None, provisional: None, save_failed: false, navigation_limited: false, notice: Notice::NotReady, missed: None,
         }
     }
 
@@ -427,6 +428,7 @@ impl<P: Port> Life<P> {
     }
     /// Adoption and withdrawal of its preview change only the ink, not the input mapping.
     pub(crate) fn retire_frame(&mut self) {
+        self.navigation_limited = false;
         self.port.revoke_presentation();
         self.wanted = self.wanted.and_then(|n| n.checked_add(1));
         self.shown = None;
@@ -1191,7 +1193,8 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         }
         if parts.is_empty() {
             parts.push(if self.closing { "Closing…" } else if self.preview().is_some() { "Writing…" }
-                else if saving { "Saving…" } else if !self.is_current() { "Loading page…" } else { "Saved" });
+                else if saving { "Saving…" } else if !self.is_current() { "Loading page…" }
+                else if self.navigation_limited { "Too much ink to show at this zoom." } else { "Saved" });
         }
         parts.push("— NightInk");
         parts.join(" ")

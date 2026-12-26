@@ -1195,6 +1195,96 @@ fn seeded_ink(db: &Db, page: i64, id: i64, stroke: Stroke) {
     ]).unwrap();
 }
 
+fn dense_page(path: &Path, count: usize, samples: usize) {
+    use crate::ink::Sample;
+    use nightink::editor::{CloseOutcome, Editor};
+    let editor = Editor::open(path, 0).unwrap();
+    let page = editor.page_id().unwrap();
+    assert!(matches!(editor.close(0), CloseOutcome::Closed(r) if r.clean()));
+    let db = Db::open_existing(path).unwrap();
+    seeded_ink(&db, page, 100, Stroke { color: [225, 40, 35], width_pt: 1.0, highlighter: false,
+        samples: (0..samples).map(|i| Sample { x: 20.0 + i as f32 * 0.25, y: 22.0, p: 0.5 }).collect() });
+    db.run("WITH RECURSIVE n(i) AS (SELECT 101 UNION ALL SELECT i+1 FROM n WHERE i<?) \
+        INSERT INTO item SELECT i,page,kind,i,x0,y0,x1,y1,tall,asset,modified,data \
+        FROM n CROSS JOIN item WHERE item.id=100", &[(99 + count as i64).into()]).unwrap();
+}
+
+#[test]
+fn long_strokes_above_the_old_sample_limit_open_and_accept_ink() {
+    let t = Temp::new();
+    dense_page(&t.path(), 1640, 80);
+    let (mut life, owner, _) = open(&t.path());
+    let (tag, ink, _) = frame(&mut life);
+    assert_eq!(ink.iter().map(|s| s.samples.len()).sum::<usize>(), 131_200);
+    paint(&mut life, tag, false);
+    genuine_lift(&mut life, 10);
+    settle(&mut life);
+    let saved = frame(&mut life).1;
+    assert_eq!(saved.len(), 1641);
+    assert_eq!(saved[..1640], ink);
+    quit(life, owner);
+}
+
+#[test]
+fn dense_selection_moves_cuts_and_erasures_refuse_atomically() {
+    use nightink::{editor::EditError, model::Xform, page_edit::PageEdit};
+    let t = Temp::new();
+    dense_page(&t.path(), 4097, 1);
+    let (mut life, owner, _) = open(&t.path());
+    let (mut tag, ink, pixels) = frame(&mut life);
+    paint(&mut life, tag, false);
+    let ids = life.transport().lasso(tag.generation, &[(10., 10.), (30., 10.), (30., 30.), (10., 30.)])
+        .unwrap().unwrap().ids;
+    assert_eq!(ids.len(), 4097);
+    for edit in [PageEdit::Transform { ids: ids.clone(), by: Xform::shift(1., 1.) }, PageEdit::Cut { ids },
+        PageEdit::Erase { path: vec![(20., 22.)], radius_pt: 2., whole: true }]
+    {
+        life.transport().try_page_edit(tag.generation, edit).unwrap();
+        settle(&mut life);
+        assert_eq!(life.transport().take_page_edit_reply(), Some(Err(bridge::Reject::Editor(EditError::QueueFull))));
+        assert!(life.transport().save_warning().unwrap().contains("Edit too large"));
+        let (next, retained, after) = frame(&mut life);
+        assert_eq!(retained, ink);
+        assert_eq!(after, pixels);
+        tag = next;
+        paint(&mut life, tag, false);
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn two_waiting_lifts_fill_a_dense_view_and_only_the_next_lift_is_refused() {
+    use crate::demo_lifecycle::Notice;
+    let t = Temp::new();
+    let full = bridge::MAX_VISIBLE_STROKES;
+    dense_page(&t.path(), full - 3, 1);
+    let (mut life, owner, _) = open(&t.path());
+    let (tag, ink, _) = frame(&mut life);
+    assert_eq!(ink.len(), full - 3);
+    paint(&mut life, tag, false);
+    for (tick, x) in [(1, 30.), (4, 40.), (7, 50.)] { quick_lift(&mut life, tick, x, true); }
+    life.snapshot(|_, first, rest| assert!(first.is_some() && rest.len() == 2));
+    for count in full - 2..=full {
+        quick_durable(&mut life);
+        let (tag, saved, _) = frame(&mut life);
+        assert_eq!(saved.len(), count);
+        assert_eq!(saved.last().unwrap().samples[0].x, 50. - (full - count) as f32 * 10.);
+        paint(&mut life, tag, false);
+    }
+    quick_lift(&mut life, 10, 60., true);
+    settle(&mut life);
+    assert_eq!(life.notice(), Notice::RasterLimit);
+    assert!(life.window_title("", "", "").contains("Stroke not saved"));
+    assert!(!life.transport().has_unverified_ink());
+    let retained = frame(&mut life).1;
+    assert_eq!(retained.len(), full);
+    quit(life, owner);
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(frame(&mut life).1, retained);
+    quit(life, owner);
+    assert_eq!(Db::open_existing(&t.path()).unwrap().int("SELECT count(*) FROM draft", &[]).unwrap(), Some(0));
+}
+
 #[test]
 fn dense_top_of_only_page_has_wheel_escape_without_stale_canvas_permission() {
     use crate::demo_lifecycle::control_list::{ControlList, ListReply};
@@ -1210,9 +1300,10 @@ fn dense_top_of_only_page_has_wheel_escape_without_stale_canvas_permission() {
     let tap = |y| Stroke { color: [225, 40, 35], width_pt: 2.0, highlighter: false,
         samples: vec![Sample { x: 20.0, y, p: 0.5 }] };
     db.exec("BEGIN IMMEDIATE").unwrap();
-    for id in 100..=4196 { seeded_ink(&db, page, id, tap(20.0)); }
+    let last = 100 + bridge::MAX_VISIBLE_STROKES as i64;
+    for id in 100..=last { seeded_ink(&db, page, id, tap(20.0)); }
     let lower = tap(420.0);
-    seeded_ink(&db, page, 4197, lower.clone());
+    seeded_ink(&db, page, last + 1, lower.clone());
     db.exec("COMMIT").unwrap();
     let read = |db: &Db| {
         let mut q = db.prepare("SELECT id,page,kind,z,x0,y0,x1,y1,tall,asset,modified,data FROM item ORDER BY id").unwrap();
@@ -1224,7 +1315,7 @@ fn dense_top_of_only_page_has_wheel_escape_without_stale_canvas_permission() {
         rows
     };
     let before = read(&db);
-    assert_eq!(before.len(), 4098);
+    assert_eq!(before.len(), bridge::MAX_VISIBLE_STROKES + 2);
     drop(db);
 
     let (mut life, owner, _) = open(&path);

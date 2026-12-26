@@ -69,6 +69,9 @@ impl<P: DesktopPort> Shell<P> {
         let (rows, awaiting) = match result {
             Snapshot::Pending => return,
             Snapshot::Rejected | Snapshot::Ready(Err(_)) => {
+                // Generic rejections include stale requests. Only a current raster can prove a limit.
+                self.life.navigation_limited = target == latest && matches!(result,
+                    Snapshot::Ready(Err(BitmapError::WorkLimit | BitmapError::SampleLimit)));
                 self.life.transport().cancel_navigation();
                 self.navigation.settled(target);
                 return;
