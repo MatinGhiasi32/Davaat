@@ -1,0 +1,367 @@
+//! Dark A4 pages in the exact order, cut positions and stacking order of the display plan.
+use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
+use crate::export_layout::{ExportError, ExportPlan, Limit, SheetLayout};
+use crate::ink::{radius, Sample, Stroke};
+use std::fmt::{self, Write};
+
+const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
+const HEADER: &[u8] = b"%PDF-1.4\n%\xd0\xd4\xc5\xd8\n";
+const HOUSE_OBJECTS: usize = 3; // catalog, flat page tree, highlight graphics state
+const OBJECTS_PER_SHEET: usize = 3; // page, content stream, indirect stream length
+const OBJECTS_PER_FORM: usize = 2; // long-highlight transparency group, indirect stream length
+
+// Keep each fill below PDF 1.4's 1,500 path segment implementation limit.
+const SAMPLES_PER_FILL: usize = 128;
+const PATH_DECIMALS: usize = 6;
+
+// The plan already bounds the number of sheets, strokes and samples. Only the serialized
+// bytes need a separate cap; no intermediate content streams or geometry buffers.
+pub fn encode_pdf(plan: &ExportPlan) -> Result<Vec<u8>, ExportError> {
+    let mut buffer = Buffer::default();
+    match encode(plan, &mut buffer) {
+        Ok(()) => Ok(buffer.bytes),
+        Err(_) => Err(buffer
+            .failure
+            .unwrap_or(ExportError::Limit(Limit::PdfBytes))),
+    }
+}
+
+#[derive(Default)]
+struct Buffer {
+    bytes: Vec<u8>,
+    failure: Option<ExportError>,
+}
+
+impl Buffer {
+    fn add(&mut self, data: &[u8]) -> fmt::Result {
+        let len = self.bytes.len();
+        if data.len() > MAX_PDF_BYTES - len {
+            self.failure = Some(ExportError::Limit(Limit::PdfBytes));
+            return Err(fmt::Error);
+        }
+        let needed = len + data.len();
+        if needed > self.bytes.capacity() {
+            let next = needed
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(MAX_PDF_BYTES);
+            if self.bytes.try_reserve_exact(next - len).is_err() {
+                self.failure = Some(ExportError::Allocation);
+                return Err(fmt::Error);
+            }
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn object(&mut self, offsets: &mut Vec<usize>) -> fmt::Result {
+        offsets.push(self.bytes.len());
+        writeln!(self, "{} 0 obj", offsets.len() - 1)
+    }
+}
+
+impl fmt::Write for Buffer {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.add(s.as_bytes())
+    }
+}
+
+fn long_highlight(s: &Stroke) -> bool {
+    s.highlighter && s.samples.len() > SAMPLES_PER_FILL
+}
+
+fn encode(plan: &ExportPlan, out: &mut Buffer) -> fmt::Result {
+    let sheets = plan.sheets().len();
+    let mut next = HOUSE_OBJECTS + 1;
+    let mut page_ids = Vec::with_capacity(sheets);
+    for i in 0..sheets {
+        let strokes = plan.sheet_parts(i).2;
+        let forms = strokes.filter(|s| long_highlight(s)).count();
+        page_ids.push((next, forms));
+        next += OBJECTS_PER_SHEET + forms * OBJECTS_PER_FORM;
+    }
+    let count = next - 1;
+    // At most one extra form per 129 highlighter samples, in addition to the page objects.
+    let mut offsets = Vec::with_capacity(count + 1);
+    offsets.push(0); // xref entry 0 is permanently free
+    out.add(HEADER)?;
+    out.object(&mut offsets)?;
+    out.write_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")?;
+    out.object(&mut offsets)?;
+    write!(out, "<< /Type /Pages /Count {sheets} /Kids [")?;
+    for (id, _) in &page_ids {
+        write!(out, " {id} 0 R")?;
+    }
+    out.write_str(" ] >>\nendobj\n")?;
+    out.object(&mut offsets)?;
+    out.write_str("<< /Type /ExtGState /ca 0.45 /BM /Normal >>\nendobj\n")?;
+
+    for (i, (page_id, forms)) in page_ids.into_iter().enumerate() {
+        let (sheet, _, strokes) = plan.sheet_parts(i);
+        let stream = page_id + 1;
+        let first_form = page_id + OBJECTS_PER_SHEET;
+        debug_assert_eq!(offsets.len(), page_id);
+        out.object(&mut offsets)?;
+        write!(
+            out,
+            concat!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.9} {:.9}] ",
+                "/Resources << /ExtGState << /HL 3 0 R >>"
+            ),
+            sheet.width_pt, sheet.height_pt
+        )?;
+        if forms > 0 {
+            out.write_str(" /XObject <<")?;
+            for k in 0..forms {
+                write!(out, " /H{k} {} 0 R", first_form + k * OBJECTS_PER_FORM)?;
+            }
+            out.write_str(" >>")?;
+        }
+        writeln!(
+            out,
+            concat!(
+                " >> /Group << /Type /Group /S /Transparency ",
+                "/CS /DeviceRGB >> /Contents {stream} 0 R >>\nendobj"
+            ),
+            stream = stream
+        )?;
+        out.object(&mut offsets)?;
+        writeln!(out, "<< /Length {} 0 R >>\nstream", stream + 1)?;
+        let start = out.bytes.len();
+        paper(out, sheet)?;
+        let mut group_count = 0;
+        for s in strokes {
+            if long_highlight(s) {
+                writeln!(out, "q\n/HL gs\n/H{group_count} Do\nQ")?;
+                group_count += 1;
+            } else {
+                if s.highlighter {
+                    out.write_str("q\n/HL gs\n")?;
+                }
+                stroke(out, sheet, s)?;
+                if s.highlighter {
+                    out.write_str("Q\n")?;
+                }
+            }
+        }
+        finish_stream(out, &mut offsets, start)?;
+        debug_assert_eq!(group_count, forms);
+        for s in plan.sheet_parts(i).2.filter(|s| long_highlight(s)) {
+            highlight_form(out, &mut offsets, sheet, s)?;
+        }
+    }
+    debug_assert_eq!(offsets.len(), count + 1);
+    let xref = out.bytes.len();
+    writeln!(out, "xref\n0 {}\n0000000000 65535 f ", count + 1)?;
+    for offset in &offsets[1..] {
+        writeln!(out, "{offset:010} 00000 n ")?;
+    }
+    writeln!(
+        out,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF",
+        count + 1
+    )?;
+    Ok(())
+}
+
+fn finish_stream(out: &mut Buffer, offsets: &mut Vec<usize>, start: usize) -> fmt::Result {
+    let length = out.bytes.len() - start;
+    out.write_str("\nendstream\nendobj\n")?;
+    out.object(offsets)?;
+    writeln!(out, "{length}\nendobj")
+}
+
+fn highlight_form(
+    out: &mut Buffer,
+    offsets: &mut Vec<usize>,
+    sheet: &SheetLayout,
+    s: &Stroke,
+) -> fmt::Result {
+    // All fills in this isolated group are opaque and share a color. The calling page paints
+    // the group once with /HL alpha. This unions long highlights at opacity 1 internally and
+    // applies 0.45 to the union only once, without an unbounded single PDF path.
+    let (mut left, mut bottom, mut right, mut top) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for sample in &s.samples {
+        let d = Dot::new(s, sample);
+        let (x0, y0) = xy(sheet, d.x - d.r, d.y + d.r);
+        let (x1, y1) = xy(sheet, d.x + d.r, d.y - d.r);
+        (left, bottom, right, top) = (left.min(x0), bottom.min(y0), right.max(x1), top.max(y1));
+    }
+    // Leave tiny decimal-rounding clearance around the exactly bounded geometry.
+    let pad = 0.001;
+    let length_id = offsets.len() + 1;
+    out.object(offsets)?;
+    writeln!(
+        out,
+        concat!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{:.9} {:.9} {:.9} {:.9}] ",
+            "/Resources << >> /Group << /S /Transparency /I true /CS /DeviceRGB >> ",
+            "/Length {} 0 R >>\nstream"
+        ),
+        left - pad,
+        bottom - pad,
+        right + pad,
+        top + pad,
+        length_id
+    )?;
+    let start = out.bytes.len();
+    stroke(out, sheet, s)?;
+    finish_stream(out, offsets, start)
+}
+
+fn color(out: &mut Buffer, [r, g, b]: [u8; 3]) -> fmt::Result {
+    writeln!(
+        out,
+        "{:.9} {:.9} {:.9} rg",
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0
+    )
+}
+
+fn rect(out: &mut Buffer, x: f64, y: f64, w: f64, h: f64) -> fmt::Result {
+    writeln!(out, "{x:.9} {y:.9} {w:.9} {h:.9} re f")
+}
+
+fn xy(sheet: &SheetLayout, x: f64, y: f64) -> (f64, f64) {
+    let (x, y_down) = sheet.to_sheet_pt(x, y);
+    (x, sheet.height_pt - y_down)
+}
+
+// Use the desktop's dark ruled paper, not the dashed end-guide overlay. Keep the ruling
+// aligned with written y=0 after an early cut. The unused part of each sheet stays dark.
+fn paper(out: &mut Buffer, s: &SheetLayout) -> fmt::Result {
+    color(out, PAGE)?;
+    rect(out, 0.0, 0.0, s.width_pt, s.height_pt)?;
+    let (left, top, bottom) = (s.source_left_pt, s.source_top_pt, s.end_y_pt);
+    let spacing = f64::from(RULE_SPACING_PT);
+    let half = f64::from(RULE_WIDTH_PT) * 0.5;
+    let width = (s.source_right_pt - left) * s.scale;
+    color(out, RULE)?;
+    let mut y = ((top - half) / spacing).ceil() * spacing;
+    while y - half < bottom {
+        let y0 = (y - half).max(top);
+        let y1 = (y + half).min(bottom);
+        rect(out, 0.0, xy(s, left, y1).1, width, (y1 - y0) * s.scale)?;
+        y += spacing;
+    }
+    color(out, MARGIN)?;
+    let (x, y) = xy(s, f64::from(MARGIN_X_PT) - half, bottom);
+    rect(out, x, y, 2.0 * half * s.scale, (bottom - top) * s.scale)
+}
+
+#[derive(Clone, Copy)]
+struct Dot {
+    x: f64,
+    y: f64,
+    r: f64,
+}
+
+impl Dot {
+    fn new(s: &Stroke, p: &Sample) -> Self {
+        Self {
+            x: f64::from(p.x),
+            y: f64::from(p.y),
+            r: f64::from(radius(s, p.p)),
+        }
+    }
+
+    fn offset(self, x: f64, y: f64) -> (f64, f64) {
+        (self.x + x * self.r, self.y + y * self.r)
+    }
+}
+
+fn point(out: &mut Buffer, s: &SheetLayout, p: (f64, f64), op: &str) -> fmt::Result {
+    let (x, y) = xy(s, p.0, p.1);
+    writeln!(out, "{x:.PATH_DECIMALS$} {y:.PATH_DECIMALS$} {op}")
+}
+
+fn reader_coordinate(value: f64) -> Option<f32> {
+    // Parse the actual PDF decimal precision, not an f64-to-f32 cast of the projection:
+    // decimal rounding can move a value across a binary32 midpoint. No heap/output copy.
+    let mut text = [0; 32];
+    let mut cursor = std::io::Cursor::new(&mut text[..]);
+    std::io::Write::write_fmt(&mut cursor, format_args!("{value:.PATH_DECIMALS$}")).ok()?;
+    std::str::from_utf8(&cursor.get_ref()[..cursor.position() as usize])
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn reader_span(low: f64, high: f64) -> bool {
+    matches!((reader_coordinate(low), reader_coordinate(high)),
+        (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi)
+}
+
+fn disc(out: &mut Buffer, s: &SheetLayout, d: Dot) -> fmt::Result {
+    // These are the exact cardinal endpoints emitted below. If either axis collapses in
+    // binary32 PDF user space, the fill can lose the dot. Refuse the whole export, without
+    // choosing a minimum width, moving ink, or changing the shared layout transform.
+    let (left, bottom) = xy(s, d.x - d.r, d.y + d.r);
+    let (right, top) = xy(s, d.x + d.r, d.y - d.r);
+    if !reader_span(left, right) || !reader_span(bottom, top) {
+        out.failure = Some(ExportError::Limit(Limit::InkGeometry));
+        return Err(fmt::Error);
+    }
+    // Four cubics approximate the exact round disk (<0.028% radial error). Its axis extrema
+    // are exact, and all subpaths have the same winding, including bridges at sharp reversals.
+    const K: f64 = 0.552_284_749_830_793_6;
+    point(out, s, d.offset(1.0, 0.0), "m")?;
+    for ((x, y), (a, b)) in [
+        ((1.0, 0.0), (0.0, 1.0)),
+        ((0.0, 1.0), (-1.0, 0.0)),
+        ((-1.0, 0.0), (0.0, -1.0)),
+        ((0.0, -1.0), (1.0, 0.0)),
+    ] {
+        let p = d.offset(x + K * a, y + K * b);
+        let q = d.offset(a + K * x, b + K * y);
+        let r = d.offset(a, b);
+        let (px, py) = xy(s, p.0, p.1);
+        let (qx, qy) = xy(s, q.0, q.1);
+        let (rx, ry) = xy(s, r.0, r.1);
+        writeln!(out, "{px:.PATH_DECIMALS$} {py:.PATH_DECIMALS$} {qx:.PATH_DECIMALS$} {qy:.PATH_DECIMALS$} {rx:.PATH_DECIMALS$} {ry:.PATH_DECIMALS$} c")?;
+    }
+    out.write_str("h\n")
+}
+
+fn connector(out: &mut Buffer, s: &SheetLayout, a: Dot, b: Dot) -> fmt::Result {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len = dx.hypot(dy);
+    let dr = a.r - b.r;
+    if len <= dr.abs() {
+        return Ok(()); // One disc entirely contains the sweep, including stationary dots.
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let t = dr / len;
+    let n = (1.0 - t * t).max(0.0).sqrt();
+    let minus = (t * ux + n * uy, t * uy - n * ux);
+    let plus = (t * ux - n * uy, t * uy + n * ux);
+    point(out, s, a.offset(minus.0, minus.1), "m")?;
+    point(out, s, b.offset(minus.0, minus.1), "l")?;
+    point(out, s, b.offset(plus.0, plus.1), "l")?;
+    point(out, s, a.offset(plus.0, plus.1), "l")?;
+    out.write_str("h\n")
+}
+
+fn stroke(out: &mut Buffer, sheet: &SheetLayout, s: &Stroke) -> fmt::Result {
+    color(out, s.color)?;
+    let mut previous = None;
+    for samples in s.samples.chunks(SAMPLES_PER_FILL) {
+        for p in samples {
+            let dot = Dot::new(s, p);
+            if let Some(last) = previous {
+                connector(out, sheet, last, dot)?;
+            }
+            disc(out, sheet, dot)?;
+            previous = Some(dot);
+        }
+        // Same-winding nonzero fill covers each overlap once. A small highlight has just one
+        // fill; a large one reaches this code only inside its opaque transparency group.
+        out.write_str("f\n")?;
+    }
+    Ok(())
+}

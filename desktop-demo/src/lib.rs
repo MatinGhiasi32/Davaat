@@ -35,6 +35,8 @@ mod local_library;
 mod local_policy;
 mod paint_receipt;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod pdf_export;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod view_navigation;
 #[cfg(test)]
 mod pump_tests;

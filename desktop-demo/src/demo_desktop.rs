@@ -229,6 +229,7 @@ struct Shell<P: DesktopPort> {
     capture_fault: bool,
     raster: u64,
     browser: Browser,
+    pdf: crate::pdf_export::PdfExport,
 }
 
 /// The private launcher has validated the local library and retains the actual Supervisor.
@@ -244,7 +245,7 @@ pub(crate) fn run<P: DesktopPort>(port: P) -> RunExit<P> {
     };
     let mut shell = Shell {
         life, dirty: true, scroll: 0.0, last_frame: None,
-        last_drive: None, title: String::new(), frame_message: "Waiting for displayed frame", geometry: None, page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(),
+        last_drive: None, title: String::new(), frame_message: "Waiting for displayed frame", geometry: None, page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
         navigation: Navigation::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
     };
     let mut window = None;
@@ -450,10 +451,15 @@ impl<P: DesktopPort> Shell<P> {
                 FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent)))),
             _ => false,
         } { return; }
-        self.browser.status = "";
+        if !matches!(action, Act::ExportPdf) { self.browser.status = ""; }
         let mut mutation = None;
         match action {
             Act::PanelPage(_) => unreachable!("handled above"),
+            Act::ExportPdf => {
+                // No chrome redraw: exporting must not invalidate the next pen contact.
+                self.pdf.start(&mut self.life, hit.tag.generation);
+                return;
+            }
             Act::Books => { self.browser.chain.clear(); self.browser.trash = false; self.browser.clear_list(0); self.browser.panel_page = 0; }
             Act::Up => { self.browser.chain.pop(); self.browser.trash = false; self.browser.clear_list(0); self.browser.panel_page = 0; }
             Act::Trash => { self.browser.trash = true; self.browser.clear_list(0); self.browser.panel_page = 0; }
@@ -1126,7 +1132,9 @@ impl<P: DesktopPort> Shell<P> {
             else { self.frame_message };
         let library = self.browser.shown_status();
         let list = if self.browser.status.is_empty() { "" } else { self.browser.query_status };
-        let title = format!("NightInk CPU demo | {library} {list} | {event} {readiness} | {save} | {pending} | {close} | {capture} {missed} {loss}");
+        let pdf = self.pdf.status();
+        let prefix = if pdf.is_empty() { "NightInk CPU demo" } else { pdf };
+        let title = format!("{prefix} | {library} {list} | {event} {readiness} | {save} | {pending} | {close} | {capture} {missed} {loss}");
         if self.title != title {
             let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
             if unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) }.is_ok() { self.title = title; }

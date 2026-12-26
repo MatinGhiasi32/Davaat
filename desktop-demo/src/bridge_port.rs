@@ -710,6 +710,11 @@ impl DesktopPort for BridgePort {
         })?;
         with_strokes(frame, |strokes| consume(strokes, overlay))
     }
+    fn pdf_page(&self, generation: u64) -> Result<(String, Arc<nightink::export_layout::ExportPlan>), &'static str> {
+        // A submitted lift/history retires the frame; Work becomes Idle only after proof.
+        let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
+        self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")?.pdf_page()
+    }
     fn page_guides(&self, wanted: Visible) -> Option<&PageGuides> {
         self.ready_page_frame(wanted)?.page_guides()
     }
@@ -1033,6 +1038,54 @@ mod admission_tests {
         assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Queued);
         assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Rejected);
         ack(port)
+    }
+
+    #[test]
+    fn pdf_export_does_not_hold_the_pen_or_omit_a_pending_lift() {
+        use crate::demo_lifecycle::Life;
+        use crate::pdf_export::PdfExport;
+        use std::sync::mpsc;
+        let tmp = Temp::new();
+        let (mut port, owner) = open(&tmp.path());
+        let (first, count, _) = frame(&mut port, 1, 800);
+        assert_eq!(count, 0);
+        assert!(port.commit_presentation(first));
+        let before = wait(|| port.pdf_page(1).ok()).1;
+        assert!(port.pdf_page(2).is_err());
+        let mut life = Life::new(port.scope().unwrap(), Viewport::new(4.0 / 3.0, 0.0).unwrap(), port);
+        life.show(1);
+        let mut export = PdfExport::default();
+        let (started, ready) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        export.start_with(&mut life, 1, move |_, bytes| {
+            started.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(8)).unwrap();
+            assert_eq!(bytes, nightink::export_pdf::encode_pdf(&before).unwrap());
+            Ok("First.pdf".into())
+        });
+        ready.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert!(export.status().starts_with("Exporting"));
+        // Submit data to the real portable bridge while the PDF worker is paused at save.
+        let port = life.transport();
+        let edit = ticket(port, 1);
+        assert!(port.try_begin_contact(edit.token, 1));
+        wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
+        assert_eq!(port.try_submit(edit, &Edit::Ink(mark([150.0]))), Submit::Queued);
+        assert!(port.pdf_page(1).is_err());
+        assert_eq!(ack(port), Ack::Offer(edit, Disposition::Adopted));
+        assert!(port.pdf_page(1).is_err());
+        port.set_test_time(1_000);
+        assert_eq!(ack(port), Ack::Durable(edit));
+        let (second, count, _) = frame(port, 2, 800);
+        assert_eq!(count, 1);
+        assert!(port.commit_presentation(second));
+        let after = wait(|| port.pdf_page(2).ok()).1;
+        let pdf = nightink::export_pdf::encode_pdf(&after).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/HL gs"));
+        release.send(()).unwrap();
+        wait(|| (!export.status().starts_with("Exporting")).then_some(()));
+        assert_eq!(export.status(), "Saved to NightInkExports\\First.pdf");
+        close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
     }
 
     #[test]

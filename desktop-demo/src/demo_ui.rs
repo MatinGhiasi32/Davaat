@@ -69,7 +69,7 @@ impl Geometry {
 pub(crate) enum Act {
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Cancel, Confirm,
-    Pen(usize), EditPen, PanelPage(usize),
+    Pen(usize), EditPen, ExportPdf, PanelPage(usize),
 }
 #[derive(Clone, Copy)]
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen, Delete(Id) }
@@ -174,7 +174,10 @@ impl Panel<'_> {
     fn browser_rows(&self) -> Vec<Row> {
         let controls_only = self.palette.is_none();
         let pageless = controls_only && self.unavailable.is_none();
-        let mut rows = vec![Row::info(format!("NightInk  |  {}", self.title))];
+        let mut heading = Row::new(BUTTON_H);
+        heading.put(8, 256, format!("NightInk  |  {}", self.title), None);
+        heading.put(262, 416, "Export PDF", (!controls_only).then_some(Act::ExportPdf));
+        let mut rows = vec![heading];
         if let Some(snapshot) = self.snapshot {
             if snapshot.rows.is_empty() {
                 rows.push(Row::info(if self.trash { "Recycle bin is empty" }
@@ -360,7 +363,7 @@ mod tests {
             assert_eq!(m.font_px(), (16 * dpi / 96) as i32);
             assert_eq!(m.min_client(), (m.px(584), m.px(232)));
             let (all, pages) = actions(|i| normal(&snap).scene(geometry, i));
-            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset"] {
+            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Export PDF"] {
                 assert!(all.contains(name), "missing {name} at {dpi} DPI");
             }
             for id in 1..=ROWS {
@@ -368,7 +371,10 @@ mod tests {
                 assert!(all.contains(&format!("Manage {id}")));
             }
             for slot in 0..MAX_PRESETS { assert!(all.contains(&format!("Pen {slot}"))); }
-            assert_eq!(all.len(), 10 + 2 * ROWS + MAX_PRESETS);
+            assert_eq!(all.len(), 11 + 2 * ROWS + MAX_PRESETS);
+            let first = normal(&snap).scene(geometry, 0);
+            let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
+            assert_eq!(export.rect.h, m.px(BUTTON_H));
             assert_eq!(pages == 1, height >= 1080);
             let (moving, _) = actions(|i| {
                 let mut panel = normal(&snap);
@@ -404,6 +410,7 @@ mod tests {
                 panel.can_create = false;
                 panel.scene(geometry, i)
             });
+            assert!(!recovery.contains("Export PDF"));
             for id in 1..=ROWS { assert!(recovery.contains(&format!("Recover {id}"))); }
         }
     }

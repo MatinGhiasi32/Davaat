@@ -103,11 +103,18 @@ pub struct Frame {
     pub samples: usize,
     index_visits: usize,
     guides: Option<GuideTicket>,
+    page_name: String,
 }
 impl Frame {
     /// Optional exact-page A4 display data. Pending/refused guides are not a frame error.
     pub fn page_guides(&self) -> Option<&PageGuides> {
         self.guides.as_ref()?.ready()
+    }
+
+    /// The full committed page, not just the visible rows in this frame.
+    pub fn pdf_page(&self) -> Result<(String, Arc<crate::export_layout::ExportPlan>), &'static str> {
+        let plan = self.guides.as_ref().ok_or("Page not ready for PDF")?.pdf_plan()?;
+        Ok((self.page_name.clone(), plan))
     }
 
     /// A valid whole lift must also fit the next snapshot's pre-intersection index budget.
@@ -1599,8 +1606,9 @@ fn owner_loop(
                     _ => live.frame(tag, now),
                 };
                 ResultBody::Frame(result.map(|mut frame| {
-                    if let (Some(page), Some(style)) = (live.editor.loaded_current_page(), live.editor.paper()) {
-                        let (ticket, request) = guides.prepare(page, style);
+                    if let (Some(page), Some(node)) = (live.editor.loaded_current_page(), live.editor.node_by_id(tag.scope.page)) {
+                        frame.page_name = node.name.chars().take(56).collect();
+                        let (ticket, request) = guides.prepare(page, &node.style);
                         frame.guides = Some(ticket);
                         guide_request = request;
                     }
@@ -2037,7 +2045,7 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut out = Frame { tag, paper, ink: Vec::new(), samples: 0, index_visits: 0, guides: None };
+    let mut out = Frame { tag, paper, ink: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new() };
     // Overlay only the history entry's touched IDs, not the page. Unchanged items use the
     // original index; additions join its candidate stream according to their stored bounds.
     let base = page.view_candidates(rect).ok_or(FrameIssue::Unlocatable)?
@@ -2210,8 +2218,21 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         };
         assert_eq!(guides.visible(tag.spec.viewport, 3_000), expected.end_guides());
+        let (_, exported) = frame.pdf_page().unwrap();
+        assert_eq!(exported.end_guides(), guides.visible(tag.spec.viewport, 3_000));
+        assert_eq!(crate::export_pdf::encode_pdf(&exported), crate::export_pdf::encode_pdf(&expected));
         assert!(expected.end_guides()[0].y_pt < 824.0);
         assert!(bridge.is_presented(tag), "guide completion must not retire paint proof");
+        // A 2x zoom plus both pan offsets now puts the formerly offscreen ink in view.
+        let zoomed = ViewSpec { viewport: Viewport::with_offset(2.0, 10.0, 816.0).unwrap(), ..tag.spec };
+        let next = bridge.try_prepare_view(tag, zoomed, 5).unwrap();
+        assert!(matches!(event(&mut bridge), Update::PreparedView(t, Ok(())) if t == next));
+        bridge.adopt_prepared_view(tag, next).unwrap();
+        bridge.mark_presented(next).unwrap();
+        let moved = bridge.frame().unwrap();
+        assert_eq!(moved.ink.len(), 1);
+        let (_, after) = moved.pdf_page().unwrap();
+        assert_eq!(crate::export_pdf::encode_pdf(&after).unwrap(), crate::export_pdf::encode_pdf(&exported).unwrap());
         bridge.try_close(5).unwrap();
         assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
         assert!(matches!(owner.join().unwrap(), OwnerExit::Closed {

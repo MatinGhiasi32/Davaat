@@ -1,5 +1,5 @@
-//! A4 guides use the same validated page snapshot and plan as the dark PDF. This module owns only
-//! disposable display state; the worker's input contains no draft, database, or window handle.
+//! Keep the A4 plan behind its exact frame ticket. Export can share this immutable snapshot
+//! without another scan; the worker's input contains no draft, database, or window handle.
 
 use super::Viewport;
 use crate::export_layout::{
@@ -49,11 +49,25 @@ impl PageGuides {
 /// A frame may be painted immediately without guides, even if planning has not finished or the
 /// planner declined the page. Unavailability never changes the frame's input/paint authority.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct GuideTicket(Arc<OnceLock<PageGuides>>);
+pub(crate) struct GuideTicket(Arc<OnceLock<Result<Planned, &'static str>>>);
+
+#[derive(Debug)]
+struct Planned {
+    guides: PageGuides,
+    plan: Arc<ExportPlan>,
+}
+
+const TOO_LARGE: &str = "Page too large to export as PDF";
+const UNAVAILABLE: &str = "Could not prepare PDF page";
 
 impl GuideTicket {
     pub(crate) fn ready(&self) -> Option<&PageGuides> {
-        self.0.get()
+        Some(&self.0.get()?.as_ref().ok()?.guides)
+    }
+
+    pub(crate) fn pdf_plan(&self) -> Result<Arc<ExportPlan>, &'static str> {
+        let planned = self.0.get().ok_or("Preparing page; try Export PDF again")?;
+        planned.as_ref().map(|p| p.plan.clone()).map_err(|why| *why)
     }
 }
 
@@ -87,20 +101,30 @@ impl Input {
         })
     }
 
-    fn compute(self) -> Option<PageGuides> {
+    fn compute(self) -> Result<Planned, &'static str> {
+        use crate::export_layout::ExportError;
+        let describe = |e| match e {
+            ExportError::Limit(_) | ExportError::Allocation => TOO_LARGE,
+            _ => "Page contains invalid or unsupported content",
+        };
         // The current C planner accepts contiguous Items. The bounded deep copy, validation and
         // planning all happen off both the event and owner lanes. Use original IDs for keep hints.
         let mut items = Vec::new();
-        items.try_reserve_exact(self.items.len()).ok()?;
+        items
+            .try_reserve_exact(self.items.len())
+            .map_err(|_| TOO_LARGE)?;
         items.extend(self.items.iter().map(|item| item.as_ref().clone()));
         let doc = ExportDocument::try_new(&[ExportPageInput {
             page_id: self.id,
             style: &self.style,
             items: &items,
         }])
-        .ok()?;
-        let output = plan(&doc, ExportMode::A4).ok()?;
-        PageGuides::from_plan(&output, self.id)
+        .map_err(describe)?;
+        let output = plan(&doc, ExportMode::A4).map_err(describe)?;
+        Ok(Planned {
+            guides: PageGuides::from_plan(&output, self.id).ok_or(UNAVAILABLE)?,
+            plan: Arc::new(output),
+        })
     }
 }
 
@@ -108,9 +132,7 @@ struct Job(Input, GuideTicket);
 impl Job {
     fn complete(self) {
         let Self(input, ticket) = self;
-        if let Some(guides) = input.compute() {
-            let _ = ticket.0.set(guides);
-        }
+        let _ = ticket.0.set(input.compute());
     }
 }
 
@@ -153,6 +175,11 @@ impl GuidePlanner {
         let ticket = GuideTicket::default();
         if style.encoded_text().len() > MAX_STYLE_BYTES || self.spawn_refused {
             self.last = None;
+            let _ = ticket.0.set(Err(if self.spawn_refused {
+                UNAVAILABLE
+            } else {
+                TOO_LARGE
+            }));
             return (ticket, None);
         }
         let stamp = page.guide_stamp.clone();
@@ -179,6 +206,10 @@ impl GuidePlanner {
         }
         if let Some(input) = Input::capture(page, style) {
             self.submit(Job(input, ticket));
+        } else {
+            let _ = ticket
+                .0
+                .set(Err("Page too large or contains unsupported items"));
         }
     }
 
@@ -203,6 +234,7 @@ impl GuidePlanner {
                     .is_err()
                 {
                     self.spawn_refused = true;
+                    let _ = job.1 .0.set(Err(UNAVAILABLE));
                     return;
                 }
                 self.mailbox.insert(mailbox)
@@ -312,7 +344,8 @@ mod tests {
         let guides = Input::capture(&page, Arc::new(style))
             .unwrap()
             .compute()
-            .unwrap();
+            .unwrap()
+            .guides;
         assert_eq!(&*guides.0, a4.end_guides());
         assert_eq!(
             guides.0.iter().map(|g| g.y_pt).collect::<Vec<_>>(),
@@ -373,7 +406,8 @@ mod tests {
             let live = Input::capture(&page, Arc::new(style.clone()))
                 .unwrap()
                 .compute()
-                .unwrap();
+                .unwrap()
+                .guides;
             let in_export = PageGuides::from_plan(&combined, page_id).unwrap();
             let exported: Vec<_> = sheets
                 .iter()
@@ -479,6 +513,7 @@ mod tests {
         assert!(Input::capture(&page, Arc::new(style.clone())).is_none());
         let ticket = worker.for_page(&page, &style);
         assert!(ticket.ready().is_none() && worker.mailbox.is_none());
+        assert!(ticket.pdf_plan().unwrap_err().contains("too large"));
         assert!(Arc::ptr_eq(&ticket.0, &worker.for_page(&page, &style).0));
         // Len = 0 does not imply a cheap HashMap scan.
         let mut sparse = Page::new(2);
@@ -544,7 +579,7 @@ mod tests {
             let input = black_box(Input::capture(&page, style.clone()).unwrap());
             captures.push(start.elapsed());
             let start = Instant::now();
-            guides = black_box(input.compute().unwrap()).0.len();
+            guides = black_box(input.compute().unwrap()).guides.0.len();
             plans.push(start.elapsed());
         }
         let mut worker = GuidePlanner::default();

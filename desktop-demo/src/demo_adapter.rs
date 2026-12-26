@@ -51,6 +51,10 @@ pub trait DesktopPort: Port {
     /// Ready includes only committed, proved ink; volatile overlays are rendered separately.
     /// Unsupported visible content is Rejected, not silently omitted. Caller retains prior bitmap.
     fn try_snapshot<R>(&mut self, wanted: Visible, consume: impl FnOnce(Visible, &[&Stroke]) -> R) -> Snapshot<R>;
+    /// Only a settled and presented page may supply its immutable full-page guide plan.
+    fn pdf_page(&self, _generation: u64) -> Result<(String, std::sync::Arc<nightink::export_layout::ExportPlan>), &'static str> {
+        Err("No page ready to export")
+    }
     /// Optional display metadata for the exact authoritative frame. This lookup must not request
     /// a frame, consume a paint receipt, or change contact admission.
     fn page_guides(&self, _wanted: Visible) -> Option<&PageGuides> { None }
