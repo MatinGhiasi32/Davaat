@@ -85,11 +85,10 @@ pub(crate) fn component(s: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
-/// The default and current location must agree, before any filesystem query on them. Only a
-/// conventional per-user LocalAppData is supported; noncanonical spellings and renamed profiles
-/// whose location doesn't fit this narrow policy are intentionally refused.
-pub(crate) fn select(current: &str, default: &str, requested: &str) -> Option<String> {
-    if current != default || current.len() > 150 {
+/// Only a conventional per-user LocalAppData spelling can name the default demo library.
+/// Lexical success is not authority to touch either the directory or the database.
+pub(crate) fn demo_path(current: &str) -> Option<String> {
+    if current.len() > 150 {
         return None;
     }
     let components: Vec<_> = current.split('\\').take(6).collect();
@@ -100,7 +99,13 @@ pub(crate) fn select(current: &str, default: &str, requested: &str) -> Option<St
     if bytes.len() != 2 || !bytes[0].is_ascii_uppercase() || bytes[1] != b':' || !component(user) {
         return None;
     }
-    let expected = format!("{current}\\{HOME}\\{NAME}");
+    Some(format!("{current}\\{HOME}\\{NAME}"))
+}
+
+/// The default and current location must agree, before any filesystem query on them.
+pub(crate) fn select(current: &str, default: &str, requested: &str) -> Option<String> {
+    if current != default { return None; }
+    let expected = demo_path(current)?;
     (requested == expected).then_some(expected)
 }
 

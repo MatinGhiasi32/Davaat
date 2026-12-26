@@ -1,39 +1,51 @@
 //! Off-event startup and owner collection. Nonclean exits stay in this process, without replay.
 use crate::bridge_port::{is_clean_quit, now_ms, BridgePort, FrontCustody};
 use crate::demo_desktop::{self, RunExit};
-use crate::launch_args::gated_path;
+use crate::launch_args::{startup_path, StartupMode};
 use crate::local_library::{self, LocalLibrary};
 use nightink::demo_bridge::{self, Bridge, ExitCause, OwnerExit, TryError, Update};
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::System::Console::FreeConsole;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 const LIMIT: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_millis(10);
 
 pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let Ok(request) = gated_path(args) else {
-        notice(
-            r"Usage: nightink_demo --allow-cpu-demo --library <LocalAppData\NightInkCpuDemoV1\notes.db>",
-        );
-        return ExitCode::FAILURE;
+    let mut args = args.peekable();
+    let mode = StartupMode::from_first_arg(args.peek());
+    if mode == StartupMode::Explicit {
+        return run_checked(args, mode);
+    }
+    // The usual hook writes to stderr. Do not do I/O (or show a blocking dialog) on a
+    // panicking lane: the existing unwind/custody paths below report after collecting it.
+    std::panic::set_hook(Box::new(|_| {}));
+    mode.detach_console(|| unsafe { FreeConsole() }); // Best effort, before any validation or open.
+    match catch_unwind(AssertUnwindSafe(|| run_checked(args, mode))) {
+        Ok(result) => result,
+        Err(_) => refused(mode, "NightInk stopped unexpectedly. Do not remove the library or its sidecars; unsaved work may not have been saved."),
+    }
+}
+
+fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitCode {
+    let request = match startup_path(args, || std::env::var_os("LOCALAPPDATA")) {
+        Ok(request) => request,
+        Err(error) => return refused(mode, error.message()),
     };
     let library = match local_library::validate(request) {
         Ok(library) => library,
-        Err(reason) => {
-            notice(reason);
-            return ExitCode::FAILURE;
-        }
+        Err(reason) => return refused(mode, reason),
     };
     let (mut bridge, supervisor) = match demo_bridge::launch(library.path().to_path_buf(), now_ms())
     {
         Ok(opened) => opened,
-        Err(_) => {
-            notice("Cannot start SQLite owner lane");
-            return ExitCode::FAILURE;
-        }
+        Err(_) => return refused(mode, "Cannot start SQLite owner lane"),
     };
     let start = Instant::now();
     let opened = loop {
@@ -47,20 +59,28 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     let Some((recovered_stroke, kept_draft)) = opened else {
         drop(bridge);
         let collected = supervisor.join().ok();
-        if matches!(collected, Some(OwnerExit::OpenFailed(_))) {
-            notice("Library open refused. Keep the existing database and all sidecars together; no window started.");
-            return ExitCode::FAILURE;
+        if let Some(OwnerExit::OpenFailed(issue)) = &collected {
+            const OPEN_REFUSED: &str = "Library open refused. Keep the existing database and all sidecars together; no window started.";
+            if mode == StartupMode::Direct {
+                let reason = match issue {
+                    demo_bridge::OpenIssue::File(error) => error.to_string(),
+                    demo_bridge::OpenIssue::NoPage => "No usable page was found".into(),
+                    demo_bridge::OpenIssue::Library(error) => format!("Library metadata was refused: {error:?}"),
+                };
+                return refused(mode, &format!("{OPEN_REFUSED}\n\n{reason}"));
+            }
+            return refused(mode, OPEN_REFUSED);
         }
         retain(
             library,
             collected,
             FrontCustody::default(),
             "Editor startup did not settle cleanly",
+            mode,
+            RecoveryNotice::None,
         );
     };
-    if recovered_stroke || kept_draft {
-        notice("Storage recovered or kept older draft material; preserve the complete database set. This demo does not write live drafts.");
-    }
+    let recovery_notice = RecoveryNotice::start(mode, recovered_stroke || kept_draft);
     let mut slot = BridgePort::opened(bridge);
     if slot.is_none() {
         retain(
@@ -68,6 +88,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             supervisor.join().ok(),
             FrontCustody::default(),
             "Opened editor had unsupported scope",
+            mode,
+            recovery_notice,
         );
     }
     // The launcher retains both path locks and Supervisor. No SQLite open, wait, drain barrier,
@@ -122,9 +144,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         && matches!(collected,
         Some(OwnerExit::Closed { cause: ExitCause::RequestedClose, ref recovery, contact: None }) if recovery.clean())
     {
+        recovery_notice.finish_after_save();
         return ExitCode::SUCCESS;
     }
-    retain(library, collected, front, detail);
+    retain(library, collected, front, detail, mode, recovery_notice);
 }
 
 fn collect_quit(bridge: &mut Bridge, close: bool) -> bool {
@@ -160,10 +183,23 @@ fn retain(
     owner: Option<OwnerExit>,
     front: FrontCustody,
     detail: &'static str,
+    mode: StartupMode,
+    recovery_notice: RecoveryNotice,
 ) -> ! {
-    notice(detail);
-    front.describe(owner.as_ref(), notice);
-    notice("Keep this process alive if any memory-only material remains. Do not reopen, move, or delete the library set. No automatic replay or export.");
+    const KEEP: &str = "Keep this process alive if any memory-only material remains. Do not reopen, move, or delete the library set. No automatic replay or export.";
+    // All owner requests, retries and collection are already finished on these paths. Keep
+    // custody while the dialog is visible and after it is dismissed; it is not a close button.
+    if mode == StartupMode::Direct {
+        let mut message = format!("{detail}\n\nNightInk is still running to hold any unsaved work it could retain. Do not end this app: ending it can lose unsaved work.\n\n");
+        front.describe(owner.as_ref(), |line| { message.push_str(line); message.push('\n'); });
+        if recovery_notice.pending() { message.push_str(RECOVERED); message.push('\n'); }
+        message.push_str("\nDo not reopen, move, or delete the library set. No automatic replay or export.");
+        show_dialog(&message);
+    } else {
+        console_notice(detail);
+        front.describe(owner.as_ref(), console_notice);
+        console_notice(KEEP);
+    }
     let custody = (library, owner, front);
     loop {
         // This is the launcher, after window teardown. No contention, retries or new operations.
@@ -171,6 +207,59 @@ fn retain(
         thread::park();
     }
 }
-fn notice(message: &str) {
+fn refused(mode: StartupMode, message: &str) -> ExitCode {
+    match mode {
+        StartupMode::Direct => show_dialog(message),
+        StartupMode::Explicit => console_notice(message),
+    }
+    ExitCode::FAILURE
+}
+
+const RECOVERED: &str = "Storage recovered or kept older draft material; preserve the complete database set. This demo does not write live drafts.";
+
+enum RecoveryNotice {
+    None,
+    Showing(thread::JoinHandle<()>),
+    Deferred,
+}
+impl RecoveryNotice {
+    fn start(mode: StartupMode, needed: bool) -> Self {
+        if !needed { return Self::None; }
+        if mode == StartupMode::Explicit {
+            console_notice(RECOVERED);
+            return Self::None;
+        }
+        // The modal advisory must not prevent the window or owner lanes from doing work.
+        match thread::Builder::new().name("nightink-demo-notice".into()).spawn(|| show_dialog(RECOVERED)) {
+            Ok(thread) => Self::Showing(thread),
+            Err(_) => Self::Deferred, // Still report it once the owner settles.
+        }
+    }
+
+    fn pending(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Showing(thread) => !thread.is_finished(),
+            Self::Deferred => true,
+        }
+    }
+
+    fn finish_after_save(self) {
+        match self {
+            Self::None => {}
+            Self::Showing(thread) => { if thread.join().is_err() { show_dialog(RECOVERED); } }
+            Self::Deferred => show_dialog(RECOVERED),
+        }
+    }
+}
+
+fn show_dialog(message: &str) {
+    // No application window or rendering context is needed. The owned UTF-16 buffer stays
+    // alive for this synchronous notification. Call only off the editor and event lanes.
+    let text: Vec<u16> = message.replace('\0', "\u{fffd}").encode_utf16().chain([0]).collect();
+    let _ = unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("NightInk CPU demo"), MB_OK | MB_ICONERROR) };
+}
+
+fn console_notice(message: &str) {
     let _ = writeln!(io::stderr().lock(), "NightInk CPU demo: {message}");
 }
