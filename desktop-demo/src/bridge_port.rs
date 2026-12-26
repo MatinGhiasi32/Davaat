@@ -190,6 +190,8 @@ impl BridgePort {
                         self.failed = true;
                         Some("Page change unverified; do not retry")
                     }
+                    Err(Reject::Editor(nightink::editor::EditError::QueueFull)) => Some("Edit too large (4,096 items or 8 MiB)"),
+                    Err(Reject::Editor(nightink::editor::EditError::PictureLimit)) => Some("Check pictures: 64 or 32 megapixels per page"),
                     Err(Reject::HistoryNotDrawable) => Some("Page edit exceeds drawing limits; nothing changed"),
                     Err(_) => Some("Could not apply page edit; nothing changed"),
                 };
@@ -709,6 +711,12 @@ impl DesktopPort for BridgePort {
         let (view, _, FrameState::Ready) = self.frame.ok_or(TryError::NotReady)? else { return Err(TryError::NotReady) };
         if view.generation != generation { return Err(TryError::Stale); }
         Ok(self.ready_page_frame(view).ok_or(TryError::Stale)?.lasso(path))
+    }
+    fn paste_view(&self, generation: u64) -> Option<nightink::model::Rect> {
+        let view = self.available(generation)?.spec;
+        let a = view.viewport.to_page(0., 0.).ok()?;
+        let b = view.viewport.to_page(view.width.into(), view.height.into()).ok()?;
+        Some(nightink::model::Rect::new(a, b))
     }
     fn try_page_edit(&mut self, generation: u64, edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
         self.available(generation).ok_or(TryError::NotReady)?;

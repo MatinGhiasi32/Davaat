@@ -10,7 +10,7 @@ pub(super) fn count(page: &Page) -> usize {
 
 // Copies share one decoded asset. Drop only unreferenced buffers before loading
 // a new one; undo can still retrieve a deleted picture until the library closes.
-fn trim(page: &mut Page) {
+pub(super) fn trim(page: &mut Page) {
     let active: BTreeSet<_> = page.items.values().filter_map(|i| match i.body {
         Body::Image { asset, .. } => Some(asset), _ => None,
     }).collect();

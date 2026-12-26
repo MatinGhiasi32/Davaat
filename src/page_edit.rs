@@ -1,12 +1,14 @@
 //! A complete gesture in page points. Plan it on a scratch index; unchanged strokes stay shared.
 use crate::editor::{EditError, MAX_COORD, MAX_ATOMIC_ITEMS};
-use crate::model::{Body, Edit, Id, Xform};
+use crate::model::{Body, Edit, Id, Item, Xform};
 use crate::page::{Gather, Page};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PageEdit {
     Erase { path: Vec<(f32, f32)>, radius_pt: f32, whole: bool },
+    Remember { ids: Vec<Id> },
+    Paste { dx: f32, dy: f32 },
     Delete { ids: Vec<Id> },
     Transform { ids: Vec<Id>, by: Xform },
     Recolor { ids: Vec<Id>, color: [u8; 3] },
@@ -14,10 +16,15 @@ pub enum PageEdit {
 }
 
 impl PageEdit {
-    pub(crate) fn plan(self, page: &mut Page, mut new_id: impl FnMut() -> Id) -> Result<(Edit, Vec<Id>), EditError> {
+    // The new clipboard is staged alongside the edit, not published until success.
+    pub(crate) fn plan(self, page: &mut Page, clipboard: &[Arc<Item>], mut new_id: impl FnMut() -> Id)
+        -> Result<(Edit, Vec<Id>, Vec<Arc<Item>>), EditError>
+    {
         let mut changes = Gather::default();
         let mut copies = Vec::new();
-        let ids = match &self {
+        let mut remembered = Vec::new();
+        let mut selected = Vec::new();
+        let ids: &[Id] = match &self {
             Self::Erase { path, radius_pt, whole } => {
                 if path.is_empty() || path.len() > crate::demo_view::MAX_DRAFT_SAMPLES
                     || !(*radius_pt > 0.0 && *radius_pt <= MAX_COORD)
@@ -33,13 +40,19 @@ impl PageEdit {
                     changes.add(part);
                     from = to;
                 }
-                return Ok((changes.finish(), copies));
+                return Ok((changes.finish(), copies, remembered));
             }
-            Self::Delete { ids } | Self::Transform { ids, .. } | Self::Recolor { ids, .. }
-                | Self::Duplicate { ids, .. } => ids,
+            Self::Paste { .. } => {
+                if clipboard.is_empty() { return Err(EditError::InvalidInk); }
+                if clipboard.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
+                selected.extend(clipboard.iter().enumerate());
+                &[] // The original IDs need not exist on the destination page.
+            }
+            Self::Remember { ids } | Self::Delete { ids }
+                | Self::Transform { ids, .. } | Self::Recolor { ids, .. } | Self::Duplicate { ids, .. } => ids,
         };
         if ids.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
-        let mut selected = Vec::with_capacity(ids.len());
+        selected.try_reserve_exact(ids.len()).map_err(|_| EditError::QueueFull)?;
         for (index, id) in ids.iter().enumerate() {
             let item = page.items.get(id).ok_or(EditError::InvalidInk)?;
             match &item.body {
@@ -55,12 +68,18 @@ impl PageEdit {
         }
         selected.sort_by_key(|(_, i)| (i.z, i.id));
         if selected.windows(2).any(|p| p[0].1.id == p[1].1.id) { return Err(EditError::InvalidInk); }
+        if matches!(self, Self::Remember { .. } | Self::Duplicate { .. }) {
+            if selected.is_empty() { return Err(EditError::InvalidInk); }
+            remembered.try_reserve_exact(ids.len()).map_err(|_| EditError::QueueFull)?;
+            remembered.extend(selected.iter().map(|(_, item)| Arc::clone(item)));
+        }
+        if matches!(self, Self::Remember { .. }) { return Ok((vec![], copies, remembered)); }
         let mut z = 0;
-        if matches!(self, Self::Duplicate { .. }) {
-            copies.resize(ids.len(), 0);
+        if matches!(self, Self::Duplicate { .. } | Self::Paste { .. }) {
+            copies.resize(selected.len(), 0);
             z = page.items.values().map(|i| i.z).max().unwrap_or(0).max(0);
         }
-        let mut edit = Vec::with_capacity(ids.len());
+        let mut edit = Vec::with_capacity(selected.len());
         for (index, item) in selected {
             let after = match self {
                 Self::Delete { .. } => { edit.push(page.change(item.id, None)); continue; }
@@ -71,7 +90,7 @@ impl PageEdit {
                     if let Body::Ink(s) = &mut out.body { s.color = color; }
                     out
                 }
-                Self::Duplicate { dx, dy, .. } => {
+                Self::Duplicate { dx, dy, .. } | Self::Paste { dx, dy } => {
                     z = z.checked_add(1).ok_or(EditError::ZOrderExhausted)?;
                     let mut out = item.transformed(Xform::shift(dx, dy));
                     out.z = z;
@@ -79,11 +98,11 @@ impl PageEdit {
                     copies[index] = out.id;
                     out
                 }
-                Self::Erase { .. } => unreachable!(),
+                Self::Remember { .. } | Self::Erase { .. } => unreachable!(),
             };
             if after != **item { edit.push(page.change(after.id, Some(Arc::new(after)))); }
         }
         page.apply(&edit);
-        Ok((edit, copies))
+        Ok((edit, copies, remembered))
     }
 }

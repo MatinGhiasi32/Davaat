@@ -1986,9 +1986,10 @@ fn lasso_side_and_panel_copy_move_resize_recolor_delete_and_undo() {
     gesture(&mut life, 30, &[(22., 22.), (32., 42.)], false, true);
     assert_eq!(display(&mut life), start);
     assert_eq!(life.selection.as_ref().unwrap().ids, original);
-    life.selection_action(SelectionAction::Copy);
+    life.selection_action(SelectionAction::Copy(42));
     let copies = display(&mut life);
     assert_eq!(copies.len(), 2);
+    assert!(life.paste_internal(42));
     assert_ne!(life.selection.as_ref().unwrap().ids, original);
     gesture(&mut life, 40, &[(30., 34.), (40., 54.)], false, false);
     let moved = display(&mut life);
@@ -2027,4 +2028,64 @@ fn lasso_side_and_panel_copy_move_resize_recolor_delete_and_undo() {
     let (mut reopened, owner, _) = open(&t.path());
     assert_eq!(frame(&mut reopened).1, final_ink);
     quit(reopened, owner);
+}
+
+#[test]
+fn clipboard_sequence_controls_shortcut_but_panel_pastes_on_another_page() {
+    use crate::demo_lifecycle::SelectionAction;
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryKind, Placement};
+    fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame(life);
+        paint(life, tag, false);
+        ink
+    }
+    let t = Temp::new();
+    let mut editor = Editor::open(&t.path(), 0).unwrap();
+    let source = editor.page_id().unwrap();
+    editor.flush(0); // The first page must be on disk before a second connection reads it.
+    let parent = Db::open_existing(&t.path()).unwrap().int("SELECT parent FROM node WHERE id=?", &[source.into()]).unwrap();
+    let target = editor.apply_library_action(A::Create {
+        kind: LibraryKind::Page, parent, name: "Other".into(), placement: Placement::End,
+    }, 1).unwrap().created.unwrap();
+    editor.select_page(source, 2).unwrap();
+    assert!(matches!(editor.close(3), CloseOutcome::Closed(r) if r.clean()));
+    let (mut life, owner, _) = open(&t.path());
+    display(&mut life);
+    genuine_lift(&mut life, 10);
+    let ink = display(&mut life);
+    let g = life.shown().unwrap();
+    life.selection = life.transport().lasso(g, &[(2., 12.), (42., 12.), (42., 29.), (2., 29.)]).unwrap();
+    let original = life.selection.as_ref().unwrap().ids.clone();
+    assert!(!life.paste_internal(7));
+    life.selection_action(SelectionAction::Remember(7));
+    assert_eq!(display(&mut life), ink); // Ctrl+C does not duplicate.
+    assert_eq!(life.selection.as_ref().unwrap().ids, original);
+    assert!(life.paste_internal(7) && !life.paste_internal(8));
+    life.selection_action(SelectionAction::Remember(8));
+    assert_eq!(display(&mut life), ink);
+    assert!(life.paste_internal(8) && !life.paste_internal(7));
+    life.selection_action(SelectionAction::Delete);
+    assert!(display(&mut life).is_empty());
+    assert!(life.selection.is_none() && life.paste_internal(8));
+    let generation = life.shown().unwrap();
+    let revision = life.transport().library_version().unwrap().revision;
+    life.transport().try_library_action(revision, generation, A::SelectPage { id: target }).unwrap();
+    assert!(matches!(owner_list_reply(&mut life).result, bridge::LibraryResult::Action(Ok(_))));
+    let scope = life.transport().scope().unwrap();
+    assert!(life.change_scope(scope, Viewport::with_offset(1., 400., 800.).unwrap()));
+    assert!(display(&mut life).is_empty());
+    assert!(life.can_paste() && !life.paste_internal(9));
+    life.paste_selection();
+    assert_eq!(display(&mut life).len(), 1);
+    let selected = life.selection.as_ref().unwrap();
+    assert_ne!(selected.ids, original);
+    assert_eq!(selected.bounds.center(), (448., 848.));
+    let first = selected.ids.clone();
+    life.paste_selection();
+    assert_eq!(display(&mut life).len(), 2);
+    assert_ne!(life.selection.as_ref().unwrap().ids, first);
+    quit(life, owner);
 }

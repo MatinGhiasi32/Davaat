@@ -10,7 +10,18 @@ use nightink::model::{Rect, Xform};
 use nightink::page_edit::PageEdit;
 
 #[derive(Clone, Copy)]
-pub(crate) enum SelectionAction { Copy, Delete, Recolor([u8; 3]), Transform(Xform) }
+pub(crate) enum SelectionAction { Copy(u32), Remember(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
+
+// Only geometry and the Windows sequence live here. The Editor owns the originals.
+#[derive(Clone, Copy)]
+struct Clipboard { sequence: u32, bounds: Rect, has_picture: bool }
+
+enum AfterEdit {
+    Clear,
+    Recolor,
+    Remember(Clipboard),
+    SelectCopies(Clipboard, Xform),
+}
 
 pub const DEMO_COORD_PT: f32 = 1_000_000.0;
 use nightink::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT;
@@ -145,7 +156,7 @@ impl PenDownVeto {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, RasterLimit, RasterUnverified, LiftHeld, HandoffBlocked }
+pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, PasteTooWide, RasterLimit, RasterUnverified, LiftHeld, HandoffBlocked }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missed { FrameNotReady, EditorBusy, Closing, CaptureUnverified, ClockUnverified, PenUnreadable(PenFailure) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +185,8 @@ pub struct Life<P: Port> {
     pub(crate) lasso_selected: bool,
     pub(crate) selection: Option<Selection>,
     lasso_lift: Option<Vec<(f32, f32)>>,
-    recoloring: bool,
+    clipboard: Option<Clipboard>,
+    after_edit: AfterEdit,
     /// Queue-clock high water for future starts, not validation of a currently bound packet.
     /// A tie cannot start another contact, including after a queue-only orphan observation.
     fence: Option<u32>,
@@ -214,7 +226,7 @@ impl<P: Port> Life<P> {
         Self {
             port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
             eraser_selected: false, eraser_trail: None,
-            lasso_selected: false, selection: None, lasso_lift: None, recoloring: false,
+            lasso_selected: false, selection: None, lasso_lift: None, clipboard: None, after_edit: AfterEdit::Clear,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, incomplete_cancelled: false,
@@ -1007,24 +1019,30 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             radius_pt: trail.width_pt / 2.0,
             whole: false,
         };
-        self.submit_page_edit(edit);
+        self.submit_page_edit(edit, AfterEdit::Clear);
     }
 
     /// Called after dispatch. Only a complete, uncancelled lift can act on its painted page.
     pub(crate) fn finish_lasso(&mut self, pt_per_dip: f32) {
         if self.dispatching { return; }
         if let Some(result) = self.port.take_page_edit_reply() {
+            let effect = std::mem::replace(&mut self.after_edit, AfterEdit::Clear);
+            // No clipboard or selection change on a refused save.
             if let Ok(ids) = result {
-                // A failed save leaves the original selection and tool untouched.
-                if self.recoloring { self.lasso_selected = false; self.eraser_selected = false; }
-                if ids.is_empty() { self.selection = None; }
-                else if let Some(s) = &mut self.selection {
-                    s.ids = ids;
-                    let (dx, dy) = s.copy_offset();
-                    s.bounds = Xform::shift(dx, dy).rect(s.bounds);
+                match effect {
+                    AfterEdit::Remember(clip) => self.clipboard = Some(clip),
+                    AfterEdit::SelectCopies(clip, by) => {
+                        self.clipboard = Some(clip);
+                        self.selection = Some(Selection { ids, bounds: by.rect(clip.bounds), has_picture: clip.has_picture });
+                    }
+                    AfterEdit::Recolor => {
+                        self.lasso_selected = false;
+                        self.eraser_selected = false;
+                        self.selection = None;
+                    }
+                    AfterEdit::Clear => self.selection = None,
                 }
             }
-            self.recoloring = false;
         }
         let Some(path) = self.lasso_lift.take() else { return };
         if self.closing || !self.is_current() { return; }
@@ -1041,20 +1059,34 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
     pub(crate) fn selection_action(&mut self, action: SelectionAction) {
         let Some(selected) = &self.selection else { return };
         let ids = selected.ids.clone();
-        let (dx, dy) = selected.copy_offset();
-        let edit = match action {
-            SelectionAction::Copy => PageEdit::Duplicate { ids, dx, dy },
-            SelectionAction::Delete => PageEdit::Delete { ids },
-            SelectionAction::Recolor(color) => PageEdit::Recolor { ids, color },
-            SelectionAction::Transform(by) => PageEdit::Transform { ids, by },
+        let clip = |sequence| Clipboard { sequence, bounds: selected.bounds, has_picture: selected.has_picture };
+        let (edit, effect) = match action {
+            SelectionAction::Copy(seq) => {
+                let (dx, dy) = selected.copy_offset();
+                (PageEdit::Duplicate { ids, dx, dy }, AfterEdit::SelectCopies(clip(seq), Xform::shift(dx, dy)))
+            }
+            SelectionAction::Remember(seq) => (PageEdit::Remember { ids }, AfterEdit::Remember(clip(seq))),
+            SelectionAction::Delete => (PageEdit::Delete { ids }, AfterEdit::Clear),
+            SelectionAction::Recolor(color) => (PageEdit::Recolor { ids, color }, AfterEdit::Recolor),
+            SelectionAction::Transform(by) => (PageEdit::Transform { ids, by }, AfterEdit::Clear),
         };
-        self.submit_page_edit(edit);
+        self.submit_page_edit(edit, effect);
     }
 
-    fn submit_page_edit(&mut self, edit: PageEdit) {
-        let recolor = matches!(edit, PageEdit::Recolor { .. });
+    pub(crate) fn can_paste(&self) -> bool { self.clipboard.is_some() }
+    pub(crate) fn paste_internal(&self, sequence: u32) -> bool {
+        self.clipboard.is_some_and(|clip| clip.sequence == sequence)
+    }
+    pub(crate) fn paste_selection(&mut self) {
+        let Some(clip) = self.clipboard else { return };
+        let Some(view) = self.wanted.and_then(|g| self.port.paste_view(g)) else { self.notice = Notice::Busy; return };
+        let Some(by) = Selection::paste_shift(clip.bounds, view) else { self.notice = Notice::PasteTooWide; return };
+        self.submit_page_edit(PageEdit::Paste { dx: by.dx, dy: by.dy }, AfterEdit::SelectCopies(clip, by));
+    }
+
+    fn submit_page_edit(&mut self, edit: PageEdit, effect: AfterEdit) {
         self.notice = if self.idle_for_library() && self.wanted.is_some_and(|g| self.port.try_page_edit(g, edit).is_ok()) {
-            self.recoloring = recolor;
+            self.after_edit = effect;
             self.invalidate();
             Notice::Idle
         } else { Notice::Busy };

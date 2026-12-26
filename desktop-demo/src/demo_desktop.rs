@@ -96,7 +96,7 @@ impl Browser {
         self.list.controls_create(self.query(), self.kind(), current)
     }
     fn shown_status(&self) -> &'static str { if self.status.is_empty() { self.query_status } else { self.status } }
-    fn scene(&self, geometry: Geometry, palette: Option<&PenPalette>, eraser: bool, lasso: bool, ink_selected: bool, unavailable: Option<&'static str>) -> Chrome {
+    fn scene(&self, geometry: Geometry, palette: Option<&PenPalette>, eraser: bool, lasso: bool, ink_selected: bool, can_paste: bool, unavailable: Option<&'static str>) -> Chrome {
         let controls_only = palette.is_none();
         let controls_create = if controls_only && unavailable.is_none() { self.controls_create(None) }
             else if controls_only { self.list.snapshot().and_then(|s| s.page).and_then(|p| self.controls_create(Some(p))) }
@@ -109,7 +109,7 @@ impl Browser {
         let form = self.form.as_ref().filter(|f| !controls_only || matches!(f.kind,
             FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent))));
         Panel {
-            eraser, lasso, ink_selected,
+            eraser, lasso, ink_selected, can_paste,
             title, snapshot: self.list.snapshot(), palette, unavailable, status: self.shown_status(), form,
             trash: self.trash, can_create, prior_items: self.offset != 0, moving: self.moving.is_some(),
             moving_here: self.moving_here(), selected: self.selected.as_ref(),
@@ -506,7 +506,8 @@ impl<P: DesktopPort> Shell<P> {
                 self.life.eraser_selected = false;
                 self.life.lasso_selected = !self.life.lasso_selected;
             }
-            Act::CopyInk => self.life.selection_action(SelectionAction::Copy),
+            Act::CopyInk => self.life.selection_action(SelectionAction::Copy(crate::clipboard_image::sequence())),
+            Act::PasteInk => self.life.paste_selection(),
             Act::DeleteInk => self.life.selection_action(SelectionAction::Delete),
             Act::Pen(slot) if self.life.selection.is_some() => {
                 if let Some(pen) = palette.presets().get(slot) {
@@ -803,10 +804,24 @@ impl<P: DesktopPort> Shell<P> {
             }
             return true;
         }
+        if !shift && key == usize::from(b'C') {
+            if !repeat && self.life.selection.is_some() && self.life.idle_for_library()
+                && !self.browser.action_pending && self.navigation.target.is_none() && unsafe { GetFocus() } == hwnd
+            {
+                self.life.selection_action(SelectionAction::Remember(crate::clipboard_image::sequence()));
+                self.browser.status = "";
+            }
+            return true;
+        }
         if key == usize::from(b'V') && !shift {
             if !repeat && self.life.idle_for_edit() && self.life.accepted().next().is_none()
                 && !self.browser.action_pending && self.navigation.target.is_none() && unsafe { GetFocus() } == hwnd
             {
+                if self.life.paste_internal(crate::clipboard_image::sequence()) {
+                    self.life.paste_selection();
+                    self.browser.status = "";
+                    return true;
+                }
                 let generation = self.life.desired();
                 let picture = crate::clipboard_image::read(hwnd);
                 let focused = unsafe { GetFocus() } == hwnd;
@@ -1020,7 +1035,7 @@ impl<P: DesktopPort> Shell<P> {
                     cb.chrome_painted.set(None);
                     cb.controls_full_paint.set(None);
                     *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, Some(&palette), self.life.eraser_selected,
-                        self.life.lasso_selected, self.life.selection.is_some(), None));
+                        self.life.lasso_selected, self.life.selection.is_some(), self.life.can_paste(), None));
                     let tag = PaintTag { generation, raster };
                     let guide_key = authoritative.then_some(GuideKey { view: query, tag });
                     if let Some(key) = guide_key { cb.guides.stage(key, rows, awaiting); }
@@ -1117,7 +1132,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             cb.painted.set(None);
             cb.chrome_painted.set(None);
-            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, None, false, false, false, unavailable));
+            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, None, false, false, false, false, unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
             cb.guides.withdraw();
             cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas: geometry.canvas, controls_only: true, guide_key: None }));
@@ -1140,6 +1155,7 @@ impl<P: DesktopPort> Shell<P> {
             Notice::Cancelled => "Contact cancelled",
             Notice::Busy => "Busy — wait for edit acknowledgement",
             Notice::Invalid => "Invalid or permanently refused edit",
+            Notice::PasteTooWide => "Selection does not fit the page",
             Notice::RasterLimit => "Stroke not saved: it exceeds this page's CPU drawing limit",
             Notice::RasterUnverified => "Stroke not saved: could not verify the CPU drawing budget",
             Notice::Unsupported => "Unsupported tool — no ink offered",

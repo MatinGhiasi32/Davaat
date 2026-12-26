@@ -1,11 +1,13 @@
 //! Read-only Ctrl+V. No bitmap handles or clipboard-owned storage escape this call.
 use nightink::image_asset::{parse_dib, Picture, TOO_LARGE};
 use windows::Win32::Foundation::{HGLOBAL, HWND};
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
+
+pub fn sequence() -> u32 { unsafe { GetClipboardSequenceNumber() } }
 
 pub fn read(hwnd: HWND) -> Result<Option<Picture>, &'static str> {
     // GetClipboardData may send messages for delayed rendering. The caller rechecks

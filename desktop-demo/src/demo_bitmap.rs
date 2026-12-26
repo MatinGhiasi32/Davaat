@@ -7,9 +7,10 @@
 use crate::defaults::{MARGIN, MARGIN_X_PT, PAGE, RULE, RULE_SPACING_PT, RULE_WIDTH_PT};
 use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
-use nightink::model::{quantize, Lines, Look, HIGHLIGHT_ALPHA};
+use nightink::image_asset::{Picture, PlacedImage};
+use nightink::model::{quantize, Id, Lines, Look, Rect, HIGHLIGHT_ALPHA};
 use std::ops::Range;
-use nightink::image_asset::PlacedImage;
+use std::sync::{Arc, Weak};
 use std::thread;
 
 pub const MAX_DIMENSION: u32 = 4096;
@@ -259,11 +260,20 @@ impl Band<'_> {
         }
     }
 
-    fn draw<'a>(&mut self, view: Viewport, images: &[PlacedImage], strokes: impl Iterator<Item = &'a Stroke> + Clone,
-        coverage: &mut [CoverageWord], budget: usize, rows: &GuideRows,
-    ) -> Result<usize, Error> {
+    fn background(&mut self, view: Viewport, rows: &GuideRows, images: &[PlacedImage]) {
         self.guides(view, rows);
         for image in images { self.image(view, image); }
+    }
+
+    fn draw<'a>(&mut self, view: Viewport, images: &[PlacedImage], strokes: impl Iterator<Item = &'a Stroke> + Clone,
+        coverage: &mut [CoverageWord], budget: usize, rows: &GuideRows, cached: Option<&Bitmap>,
+    ) -> Result<usize, Error> {
+        if let Some(base) = cached {
+            let start = self.rows.start * self.layout.stride;
+            self.bytes.copy_from_slice(&base.bytes[start..self.rows.end * self.layout.stride]);
+        } else {
+            self.background(view, rows, images);
+        }
         coverage.fill(CoverageWord::default());
         let mut work = budget;
         for (i, stroke) in strokes.clone().filter(|s| s.highlighter).enumerate() {
@@ -545,6 +555,56 @@ fn raster_plan<'a>(layout: Layout, view: Viewport, strokes: impl Iterator<Item =
     }
 }
 
+// Only the inputs to Band::background matter. In particular a page change or undo
+// may replace a picture without changing its ID. Weak keeps the allocation identity
+// unique for comparison without retaining a previous page's decoded RGB buffers.
+struct PictureLayer {
+    view: Viewport,
+    paper: Look,
+    rows: GuideRows,
+    images: Vec<(Id, i64, Rect, Weak<Picture>)>,
+    bitmap: Bitmap,
+}
+
+impl PictureLayer {
+    fn matches(&self, layout: Layout, view: Viewport, paper: Look, rows: &GuideRows, images: &[PlacedImage]) -> bool {
+        self.bitmap.layout == layout && self.view == view && self.paper == paper && &self.rows == rows
+            && self.images.len() == images.len()
+            && self.images.iter().zip(images).all(|((id, z, rect, picture), image)| {
+                *id == image.id && *z == image.z && *rect == image.rect && picture.as_ptr() == Arc::as_ptr(&image.picture)
+            })
+    }
+
+    fn prepare<'a>(cache: &'a mut Option<Self>, layout: Layout, view: Viewport, paper: Look,
+        rows: &GuideRows, images: &[PlacedImage],
+    ) -> Option<&'a Bitmap> {
+        if images.is_empty() {
+            *cache = None;
+            return None;
+        }
+        if !cache.as_ref().is_some_and(|b| b.matches(layout, view, paper, rows, images)) {
+            // Reuse a single allocation on pan/zoom. Take the old key out first:
+            // allocation failure falls back to painting directly, never an old layer.
+            let mut bitmap = match cache.take() {
+                Some(mut old) => {
+                    old.bitmap.resize(layout).ok()?;
+                    old.bitmap
+                }
+                None => Bitmap::new(layout).ok()?,
+            };
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(images.len()).ok()?;
+            keys.extend(images.iter().map(|i| (i.id, i.z, i.rect, Arc::downgrade(&i.picture))));
+            bitmap.ink_rows = GuideRows::default();
+            Band { layout, lines: paper.lines, rows: 0..layout.h as usize,
+                bytes: &mut bitmap.bytes, ink_rows: &mut bitmap.ink_rows }
+                .background(view, rows, images);
+            *cache = Some(Self { view, paper, rows: rows.clone(), images: keys, bitmap });
+        }
+        cache.as_ref().map(|b| &b.bitmap)
+    }
+}
+
 /// The front changes only after a fully successful render. A failed resize or partial raster never
 /// changes the pixels or dimensions the consumer can read. The reusable work buffer is private.
 #[derive(Default)]
@@ -552,6 +612,7 @@ pub struct Renderer {
     // Same page while navigating. Refresh from the bridge before each new scene or draft.
     pub(crate) paper: Look,
     pub(crate) images: Vec<PlacedImage>,
+    background: Option<PictureLayer>,
     front: Option<Bitmap>,
     scratch: Option<Bitmap>,
     coverage: Vec<CoverageWord>,
@@ -657,11 +718,13 @@ impl Renderer {
                 let bands = if used >= 1024 * 1024 {
                     thread::available_parallelism().map_or(1, |n| n.get().min(MAX_BANDS))
                 } else { 1 };
-                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper.lines, &self.images)
+                let cached = PictureLayer::prepare(&mut self.background, layout, view, self.paper, rows, &self.images);
+                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper.lines, &self.images, cached)
             }
             RasterPlan::Legacy(legacy, legacy_view) => {
+                self.background = None;
                 let mut low = Bitmap::new(legacy)?;
-                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper.lines, &self.images)?;
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper.lines, &self.images, None)?;
                 target.expand_legacy(&low, view.scale() / BASE_PAGE_SCALE);
                 // Keep guide rows in client pixels even when the ink needed a lower-resolution
                 // pass. As with late updates, never paint over an occupied row.
@@ -677,9 +740,10 @@ impl Renderer {
 
     fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
         strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, lines: Lines, images: &[PlacedImage],
+        cached: Option<&Bitmap>,
     ) -> Result<usize, Error> {
         let layout = target.layout;
-        target.ink_rows = GuideRows::default();
+        target.ink_rows = cached.map_or_else(GuideRows::default, |b| b.ink_rows.clone());
         // At most 3 MiB on 64-bit. Initialize only for marker frames, including retries.
         let mask: &mut [CoverageWord] = if strokes.clone().any(|s| s.highlighter) {
             let len = (layout.bytes / 4).div_ceil(COVERAGE_BITS);
@@ -703,7 +767,7 @@ impl Renderer {
                     let strokes = strokes.clone();
                     let paint = move || {
                         let mut band = Band { layout, lines, rows: first..end, bytes, ink_rows };
-                        *result = band.draw(view, images, strokes, coverage, budget, rows);
+                        *result = band.draw(view, images, strokes, coverage, budget, rows, cached);
                     };
                     if end == layout.h as usize {
                         paint();
@@ -725,7 +789,7 @@ impl Renderer {
             // background and mask before replaying on the caller, including partial bands.
         }
         Band { layout, lines, rows: 0..layout.h as usize, bytes: &mut target.bytes, ink_rows: &mut target.ink_rows }
-            .draw(view, images, strokes, mask, budget, rows)
+            .draw(view, images, strokes, mask, budget, rows, cached)
     }
 
     pub(crate) fn publish_prepared(&mut self) { std::mem::swap(&mut self.front, &mut self.scratch); }
@@ -812,6 +876,7 @@ mod tests {
                 3,
                 r.paper.lines,
                 &r.images,
+                None,
             )
             .unwrap();
             r.render(133, 247, v, &[&mark, &line], None).unwrap();
@@ -822,6 +887,80 @@ mod tests {
         r.images.clear();
         r.render(133, 247, view(0.), &[], None).unwrap();
         assert_ne!(pixel(&r, 80, 90), [20, 40, 80, 0]);
+    }
+
+    #[test]
+    fn picture_cache_matches_full_redraw_across_view_page_and_history_changes() {
+        fn picture(color: u8) -> PlacedImage {
+            let mut dib = vec![0u8; 40];
+            dib[0] = 40;
+            dib[4] = 2;
+            dib[8] = 1;
+            dib[12] = 1;
+            dib[14] = 32;
+            dib.extend([color, 60, 90, 0, 20, color, 80, 0]);
+            PlacedImage {
+                id: 7, asset: 1, z: 9, rect: Rect::new((10., 10.), (95., 60.)),
+                picture: nightink::image_asset::parse_dib(&dib).unwrap().into(),
+            }
+        }
+        fn check(r: &mut Renderer, v: Viewport, width: u32, height: u32, rows: &GuideRows) {
+            let mark = marker(&[pt(50., 42., 0.5)], 10., [200, 140, 120]);
+            let draft = pen(&[pt(45., 30., 0.5), pt(68., 55., 0.8)], 5.);
+            let layout = Layout::checked(width, height).unwrap();
+            let mut full = Bitmap::new(layout).unwrap();
+            for overlay in [Some(&draft), None] {
+                r.render_with_rows(width, height, v, &[&mark], overlay, rows).unwrap();
+                Renderer::draw(&mut full, &mut vec![], v, [&mark].into_iter().chain(overlay),
+                    MAX_INK_WORK, rows, 1, r.paper.lines, &r.images, None).unwrap();
+                let front = r.front().unwrap();
+                assert_eq!(front.bytes(), full.bytes());
+                assert_eq!(front.ink_rows, full.ink_rows);
+                assert_eq!(r.background.is_some(), !r.images.is_empty());
+            }
+        }
+        let mut r = Renderer::default();
+        let mut rows = GuideRows::default();
+        r.images.push(picture(10));
+        check(&mut r, view(0.), 143, 207, &rows);
+        for scale in [1., 1.25, 2.5] { // horizontal pan, zoom and DPI scale
+            check(&mut r, Viewport::with_offset(scale, 9.5, 0.).unwrap(), 143, 207, &rows);
+        }
+        let v = Viewport::with_offset(2.5, 9.5, 7.25).unwrap();
+        check(&mut r, v, 143, 207, &rows);
+        check(&mut r, v, 207, 143, &rows); // same byte count, different stride
+        let redraw = |r: &mut Renderer, rows: &GuideRows| check(r, v, 207, 143, rows);
+        r.paper.lines = Lines::Grid;
+        redraw(&mut r, &rows);
+        rows.insert(3);
+        rows.insert(50);
+        redraw(&mut r, &rows);
+        let old_page = Arc::downgrade(&r.images[0].picture);
+        r.images[0] = picture(230); // new page, same ID and bounds
+        assert!(old_page.upgrade().is_none());
+        redraw(&mut r, &rows);
+        r.images[0].rect = Rect::new((30., 10.), (80., 40.));
+        redraw(&mut r, &rows);
+        r.images.push(PlacedImage { id: 8, z: 10, ..picture(75) });
+        redraw(&mut r, &rows);
+        r.images.swap(0, 1);
+        redraw(&mut r, &rows);
+        let undone = r.images.pop().unwrap();
+        redraw(&mut r, &rows);
+        r.images.push(undone);
+        redraw(&mut r, &rows);
+
+        // The last frame has only a marker. Force the multi-band cache hit, even
+        // on a single-core runner; it must retain the image footprint for late guides.
+        let mark = marker(&[pt(50., 42., 0.5)], 10., [200, 140, 120]);
+        let cached = &r.background.as_ref().unwrap().bitmap;
+        let mut parallel = Bitmap::new(cached.layout).unwrap();
+        Renderer::draw(&mut parallel, &mut vec![], v, [&mark].into_iter(),
+            MAX_INK_WORK, &rows, 3, r.paper.lines, &r.images, Some(cached)).unwrap();
+        assert_eq!(parallel.bytes(), r.front().unwrap().bytes());
+        assert_eq!(parallel.ink_rows, r.front().unwrap().ink_rows);
+        r.images.clear();
+        redraw(&mut r, &rows);
     }
 
     #[test]
@@ -884,7 +1023,7 @@ mod tests {
             for ink in [&[&line, &wash, &tap, &draft, &wash][..], &[&tap], &[&line, &draft], &[]] {
                 for (lines, bands) in [Lines::Ruled, Lines::Grid, Lines::Blank].into_iter().flat_map(|l| [1, 3, MAX_BANDS].map(|b| (l, b))) {
                     let expected = scalar(layout, v, ink, &rows, lines);
-                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, lines, &[]).unwrap();
+                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, lines, &[], None).unwrap();
                     assert_eq!(used, candidate_work(layout, v, ink));
                     assert_eq!(frame.ink_rows, expected.ink_rows);
                     assert!(frame.bytes == expected.bytes, "{w}x{h}, {bands} bands, {} strokes", ink.len());

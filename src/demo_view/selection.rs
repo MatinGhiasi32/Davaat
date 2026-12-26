@@ -69,6 +69,22 @@ impl Selection {
         Some(Xform { sx: scale, sy: scale, dx: b.x0 * (1.0 - scale), dy: b.y0 * (1.0 - scale) })
     }
 
+    /// Centre the group on the visible page. Snap the *translation*, not each
+    /// item, so ink and pictures move together on the stored sample grid.
+    pub fn paste_shift(bounds: Rect, view: Rect) -> Option<Xform> {
+        fn shift(lo: f32, hi: f32, start: f32, end: f32, limit: f32) -> Option<f32> {
+            use crate::model::GRID;
+            let (start, end) = (start.max(0.), end.min(limit));
+            let (min, max) = ((-lo * GRID).ceil(), ((limit - hi) * GRID).floor());
+            if start >= end || min > max { return None; }
+            let middle = ((start + end - lo - hi) * (GRID / 2.)).round();
+            Some(middle.clamp(min, max) / GRID)
+        }
+        let dx = shift(bounds.x0, bounds.x1, view.x0, view.x1, super::PAGE_WIDTH_PT as f32)?;
+        let dy = shift(bounds.y0, bounds.y1, view.y0, view.y1, crate::editor::MAX_COORD)?;
+        Some(Xform::shift(dx, dy))
+    }
+
     /// Where a copy lands, relative to the original: left of it at the page's right edge.
     pub fn copy_offset(&self) -> (f32, f32) {
         let fits = self.bounds.x1 + 12.0 <= super::PAGE_WIDTH_PT as f32;
@@ -100,6 +116,20 @@ mod tests {
         let tiny = Rect::new((0., 0.), (4., 2.));
         assert!(circled(&[(0.1, 0.1), (3.9, 0.1), (3.9, 1.9), (0.1, 1.9)], tiny));
         assert!(!circled(&[(1., 0.5), (3., 0.5), (3., 1.5), (1., 1.5)], tiny));
+    }
+
+    #[test]
+    fn paste_centres_on_visible_page_and_clamps_the_whole_group_at_edges() {
+        let bounds = Rect::new((10., 20.), (110., 80.));
+        let view = Rect::new((300., 400.), (700., 600.));
+        let paste = |v| Selection::paste_shift(bounds, v).unwrap().rect(bounds);
+        assert_eq!(paste(view).center(), view.center());
+        assert_eq!(paste(Rect::new((0., 0.), (40., 20.))), Rect::new((0., 0.), (100., 60.)));
+        let bottom = Rect::new((3060., 999990.), (3400., 1000000.));
+        let placed = paste(bottom);
+        assert_eq!((placed.x1, placed.y1), (3072., 1000000.));
+        assert!(placed.intersects(&bottom));
+        assert!(Selection::paste_shift(Rect::new((0., 0.), (3073., 1.)), view).is_none());
     }
 
     #[test]

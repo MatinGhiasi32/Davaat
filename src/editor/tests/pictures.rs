@@ -209,3 +209,119 @@ fn picture_lasso_moves_resizes_copies_and_deletes_alone_or_with_ink() {
         assert!(closed(reopened).clean());
     }
 }
+
+#[test]
+fn delete_and_paste_across_pages_have_separate_exact_history_and_saved_snapshots() {
+    let t = Dir::new();
+    let mut e = Editor::open(&t.file(), 0).unwrap();
+    let a = e.page_id().unwrap();
+    let parent = e.node_by_id(a).unwrap().parent;
+    let b = e.apply_library_action(A::Create {
+        kind: LibraryKind::Page, parent, name: "Destination".into(), placement: Placement::End,
+    }, 1).unwrap().created.unwrap();
+    e.select_page(a, 2).unwrap();
+    paste(&mut e, 46);
+    // Deliberately irregular spacing, pressure and direction. Compare stored
+    // samples directly, not the result of drawing or flattening the stroke.
+    let token = e.reserve_contact(1, 3).unwrap();
+    let samples = [(20.5, 20., 0.1), (44., 29.25, 0.9), (33., 53., 0.2), (76., 24., 0.6)]
+        .into_iter().map(|(x, y, p)| Sample { x, y, p }).collect();
+    e.accept_stroke(token, Stroke { samples, width_pt: 2.5, color: [3, 5, 7], highlighter: true }, 4).unwrap();
+    let originals = rows(&mut e);
+    let db = Db::open_existing(&t.file()).unwrap();
+    let saved = |on_a: &[Item], on_b: &[Item]| {
+        let copy = Dir::new();
+        db.copy_to(&copy.file()).unwrap();
+        let mut reader = Editor::open(&copy.file(), 0).unwrap();
+        assert!(reader.clipboard.is_empty());
+        for (page, expected) in [(a, on_a), (b, on_b)] {
+            reader.select_page(page, 5).unwrap();
+            assert_eq!(rows(&mut reader), expected);
+        }
+        assert!(closed(reader).clean());
+    };
+    let ids: Vec<_> = originals.iter().rev().map(|i| i.id).collect();
+    let delete = PageEdit::Delete { ids: ids.clone() };
+    db.exec("CREATE TRIGGER refuse BEFORE DELETE ON item WHEN OLD.kind=1 BEGIN SELECT RAISE(ABORT,'full'); END").unwrap();
+    assert_eq!(e.page_edit(delete.clone(), 6, |_| true), Err(EditError::PictureNotSaved));
+    assert_eq!(rows(&mut e), originals);
+    assert!(e.clipboard.is_empty());
+    db.exec("DROP TRIGGER refuse").unwrap();
+    assert!(!e.page_edit(PageEdit::Remember { ids }, 7, |_| true).unwrap().0);
+    assert_eq!(rows(&mut e), originals);
+    saved(&originals, &[]);
+    assert!(e.page_edit(delete, 7, |_| true).unwrap().0);
+    assert!(rows(&mut e).is_empty());
+    saved(&[], &[]);
+    e.select_page(b, 8).unwrap();
+    let insert = PageEdit::Paste { dx: 55.25, dy: 110.5 };
+    db.exec("CREATE TRIGGER refuse BEFORE INSERT ON item WHEN NEW.kind=1 BEGIN SELECT RAISE(ABORT,'full'); END").unwrap();
+    assert_eq!(e.page_edit(insert.clone(), 9, |_| true), Err(EditError::PictureNotSaved));
+    assert!(rows(&mut e).is_empty());
+    db.exec("DROP TRIGGER refuse").unwrap();
+    let (_, ids) = e.page_edit(insert.clone(), 10, |p| p.pictures.len() == 1).unwrap();
+    let pasted = rows(&mut e);
+    assert_eq!(pasted.len(), 2);
+    assert_eq!(ids, [pasted[0].id, pasted[1].id]);
+    assert!(pasted[0].z < pasted[1].z);
+    for (before, after) in originals.iter().zip(&pasted) {
+        assert_ne!(before.id, after.id);
+        assert_eq!(before.transformed(Xform::shift(55.25, 110.5)).body, after.body);
+    }
+    saved(&[], &pasted);
+    assert!(e.undo(11).unwrap());
+    assert!(rows(&mut e).is_empty());
+    saved(&[], &[]);
+    e.select_page(a, 12).unwrap();
+    assert!(e.undo(13).unwrap());
+    assert_eq!(rows(&mut e), originals);
+    saved(&originals, &[]);
+    assert!(e.redo(14).unwrap());
+    assert!(rows(&mut e).is_empty());
+    e.select_page(b, 15).unwrap();
+    assert!(e.redo(16).unwrap());
+    assert_eq!(rows(&mut e), pasted);
+    // No item references the asset now. The clipboard must survive the undo,
+    // deleting the empty source and a second paste without storing new bytes.
+    assert!(e.undo(17).unwrap());
+    e.apply_library_action(A::SoftDelete { id: a }, 18).unwrap();
+    for count in [1, 2] {
+        assert!(e.page_edit(insert.clone(), 19, |_| true).unwrap().0);
+        let items = rows(&mut e);
+        assert_eq!(items.len(), count * 2);
+        assert_eq!(items[items.len() - 2].body, pasted[0].body);
+        assert_eq!(items.last().unwrap().body, pasted[1].body);
+        assert_eq!(db.int("SELECT count(*) FROM asset", &[]).unwrap(), Some(1));
+    }
+    let both = rows(&mut e);
+    drop(db);
+    assert!(closed(e).clean());
+    let mut reopened = Editor::open(&t.file(), 20).unwrap();
+    assert_eq!(rows(&mut reopened), both);
+    assert!(closed(reopened).clean());
+}
+
+#[test]
+fn clipboard_limits_refuse_whole_edits_and_leave_the_previous_copy_intact() {
+    let t = Dir::new();
+    let mut e = Editor::open(&t.file(), 0).unwrap();
+    paste(&mut e, 71);
+    let ink = write(&mut e);
+    let before = rows(&mut e);
+    let picture = before[0].id;
+    assert!(!e.page_edit(PageEdit::Remember { ids: vec![ink, picture] }, 5, |_| true).unwrap().0);
+    let oversized = PageEdit::Remember { ids: vec![ink; MAX_ATOMIC_ITEMS + 1] };
+    assert_eq!(e.page_edit(oversized, 6, |_| true), Err(EditError::QueueFull));
+    assert_eq!(rows(&mut e), before);
+    let insert = PageEdit::Paste { dx: 12., dy: 24. };
+    for _ in 1..crate::image_asset::PAGE_IMAGES {
+        assert!(e.page_edit(insert.clone(), 7, |_| true).unwrap().0);
+    }
+    let full = rows(&mut e);
+    assert_eq!(full.len(), 2 * crate::image_asset::PAGE_IMAGES);
+    assert_eq!(e.page_edit(insert, 8, |_| true), Err(EditError::PictureLimit));
+    assert_eq!(rows(&mut e), full);
+    assert!(e.undo(9).unwrap());
+    assert_eq!(rows(&mut e), full[..full.len() - 2]);
+    assert!(closed(e).clean());
+}

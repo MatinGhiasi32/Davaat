@@ -41,10 +41,11 @@ pub trait DesktopPort: Port {
     fn lasso(&self, _generation: u64, _path: &[(f32, f32)]) -> Result<Option<crate::demo_view::Selection>, TryError> {
         Err(TryError::NotReady)
     }
+    fn paste_view(&self, _generation: u64) -> Option<nightink::model::Rect> { None }
     fn try_page_edit(&mut self, _generation: u64, _edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
         Err(TryError::NotReady)
     }
-    /// A duplicate returns its new IDs in input order. Other successful gestures return an empty list.
+    /// A duplicate or paste returns its new IDs. Other successful gestures return an empty list.
     fn take_page_edit_reply(&mut self) -> Option<Result<Vec<nightink::model::Id>, nightink::demo_bridge::Reject>> { None }
 
     fn library_version(&self) -> Option<&LibraryVersion> { None }

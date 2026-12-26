@@ -35,7 +35,11 @@ Write with a pen or mouse. Move the pen out of range, then drag with one finger 
 
 To erase, flip the pen and rub with its eraser end, or tap **Eraser** and use the pen tip or mouse; choose any pen to write again. Only the ink you touch is removed, and it is saved when you lift. Escape during the stroke cancels it, and one Undo brings back everything that stroke erased. Fingers never erase.
 
-To select ink, tap **Lasso** (or hold the pen's side button) and circle it. A dashed box appears around the selection. Drag inside the box to move the ink, or drag the handle at its lower right to resize it. Tap a pen colour to recolour it, or use **Copy** and **Delete items**. Tap outside the box or press Escape to clear the selection. Each change is one Undo step. Only ink in the visible part of the page can be selected.
+To select ink, tap **Lasso** (or hold the pen's side button) and circle it. A dashed box appears around the selection. Drag inside the box to move the ink, or drag the handle at its lower right to resize it. Tap a pen colour to recolour it, or use **Delete items**. Tap outside the box or press Escape to clear the selection. Each change is one Undo step. Only ink in the visible part of the page can be selected.
+
+With a lasso selection, **Ctrl+C** remembers the ink and pictures; **Copy** also makes a duplicate beside the original. Choose **Paste** on any page to place the selection in view, ready to drag. **Ctrl+V** does the same unless the Windows clipboard has changed since, in which case it reads a picture instead. NightInk never writes to the Windows clipboard. The selection is remembered until you close the app.
+
+To move ink or pictures between pages, use **Ctrl+C**, **Paste** on the destination page, check the result, then return to the original page, select the originals and choose **Delete items**.
 
 An unready or uncertain input occurrence can be declined or cancelled as a whole; start a fresh stroke rather than trying to finish a missed Down. Escape acknowledges a cancelled preview. The demo has no live drafts: unfinished previews are volatile. A completed lift may appear as an overlay while its save is still unverified; the window title distinguishes this from committed ink. New edits are serialized until the current one settles. Ctrl+S asks the demo to revisit the frame and drive its normal saver.
 

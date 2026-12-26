@@ -73,7 +73,7 @@ pub(crate) enum Act {
     History(History),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
-    Eraser, Lasso, CopyInk, DeleteInk,
+    Eraser, Lasso, CopyInk, PasteInk, DeleteInk,
     Pen(usize), EditPen, Preset(preset::Edit), ExportPdf(Option<Id>), PanelPage(usize),
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen(PenPalette), Delete(Id) }
@@ -127,6 +127,7 @@ pub(crate) struct Panel<'a> {
     pub eraser: bool,
     pub lasso: bool,
     pub ink_selected: bool,
+    pub can_paste: bool,
     pub title: String,
     pub snapshot: Option<&'a LibrarySnapshot>,
     pub palette: Option<&'a PenPalette>,
@@ -286,14 +287,15 @@ impl Panel<'_> {
         let active = palette.active_pen();
         let mut selected = Row::new(BUTTON_H);
         if self.ink_selected {
-            selected.put(8, 146, "Copy", Some(Act::CopyInk));
-            selected.put(152, 294, "Delete items", Some(Act::DeleteInk));
+            selected.put(8, 122, "Copy", Some(Act::CopyInk));
+            selected.put(128, 268, "Delete items", Some(Act::DeleteInk));
         } else {
-            selected.put(8, 294, if self.eraser { "Eraser on — choose a pen to write".into() }
+            selected.put(8, 268, if self.eraser { "Eraser on — choose a pen to write".into() }
                 else if self.lasso { "Lasso — circle ink or a picture".into() }
                 else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
         }
-        selected.put(300, 416, "Paper", Some(Act::History(History::CyclePaper)));
+        if self.can_paste { selected.put(274, 342, "Paste", Some(Act::PasteInk)); }
+        selected.put(348, 416, "Paper", Some(Act::History(History::CyclePaper)));
         rows.push(selected);
         rows
     }
@@ -342,7 +344,7 @@ mod tests {
 
     fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
-            eraser: false, lasso: false, ink_selected: false,
+            eraser: false, lasso: false, ink_selected: false, can_paste: false,
             title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
             can_create: true, prior_items: true, moving: false, moving_here: false, selected: Some(&s.rows[1]),
@@ -428,6 +430,18 @@ mod tests {
                 panel.scene(geometry, i)
             });
             assert!(selected.contains("Copy") && selected.contains("Delete items") && !selected.contains("Delete"));
+            assert!(!selected.contains("Cut") && !selected.contains("Paste"));
+            for ink_selected in [true, false] {
+                let (clipboard, _) = actions(|i| {
+                    let mut panel = normal(&snap);
+                    panel.ink_selected = ink_selected;
+                    panel.can_paste = true;
+                    panel.scene(geometry, i)
+                });
+                assert!(clipboard.contains("Paste") && clipboard.contains("Paper"));
+                assert!(!clipboard.contains("Cut"));
+                for name in ["Copy", "Delete items"] { assert_eq!(clipboard.contains(name), ink_selected); }
+            }
             let first = normal(&snap).scene(geometry, 0);
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf(None)))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));

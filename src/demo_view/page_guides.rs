@@ -531,7 +531,9 @@ mod tests {
         let pdf = crate::export_pdf::encode_pdf(&plan).unwrap();
         let text = String::from_utf8_lossy(&pdf);
         assert_eq!(text.matches("/Type /Page ").count(), 17);
-        assert_eq!(text.matches("/I0 Do").count(), 1);
+        let streams = crate::export_pdf::tests::streams(&pdf);
+        let draws = streams.iter().map(|s| String::from_utf8_lossy(s).matches("/I0 Do").count());
+        assert_eq!(draws.sum::<usize>(), 1);
         assert!(text.ends_with("%%EOF\n"));
     }
 

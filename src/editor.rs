@@ -234,6 +234,9 @@ pub struct Editor {
     library: Library,
     page: Option<Page>,
     history: History,
+    // Shared immutable originals, never flattened display geometry. Image items
+    // reference the same stored asset as history, retained until clean close.
+    clipboard: Vec<Arc<Item>>,
     opened: OpenInfo,
     remaining_ids: u32,
     session: u64,
@@ -313,7 +316,7 @@ impl Editor {
         };
         let reload = read_error.is_some() && page.is_some();
         let mut editor = Self {
-            store, library, page, history: History::default(), opened,
+            store, library, page, history: History::default(), clipboard: Vec::new(), opened,
             // Store reserved 2^32 IDs before returning Contents. Never step into another block.
             remaining_ids: u32::MAX,
             session, contact: None, now, next_flush: None, next_backup: now,
@@ -557,16 +560,23 @@ impl Editor {
         let mut preview = self.loaded_current_page().ok_or(EditError::NoPage)?.clone();
         let first = self.library.next_item_id();
         let mut used = 0u32;
-        let (edit, copies) = action.plan(&mut preview, || {
+        let pasting = matches!(action, crate::page_edit::PageEdit::Paste { .. });
+        let (edit, copies, remembered) = action.plan(&mut preview, &self.clipboard, || {
             let id = first.saturating_add(i64::from(used));
             used += 1;
             id
         })?;
         if used > self.remaining_ids { return Err(EditError::IdsExhausted); }
-        if edit.is_empty() { return Ok((false, copies)); }
+        if edit.is_empty() {
+            if !remembered.is_empty() { self.clipboard = remembered; }
+            return Ok((false, copies));
+        }
         for c in &edit {
             if let Change::Item { before, after, .. } = c {
                 for item in before.iter().chain(after) {
+                    if pasting && (item.bounds.x0 < 0. || item.bounds.y0 < 0.
+                        || item.bounds.x1 > crate::demo_view::PAGE_WIDTH_PT as f32 || item.bounds.y1 > MAX_COORD)
+                    { return Err(EditError::InvalidInk); }
                     if let Body::Image { rect, .. } = item.body {
                         if rect.w() <= 0. || rect.h() <= 0. || item.bounds != rect
                             || ![rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD)
@@ -580,14 +590,27 @@ impl Editor {
         check_atomic_ink(&crate::store::undo_ops_of(&edit))?;
         let ops = ops_of(&edit);
         check_atomic_ink(&ops)?;
-        if !admit(&preview) { return Err(EditError::InvalidInk); }
-        if images::touches_picture(&edit) {
+        let pictures = images::touches_picture(&edit);
+        if pictures {
             if images::count(&preview) > crate::image_asset::PAGE_IMAGES { return Err(EditError::PictureLimit); }
+            if pasting {
+                images::trim(&mut preview);
+                for item in &self.clipboard {
+                    if let Body::Image { asset, .. } = item.body {
+                        if !images::load(&mut preview, &self.store, asset) { return Err(EditError::PictureLimit); }
+                    }
+                }
+            }
+        }
+        if !admit(&preview) { return Err(EditError::InvalidInk); }
+        if pictures {
             self.commit_picture(&edit, ops)?;
+            if pasting { self.page.as_mut().unwrap().pictures = preview.pictures; }
         } else {
             self.commit_ink(ops)?;
             self.apply_changes(&edit);
         }
+        if !remembered.is_empty() { self.clipboard = remembered; }
         self.remaining_ids -= used;
         for _ in 0..used { self.library.item_id(); }
         self.history.push(edit);

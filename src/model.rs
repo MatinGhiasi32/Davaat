@@ -606,7 +606,7 @@ pub const KIND_INK: i64 = 1;
 pub const KIND_IMAGE: i64 = 2;
 const INK_V1: u8 = 1;
 /// Stored precision: 1/256 pt, about a thousandth of a millimetre.
-const GRID: f32 = 256.0;
+pub(crate) const GRID: f32 = 256.0;
 const PRESSURE: f32 = 1024.0;
 
 /// Rounds to what is stored, so a page looks identical before and after reopening it.

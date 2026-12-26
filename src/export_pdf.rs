@@ -7,6 +7,10 @@ use crate::model::{Id, Lines};
 use std::fmt::{self, Write};
 use std::sync::Arc;
 
+mod flate;
+
+const OPEN: &str = " >>\nstream\n";
+const FILTER: &str = " /Filter /FlateDecode";
 const MAX_PDF_BYTES: usize = 448 * 1024 * 1024; // fine A4 ink can take ~400 bytes per sample
 const HEADER: &[u8] = b"%PDF-1.4\n%\xd0\xd4\xc5\xd8\n";
 const HOUSE_OBJECTS: usize = 3; // catalog, flat page tree, highlight graphics state
@@ -19,7 +23,7 @@ const SAMPLES_PER_FILL: usize = 128;
 const PATH_TOLERANCE: f64 = 0.015;
 
 // The plan already bounds the number of sheets, strokes and samples. Only the serialized
-// bytes need a separate cap; no intermediate content streams or geometry buffers.
+// bytes need a separate cap. Compression scratch is bounded by the current stream.
 pub fn encode_pdf(plan: &ExportPlan) -> Result<Vec<u8>, ExportError> {
     encode_with_pictures(plan, |_, _| None)
 }
@@ -139,7 +143,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
             stream = stream
         )?;
         out.object(&mut offsets)?;
-        writeln!(out, "<< /Length {} 0 R >>\nstream", stream + 1)?;
+        write!(out, "<< /Length {} 0 R{OPEN}", stream + 1)?;
         let start = out.bytes.len();
         paper(out, sheet, look.lines)?;
         for (k, image) in plan.sheet_images(i).enumerate() {
@@ -174,9 +178,13 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
                 out.failure = Some(ExportError::InvalidPage { page_id: sheet.page_id });
                 return Err(fmt::Error);
             };
-            writeln!(out, "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream",
-                p.width(), p.height(), p.pixels().len() * 3)?;
-            out.add(p.pixels().as_flattened())?;
+            let rgb = p.pixels().as_flattened();
+            let compressed = compress(rgb, &mut out.failure)?;
+            let filter = if compressed.is_some() { FILTER } else { "" };
+            let bytes = compressed.as_deref().unwrap_or(rgb);
+            writeln!(out, "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {}{filter} >>\nstream",
+                p.width(), p.height(), bytes.len())?;
+            out.add(bytes)?;
             out.write_str("\nendstream\nendobj\n")?;
         }
     }
@@ -194,8 +202,24 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
     Ok(())
 }
 
+fn compress(data: &[u8], failure: &mut Option<ExportError>) -> Result<Option<Vec<u8>>, fmt::Error> {
+    flate::smaller(data, FILTER.len()).map_err(|_| {
+        *failure = Some(ExportError::Allocation);
+        fmt::Error
+    })
+}
+
 fn finish_stream(out: &mut Buffer, offsets: &mut Vec<usize>, start: usize) -> fmt::Result {
-    let length = out.bytes.len() - start;
+    // Replace only the tail of the current object. All earlier xref offsets stay valid.
+    let length = if let Some(bytes) = compress(&out.bytes[start..], &mut out.failure)? {
+        out.bytes.truncate(start - OPEN.len());
+        out.write_str(FILTER)?;
+        out.write_str(OPEN)?;
+        out.add(&bytes)?;
+        bytes.len()
+    } else {
+        out.bytes.len() - start
+    };
     out.write_str("\nendstream\nendobj\n")?;
     out.object(offsets)?;
     writeln!(out, "{length}\nendobj")
@@ -226,18 +250,19 @@ fn highlight_form(
     let pad = 0.001;
     let length_id = offsets.len() + 1;
     out.object(offsets)?;
-    writeln!(
+    write!(
         out,
         concat!(
             "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{:.9} {:.9} {:.9} {:.9}] ",
             "/Resources << >> /Group << /S /Transparency /I true /CS /DeviceRGB >> ",
-            "/Length {} 0 R >>\nstream"
+            "/Length {} 0 R{}"
         ),
         left - pad,
         bottom - pad,
         right + pad,
         top + pad,
-        length_id
+        length_id,
+        OPEN
     )?;
     let start = out.bytes.len();
     stroke(out, sheet, s)?;
@@ -460,4 +485,133 @@ fn stroke(out: &mut Buffer, sheet: &SheetLayout, s: &Stroke) -> fmt::Result {
         out.write_str("f\n")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::export_layout::{plan, DocumentBuilder, ExportMode};
+    use crate::model::{Item, PageStyle, Rect};
+
+    // Follow xref offsets and /Length, never look for a delimiter inside compressed bytes.
+    pub(crate) fn streams(pdf: &[u8]) -> Vec<Vec<u8>> {
+        let mut trailer = pdf.rsplit(|&b| b == b'\n');
+        let number = trailer.nth(2).unwrap();
+        assert_eq!(trailer.next(), Some(&b"startxref"[..]));
+        let xref = std::str::from_utf8(number).unwrap().parse::<usize>().unwrap();
+        let mut lines = std::str::from_utf8(&pdf[xref..]).unwrap().lines();
+        assert_eq!(lines.next(), Some("xref"));
+        let count = lines.next().unwrap()[2..].parse::<usize>().unwrap();
+        let mut offsets: Vec<_> =
+            lines.by_ref().take(count).map(|s| s[..10].parse::<usize>().unwrap()).collect();
+        assert_eq!(lines.next(), Some("trailer"));
+        offsets.push(xref);
+        let object = |i: usize| &pdf[offsets[i]..offsets[i + 1]];
+        let mut decoded = Vec::new();
+        for i in 1..count {
+            let obj = object(i);
+            assert!(obj.starts_with(format!("{i} 0 obj\n").as_bytes()));
+            let mut parts = obj.splitn(4, |&b| b == b'\n').skip(1);
+            let dict = std::str::from_utf8(parts.next().unwrap()).unwrap();
+            if parts.next() != Some(&b"stream"[..]) {
+                continue;
+            }
+            let length = dict.split_once("/Length ").unwrap().1;
+            let mut n = length.split_whitespace().next().unwrap().parse::<usize>().unwrap();
+            if length.contains(" 0 R") {
+                n = std::str::from_utf8(object(n))
+                    .unwrap()
+                    .lines()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            }
+            let (body, end) = parts.next().unwrap().split_at(n);
+            assert_eq!(end, b"\nendstream\nendobj\n");
+            decoded.push(if dict.contains(FILTER) { flate::decode(body) } else { body.to_vec() });
+        }
+        decoded
+    }
+
+    #[test]
+    fn compressed_page_form_and_rgb_match_original_bytes() {
+        let mut dib = vec![0; 40];
+        dib[0] = 40;
+        dib[4] = 64;
+        dib[8] = 64;
+        dib[12] = 1;
+        dib[14] = 32;
+        for i in 0..4096 {
+            dib.extend([i as u8, 24, 93, 0]);
+        }
+        let picture = crate::image_asset::parse_dib(&dib).unwrap();
+        let rgb = picture.pixels().as_flattened().to_vec();
+        let mut items = vec![Item::image(10, 10, 10, Rect::new((30., 40.), (94., 104.)))];
+        // Self-overlapping short highlight, isolated long highlight, dot, sub-point
+        // pressure change and a variable-width pen stroke, all on the same page.
+        for (i, count) in [5, 180, 1, 2, 96].into_iter().enumerate() {
+            let id = (i + 1) as i64;
+            let samples = (0..count)
+                .map(|k| Sample {
+                    x: 65.
+                        + (k % if count == 5 { 2 } else { 11 }) as f32
+                            * if count == 2 { 0.001 } else { 1. },
+                    y: 80. + if count == 2 { 0. } else { (k % 2) as f32 * 4. },
+                    p: (k % 5) as f32 / 4.,
+                })
+                .collect();
+            items.push(Item::ink(
+                id,
+                id,
+                Stroke {
+                    samples,
+                    highlighter: i < 2,
+                    width_pt: if i == 3 { 0.25 } else { 6. },
+                    color: [72, i as u8, 215],
+                },
+            ));
+        }
+        let doc = DocumentBuilder::default()
+            .push_page(7, &PageStyle::default(), &items, Some(&[(10, picture.into())].into()))
+            .and_then(DocumentBuilder::finish)
+            .unwrap();
+        let plan = plan(&doc, ExportMode::A4).unwrap();
+        let pdf = encode_pdf(&plan).unwrap();
+        assert_eq!(pdf, encode_pdf(&plan).unwrap());
+        assert_eq!(String::from_utf8_lossy(&pdf).matches(FILTER).count(), 3);
+        let (sheet, style, _) = plan.sheet_parts(0);
+        let mut page = Buffer::default();
+        let mut form = Buffer::default();
+        paper(&mut page, sheet, style.lines).unwrap();
+        page.write_str(
+            "q 64.000000000 0 0 64.000000000 30.000000000 737.890000000 cm /I0 Do Q\nq\n/HL gs\n",
+        )
+        .unwrap();
+        stroke(&mut page, sheet, items[1].stroke().unwrap()).unwrap();
+        page.write_str("Q\nq\n/HL gs\n/H0 Do\nQ\n").unwrap();
+        stroke(&mut form, sheet, items[2].stroke().unwrap()).unwrap();
+        for item in &items[3..] {
+            stroke(&mut page, sheet, item.stroke().unwrap()).unwrap();
+        }
+        let decoded = streams(&pdf);
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0], page.bytes);
+        assert_eq!(decoded[1], form.bytes);
+        assert_eq!(decoded[2], rgb);
+    }
+
+    #[test]
+    fn noisy_or_tiny_streams_stay_raw() {
+        let mut state = 1u32;
+        let noise: Vec<u8> = (0..32768)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        for data in [&noise[..], &[1, 2, 3]] {
+            assert_eq!(flate::smaller(data, FILTER.len()).unwrap(), None);
+        }
+    }
 }
