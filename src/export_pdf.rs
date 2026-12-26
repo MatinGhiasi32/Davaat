@@ -4,7 +4,7 @@ use crate::export_layout::{ExportError, ExportPlan, Limit, SheetLayout};
 use crate::ink::{radius, Sample, Stroke};
 use std::fmt::{self, Write};
 
-const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PDF_BYTES: usize = 128 * 1024 * 1024; // room for every plan within MAX_TOTAL_SAMPLES
 const HEADER: &[u8] = b"%PDF-1.4\n%\xd0\xd4\xc5\xd8\n";
 const HOUSE_OBJECTS: usize = 3; // catalog, flat page tree, highlight graphics state
 const OBJECTS_PER_SHEET: usize = 3; // page, content stream, indirect stream length

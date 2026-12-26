@@ -143,3 +143,20 @@ fn long_page_cuts_before_crossing_ink_exactly_at_display_guides() {
         top = cuts[i].y_pt;
     }
 }
+
+#[test]
+fn four_full_handwritten_sheets_fit() {
+    // 100 written lines, 24 short strokes each: 96,000 samples.
+    let items: Vec<Item> = (0..2_400)
+        .map(|i| {
+            let (x, y) = (45. + (i % 24) as f32 * 22., 40. + (i / 24) as f32 * 30.);
+            let samples = (0..40).map(|k| sample(x + k as f32 * 0.4, y + (k % 9) as f32, 0.5));
+            ink(i + 1, false, samples.collect())
+        })
+        .collect();
+    let page = layout(&items);
+    assert!(page.sheets().len() >= 4);
+    let bytes = encode_pdf(&page).unwrap();
+    assert!(bytes.ends_with(b"%%EOF\n"));
+    eprintln!("{} sheets, {} bytes", page.sheets().len(), bytes.len());
+}
