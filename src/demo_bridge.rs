@@ -488,6 +488,7 @@ enum Reply {
 
 #[derive(Default)]
 struct Signals {
+    navigation_wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     now: AtomicI64,
     flush: AtomicBool,
 }
@@ -737,6 +738,12 @@ impl Bridge {
         self.generation = generation;
         self.prepared_view = None;
         Ok(tag)
+    }
+
+    /// One event-loop wake per queued speculative reply, never per ordinary frame or edit.
+    /// A hint only: consumers must poll and validate as usual. Register once before navigation.
+    pub fn set_navigation_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.signals.navigation_wake.set(Box::new(wake));
     }
 
     pub fn preparing_view(&self) -> bool {
@@ -1782,6 +1789,9 @@ fn owner_loop(
                     now,
                 }
             }
+        }
+        if matches!(request.kind, Kind::PrepareView { .. }) {
+            if let Some(wake) = signals.navigation_wake.get() { wake(); }
         }
         // The ordinary exact reply is already in its lane. Capturing a guide snapshot can
         // never delay sending it, and there is no intervening editor work on this owner turn.

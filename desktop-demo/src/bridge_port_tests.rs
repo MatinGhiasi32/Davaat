@@ -360,6 +360,51 @@ fn provisional_or_stale_paint_cannot_reserve_and_same_event_loss_seals_without_i
 }
 
 #[test]
+fn pen_history_arc_saves_reopens_and_undo_removes_the_whole_stroke() {
+    use crate::demo_lifecycle::{PenDownVeto, PenMessage, PenRead, Surface};
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let (tag, _, _) = frame(&mut life);
+    paint(&mut life, tag, false);
+    let pen = |kind, tick, x, y, pressure| Packet {
+        device: Device::Pen { id: 8, native_device: 90 }, kind,
+        queued_ms: if kind == Kind::Move { 14 } else { tick }, input_ms: tick,
+        counter: u64::from(tick), frame: tick, buttons: PenButtons::default(),
+        point: (kind != Kind::Up).then_some(ViewSample { x, y, pressure }),
+        verified_start: kind == Kind::Down, captured_mouse: false,
+    };
+    let down = pen(Kind::Down, 10, 10., 50., 0.5);
+    let h = [pen(Kind::Move, 14, 80., 50., 0.5), pen(Kind::Move, 13, 70., 30., 0.75),
+        pen(Kind::Move, 12, 45., 20., 0.5), pen(Kind::Move, 11, 20., 30., 0.25)];
+    for p in [down, h[0], pen(Kind::Up, 15, 0., 0., 0.)] {
+        life.begin_dispatch(false, false);
+        let message = PenMessage { id: 8, kind: p.kind, queued_ms: p.queued_ms };
+        life.pen_batch(message, PenRead::Decoded(p), PenDownVeto::default(), Surface::Canvas,
+            if p.kind == Kind::Move { &h } else { &[] });
+        life.pump_after(After::default());
+    }
+    settle(&mut life);
+    let (tag, saved, _) = frame(&mut life);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].samples.iter().map(|q| (q.x, q.y, q.p)).collect::<Vec<_>>(),
+        [(10., 50., 0.5), (20., 30., 0.25), (45., 20., 0.5), (70., 30., 0.75), (80., 50., 0.5)]);
+    paint(&mut life, tag, false);
+    for action in [History::Undo, History::Redo] {
+        life.begin_dispatch(false, false);
+        assert!(life.history(action));
+        life.pump_after(After::default());
+        settle(&mut life);
+        let (tag, ink, _) = frame(&mut life);
+        if action == History::Undo { assert!(ink.is_empty()); } else { assert_eq!(ink, saved); }
+        paint(&mut life, tag, false);
+    }
+    quit(life, owner);
+    let (mut reopened, owner, _) = open(&t.path());
+    assert_eq!(frame(&mut reopened).1, saved);
+    quit(reopened, owner);
+}
+
+#[test]
 fn history_is_paint_bound_and_noop_is_not_mislabeled_as_an_adopted_edit() {
     let temp = Temp::new();
     let (mut life, supervisor, _) = open(&temp.path());
@@ -3026,4 +3071,183 @@ fn empty_undo_does_not_hide_pdf_success_or_write_failure() {
         assert_eq!(life.window_title("", "", export.status()), format!("Nothing to undo on this page — {expected} — NightInk"));
     }
     quit(life, owner);
+}
+
+#[test]
+fn navigation_wakes_after_reply_then_paints_inflight_and_newest_targets() {
+    use crate::bridge_port::NavigationReplies;
+    use crate::demo_ui::{Box2, paint::{Damage, PanelPaint}};
+    use crate::guide_paint::PaintRect;
+    let tmp = Temp::new();
+    let (mut life, supervisor, _) = open(&tmp.path());
+    let (tx, rx) = std::sync::mpsc::channel();
+    life.transport().set_navigation_wake(move || { let _ = tx.send(()); });
+    let (tag, ink, _) = frame(&mut life);
+    paint(&mut life, tag, false);
+    let mut bitmap = Renderer::default();
+    bitmap.paper = life.transport().paper();
+    bitmap.render(96, 96, life.viewport(), &ink.iter().collect::<Vec<_>>(), None).unwrap();
+    let canvas = Box2 { x: 80, y: 0, w: 96, h: 96 };
+    let panel = PanelPaint::default();
+    let all = PaintRect { left: 0, top: 0, right: 176, bottom: 96 };
+    panel.painted(Damage::new(all, canvas, true), Some(tag));
+    let mut nav = crate::view_navigation::Navigation::default();
+    let mut tag = tag;
+    let start = Instant::now();
+    let first = Viewport::new(1., 8.).unwrap();
+    let final_view = Viewport::new(1., 20.).unwrap();
+    nav.set_target(first, life.viewport());
+    for (ms, expected) in [(0, first), (20, final_view)] {
+        let now = start + Duration::from_millis(ms);
+        let original = query(&life);
+        let viewport = nav.next_frame(now).unwrap();
+        assert_eq!(viewport, expected);
+        let new = Visible { viewport, generation: life.navigation_generation().unwrap(), ..original };
+        assert!(!life.transport().poll_navigation());
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(life.transport().try_navigation(new, |_, _| unreachable!()), Snapshot::Pending));
+        if ms == 0 {
+            // Moves before the reply replace the successor, not the current request.
+            nav.set_target(Viewport::new(1., 15.).unwrap(), original.viewport);
+            nav.set_target(final_view, original.viewport);
+        }
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(life.transport().poll_navigation());
+        assert!(!life.transport().poll_navigation());
+        assert_eq!(query(&life), original);
+        assert!(life.is_current());
+        assert_eq!(nav.next_frame(now + Duration::from_millis(20)), Some(new.viewport));
+        assert!(matches!(life.transport().try_navigation(new, |strokes, _| {
+            bitmap.raster_navigation(96, 96, original.viewport, new.viewport, strokes, &Default::default()).unwrap();
+        }), Snapshot::Ready(())));
+        nav.settled(viewport);
+        assert!(life.transport().adopt_navigation(new));
+        assert!(life.set_viewport(new.viewport));
+        bitmap.publish_prepared();
+        let mut full = Renderer::default();
+        full.paper = bitmap.paper;
+        full.render(96, 96, new.viewport, &ink.iter().collect::<Vec<_>>(), None).unwrap();
+        assert_eq!(bitmap.front().unwrap().bytes(), full.front().unwrap().bytes());
+        let next = PaintTag { generation: new.generation, raster: tag.raster + 1 };
+        assert_eq!(panel.navigation(canvas), Some(canvas));
+        assert!(!panel.permits(probe(tag, false), tag, Some(tag.generation)));
+        let damage = Damage::new(PaintRect { left: canvas.x, ..all }, canvas, true);
+        assert!(!damage.panel);
+        assert_eq!(panel.painted(damage, Some(next)), Some(next));
+        assert!(!life.settle_navigation_paint(next, probe(tag, false)));
+        assert!(life.settle_navigation_paint(next, probe(next, false)));
+        assert_eq!(query(&life), new);
+        assert!(panel.permits(probe(next, false), next, life.shown()));
+        tag = next;
+    }
+    assert!(nav.request.is_none() && nav.target.is_none());
+    genuine_lift(&mut life, 10);
+    assert!(!life.transport().poll_navigation());
+    settle(&mut life);
+    let saved = frame(&mut life).1;
+    assert_eq!(saved.len(), 1);
+    let start = saved[0].samples[0];
+    assert_eq!((start.x, start.y), final_view.to_page(10., 22.).unwrap());
+    quit(life, supervisor);
+    assert!(rx.try_recv().is_err()); // no duplicate, ordinary ink, snapshot, idle or close posts
+}
+
+#[test]
+fn navigation_resize_or_page_switch_retires_pending_wake() {
+    use crate::bridge_port::NavigationReplies;
+    use nightink::library::{LibraryAction, LibraryKind, Placement};
+    for resize in [false, true] {
+        let tmp = Temp::new();
+        use nightink::editor::{CloseOutcome, Editor};
+        let mut editor = Editor::open(&tmp.path(), 0).unwrap();
+        let page = editor.page_id().unwrap();
+        let parent = editor.nodes().find(|n| n.id == page).unwrap().parent;
+        let other = editor.apply_library_action(LibraryAction::Create { kind: LibraryKind::Page,
+            parent, name: "Another".into(), placement: Placement::End }, 1).unwrap().created.unwrap();
+        assert!(matches!(editor.close(2), CloseOutcome::Closed(r) if r.clean()));
+        let (mut life, owner, _) = open(&tmp.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        life.transport().set_navigation_wake(move || { let _ = tx.send(()); });
+        let tag = frame(&mut life).0;
+        paint(&mut life, tag, false);
+        let before = query(&life);
+        let v = Visible { generation: life.navigation_generation().unwrap(), viewport: Viewport::new(2., 50.).unwrap(), ..before };
+        assert!(matches!(life.transport().try_navigation(v, |_, _| unreachable!()), Snapshot::Pending));
+        life.transport().cancel_navigation();
+        if resize { life.resize_or_presentation_lost(); }
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        life.drive();
+        if resize {
+            assert!(!life.is_current());
+            let tag = frame_for(&mut life, 128, 128).0;
+            paint(&mut life, tag, false);
+        } else {
+            let version = life.transport().library_version().unwrap();
+            let revision = version.revision;
+            let action = LibraryAction::SelectPage { id: other };
+            life.transport().try_library_action(revision, tag.generation, action).unwrap();
+            assert!(matches!(owner_list_reply(&mut life).result, bridge::LibraryResult::Action(Ok(_))));
+            let scope = life.transport().scope().unwrap();
+            assert_ne!(scope.page, before.scope.page);
+            assert!(life.change_scope(scope, before.viewport));
+            let tag = frame(&mut life).0;
+            paint(&mut life, tag, false);
+        }
+        assert!(!life.transport().poll_navigation());
+        assert!(!life.transport().adopt_navigation(v));
+        assert_eq!(life.viewport(), before.viewport);
+        assert!(life.is_current());
+        quit(life, owner);
+    }
+}
+
+/// Time the real request lane up to the callback immediately after reply enqueue.
+/// Neither fixture creation, front-thread wake latency, polling nor painting is timed.
+pub(crate) fn measure_navigation_reply(label: &str, strokes: Vec<Stroke>) {
+    use nightink::editor::{CloseOutcome, Editor};
+    let tmp = Temp::new();
+    let count = strokes.len();
+    let samples = strokes.iter().map(|s| s.samples.len()).sum::<usize>();
+    let editor = Editor::open(&tmp.path(), 0).unwrap();
+    let page = editor.page_id().unwrap();
+    assert!(matches!(editor.close(0), CloseOutcome::Closed(r) if r.clean()));
+    let db = Db::open_existing(&tmp.path()).unwrap();
+    db.exec("BEGIN IMMEDIATE").unwrap();
+    for (i, stroke) in strokes.into_iter().enumerate() {
+        seeded_ink(&db, page, 100_000 + i as i64, stroke);
+    }
+    db.exec("COMMIT").unwrap();
+    drop(db);
+    let (mut bridge, owner) = bridge::launch(tmp.path(), 0).unwrap();
+    assert!(matches!(await_update(&mut bridge), Update::Open(Ok(_))));
+    let (tx, rx) = std::sync::mpsc::channel();
+    bridge.set_navigation_wake(move || { let _ = tx.send(Instant::now()); });
+    let spec = |y| bridge::ViewSpec {
+        viewport: Viewport::new(8. / 3., y).unwrap(), width: 2880, height: 1920,
+    };
+    let mut tag = bridge.want_view(spec(0.)).unwrap();
+    bridge.try_snapshot(0).unwrap();
+    assert!(matches!(await_update(&mut bridge), Update::FrameReady(key) if key == tag));
+    bridge.mark_presented(tag).unwrap();
+    let mut times = Vec::new();
+    // Alternate by 4 physical pixels to keep even the highest strokes in both views.
+    for i in 0..36 {
+        let next = spec(if i % 2 == 0 { 1.5 } else { 0. });
+        let start = Instant::now();
+        let candidate = bridge.try_prepare_view(tag, next, 0).unwrap();
+        let queued = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        if i >= 5 { times.push(queued.duration_since(start)); }
+        assert!(matches!(bridge.poll(), Update::PreparedView(key, Ok(())) if key == candidate));
+        let prepared = bridge.prepared_view().unwrap();
+        assert_eq!((prepared.ink.len(), prepared.samples), (count, samples));
+        bridge.adopt_prepared_view(tag, candidate).unwrap();
+        tag = candidate;
+        bridge.mark_presented(tag).unwrap();
+    }
+    times.sort_unstable();
+    eprintln!("{label}: owner {count} strokes, {samples} samples, 31 replies min/median/max={:.3}/{:.3}/{:.3} ms",
+        times[0].as_secs_f64() * 1000., times[15].as_secs_f64() * 1000., times[30].as_secs_f64() * 1000.);
+    bridge.try_close(1).unwrap();
+    assert!(matches!(await_update(&mut bridge), Update::Quit(Quit::Clean)));
+    assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, .. } if recovery.clean()));
 }

@@ -1,6 +1,6 @@
 //! Portable UI state and Store-bridge protocol. No I/O, wall clock, spawned work, or Win32.
 use crate::demo_view::{DemoView, Lift, Progress, ViewSample, Viewport, MAX_DRAFT_SAMPLES};
-use crate::ink::Stroke;
+use crate::ink::{Sample, Stroke};
 use crate::input_epoch::{older, strictly_after, Epochs, HALF};
 pub use crate::paint_receipt::{PaintProbe, PaintTag, ReceiptAction};
 use crate::paint_receipt::Provisional;
@@ -110,7 +110,7 @@ pub struct PenMessage { pub id: u32, pub kind: Kind, pub queued_ms: u32 }
 pub enum PenFailure { TypeUnverified, DetailsUnavailable, Identity, ClientMapping, Pressure, Cancelled }
 #[derive(Clone, Copy, Debug)]
 pub enum PenRead { KnownNonPen, Failed(PenFailure), Decoded(Packet) }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Packet {
     pub device: Device,
     pub kind: Kind,
@@ -123,6 +123,37 @@ pub struct Packet {
     /// Only a focused, positively identified down with applicable capture may start.
     pub verified_start: bool,
     pub captured_mouse: bool, // Checked against the window during this retrieved event.
+}
+
+// A bounded, newest-first Windows read. Never use a truncated buffer or a prefix
+// of a failed decode. The head is corroboration, not another point to append.
+const MAX_PEN_HISTORY: usize = 64;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+pub(crate) fn read_pen_history<T: Copy + Default>(
+    count: u32, read: impl FnOnce(&mut [T]) -> Option<u32>, decode: impl Fn(T) -> Option<Packet>,
+) -> Vec<Packet> {
+    if !(2..=MAX_PEN_HISTORY).contains(&(count as usize)) { return Vec::new(); }
+    // One spare entry distinguishes a longer, truncated result from an exact fit.
+    let mut buffer = [T::default(); MAX_PEN_HISTORY + 1];
+    let mut packets = Vec::new();
+    if read(&mut buffer) != Some(count) || packets.try_reserve_exact(count as usize).is_err() { return packets; }
+    for &entry in &buffer[..count as usize] {
+        let Some(p) = decode(entry) else { return Vec::new() };
+        packets.push(p);
+    }
+    packets
+}
+
+// Physical canvas pixels, before zoom/scroll and storage quantization. Compare to
+// the segment (not the infinite line), so a sharp reversal survives thinning.
+fn redundant(a: ViewSample, p: ViewSample, b: ViewSample) -> bool {
+    if p == a || p == b { return true; }
+    if (p.pressure - a.pressure).abs() > 1.0 / 64.0 || (p.pressure - b.pressure).abs() > 1.0 / 64.0 { return false; }
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (x, y) = (p.x - a.x, p.y - a.y);
+    let length2 = dx * dx + dy * dy;
+    let t = if length2 == 0.0 { 0.0 } else { ((x * dx + y * dy) / length2).clamp(0.0, 1.0) };
+    (x - t * dx).powi(2) + (y - t * dy).powi(2) <= 0.25
 }
 
 /// Identity of a target in the exact successfully painted native scene.
@@ -150,6 +181,26 @@ pub fn pen_callback_loss(published: Option<u32>, sent_id: u32) -> bool { publish
 
 #[derive(Clone, Copy, Debug)]
 pub enum SentPenKind { CaptureChanged, Update, Up }
+
+/// Downs already queued when the navigation copy finished. Each slot is consumed
+/// by the first raw Down of that class, even a finger or promoted mouse message.
+/// Unlike a sent PenDownVeto these are queue identities, not capture notifications.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CopyDowns {
+    pub pointer: Option<PenMessage>,
+    pub mouse: Option<u32>,
+}
+impl CopyDowns {
+    pub fn take_pointer(&mut self, down: PenMessage) -> bool { self.pointer.take() == Some(down) }
+    pub fn take_mouse(&mut self, queued_ms: u32) -> bool { self.mouse.take() == Some(queued_ms) }
+
+    // Cancel/lost capture or a nested loop can remove an event without routing it.
+    // Never mark its replacement, nor forget a still-queued start on a page switch.
+    pub fn retain(&mut self, queued: Self) {
+        if self.pointer != queued.pointer { self.pointer = None; }
+        if self.mouse != queued.mouse { self.mouse = None; }
+    }
+}
 
 /// One retrieved Down, before native decode. An exact callback can only veto that retrieval;
 /// it never supplies a binding, native sample, or loss of another contact.
@@ -610,7 +661,71 @@ impl<P: Port> Life<P> {
         self.pen_retrieved_surface(message, outcome, candidate, Surface::Canvas);
     }
 
+    pub(crate) fn wants_pen_history(&self, p: Packet) -> bool {
+        matches!(p.device, Device::Pen { .. }) && p.kind == Kind::Move && p.point.is_some()
+            && p.buttons == PenButtons::default()
+            && self.contact.is_some_and(|b| b.last.device == p.device && b.last.buttons == p.buttons)
+            && self.view.draft().is_some_and(|d| d.error.is_none() && d.stroke.samples.len() < MAX_DRAFT_SAMPLES / 2)
+    }
+
+    /// Only the authoritative packet advances the epoch, contact and tool. The
+    /// entire optional sequence must fit strictly between the last point and it.
+    fn checked_history(&self, bound: Bound, current: Packet, history: &[Packet]) -> Option<Vec<Sample>> {
+        if !(2..=MAX_PEN_HISTORY).contains(&history.len()) || history[0] != current
+            || !self.wants_pen_history(current) { return None; }
+        let mut previous = bound.last;
+        let mut anchor = previous.point?;
+        let mut earlier = Vec::new();
+        earlier.try_reserve_exact(history.len() - 1).ok()?;
+        for (i, &p) in history.iter().enumerate().rev() {
+            let q = p.point?;
+            // Missing counts are not zero ticks. Don't bridge a change of clock
+            // evidence or guess order from a frame ID or the common queue time.
+            let ordered = match (previous.counter, p.counter) {
+                (0, 0) => strictly_after(p.input_ms, previous.input_ms),
+                (0, _) | (_, 0) => false,
+                (a, b) => b > a && !older(p.input_ms, previous.input_ms),
+            };
+            if !ordered || p.input_ms.wrapping_sub(bound.start.input_ms) >= HALF
+                || !self.epochs.permits_pen(p, bound.occurrence_counter)
+                || p.device != current.device || p.kind != Kind::Move || p.buttons != current.buttons
+                || p.queued_ms != current.queued_ms || !(0.0..=1.0).contains(&q.pressure)
+            { return None; }
+            let (x, y) = self.viewport().to_page(q.x, q.y).ok()?;
+            if x.abs() > DEMO_COORD_PT || y.abs() > DEMO_COORD_PT { return None; }
+            if i != 0 && !redundant(anchor, q, history[i - 1].point?) {
+                earlier.push(Sample { x, y, p: q.pressure });
+                anchor = q;
+            }
+            previous = p;
+        }
+        Some(earlier)
+    }
+
     pub(crate) fn pen_retrieved_surface(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto, surface: Surface) {
+        self.pen_batch(message, outcome, candidate, surface, &[]);
+    }
+
+    // A Down crossing a viewport change cannot identify the page point it meant.
+    // Panel positions did not move. Leave the settled receipt and other bindings alone.
+    pub(crate) fn veto_copy_start(&mut self, queued_ms: u32, surface: Surface) -> bool {
+        if !matches!(surface, Surface::Canvas) { return false; }
+        if self.dispatching && !self.packet_used { self.veto_start(queued_ms, Missed::FrameNotReady); }
+        true
+    }
+
+    fn veto_start(&mut self, queued_ms: u32, reason: Missed) {
+        self.packet_used = true;
+        self.observe_queue(queued_ms);
+        self.missed = Some(reason);
+        // No contact loss or receipt rollback from a veto alone. Keep any unrelated
+        // drawing/lift/loss status; the missed-entry warning is separate.
+        if self.contact.is_none() && self.pending().is_none() && !self.discard_retrieved {
+            self.notice = Notice::NotReady;
+        }
+    }
+
+    pub(crate) fn pen_batch(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto, surface: Surface, history: &[Packet]) {
         if !self.dispatching || self.packet_used { return; }
         let bound = self.contact.filter(|b| matches!(b.start.device, Device::Pen { id, .. } if id == message.id));
         let outcome = match outcome {
@@ -619,23 +734,16 @@ impl<P: Port> Life<P> {
             other => other,
         };
         if candidate.blocks(message) && !matches!(outcome, PenRead::KnownNonPen) {
-            self.packet_used = true;
-            self.observe_queue(message.queued_ms);
-            self.missed = Some(match outcome {
+            self.veto_start(message.queued_ms, match outcome {
                 PenRead::Failed(why) => Missed::PenUnreadable(why),
                 _ => Missed::CaptureUnverified,
             });
-            // No contact loss or receipt rollback from a veto alone. Keep any unrelated
-            // drawing/lift/loss status; the missed-entry warning is separate.
-            if self.contact.is_none() && self.pending().is_none() && !self.discard_retrieved {
-                self.notice = Notice::NotReady;
-            }
             return;
         }
         match outcome {
             PenRead::Decoded(p) => {
                 // Proven unbound hover is not an edit or native evidence for a held contact.
-                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() { self.packet_on(p, surface); }
+                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() { self.consume_packet(p, surface, history); }
             }
             PenRead::KnownNonPen => {
                 if bound.is_some_and(|b| !older(message.queued_ms, b.start.queued_ms)) {
@@ -670,6 +778,11 @@ impl<P: Port> Life<P> {
 
     pub(crate) fn packet_on(&mut self, p: Packet, surface: Surface) {
         if !self.dispatching || self.packet_used { return; }
+        self.consume_packet(p, surface, &[]);
+    }
+
+    // Both entry points have checked the one-packet-per-dispatch guard.
+    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet]) {
         self.packet_used = true;
         let prior_floor = self.fence;
         if self.discard_retrieved {
@@ -731,6 +844,15 @@ impl<P: Port> Life<P> {
             self.lose_with(if mouse { Loss::Contact } else { Loss::PenEvidence });
             return;
         }
+        let earlier = if matches!(surface, Surface::Canvas) {
+            self.checked_history(bound, p, history)
+        } else { None };
+        // Ordinary ink can extend past the window, but crossing left onto the
+        // panel loses the contact. Check even samples that thinning would omit.
+        if earlier.is_some() && history.iter().any(|h| h.point.is_some_and(|q| q.x < 0.0)) {
+            self.during_dispatch(false, true);
+            return;
+        }
         self.observe_queue(p.queued_ms);
         if let Binding::Control(control) = bound.binding {
             if !matches!(surface, Surface::Controls(Some(hit)) if hit == control)
@@ -768,7 +890,7 @@ impl<P: Port> Life<P> {
         if waiting && p.buttons != PenButtons::default() { self.lose_contact(); return; }
         if let Some(point) = p.point {
             if !same_sample(p, bound.last) {
-                match self.view.update(point, p.buttons, f64::from(age)) {
+                match self.view.update_with_history(point, p.buttons, f64::from(age), earlier.as_deref().unwrap_or_default()) {
                     Ok(progress) => self.progress(progress),
                     Err(_) => { self.lose_contact(); self.notice = Notice::Invalid; return; }
                 }

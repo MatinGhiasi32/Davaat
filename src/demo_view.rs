@@ -157,7 +157,7 @@ pub struct Draft<'a> {
 }
 
 enum Phase {
-    Ink { stroke: Stroke, error: Option<Error> },
+    Ink { stroke: Stroke, error: Option<Error>, history: Vec<usize> },
     Lasso { stroke: Stroke, error: Option<Error>, closed: bool },
     Unsupported(Unsupported),
 }
@@ -210,7 +210,7 @@ impl DemoView {
 
     pub fn draft(&self) -> Option<Draft<'_>> {
         match &self.active.as_ref()?.phase {
-            Phase::Ink { stroke, error } => Some(Draft { stroke, error: *error }),
+            Phase::Ink { stroke, error, .. } => Some(Draft { stroke, error: *error }),
             Phase::Lasso { .. } | Phase::Unsupported(_) => None,
         }
     }
@@ -248,7 +248,7 @@ impl DemoView {
                     width_pt: mm_to_pt(pen.width_mm),
                     highlighter: pen.kind == PenKind::Highlighter,
                 };
-                (Phase::Ink { stroke, error: None }, Progress::Draft)
+                (Phase::Ink { stroke, error: None, history: Vec::new() }, Progress::Draft)
             }
             Tool::Draw | Tool::Lasso => {
                 let (x, y) = self.viewport.to_page(point.x, point.y)?;
@@ -261,10 +261,31 @@ impl DemoView {
     }
 
     pub fn update(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64) -> Result<Progress, Error> {
+        self.update_with_history(point, buttons, now_ms, &[])
+    }
+
+    /// One authoritative update, optionally preceded by checked, oldest-first page samples.
+    /// Extras have no tool/time transitions of their own and never consume the last space
+    /// needed for a normal update. Their indices live only for this draft.
+    pub fn update_with_history(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64, earlier: &[Sample]) -> Result<Progress, Error> {
         let viewport = self.viewport;
         match self.advance(buttons, now_ms)? {
-            Phase::Ink { stroke, error } => {
-                let accepted = viewport.sample(point).and_then(|sample| push_sample(&mut stroke.samples, sample));
+            Phase::Ink { stroke, error, history } => {
+                let accepted = viewport.sample(point).and_then(|sample| {
+                    let samples = &mut stroke.samples;
+                    if samples.len() == MAX_DRAFT_SAMPLES { remove_history(samples, history); }
+                    let first = samples.len();
+                    if !earlier.is_empty() && buttons == PenButtons::default()
+                        && earlier.len() < (MAX_DRAFT_SAMPLES / 2).saturating_sub(first)
+                        && earlier.iter().all(|p| check_page_point(p.x.into(), p.y.into()).is_ok() && (0.0..=1.0).contains(&p.p))
+                        && history.try_reserve(earlier.len()).is_ok()
+                        && samples.try_reserve(earlier.len() + 1).is_ok()
+                    {
+                        history.extend(first..first + earlier.len());
+                        samples.extend_from_slice(earlier);
+                    }
+                    push_sample(samples, sample)
+                });
                 if let Err(cause) = accepted {
                     *error = Some(cause);
                     return Err(cause);
@@ -318,8 +339,9 @@ impl DemoView {
         let step = active.contact.update(buttons, now_ms);
         match &mut active.phase {
             Phase::Ink { .. } if buttons.eraser => active.phase = Phase::Unsupported(Unsupported::Eraser),
-            Phase::Ink { stroke, .. } if step == Step::TurnIntoLasso => {
-                // Preserve the short prefix, but withdraw it from ink publication.
+            Phase::Ink { stroke, history, .. } if step == Step::TurnIntoLasso => {
+                // Preserve only the ordinary short prefix for the selection tool.
+                remove_history(&mut stroke.samples, history);
                 active.phase = lasso_phase(std::mem::take(&mut stroke.samples), self.viewport);
             }
             Phase::Lasso { closed, .. } if step == Step::FinishLasso => *closed = true,
@@ -332,6 +354,19 @@ impl DemoView {
 fn lasso_phase(samples: Vec<Sample>, viewport: Viewport) -> Phase {
     let stroke = Stroke { samples, color: [91, 211, 255], width_pt: 2.0 / viewport.scale() as f32, highlighter: false };
     Phase::Lasso { stroke, error: None, closed: false }
+}
+
+// At the hard limit, recover the original one-per-message draft in one pass. Even
+// after the densest start, the longest stroke still fits all 4,096 ordinary points.
+fn remove_history(samples: &mut Vec<Sample>, history: &mut Vec<usize>) {
+    if history.is_empty() { return; }
+    let mut extra = history.drain(..).peekable();
+    let mut index = 0;
+    samples.retain(|_| {
+        let keep = extra.next_if_eq(&index).is_none();
+        index += 1;
+        keep
+    });
 }
 
 fn push_sample(samples: &mut Vec<Sample>, point: Sample) -> Result<(), Error> {
@@ -593,6 +628,27 @@ mod tests {
         assert_eq!(d.finish(TIP, 6.0), Err(Error::InvalidTime));
         assert_eq!(d.draft().unwrap().stroke.samples.len(), 1);
         assert_eq!(d.draft().unwrap().error, Some(Error::InvalidTime));
+    }
+
+    #[test]
+    fn history_never_partially_fits_or_enters_a_late_lasso() {
+        let mut d = demo();
+        let q = point(2., 3., 0.5);
+        let extra = Sample { x: 8., y: 9., p: 0.7 };
+        d.begin(q, TIP, 0.).unwrap();
+        d.update_with_history(q, TIP, 1., &[extra, Sample { p: f32::NAN, ..extra }]).unwrap();
+        assert_eq!(d.draft().unwrap().stroke.samples.len(), 2);
+        d.update_with_history(q, TIP, 2., &[extra, extra]).unwrap();
+        assert_eq!(d.draft().unwrap().stroke.samples.len(), 5);
+        assert_eq!(d.finish(SIDE, 3.), Ok(Lift::Lasso(vec![(1., 101.5); 3])));
+
+        d.begin(q, TIP, 0.).unwrap();
+        let half = MAX_DRAFT_SAMPLES / 2;
+        for i in 1..half - 2 { d.update(q, TIP, i as f64).unwrap(); }
+        d.update_with_history(q, TIP, half as f64, &[extra, extra]).unwrap();
+        let prefix = d.draft().unwrap().stroke;
+        assert_eq!(prefix.samples.len(), half - 1);
+        assert!(!prefix.samples.contains(&extra));
     }
 
     #[test]

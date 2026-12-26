@@ -2,6 +2,25 @@
 //! No touch routed here can produce an ink packet; the panel gets only a qualified tap.
 
 use crate::demo_lifecycle::{PaintHit, Scope, DEMO_COORD_PT};
+use std::time::{Duration, Instant};
+
+// Start-to-start, not a sleep after the last paint. Allow a little jitter around a 60 Hz tick.
+pub(crate) const NAV_MS: u32 = 15;
+
+// Serialize the nonblocking post with window destruction, never with input or drawing.
+#[derive(Default)]
+pub(crate) struct WakeWindow(std::sync::Mutex<Option<usize>>);
+impl WakeWindow {
+    pub fn attach(&self, window: usize) { *self.0.lock().unwrap() = Some(window); }
+    pub fn post(&self, send: impl FnOnce(usize)) {
+        if let Ok(guard) = self.0.lock() {
+            if let Some(window) = *guard { send(window); }
+        }
+    }
+    pub fn detach(&self) {
+        if let Ok(mut guard) = self.0.lock() { *guard = None; }
+    }
+}
 use crate::demo_view::{Viewport, MAX_SCALE, MIN_SCALE, PAGE_WIDTH_PT};
 
 const WHEEL_STEP: f64 = 120.0;
@@ -115,6 +134,7 @@ pub(crate) struct Navigation {
     last_pen: Option<u32>,
     pub target: Option<Viewport>,
     pub request: Option<Viewport>,
+    started: Option<Instant>,
 }
 
 impl Navigation {
@@ -158,6 +178,21 @@ impl Navigation {
     pub(crate) fn set_target(&mut self, view: Viewport, exact: Viewport) {
         self.target = (view != exact).then_some(view);
     }
+    /// Apply the rate limit once, at submission. A reply is never gated a second time.
+    /// Finish the one outstanding frame even under continuous motion. Coalesce only
+    /// its successor: replacing the in-flight request can outrun every owner reply.
+    pub(crate) fn next_frame(&mut self, now: Instant) -> Option<Viewport> {
+        let target = self.target?;
+        if self.request.is_none() {
+            if self.started.is_some_and(|t| now.duration_since(t) < Duration::from_millis(NAV_MS.into())) {
+                return None;
+            }
+            self.started = Some(now);
+            self.request = Some(target);
+        }
+        self.request
+    }
+
     /// Never replace a newer movement with an earlier reply. An over-limit candidate
     /// simply leaves the last displayed view (and its ink permission) alone.
     pub(crate) fn settled(&mut self, requested: Viewport) {
@@ -233,6 +268,134 @@ mod tests {
     use super::*;
     use crate::demo_lifecycle::PaintTag;
     use TouchPhase::*;
+
+    #[test]
+    fn navigation_fake_clock_counts_ticks_and_stops_on_exact_target() {
+        // A move 1 ms after each paint, then no input while waiting for it. Fixed 1 ms
+        // owner and 4 ms CPU costs. Simulate 31 frames; compare 30 steady intervals.
+        fn run(old: bool, post: bool) -> (u64, u64, u64) {
+            let start = Instant::now();
+            let timer = if old { 34 } else { u64::from(NAV_MS) };
+            let mut n = Navigation::default();
+            let mut exact = Viewport::new(1., 0.).unwrap();
+            let (mut frames, mut ticks, mut now, mut movement) = (0, 0, 0u64, 0);
+            let (mut first, mut last, mut ready) = (0, 0, None);
+            while frames < 31 {
+                assert!(now < 5000);
+                let tick = now > 0 && now % timer == 0;
+                if tick { ticks += 1; }
+                if now == movement { n.set_target(Viewport::new(1., exact.scroll_y_pt() + 1.).unwrap(), exact); }
+                if tick || now == movement || (post && ready == Some(now)) {
+                    let target = if old {
+                        n.target.filter(|_| frames == 0 || now - last >= 34)
+                    } else { n.next_frame(start + Duration::from_millis(now)) };
+                    if let Some(target) = target {
+                        if ready.is_some_and(|t| now >= t) {
+                            now += 4;
+                            exact = target;
+                            n.settled(target);
+                            ready = None;
+                            last = now;
+                            if frames == 0 { first = now; ticks = 0; }
+                            frames += 1;
+                            movement = now + 1;
+                        } else { ready.get_or_insert(now + 1); }
+                    }
+                }
+                now += 1;
+            }
+            assert_eq!(exact.scroll_y_pt(), 31.);
+            for i in 1..100 { assert!(n.next_frame(start + Duration::from_millis(now + i * timer)).is_none()); }
+            (ticks, last - first, first)
+        }
+        let old = run(true, false);
+        let new = run(false, true);
+        let fallback = run(false, false);
+        eprintln!("fake clock (ticks/30 intervals, elapsed ms, first paint ms): old={old:?}, wake={new:?}, timer fallback={fallback:?}");
+        assert_eq!(old, (90, 3060, 38));
+        assert_eq!(new, (30, 450, 5));
+        assert_eq!(fallback, (30, 450, 19));
+    }
+
+    #[test]
+    fn continuous_navigation_never_starves_and_finishes_at_latest_target() {
+        // 1 s of movement, a one-slot owner, 4 ms of CPU paint, then drain the tail.
+        // A move during paint is handled before starting another frame. No frame queue.
+        for period in [4u64, 8] {
+            for round_trip in [1u64, 10, 20] {
+                let start = Instant::now();
+                let mut n = Navigation::default();
+                let mut exact = Viewport::new(1., 0.).unwrap();
+                let (mut movement, mut pending, mut painting) = (None, None, None);
+                let (mut frames, mut last, mut longest) = (0, 0, 0);
+                for ms in 0..=1150 {
+                    if ms <= 1000 && ms % period == 0 {
+                        movement = Some(Viewport::new(1., ms as f64 + 1.).unwrap());
+                    }
+                    let mut drive = ms % u64::from(NAV_MS) == 0;
+                    if let Some((view, done)) = painting {
+                        if ms < done { continue; }
+                        painting = None;
+                        n.settled(view);
+                        exact = view;
+                        frames += 1;
+                        longest = longest.max(ms - last);
+                        last = ms;
+                        drive = true; // try the newest target immediately after painting
+                    }
+                    if let Some(target) = movement.take() {
+                        n.set_target(target, exact);
+                        drive = true;
+                    }
+                    if !drive && !pending.is_some_and(|(_, ready)| ms >= ready) { continue; }
+                    let Some(wanted) = n.next_frame(start + Duration::from_millis(ms)) else { continue };
+                    if let Some((sent, ready)) = pending {
+                        if ms < ready { continue; }
+                        pending = None;
+                        if sent == wanted {
+                            painting = Some((sent, ms + 4));
+                            continue;
+                        }
+                    }
+                    pending = Some((wanted, ms + round_trip));
+                }
+                eprintln!("movement={period}ms owner={round_trip}ms frames={frames} max_gap={longest}ms final={} at {last}ms", exact.scroll_y_pt());
+                assert!(frames >= 40 && longest <= 32, "navigation starved: {period}ms input, {round_trip}ms owner");
+                assert_eq!(exact, Viewport::new(1., 1001.).unwrap());
+                assert!(last <= 1060 && n.target.is_none() && n.request.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_newest_target_survives_until_display_or_cancellation() {
+        let mut n = Navigation::default();
+        let now = Instant::now();
+        let exact = Viewport::new(1., 0.).unwrap();
+        let a = Viewport::new(1., 1.).unwrap();
+        let b = Viewport::new(2., 4.).unwrap();
+        n.set_target(a, exact);
+        assert_eq!(n.next_frame(now), Some(a));
+        n.set_target(Viewport::new(1.5, 2.).unwrap(), exact);
+        n.set_target(b, exact);
+        assert_eq!(n.next_frame(now), Some(a));
+        n.settled(a);
+        assert_eq!(n.next_frame(now), None);
+        assert_eq!(n.next_frame(now + Duration::from_millis(NAV_MS.into())), Some(b));
+        n.cancel();
+        assert_eq!(n.next_frame(now + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn navigation_window_wake_cannot_post_after_detach() {
+        let window = WakeWindow::default();
+        window.attach(8);
+        let mut posted = vec![];
+        window.post(|id| posted.push(id));
+        window.detach();
+        window.post(|_| panic!("posted to a destroyed window"));
+        assert_eq!(posted, [8]);
+    }
 
     fn event(id: u32, phase: TouchPhase, x: f64, y: f64) -> Touch {
         Touch { id, phase, point: Point { x, y }, finger: true, time: 1000 }

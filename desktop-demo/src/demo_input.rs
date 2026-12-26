@@ -1,18 +1,20 @@
 //! Source-only translation for already retrieved ordinary input. No device opens/injection.
-use crate::demo_lifecycle::{Device, Kind, Packet, PenFailure, PenMessage, PenRead};
+use crate::demo_lifecycle::{read_pen_history, Device, Kind, Packet, PenFailure, PenMessage, PenRead};
 use crate::demo_view::ViewSample;
 use crate::tool::PenButtons;
 use crate::view_navigation::{Point, Touch, TouchPhase};
 use windows::Win32::Foundation::{HWND, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::Pointer::{
-    GetPointerPenInfo, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_CANCELED,
+    GetPointerPenInfo, GetPointerPenInfoHistory, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_CANCELED,
+    POINTER_FLAG_CAPTURECHANGED, POINTER_FLAG_NEW, POINTER_FLAG_UPDATE,
     POINTER_FLAG_CONFIDENCE, POINTER_FLAG_DOWN,
     POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageExtraInfo, MSG, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
-    PEN_MASK_PRESSURE, POINTER_INPUT_TYPE, POINTER_MESSAGE_FLAG_CANCELED, PT_MOUSE, PT_PEN,
+    PEN_MASK_PRESSURE, POINTER_INPUT_TYPE, POINTER_MESSAGE_FLAG_CANCELED, POINTER_MESSAGE_FLAG_INCONTACT,
+    PT_MOUSE, PT_PEN,
     PT_TOUCH, PT_TOUCHPAD, TOUCH_MASK_CONTACTAREA,
     WM_POINTERDOWN, WM_POINTERUP,
 };
@@ -79,14 +81,45 @@ pub fn touch(hwnd: HWND, msg: &MSG, palm_px: f64) -> Touch {
     }
 }
 
+/// Always obtain the ordinary packet first. Only an active drawing move can
+/// request additional geometry, and it cannot change the original read result.
+pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INPUT_TYPE>,
+    wants_history: impl FnOnce(Packet) -> bool) -> (PenRead, Vec<Packet>) {
+    let mut pen = POINTER_PEN_INFO::default();
+    let outcome = read_pen(hwnd, msg, verified_focus, kind, &mut pen);
+    let PenRead::Decoded(p) = outcome else { return (outcome, Vec::new()) };
+    let info = pen.pointerInfo;
+    if info.historyCount <= 1 || !wants_history(p) || pointer_flags(msg.wParam) & POINTER_MESSAGE_FLAG_INCONTACT == 0
+        || pen.penMask & PEN_MASK_PRESSURE == 0
+        || pen.penFlags != 0 || info.pointerFlags.0 & POINTER_FLAG_UPDATE.0 == 0
+        || info.pointerFlags.0 & (POINTER_FLAG_CAPTURECHANGED.0 | POINTER_FLAG_NEW.0) != 0
+        || info.ButtonChangeType.0 != 0
+    { return (outcome, Vec::new()); }
+    let history = read_pen_history(info.historyCount, |entries: &mut [POINTER_PEN_INFO]| {
+        let mut count = entries.len() as u32;
+        unsafe { GetPointerPenInfoHistory(info.pointerId, &mut count, Some(entries.as_mut_ptr())) }.ok()?;
+        Some(count)
+    }, |entry| {
+        // Same contact flags (including pointer buttons), no transition, real pressure.
+        if entry.pointerInfo.pointerFlags != info.pointerFlags || entry.pointerInfo.ButtonChangeType.0 != 0
+            || entry.penFlags != pen.penFlags || entry.penMask & PEN_MASK_PRESSURE == 0 { return None; }
+        match decode_pen(hwnd, msg, false, entry) { PenRead::Decoded(q) => Some(q), _ => None }
+    });
+    (outcome, history)
+}
+
 /// Keep conclusive non-pen and failed evidence distinct. No guessed source/ticks/geometry.
-pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INPUT_TYPE>) -> PenRead {
+fn read_pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INPUT_TYPE>, pen: &mut POINTER_PEN_INFO) -> PenRead {
     let id = pointer_id(msg.wParam);
     let Some(kind) = kind else { return PenRead::Failed(PenFailure::TypeUnverified) };
     if kind == PT_MOUSE || kind == PT_TOUCH || kind == PT_TOUCHPAD { return PenRead::KnownNonPen; }
     if kind != PT_PEN { return PenRead::Failed(PenFailure::TypeUnverified); }
-    let mut pen = POINTER_PEN_INFO::default();
-    if unsafe { GetPointerPenInfo(id, &mut pen) }.is_err() { return PenRead::Failed(PenFailure::DetailsUnavailable); }
+    if unsafe { GetPointerPenInfo(id, pen) }.is_err() { return PenRead::Failed(PenFailure::DetailsUnavailable); }
+    decode_pen(hwnd, msg, verified_focus, *pen)
+}
+
+fn decode_pen(hwnd: HWND, msg: &MSG, verified_focus: bool, pen: POINTER_PEN_INFO) -> PenRead {
+    let id = pointer_id(msg.wParam);
     let info = pen.pointerInfo;
     if info.pointerId != id || info.pointerType != PT_PEN || info.hwndTarget != hwnd
         || info.sourceDevice.0.is_null()

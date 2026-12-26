@@ -727,6 +727,29 @@ impl Port for BridgePort {
     }
 }
 
+// Only the desktop pump needs a wake lane. A late/duplicate wake must not accidentally
+// consume an ink, library or close reply outside the normal lifecycle dispatch.
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+pub(crate) trait NavigationReplies {
+    fn set_navigation_wake(&self, wake: impl Fn() + Send + Sync + 'static);
+    fn poll_navigation(&mut self) -> bool;
+}
+
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+impl NavigationReplies for BridgePort {
+    fn set_navigation_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.bridge.set_navigation_wake(wake);
+    }
+
+    fn poll_navigation(&mut self) -> bool {
+        if !matches!(self.work, Work::Idle) || !self.bridge.preparing_view() { return false; }
+        let update = self.bridge.poll();
+        let prepared = matches!(update, Update::PreparedView(..));
+        self.settle_reply(update);
+        prepared
+    }
+}
+
 impl DesktopPort for BridgePort {
     fn failed(&self) -> bool { self.failed }
     fn lasso(&self, generation: u64, path: &[(f32, f32)]) -> Result<Option<crate::demo_view::Selection>, TryError> {

@@ -750,3 +750,338 @@ fn loss_button_needs_a_fresh_idle_hit_and_matches_escape_even_during_close() {
         assert_eq!(t.life.transport().calls, 0);
     }
 }
+
+mod pen_history {
+    use super::*;
+
+    fn at(mut p: Packet, x: f64, y: f64) -> Packet {
+        p.point = Some(ViewSample { x, y, pressure: 0.5 });
+        p
+    }
+
+    // Windows returns newest first. Only the envelope queue time is shared.
+    fn arc() -> (Packet, [Packet; 4]) {
+        let down = at(pen(Kind::Down, 10, 10, 100), 0., 20.);
+        let history = [(14, 40., 20.), (13, 35., 7.), (12, 20., 0.), (11, 5., 7.)].map(|(tick, x, y)| {
+            let mut p = at(pen(Kind::Move, 14, tick, 90 + u64::from(tick)), x, y);
+            p.frame = tick;
+            p
+        });
+        (down, history)
+    }
+
+    fn begin(down: Packet) -> Trace {
+        let mut t = Trace::new();
+        t.paint();
+        t.event(down);
+        assert_eq!(t.life.bound(), Some(PEN));
+        t
+    }
+
+    fn batch(t: &mut Trace, current: Packet, history: &[Packet]) {
+        t.life.pen_batch(envelope(Kind::Move, current.queued_ms), PenRead::Decoded(current),
+            PenDownVeto::default(), Surface::Canvas, history);
+    }
+
+    fn result(down: Packet, current: Packet, history: &[Packet]) -> Vec<crate::ink::Sample> {
+        let mut t = begin(down);
+        t.life.pump_before(Before::default());
+        batch(&mut t, current, history);
+        // A second packet, even a failed read, cannot be consumed by this dispatch.
+        t.life.pen_retrieved(envelope(Kind::Move, current.queued_ms), PenRead::Failed(PenFailure::Cancelled));
+        t.life.pump_after(After::default());
+        t.event(pen(Kind::Up, current.queued_ms.wrapping_add(1), current.input_ms.wrapping_add(1),
+            if current.counter == 0 { 0 } else { current.counter + 1 }));
+        assert_eq!(t.life.loss_reason(), None);
+        assert_eq!(t.life.transport().submitted.len(), 1);
+        samples(&t.life).to_vec()
+    }
+
+    #[test]
+    fn fast_arc_is_one_ordered_batch_with_one_authoritative_endpoint() {
+        let (down, h) = arc();
+        let read = read_pen_history(4, |buf: &mut [usize]| {
+            buf[..4].copy_from_slice(&[0, 1, 2, 3]); Some(4)
+        }, |i| Some(h[i]));
+        let points = result(down, h[0], &read);
+        assert_eq!(points.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>(),
+            [(0., 20.), (5., 7.), (20., 0.), (35., 7.), (40., 20.)]);
+        assert_eq!(result(down, h[0], &[]).len(), 2);
+    }
+
+    // A long merged move with two straight runs and one bend in the middle.
+    fn long_bend(count: u32) -> (Packet, Vec<Packet>) {
+        let middle = count / 2;
+        let down = at(pen(Kind::Down, 10, 10, 100), 0., f64::from(middle));
+        let h = read_pen_history(count, |buf: &mut [u32]| {
+            assert_eq!(buf.len(), 65); // Includes the spare slot for detecting truncation.
+            for (slot, x) in buf.iter_mut().zip((1..=count).rev()) { *slot = x; }
+            Some(count)
+        }, |x| {
+            let mut p = pen(Kind::Move, 10 + count, 10 + x, 100 + u64::from(x));
+            p.frame = 10 + x;
+            Some(at(p, f64::from(x), f64::from(x.abs_diff(middle))))
+        });
+        (down, h)
+    }
+
+    #[test]
+    fn extended_history_accepts_exact_reads_but_not_truncation_at_the_limit() {
+        for count in [17, 64] {
+            let (down, h) = long_bend(count);
+            assert_eq!(h.len(), count as usize);
+            let points = result(down, h[0], &h);
+            assert_eq!(points.iter().map(|q| q.x).collect::<Vec<_>>(), [0., (count / 2) as f32, count as f32]);
+        }
+        let (down, h) = long_bend(64);
+        let too_many = read_pen_history(64, |_: &mut [u32]| Some(65), |_| panic!("must not decode a prefix"));
+        assert_eq!(result(down, h[0], &too_many), result(down, h[0], &[]));
+    }
+
+    #[test]
+    fn invalid_or_failed_reads_never_replay_a_prefix() {
+        let (down, h) = arc();
+        let single = result(down, h[0], &[]);
+        for count in [0, 1, 65, u32::MAX] {
+            assert!(read_pen_history(count, |_: &mut [u8]| panic!("must not read"), |_| None).is_empty());
+        }
+        for count in [None, Some(0), Some(3), Some(5)] {
+            let read = read_pen_history(4, |_: &mut [u8]| count, |_| Some(h[0]));
+            assert!(read.is_empty());
+            assert_eq!(result(down, h[0], &read), single);
+        }
+        // A failed native decode (e.g. cancelled flag, wrong HWND, missing pressure
+        // mask or failed mapping) invalidates all the other entries too.
+        for bad in 0..4 {
+            let read = read_pen_history(4, |buf: &mut [usize]| {
+                buf[..4].copy_from_slice(&[0, 1, 2, 3]); Some(4)
+            }, |i| (i != bad).then_some(h[i]));
+            assert!(read.is_empty());
+            assert_eq!(result(down, h[0], &read), single);
+        }
+    }
+
+    #[test]
+    fn mismatches_or_overlap_keep_only_the_ordinary_result() {
+        let (down, h) = arc();
+        let single = result(down, h[0], &[]);
+        let faults: &[fn(&mut [Packet; 4])] = &[
+            |h| h.swap(1, 2), |h| h[1] = h[2], |h| h[0].frame += 1,
+            |h| h[0].point.as_mut().unwrap().y += 1., |h| h[3].kind = Kind::Down,
+            |h| h[1].kind = Kind::Up, |h| h[1].queued_ms -= 1,
+            |h| h[1].point = None, |h| h[1].buttons.barrel = true, |h| h[1].buttons.eraser = true,
+            |h| h[2].device = Device::Pen { id: 8, native_device: 91 },
+            |h| h[2].device = Device::Pen { id: 9, native_device: 90 },
+            |h| h[2].point.as_mut().unwrap().pressure = f32::NAN,
+            |h| h[2].point.as_mut().unwrap().pressure = 1.01,
+            |h| h[2].point.as_mut().unwrap().y = 1_000_001.,
+            |h| h[3].counter = 100, |h| h[3].input_ms = 9, |h| h[1].counter = 0,
+            |h| h[1].counter = u64::MAX, |h| h[1].input_ms = 15,
+        ];
+        for (i, fault) in faults.iter().enumerate() {
+            let mut bad = h;
+            fault(&mut bad);
+            assert_eq!(result(down, h[0], &bad), single, "fault {i}");
+        }
+        let mut t = begin(down);
+        t.event(h[3]); // The oldest history entry has already been accepted.
+        t.life.pump_before(Before::default());
+        batch(&mut t, h[0], &h);
+        t.life.pump_after(After::default());
+        assert_eq!(t.life.preview().unwrap().samples.iter().map(|q| q.x).collect::<Vec<_>>(), [0., 5., 40.]);
+    }
+
+    #[test]
+    fn wrapping_time_and_tied_ticks_need_unambiguous_native_order() {
+        let (mut down, mut h) = arc();
+        for p in h.iter_mut().chain([&mut down]) {
+            p.queued_ms = p.queued_ms.wrapping_sub(12);
+            p.input_ms = p.input_ms.wrapping_sub(12);
+            p.frame = p.frame.wrapping_sub(12);
+        }
+        assert_eq!(result(down, h[0], &h).len(), 5);
+        let mut tied = h;
+        for p in &mut tied { p.input_ms = down.input_ms; }
+        assert_eq!(result(down, tied[0], &tied).len(), 5);
+        down.counter = 0;
+        for p in &mut h { p.counter = 0; }
+        assert_eq!(result(down, h[0], &h).len(), 5);
+        h[1].input_ms = h[2].input_ms;
+        assert_eq!(result(down, h[0], &h).len(), 2);
+    }
+
+    #[test]
+    fn validated_panel_crossing_cancels_but_untrusted_crossing_cannot() {
+        use crate::demo_ui::{Geometry, Metrics};
+        let geometry = Geometry::new(Metrics::new(192), 2400, 1700).unwrap();
+        let (down, mut h) = arc();
+        for p in &mut h {
+            let q = p.point.as_mut().unwrap();
+            q.x += f64::from(geometry.canvas.x);
+            if p.frame == 12 { q.x = f64::from(geometry.canvas.x) - 1.; }
+            geometry.to_canvas(q);
+        }
+        let mut t = begin(down);
+        t.life.pump_before(Before::default());
+        batch(&mut t, h[0], &h);
+        t.life.pump_after(After::default());
+        assert_eq!(t.life.loss_reason(), Some(Loss::Contact));
+        assert!(t.life.preview().is_none() && t.life.transport().submitted.is_empty());
+        h[1].buttons.barrel = true; // Later in time: no partial panel effect either.
+        assert_eq!(result(down, h[0], &h).len(), 2);
+    }
+
+    #[test]
+    fn loss_or_cancel_wins_and_tools_do_not_request_history() {
+        let (down, h) = arc();
+        for lost in [true, false] {
+            let mut t = begin(down);
+            assert!(t.life.wants_pen_history(h[0]));
+            assert!(!t.life.wants_pen_history(down));
+            assert!(!t.life.wants_pen_history(pen(Kind::Up, 15, 15, 105)));
+            t.life.pump_before(Before::default());
+            if lost { t.life.during_dispatch(false, true); }
+            let outcome = if lost { PenRead::Decoded(h[0]) } else { PenRead::Failed(PenFailure::Cancelled) };
+            t.life.pen_batch(envelope(Kind::Move, 14), outcome, PenDownVeto::default(), Surface::Canvas, &h);
+            t.life.pump_after(After::default());
+            assert_eq!(t.life.loss_reason(), Some(if lost { Loss::Contact } else { Loss::PenEvidence }));
+            assert!(t.life.preview().is_none() && t.life.transport().submitted.is_empty());
+        }
+        for barrel in [true, false] {
+            let mut tool = down;
+            tool.buttons = PenButtons { barrel, eraser: !barrel };
+            let t = begin(tool);
+            assert!(!t.life.wants_pen_history(h[0]));
+        }
+    }
+
+    #[test]
+    fn half_draft_stops_reads_and_all_ordinary_points_still_fit() {
+        use crate::demo_view::MAX_DRAFT_SAMPLES;
+        let (down, h) = long_bend(40);
+        assert_eq!(h.len(), 40);
+        let mut t = begin(down);
+        t.life.pump_before(Before::default());
+        batch(&mut t, h[0], &h);
+        t.life.pump_after(After::default());
+        let preview = &t.life.preview().unwrap().samples;
+        assert_eq!(preview.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>(), [(0., 20.), (20., 0.), (40., 20.)]);
+        for i in 2..MAX_DRAFT_SAMPLES {
+            let tick = i as u32 + 49;
+            let p = at(pen(Kind::Move, tick, tick, u64::from(tick) + 90), i as f64 + 40., 20.);
+            let n = t.life.preview().unwrap().samples.len();
+            assert_eq!(t.life.wants_pen_history(p), n < MAX_DRAFT_SAMPLES / 2);
+            t.event(p);
+        }
+        t.event(pen(Kind::Up, 5000, 5000, 5100));
+        let points = samples(&t.life);
+        assert_eq!(points.len(), MAX_DRAFT_SAMPLES);
+        assert_eq!((points[0].x, points[1].x), (0., 40.));
+        assert!(points.iter().enumerate().skip(2).all(|(i, q)| q.x == i as f32 + 40.));
+    }
+
+    #[test]
+    fn thinning_preserves_bends_pressure_and_reversals_not_repeats() {
+        let (down, mut h) = arc();
+        for q in &mut h { q.point.as_mut().unwrap().y = 20.; }
+        assert_eq!(result(down, h[0], &h).len(), 2);
+        h[2].point.as_mut().unwrap().y = 20.5;
+        assert_eq!(result(down, h[0], &h).len(), 2);
+        h[2].point.as_mut().unwrap().y = 20.51;
+        assert_eq!(result(down, h[0], &h).len(), 3);
+        h[2].point.as_mut().unwrap().y = 20.;
+        h[2].point.as_mut().unwrap().pressure = 0.8;
+        assert!(result(down, h[0], &h).iter().any(|q| q.p == 0.8));
+        h[2].point = h[0].point;
+        h[1].point = h[0].point;
+        h[3].point = down.point;
+        assert_eq!(result(down, h[0], &h).len(), 2);
+        h[2].point.as_mut().unwrap().x = 50.;
+        assert_eq!(result(down, h[0], &h)[1].x, 50.);
+    }
+}
+
+#[test]
+fn navigation_copy_vetoes_only_the_queued_start_and_not_the_next_stroke() {
+    // Same exact paint receipt in both cases. The only difference is whether the
+    // raw Down was visible in the queue at the end of the synchronous copy.
+    for device in [PEN, Device::Mouse] {
+        for erase in [false, true] {
+            for during_copy in [false, true] {
+                let mut t = Trace::new();
+                t.paint();
+                let viewport = Viewport::with_offset(2., 20., 31.).unwrap();
+                assert!(t.life.set_viewport(viewport));
+                let (tag, receipt) = probe(&mut t, 3);
+                let mut queued = CopyDowns::default();
+                if during_copy {
+                    if device == PEN { queued.pointer = Some(envelope(Kind::Down, 10)); }
+                    else { queued.mouse = Some(10); }
+                }
+                assert!(t.life.settle_navigation_paint(tag, receipt));
+                t.life.eraser.selected = erase && device == Device::Mouse;
+                let start = |t: &mut Trace, queued: &mut CopyDowns, ms| {
+                    t.life.pump_before(Before::default());
+                    if device == PEN {
+                        let raw = envelope(Kind::Down, ms);
+                        let candidate = PenDownVeto::for_retrieval(raw, true);
+                        let mut p = pen(Kind::Down, ms, ms, ms.into());
+                        p.buttons.eraser = erase;
+                        if !queued.take_pointer(raw) || !t.life.veto_copy_start(ms, Surface::Canvas) {
+                            t.life.pen_retrieved_candidate(raw, PenRead::Decoded(p), candidate);
+                        }
+                    } else if !queued.take_mouse(ms) || !t.life.veto_copy_start(ms, Surface::Canvas) {
+                        t.life.packet(mouse(Kind::Down, ms, 8., true));
+                    }
+                    t.life.pump_after(After::default());
+                };
+                start(&mut t, &mut queued, 10);
+                if during_copy {
+                    assert!(t.life.is_current() && t.life.bound().is_none() && t.life.preview().is_none());
+                    assert_eq!(t.life.missed(), Some(Missed::FrameNotReady));
+                    assert_eq!(t.life.window_title("", "", "").matches("Stroke missed.").count(), 1);
+                    if device == PEN { t.event(pen(Kind::Up, 11, 11, 11)); }
+                    else { t.event(mouse(Kind::Up, 11, 8., false)); }
+                    assert!(t.life.pending().is_none() && t.life.transport().submitted.is_empty());
+                    assert_eq!(t.life.lost_strokes(), 0);
+                    assert!(queued == CopyDowns::default());
+                    start(&mut t, &mut queued, 12);
+                }
+                assert_eq!(t.life.bound(), Some(device));
+                assert_eq!(t.life.missed(), None);
+                assert_eq!(t.life.editing_overlay(), erase);
+                let sample = t.life.preview().unwrap().samples[0];
+                let y = if device == PEN { 7. } else { 5. };
+                assert_eq!((sample.x, sample.y), viewport.to_page(8., y).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn navigation_copy_marks_are_exact_single_use_and_expire_with_the_event() {
+    let raw = envelope(Kind::Down, u32::MAX);
+    let marks = CopyDowns { pointer: Some(raw), mouse: Some(0) };
+    let mut q = marks;
+    assert!(!q.take_pointer(PenMessage { id: 9, ..raw }));
+    assert!(!q.take_pointer(raw)); // first Down consumed the pointer slot even on mismatch
+    assert!(q.take_mouse(0) && !q.take_mouse(0));
+    q = marks;
+    assert!(!q.take_pointer(envelope(Kind::Down, 0))); // same ID, later queue time
+    assert!(!q.take_mouse(1));
+    q = marks;
+    q.retain(marks); // unrelated pump turn with both events still queued
+    assert!(q.take_pointer(raw) && !q.take_pointer(raw));
+    q = marks;
+    q.retain(CopyDowns::default()); // event disappeared on cancellation, capture loss or switch
+    assert!(!q.take_pointer(raw) && !q.take_mouse(0));
+    q = marks;
+    q.retain(CopyDowns { pointer: Some(PenMessage { id: 9, ..raw }), mouse: Some(1) });
+    assert!(q == CopyDowns::default()); // no replacement inherits either mark
+    let mut t = Trace::new();
+    t.paint();
+    t.life.pump_before(Before::default());
+    assert!(!t.life.veto_copy_start(12, Surface::Controls(None)));
+    assert_eq!(t.life.missed(), None);
+    t.life.pump_after(After::default());
+}

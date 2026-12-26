@@ -116,6 +116,8 @@ impl LateGuidePatch {
 }
 
 pub struct Bitmap {
+    // Only an unadorned native render can supply rows to the same committed page.
+    scroll: Option<(Viewport, Look, GuideRows)>,
     layout: Layout,
     bytes: Vec<u8>,
     ink_rows: GuideRows,
@@ -130,16 +132,47 @@ impl Bitmap {
     fn new(layout: Layout) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         overwrite_size(&mut bytes, layout.bytes)?;
-        Ok(Self { layout, bytes, ink_rows: GuideRows::default() })
+        Ok(Self { layout, bytes, scroll: None, ink_rows: GuideRows::default() })
     }
 
     fn resize(&mut self, layout: Layout) -> Result<(), Error> {
         overwrite_size(&mut self.bytes, layout.bytes)?;
+        self.scroll = None;
         self.layout = layout;
         Ok(())
     }
 
+    // If any paper, scale, horizontal origin, phase or guide differs in the overlap,
+    // the same visible rows need not have the same pixels. Fall back to the full raster.
+    fn scroll_strip(&self, layout: Layout, old: Viewport, view: Viewport, paper: Look,
+        rows: &GuideRows,
+    ) -> Option<Range<usize>> {
+        let (base, look, ends) = self.scroll.as_ref()?;
+        if self.layout != layout || *base != old || *look != paper || old.scale() != view.scale()
+            || old.scroll_x_pt() != view.scroll_x_pt() { return None; }
+        let (a, b) = (RowOrigin::new(old), RowOrigin::new(view));
+        let h = layout.h as usize;
+        let step = a.row.abs_diff(b.row);
+        // Long jumps are better served by the existing parallel full raster.
+        if a.phase != b.phase || step == 0 || step > h / 4 { return None; }
+        let (src, dst, strip) = if b.row > a.row { (step, 0, h - step..h) } else { (0, step, 0..step) };
+        (0..h - step).all(|i| ends.contains(src + i) == rows.contains(dst + i)).then_some(strip)
+    }
+
+    fn copy_overlap(&self, target: &mut Self, strip: Range<usize>) {
+        let n = self.height() as usize - strip.len();
+        let (src, dst) = if strip.start == 0 { (0, strip.len()) } else { (strip.len(), 0) };
+        let stride = self.stride();
+        target.bytes[dst * stride..(dst + n) * stride]
+            .copy_from_slice(&self.bytes[src * stride..(src + n) * stride]);
+        target.ink_rows = GuideRows::default();
+        for i in 0..n {
+            if self.ink_rows.contains(src + i) { target.ink_rows.insert(dst + i); }
+        }
+    }
+
     fn page_ends(&mut self, rows: &GuideRows) {
+        self.scroll = None;
         let stride = self.layout.stride;
         let height = self.height() as usize;
         for y in rows.iter().take_while(|y| *y < height) {
@@ -223,9 +256,10 @@ impl Band<'_> {
         let columns: Vec<usize> = if self.paper.lines == Lines::Grid {
             (0..w as usize).filter(|&x| on_rule(view.scroll_x_pt(), x)).collect()
         } else { Vec::new() };
+        let origin = RowOrigin::new(view);
         for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + y;
-            let ruled = self.paper.lines != Lines::Blank && on_rule(view.scroll_y_pt(), y);
+            let ruled = self.paper.lines != Lines::Blank && on_rule(origin.phase / scale, origin.row + y);
             let line_color = if ruled { rule } else { paper };
             let pixels = row.as_chunks_mut::<4>().0;
             pixels.fill(line_color);
@@ -315,7 +349,7 @@ impl Band<'_> {
             // The same charged row walker marks a conservative footprint, without touching
             // ink geometry, blending, or spending a second pass over committed samples.
             if !cols.is_empty() { self.ink_rows.insert(y); }
-            let center_y = y as f64 + 0.5;
+            let center_y = (a.row + y) as f64 + 0.5;
             let row = (y - self.rows.start) * self.layout.w as usize;
             let py = center_y - a.y;
             let inside = |x: usize| {
@@ -366,13 +400,14 @@ fn segment_rows_in(
 ) -> Result<(), Error> {
     let r = a.r.max(b.r);
     if pixels(a.x.min(b.x) - r, a.x.max(b.x) + r, layout.w).is_empty() { return Ok(()); }
-    let mut rows = pixels(a.y.min(b.y) - r, a.y.max(b.y) + r, layout.h);
+    let extent = pixels(a.y.min(b.y) - r, a.y.max(b.y) + r, a.row as u32 + layout.h);
+    let mut rows = extent.start.saturating_sub(a.row)..extent.end.saturating_sub(a.row);
     rows.start = rows.start.max(band.start);
     rows.end = rows.end.min(band.end);
     spend(work, rows.len())?;
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     for y in rows {
-        let center_y = y as f64 + 0.5;
+        let center_y = (a.row + y) as f64 + 0.5;
         // A disk meeting this row must have its center within r of the row. Project that
         // interval onto x before clipping and walking pixels, even for long diagonal strokes.
         let (x0, x1) = if dy != 0.0 {
@@ -467,8 +502,20 @@ fn spend(work: &mut usize, amount: usize) -> Result<(), Error> {
     Ok(())
 }
 
+// Do the vertical pixel tests in absolute page rows. (point - scroll) * scale can
+// straddle a binary coverage tie after a whole-pixel scroll. Separate the integer
+// translation from the fractional phase, including in the full raster and preflight.
+// Viewport bounds guarantee row <= 2^30, so adding a canvas height fits in u32.
+struct RowOrigin { row: usize, phase: f64 }
+impl RowOrigin {
+    fn new(view: Viewport) -> Self {
+        let pixels = view.scroll_y_pt() * view.scale();
+        Self { row: pixels as usize, phase: pixels.fract() }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-struct Dot { x: f64, y: f64, r: f64 }
+struct Dot { x: f64, y: f64, r: f64, row: usize }
 
 impl Dot {
     fn checked(view: Viewport, stroke: &Stroke, sample: &Sample, committing: bool) -> Result<Self, Error> {
@@ -478,7 +525,7 @@ impl Dot {
         let project = |p: &Sample| view.to_view(p.x, p.y).map_err(|_| Error::InvalidStroke);
         let raw = project(sample)?;
         let mut stored = *sample;
-        let (x, y) = if stroke.highlighter || committing {
+        let (x, _) = if stroke.highlighter || committing {
             // V4 quantizes on commit. Draw the marker on that same grid without changing the
             // borrowed samples or letting quantization sanitize invalid input.
             quantize(&mut stored);
@@ -488,7 +535,9 @@ impl Dot {
         };
         let pressure = if committing { stored.p } else { sample.p };
         let r = (f64::from(radius(stroke, pressure)) * view.scale()).max(MIN_PIXEL_RADIUS);
-        Ok(Self { x, y, r })
+        let origin = RowOrigin::new(view);
+        let y = f64::from(stored.y) * view.scale() - origin.phase;
+        Ok(Self { x, y, r, row: origin.row })
     }
 }
 
@@ -642,6 +691,7 @@ impl Renderer {
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     pub(crate) fn selection_box(&mut self, view: Viewport, r: nightink::model::Rect, px_per_dip: f64) {
         let Some(b) = self.front.as_mut() else { return };
+        b.scroll = None;
         let (Ok((x0, y0)), Ok((x1, y1))) = (view.to_view(r.x0, r.y0), view.to_view(r.x1, r.y1)) else { return };
         let (x0, x1) = (x0.round() as i32, x1.round() as i32);
         let (y0, y1) = (y0.round() as i32, y1.round() as i32);
@@ -729,6 +779,15 @@ impl Renderer {
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
         rows: &GuideRows,
     ) -> Result<usize, Error> {
+        self.prepare(width, height, view, committed, overlay, rows, None)
+    }
+
+    /// Only the exact navigation path may supply `previous`: the bridge guarantees
+    /// the same presented, immutable page, including its padded visibility query.
+    fn prepare(
+        &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
+        rows: &GuideRows, previous: Option<Viewport>,
+    ) -> Result<usize, Error> {
         let layout = Layout::checked(width, height)?;
         check_counts(committed, overlay, false)?;
         let strokes = || committed.iter().copied().chain(overlay);
@@ -739,13 +798,31 @@ impl Renderer {
         };
         match plan {
             RasterPlan::Native { budget, used } => {
+                let plain = overlay.is_none() && self.images.is_empty();
+                // Admission above is for the entire target, never just the revealed strip.
+                if plain {
+                    if let (Some(old), Some(source)) = (previous, self.front.as_ref()) {
+                        if let Some(strip) = source.scroll_strip(layout, old, view, self.paper, rows) {
+                            let range = strip.start * layout.stride..strip.end * layout.stride;
+                            let mask = Self::mask(&mut self.coverage, range.len(), strokes().any(|s| s.highlighter))?;
+                            source.copy_overlap(target, strip.clone());
+                            let mut band = Band { layout, paper: self.paper, rows: strip,
+                                bytes: &mut target.bytes[range], ink_rows: &mut target.ink_rows };
+                            let work = band.draw(view, &[], strokes(), mask, budget, rows, None)?;
+                            target.scroll = Some((view, self.paper, rows.clone()));
+                            return Ok(work);
+                        }
+                    }
+                }
                 // Small writing updates stay serial; only fan out when admission has
                 // estimated at least a million candidate pixels and rows.
                 let bands = if used >= 1024 * 1024 {
                     thread::available_parallelism().map_or(1, |n| n.get().min(MAX_BANDS))
                 } else { 1 };
                 let cached = PictureLayer::prepare(&mut self.background, layout, view, self.paper, rows, &self.images);
-                Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper, &self.images, cached)
+                let work = Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper, &self.images, cached)?;
+                if plain { target.scroll = Some((view, self.paper, rows.clone())); }
+                Ok(work)
             }
             RasterPlan::Legacy(legacy, legacy_view) => {
                 self.background = None;
@@ -764,19 +841,29 @@ impl Renderer {
         }
     }
 
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn raster_navigation(&mut self, width: u32, height: u32, old: Viewport, view: Viewport,
+        committed: &[&Stroke], rows: &GuideRows,
+    ) -> Result<usize, Error> {
+        self.prepare(width, height, view, committed, None, rows, Some(old))
+    }
+
+    fn mask(coverage: &mut Vec<CoverageWord>, bytes: usize, needed: bool) -> Result<&mut [CoverageWord], Error> {
+        // At most 3 MiB on 64-bit. Initialize only for marker frames, including retries.
+        if !needed { return Ok(&mut []); }
+        let len = (bytes / 4).div_ceil(COVERAGE_BITS);
+        coverage.try_reserve_exact(len.saturating_sub(coverage.len())).map_err(|_| Error::Allocation)?;
+        coverage.resize(len, CoverageWord::default());
+        Ok(coverage)
+    }
+
     fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
         strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, paper: Look, images: &[PlacedImage],
         cached: Option<&Bitmap>,
     ) -> Result<usize, Error> {
         let layout = target.layout;
         target.ink_rows = cached.map_or_else(GuideRows::default, |b| b.ink_rows.clone());
-        // At most 3 MiB on 64-bit. Initialize only for marker frames, including retries.
-        let mask: &mut [CoverageWord] = if strokes.clone().any(|s| s.highlighter) {
-            let len = (layout.bytes / 4).div_ceil(COVERAGE_BITS);
-            coverage.try_reserve_exact(len.saturating_sub(coverage.len())).map_err(|_| Error::Allocation)?;
-            coverage.resize(len, CoverageWord::default());
-            coverage
-        } else { &mut [] };
+        let mask = Self::mask(coverage, layout.bytes, strokes.clone().any(|s| s.highlighter))?;
         if bands > 1 {
             // A multiple of 64 rows never splits a coverage word, even on odd widths.
             let height = (layout.h as usize).div_ceil(bands).next_multiple_of(COVERAGE_BITS);
@@ -844,6 +931,109 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_moves_exact_rows_in_both_directions_at_several_zoom_levels() {
+        let path = [pt(15.25, 16., 0.1), pt(77., 32., 0.7), pt(11., 125., 1.), pt(100., 112., 0.5)];
+        let line = pen(&path, 3.25);
+        let wash = marker(&path, 11., [16, 102, 207]);
+        let dot = marker(&[pt(45., 31.5, 0.5)], 7., [200, 150, 43]);
+        let ink = [&line, &wash, &dot];
+        let (w, h) = (177, 139);
+        let layout = Layout::checked(w, h).unwrap();
+        for (scale, offset) in [(1., 0.5), (1.25, 0.), (8. / 3., 0.), (4., 0.25)] {
+            for lines in [Lines::Ruled, Lines::Grid, Lines::Blank] {
+                let mut r = Renderer::default();
+                let mut full = Renderer::default();
+                r.paper.lines = lines;
+                full.paper = r.paper;
+                let at = |y: usize| Viewport::with_offset(scale, 3.125, (y as f64 + offset) / scale).unwrap();
+                let ends = |y: usize| {
+                    let mut rows = GuideRows::default();
+                    for i in [31usize, 97, 158, 204] {
+                        if (y..y + h as usize).contains(&i) { rows.insert(i - y); }
+                    }
+                    rows
+                };
+                let mut old = at(0);
+                r.render_with_rows(w, h, old, &ink, None, &ends(0)).unwrap();
+                let mut moved = 0;
+                for y in (1..=31).chain([49, 80, 95, 190, 66, 32]).chain((0..32).rev()) {
+                    let (view, rows) = (at(y), ends(y));
+                    let source = r.front().unwrap();
+                    let strip = source.scroll_strip(layout, old, view, r.paper, &rows);
+                    if strip.is_some() { moved += 1; }
+                    let original = source.bytes.clone();
+                    let work = r.raster_navigation(w, h, old, view, &ink, &rows).unwrap();
+                    assert_eq!(r.front().unwrap().bytes(), original); // not published during preparation
+                    if moved == 1 { assert!(work < candidate_work(layout, view, &ink)); }
+                    r.publish_prepared();
+                    full.render_with_rows(w, h, view, &ink, None, &rows).unwrap();
+                    let (a, b) = (r.front().unwrap(), full.front().unwrap());
+                    assert!(a.bytes == b.bytes, "{scale}x {lines:?} y={y} strip={strip:?}");
+                    assert_eq!(a.ink_rows, b.ink_rows);
+                    old = view;
+                }
+                assert!(moved >= 60, "{scale}x: {moved} strips");
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_replays_entering_edge_strokes_and_checks_whole_frame_limits() {
+        let mut r = Renderer::default();
+        let mut full = Renderer::default();
+        let top = pen(&[pt(12., 1., 0.5)], 2.);
+        let bottom = marker(&[pt(50., 110., 0.5)], 9., INK);
+        let crossing = pen(&[pt(12., 26., 0.5), pt(70., 120., 0.5)], 2.);
+        let mut old = view(0.);
+        r.render(113, 100, old, &[&top, &crossing], None).unwrap();
+        for (next, edge) in [(view(20.), &bottom), (view(0.), &top)] {
+            r.raster_navigation(113, 100, old, next, &[edge, &crossing], &GuideRows::default()).unwrap();
+            r.publish_prepared();
+            full.render(113, 100, next, &[edge, &crossing], None).unwrap();
+            assert_eq!(r.front().unwrap().bytes(), full.front().unwrap().bytes());
+            old = next;
+        }
+        // The short strip fits on its own; its work plus the retained rows exceeds the budget.
+        let retained = marker(&vec![pt(50., 85., 0.5); 2000], 130., INK);
+        let entering = marker(&vec![pt(50., 170., 0.5); MAX_DRAFT_SAMPLES], 130., INK);
+        r.render(113, 100, old, &[&retained], None).unwrap();
+        let original = r.front().unwrap().bytes.clone();
+        check_committed_frame(113, 20, view(100.), &[&retained, &entering]).unwrap();
+        assert_eq!(r.raster_navigation(113, 100, old, view(20.), &[&retained, &entering], &GuideRows::default()),
+            Err(Error::WorkLimit));
+        assert_eq!(r.front().unwrap().bytes(), original);
+    }
+
+    #[test]
+    fn scrolling_redraws_fractional_zoom_selection_and_changed_guide_layers() {
+        let (w, h) = (127, 93);
+        let layout = Layout::checked(w, h).unwrap();
+        let mut r = Renderer::default();
+        let mut full = Renderer::default();
+        let mark = marker(&[pt(52., 32., 0.2)], 17., INK);
+        let ink = [&mark];
+        let mut rows = GuideRows::default();
+        let mut old = view(0.);
+        r.render(w, h, old, &ink, None).unwrap();
+        for (i, next) in [view(0.25), view(2.25), view(3.25), view(4.25), DEFAULT(2., 4.25).unwrap(),
+            Viewport::with_offset(2., 1., 5.25).unwrap(), view(1234.)].into_iter().enumerate()
+        {
+            match i {
+                1 => r.selection_box(old, Rect::new((4., 5.), (62., 35.)), 2.),
+                2 => rows.insert(30), // changed under the marker
+                3 => { rows.insert(3); r.commit_late_guides(&rows); }
+                _ => {}
+            }
+            assert!(r.front().unwrap().scroll_strip(layout, old, next, r.paper, &rows).is_none());
+            r.raster_navigation(w, h, old, next, &ink, &rows).unwrap();
+            r.publish_prepared();
+            full.render_with_rows(w, h, next, &ink, None, &rows).unwrap();
+            assert_eq!(r.front().unwrap().bytes(), full.front().unwrap().bytes());
+            old = next;
+        }
+    }
+
+    #[test]
     fn selection_is_dashed_clipped_and_disappears_on_fresh_raster() {
         let mut r = Renderer::default();
         let draw = |r: &mut Renderer| r.render(80, 60, view(0.), &[], None).unwrap();
@@ -878,6 +1068,13 @@ mod tests {
         let line = pen(&[pt(70., 50., 0.5)], 5.);
         let mut r = Renderer::default();
         r.images.push(image);
+        r.render(113, 225, view(0.), &[&mark, &line], None).unwrap();
+        assert!(r.front().unwrap().scroll.is_none());
+        r.raster_navigation(113, 225, view(0.), view(10.), &[&mark, &line], &GuideRows::default()).unwrap();
+        r.publish_prepared();
+        let shifted = r.front().unwrap().bytes.clone();
+        r.render(113, 225, view(10.), &[&mark, &line], None).unwrap();
+        assert_eq!(shifted, r.front().unwrap().bytes());
         r.render(113, 225, view(0.), &[&mark], Some(&line)).unwrap();
         assert_eq!(pixel(&r, 50, 50), [65, 85, 134, 0]);
         assert_eq!(pixel(&r, 70, 50), bgrx(INK));
@@ -1015,7 +1212,7 @@ mod tests {
                         segment_rows(layout, a, b, &mut work, |y, cols| {
                             if !cols.is_empty() { frame.ink_rows.insert(y); }
                             for x in cols {
-                                let (px, py) = (x as f64 + 0.5 - a.x, y as f64 + 0.5 - a.y);
+                                let (px, py) = (x as f64 + 0.5 - a.x, (a.row + y) as f64 + 0.5 - a.y);
                                 let covers = |t: f64| {
                                     let (x, y, r) = (px - t * dx, py - t * dy, a.r + t * dr);
                                     x * x + y * y <= r * r
@@ -1151,6 +1348,48 @@ mod tests {
         }).collect()
     }
 
+    fn highlighted_handwriting() -> Vec<Stroke> {
+        let mut dense = handwriting(360, 85);
+        for i in 0..10 {
+            let row = (0..85).map(|j| pt(43.0 + 11.5 * j as f32, 51.0 + 63.0 * i as f32, 0.5)).collect::<Vec<_>>();
+            dense.push(marker(&row, crate::ink::mm_to_pt(18.0), [67, 128, 45]));
+        }
+        dense
+    }
+
+    fn short_strokes(count: usize, n: usize) -> Vec<Stroke> {
+        (0..count).map(|i| {
+            let samples: Vec<_> = (0..n).map(|j| {
+                let t = j as f32 / n as f32;
+                let x = 4.0 + 6.5 * ((i * 97) % 164) as f32 + 5.5 * t;
+                let y = 5.0 + 7.0 * (i % 101) as f32 + (t * 13.0).sin() * 2.7;
+                pt(x, y, 0.45 + 0.35 * (t * 6.0).cos())
+            }).collect();
+            pen(&samples, 1.3)
+        }).collect()
+    }
+
+    #[test]
+    #[ignore = "manual release-profile bridge reply measurement on the same fixtures"]
+    fn measure_ui_scale_raster_at_surface_resolution_owner() {
+        use crate::bridge_port_tests::measure_navigation_reply;
+        measure_navigation_reply("normal", handwriting(82, 50));
+        measure_navigation_reply("dense+10 broad passes", highlighted_handwriting());
+        for n in [50, 64] {
+            measure_navigation_reply(&format!("8192 x {n}"), short_strokes(MAX_VISIBLE_STROKES, n));
+        }
+    }
+
+    fn step_scroll(r: &mut Renderer, ink: &[&Stroke], pixels: u32) {
+        let source = r.front().unwrap();
+        let old = source.scroll.as_ref().unwrap().0;
+        let next = DEFAULT(old.scale(), if old.scroll_y_pt() == 0. { f64::from(pixels) / old.scale() } else { 0. }).unwrap();
+        let rows = GuideRows::default();
+        assert!(source.scroll_strip(source.layout, old, next, r.paper, &rows).is_some());
+        r.raster_navigation(2880, 1920, old, next, ink, &rows).unwrap();
+        r.publish_prepared();
+    }
+
     #[test]
     #[ignore = "manual release-profile CPU raster measurement"]
     fn measure_ui_scale_raster_at_surface_resolution() {
@@ -1159,11 +1398,7 @@ mod tests {
         let view = Viewport::new(BASE_PAGE_SCALE * 2.0, 0.0).unwrap();
         let layout = Layout::checked(w, h).unwrap();
         let normal = handwriting(82, 50);
-        let mut dense = handwriting(360, 85);
-        for i in 0..10 {
-            let row = (0..85).map(|j| pt(43.0 + 11.5 * j as f32, 51.0 + 63.0 * i as f32, 0.5)).collect::<Vec<_>>();
-            dense.push(marker(&row, crate::ink::mm_to_pt(18.0), [67, 128, 45]));
-        }
+        let dense = highlighted_handwriting();
         let near = [ceiling_marker(layout, view, true)];
         let fallback = [ceiling_marker(layout, view, false)];
         for (label, strokes, uses_fallback) in [("normal", normal.as_slice(), false), ("dense+10 broad passes", &dense, false),
@@ -1183,6 +1418,19 @@ mod tests {
                 times.push(start.elapsed().as_secs_f64() * 1_000.0);
             }
             times.sort_by(f64::total_cmp);
+            if label == "normal" || label.starts_with("dense") {
+                for pixels in [24, 192] {
+                    r.render(w, h, view, &ink, None).unwrap();
+                    let mut scroll = [0.; 11];
+                    for ms in &mut scroll {
+                        let start = Instant::now();
+                        step_scroll(&mut r, &ink, pixels);
+                        *ms = start.elapsed().as_secs_f64() * 1_000.;
+                    }
+                    scroll.sort_by(f64::total_cmp);
+                    eprintln!("{label}: {pixels}px scroll median={:.2} ms", scroll[5]);
+                }
+            }
             eprintln!("{label}: {w}x{h}, scale {:.6}, strokes={}, samples={}, work={work}, plan={}, min/median/max={:.2}/{:.2}/{:.2} ms",
                 view.scale(), ink.len(), ink.iter().map(|s| s.samples.len()).sum::<usize>(),
                 if uses_fallback { "legacy" } else { "native" }, times[0], times[3], times[6]);
@@ -1220,19 +1468,12 @@ mod tests {
         }
         let mut r = Renderer::default();
         for (count, n) in [(4096, 32), (4096, 50), (MAX_VISIBLE_STROKES, 50), (MAX_VISIBLE_STROKES, 64)] {
-            let strokes: Vec<_> = (0..count).map(|i| {
-                let samples: Vec<_> = (0..n).map(|j| {
-                    let t = j as f32 / n as f32;
-                    let x = 4.0 + 6.5 * ((i * 97) % 164) as f32 + 5.5 * t;
-                    let y = 5.0 + 7.0 * (i % 101) as f32 + (t * 13.0).sin() * 2.7;
-                    pt(x, y, 0.45 + 0.35 * (t * 6.0).cos())
-                }).collect();
-                pen(&samples, 1.3)
-            }).collect();
+            let strokes = short_strokes(count, n);
             let ink = strokes.iter().collect::<Vec<_>>();
             let (lift, before) = ink.split_last().unwrap();
             eprintln!("{count} x {n}: work={}", candidate_work(layout, view, &ink));
             time("full", || r.render(w, h, view, black_box(&ink), None).unwrap());
+            time("24px scroll", || step_scroll(&mut r, black_box(&ink), 24));
             time("admit", || check_committed_lift(w, h, view, black_box(before), lift).unwrap());
             time("admit + redraw", || {
                 check_committed_lift(w, h, view, black_box(before), lift).unwrap();

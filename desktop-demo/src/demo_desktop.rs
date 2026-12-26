@@ -12,7 +12,7 @@ use crate::demo_view::{ViewSample, Viewport};
 use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
 use crate::demo_ui::paint::{Damage, PanelPaint};
 use crate::view_navigation::{bookmark, Limits, Navigation, Point, TouchPhase};
-use crate::demo_lifecycle::{PaintHit, Surface};
+use crate::demo_lifecycle::{CopyDowns, PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{action_status, ControlList, ListReply};
 use nightink::demo_bridge::{LibraryResult, TryError};
 use nightink::demo_presets::PenPalette;
@@ -203,6 +203,7 @@ struct Shell<P: DesktopPort> {
     dirty: bool,
     scroll: f64, // legacy vertical escape when no exact canvas exists
     navigation: Navigation,
+    copy_downs: CopyDowns,
     touch_control_id: Option<u32>,
     normal_scale: f64,
     last_frame: Option<Instant>,
@@ -219,7 +220,7 @@ struct Shell<P: DesktopPort> {
 }
 
 /// The private launcher has validated the local library and retains the actual Supervisor.
-pub(crate) fn run<P: DesktopPort>(port: P) -> RunExit<P> {
+pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(port: P) -> RunExit<P> {
     let viewport = Viewport::new(BASE_PAGE_SCALE, 0.0).expect("fixed demo constants");
     let life = if let Some(scope) = port.scope() {
         Life::new(scope, viewport, port)
@@ -232,7 +233,7 @@ pub(crate) fn run<P: DesktopPort>(port: P) -> RunExit<P> {
     let mut shell = Shell {
         life, dirty: true, scroll: 0.0, last_frame: None,
         last_drive: None, title: String::new(), frame_message: "", geometry: None, page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
-        navigation: Navigation::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
+        navigation: Navigation::default(), copy_downs: CopyDowns::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
     };
     shell.navigation.restore = shell.life.transport().library_version().and_then(|v| v.resume);
     let mut window = None;
@@ -271,7 +272,8 @@ pub(crate) fn run<P: DesktopPort>(port: P) -> RunExit<P> {
 }
 
 impl<P: DesktopPort> Shell<P> {
-    fn pump(&mut self, hwnd: HWND) -> End {
+    fn pump(&mut self, hwnd: HWND) -> End where P: crate::bridge_port::NavigationReplies {
+        navigation::attach(hwnd, self.life.transport());
         loop {
             let mut msg = MSG::default();
             let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
@@ -280,6 +282,14 @@ impl<P: DesktopPort> Shell<P> {
                 return End::Owner(ExitReason::WindowDestroyed, "Unexpected window destruction");
             }
             if status == 0 { return End::Owner(ExitReason::LoopFailed, "Unexpected quit message"); }
+            // Wake hint only: never run input dispatch, control/pen bookkeeping, maintenance
+            // or receipt retirement on this message. Only a queued navigation result can act.
+            if msg.message == WM_NULL {
+                if msg.hwnd == hwnd && self.navigation.target.is_some() && self.navigation.request.is_some()
+                    && self.life.transport().poll_navigation() && !navigation::motion_queued(hwnd)
+                { self.drive_navigation(hwnd); }
+                continue;
+            }
             // TLS-only provisional veto state must precede every post-retrieval native query.
             self.arm_pen_down(hwnd, &msg);
             // Do not let a reentrant paint first show new guide pixels after a retrieved Down.
@@ -307,6 +317,9 @@ impl<P: DesktopPort> Shell<P> {
             if !handled {
                 let _ = unsafe { TranslateMessage(&msg) };
                 let _ = unsafe { DispatchMessageW(&msg) };
+            }
+            if self.copy_downs != CopyDowns::default() && !CB.with(|cb| cb.destroyed.get()) {
+                self.copy_downs.retain(navigation::pending_downs(hwnd));
             }
             let final_probe = if (self.life.presentation_needs_recheck() || self.life.control_needs_recheck()) && !CB.with(|cb| cb.destroyed.get()) {
                 self.probe_presentation(hwnd)
@@ -679,6 +692,7 @@ impl<P: DesktopPort> Shell<P> {
                 true
             }
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+                let crossed = msg.message == WM_POINTERDOWN && self.copy_downs.take_pointer(demo_input::pen_message(msg));
                 let id = demo_input::pointer_id(msg.wParam);
                 let source = demo_input::pointer_type(msg.wParam);
                 if source == Some(PT_TOUCH) {
@@ -699,7 +713,7 @@ impl<P: DesktopPort> Shell<P> {
                 let envelope = demo_input::pen_message(msg);
                 let bound = matches!(self.life.bound(), Some(Device::Pen { id, .. }) if id == envelope.id);
                 let can_start = envelope.kind == Kind::Down && unsafe { GetFocus() } == hwnd && self.capture_available(hwnd);
-                let mut outcome = demo_input::pen(hwnd, msg, can_start, source);
+                let (mut outcome, mut history) = demo_input::pen(hwnd, msg, can_start, source, |p| self.life.wants_pen_history(p));
                 let mut surface = Surface::Canvas;
                 if let PenRead::Decoded(ref mut p) = outcome {
                     let point = if self.life.bound_to_control() && p.kind == Kind::Up && p.point.is_none() {
@@ -708,18 +722,25 @@ impl<P: DesktopPort> Shell<P> {
                     surface = self.input_surface(hwnd, point, probe);
                     if !self.life.bound_to_control() {
                         if matches!(surface, Surface::Controls(_)) && bound { self.life.during_dispatch(false, true); }
-                        if let (Some(geometry), Some(q)) = (self.geometry, &mut p.point) { geometry.to_canvas(q); }
+                        if let (Some(geometry), Some(q)) = (self.geometry, &mut p.point) {
+                            geometry.to_canvas(q);
+                            for point in history.iter_mut().filter_map(|h| h.point.as_mut()) { geometry.to_canvas(point); }
+                        }
                     }
                 }
                 self.fold_sent_signals(hwnd);
                 // The initial and decode-time candidate signals coalesce until this one take.
                 let candidate = CB.with(|cb| cb.pen_down.take()).map_or_else(PenDownVeto::default, |(_, veto)| veto);
-                self.life.pen_retrieved_surface(envelope, outcome, candidate, surface);
+                if crossed && matches!(outcome, PenRead::Decoded(_)) && self.life.veto_copy_start(msg.time, surface) {
+                    return true;
+                }
+                self.life.pen_batch(envelope, outcome, candidate, surface, &history);
                 self.dirty |= bound && !matches!(surface, Surface::Controls(_))
                     || !matches!(surface, Surface::Controls(_)) && matches!(outcome, PenRead::Decoded(_)) && envelope.kind == Kind::Down;
                 true
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL => {
+                let crossed = msg.message == WM_LBUTTONDOWN && self.copy_downs.take_mouse(msg.time);
                 if promoted { return true; }
                 if msg.message == WM_MOUSEWHEEL {
                     if self.life.can_scroll_page() && !self.browser.action_pending && self.browser.form.is_none() {
@@ -749,6 +770,7 @@ impl<P: DesktopPort> Shell<P> {
                     let packet = demo_input::mouse(msg, Kind::Down, true, false);
                     self.input_surface(hwnd, packet.point, probe)
                 } else { Surface::Controls(None) };
+                if crossed && self.life.veto_copy_start(msg.time, capture_surface) { return true; }
                 if focused_down && self.life.idle_for_capture(capture_surface) && self.capture_available(hwnd) {
                     let prior = unsafe { GetCapture() };
                     if prior.0.is_null() || prior == hwnd {
@@ -1283,7 +1305,7 @@ fn open_window() -> Result<HWND, &'static str> {
             CW_USEDEFAULT, CW_USEDEFAULT, 1040, 780, None, None, Some(instance), None)
     }.map_err(|_| "CreateWindowExW failed")?;
     fit_initial_window(hwnd);
-    if unsafe { SetTimer(Some(hwnd), WAKE_ID, FRAME_MS, None) } == 0 {
+    if unsafe { SetTimer(Some(hwnd), WAKE_ID, crate::view_navigation::NAV_MS, None) } == 0 {
         let _ = unsafe { DestroyWindow(hwnd) };
         return Err("SetTimer failed");
     }
@@ -1329,6 +1351,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_CLOSE => { let _ = CB.try_with(|cb| cb.close.set(true)); },
         WM_QUERYENDSESSION => {}, // The OS may force exit; this veto is not a durability guarantee.
         WM_DESTROY => {
+            navigation::detach();
             let _ = CB.try_with(|cb| cb.destroyed.set(true));
             unsafe { PostQuitMessage(0) };
         }
