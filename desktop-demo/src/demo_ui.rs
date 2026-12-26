@@ -1,6 +1,7 @@
 //! DPI metrics and the browser's pure, paged panel layout. Each cell has one physical-pixel
 //! rectangle: the shell paints it and uses that very rectangle for its occurrence hit map.
 
+use crate::demo_lifecycle::History;
 use crate::demo_view::{ViewSample, MAX_SCALE, MIN_SCALE};
 use nightink::demo_presets::PenPalette;
 use nightink::library::{LibraryKind, LibraryRow, LibrarySnapshot, Placement};
@@ -67,6 +68,7 @@ impl Geometry {
 
 #[derive(Clone)]
 pub(crate) enum Act {
+    History(History),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Cancel, Confirm,
     Pen(usize), EditPen, ExportPdf, PanelPage(usize),
@@ -175,8 +177,10 @@ impl Panel<'_> {
         let controls_only = self.palette.is_none();
         let pageless = controls_only && self.unavailable.is_none();
         let mut heading = Row::new(BUTTON_H);
-        heading.put(8, 256, format!("NightInk  |  {}", self.title), None);
-        heading.put(262, 416, "Export PDF", (!controls_only).then_some(Act::ExportPdf));
+        heading.put(8, 138, &self.title, None);
+        heading.put(144, 212, "Undo", (!controls_only).then_some(Act::History(History::Undo)));
+        heading.put(218, 286, "Redo", (!controls_only).then_some(Act::History(History::Redo)));
+        heading.put(292, 416, "Export PDF", (!controls_only).then_some(Act::ExportPdf));
         let mut rows = vec![heading];
         if let Some(snapshot) = self.snapshot {
             if snapshot.rows.is_empty() {
@@ -371,10 +375,15 @@ mod tests {
                 assert!(all.contains(&format!("Manage {id}")));
             }
             for slot in 0..MAX_PRESETS { assert!(all.contains(&format!("Pen {slot}"))); }
-            assert_eq!(all.len(), 11 + 2 * ROWS + MAX_PRESETS);
+            assert_eq!(all.len(), 13 + 2 * ROWS + MAX_PRESETS);
             let first = normal(&snap).scene(geometry, 0);
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));
+            for (name, direction) in [("Undo", History::Undo), ("Redo", History::Redo)] {
+                let button = first.cells.iter().find(|c| c.text == name).unwrap();
+                assert!(matches!(button.action, Some(Act::History(d)) if d == direction));
+                assert_eq!(button.rect.h, m.px(BUTTON_H));
+            }
             assert_eq!(pages == 1, height >= 1080);
             let (moving, _) = actions(|i| {
                 let mut panel = normal(&snap);
@@ -411,6 +420,7 @@ mod tests {
                 panel.scene(geometry, i)
             });
             assert!(!recovery.contains("Export PDF"));
+            assert!(!recovery.contains("Undo") && !recovery.contains("Redo"));
             for id in 1..=ROWS { assert!(recovery.contains(&format!("Recover {id}"))); }
         }
     }

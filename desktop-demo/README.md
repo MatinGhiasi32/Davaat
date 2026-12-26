@@ -29,7 +29,7 @@ The viewport is bounded: the bitmap can show up to 4,096 committed strokes and o
 
 ## Writing and leaving
 
-Write with a pen or mouse. Move the pen out of range, then drag with one finger to pan or pinch with two to zoom. Fingers never draw. With a mouse, scroll with the wheel or zoom at the pointer with Ctrl+wheel. Ctrl+0 resets zoom to the display’s normal scale. Use Ctrl+Z/Ctrl+Y for undo/redo.
+Write with a pen or mouse. Move the pen out of range, then drag with one finger to pan or pinch with two to zoom. Fingers never draw. With a mouse, scroll with the wheel or zoom at the pointer with Ctrl+wheel. Ctrl+0 resets zoom to the display’s normal scale. Tap **Undo** or **Redo** at the top of the panel, or press Ctrl+Z or Ctrl+Y. Wait for each edit to save before tapping again.
 
 An unready or uncertain input occurrence can be declined or cancelled as a whole; start a fresh stroke rather than trying to finish a missed Down. Escape acknowledges a cancelled preview. The demo has no live drafts: unfinished previews are volatile. A completed lift may appear as an overlay while its save is still unverified; the window title distinguishes this from committed ink. New edits are serialized until the current one settles. Ctrl+S asks the demo to revisit the frame and drive its normal saver.
 

@@ -339,8 +339,9 @@ impl<P: DesktopPort> Shell<P> {
                 return End::Owner(ExitReason::WindowDestroyed, "Unexpected window destruction during dispatch");
             }
             let maintenance = self.last_drive.is_none_or(|t| t.elapsed() >= DRIVE_EVERY);
+            let choice = choice.and_then(|hit| self.stage_choice(hit));
             self.life.pump_after(After { close: false, lost: false, maintenance });
-            if let Some(hit) = choice { self.choose(hwnd, hit); }
+            if let Some((hit, action, controls_only)) = choice { self.choose(hwnd, hit, action, controls_only); }
             let library_synced = self.sync_library(hwnd);
             if maintenance { self.last_drive = Some(Instant::now()); }
             self.release_capture(hwnd, false);
@@ -425,12 +426,21 @@ impl<P: DesktopPort> Shell<P> {
         self.dirty = true;
     }
 
-    fn choose(&mut self, hwnd: HWND, hit: PaintHit) {
-        let Some((action, controls_only)) = CB.with(|cb| {
+    fn stage_choice(&mut self, hit: PaintHit) -> Option<(PaintHit, Act, bool)> {
+        let (action, controls_only) = CB.with(|cb| {
             let frame = cb.front.get().filter(|f| f.tag == hit.tag && f.authoritative)?;
             let action = cb.chrome.try_borrow().ok()?.as_ref()?.cells.get(hit.index)?.action.clone()?;
             Some((action, frame.controls_only))
-        }) else { return };
+        })?;
+        // Like Ctrl+Z/Y, stage before pump_after for a prompt offer, without a panel redraw.
+        if let Act::History(direction) = action {
+            if !controls_only { let _ = self.life.history(direction); }
+            return None;
+        }
+        Some((hit, action, controls_only))
+    }
+
+    fn choose(&mut self, hwnd: HWND, hit: PaintHit, action: Act, controls_only: bool) {
         if let Act::PanelPage(page) = action {
             self.browser.panel_page = page;
             self.redraw_chrome(hwnd);
@@ -454,7 +464,7 @@ impl<P: DesktopPort> Shell<P> {
         if !matches!(action, Act::ExportPdf) { self.browser.status = ""; }
         let mut mutation = None;
         match action {
-            Act::PanelPage(_) => unreachable!("handled above"),
+            Act::History(_) | Act::PanelPage(_) => unreachable!("handled above"),
             Act::ExportPdf => {
                 // No chrome redraw: exporting must not invalidate the next pen contact.
                 self.pdf.start(&mut self.life, hit.tag.generation);
