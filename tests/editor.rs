@@ -1051,6 +1051,86 @@ mod library_action {
         assert!(close(e, 10).clean());
     }
 
+    fn levels(e: &Editor, section: Id) -> Vec<(Id, i64)> {
+        e.library_snapshot(Q::Children { parent: Some(section), offset: 0, limit: 64 }).unwrap()
+            .rows.into_iter().map(|r| (r.id, r.level)).collect()
+    }
+
+    #[test]
+    fn subpage_levels_save_together_without_adopting_siblings_or_changing_ink() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (_, section, a) = starter(&e);
+        let [b, c, d, tail] = ["B", "C", "D", "Tail"].map(|name| create(&mut e, K::Page, Some(section), name, P::End));
+        e.select_page(c, 6).unwrap();
+        let ink = stroke(&mut e, 45.0, 7);
+        let original = text(&path, "SELECT hex(data) FROM item");
+        assert_eq!(e.apply_library_action(A::Indent { id: a }, 8), Err(E::NoPreviousPeer));
+        assert_eq!(e.apply_library_action(A::Outdent { id: a }, 8), Err(E::InvalidLevel));
+        e.apply_library_action(A::Indent { id: c }, 9).unwrap();
+        assert_eq!(e.apply_library_action(A::Indent { id: c }, 9), Err(E::NoPreviousPeer));
+        assert_eq!(e.apply_library_action(A::Indent { id: b }, 10).unwrap().affected, [b, c]);
+        e.apply_library_action(A::Indent { id: d }, 11).unwrap();
+        let before = [(a, 0), (b, 1), (c, 2), (d, 1), (tail, 0)];
+        assert_eq!(levels(&e, section), before);
+        assert_eq!(e.apply_library_action(A::Indent { id: c }, 12), Err(E::InvalidLevel));
+        assert_eq!(e.apply_library_action(A::Indent { id: b }, 12), Err(E::InvalidLevel));
+        // Fail the second row, after the parent has already changed position and level.
+        exec(&path, &format!("CREATE TRIGGER stop_level BEFORE UPDATE OF level ON node WHEN NEW.id={c}
+            BEGIN SELECT RAISE(FAIL,'subpage write refused'); END"));
+        assert!(matches!(e.apply_library_action(A::Outdent { id: b }, 13), Err(E::Rejected(_))));
+        assert_eq!(levels(&e, section), before);
+        exec(&path, "DROP TRIGGER stop_level");
+        assert!(close(e, 14).clean());
+        let mut e = Editor::open(&path, 15).unwrap();
+        assert_eq!(levels(&e, section), before);
+        assert_eq!(e.apply_library_action(A::Outdent { id: b }, 16).unwrap().affected, [b, c]);
+        let after = [(a, 0), (d, 1), (b, 0), (c, 1), (tail, 0)];
+        assert_eq!(levels(&e, section), after);
+        assert!(close(e, 17).clean());
+        let e = Editor::open(&path, 18).unwrap();
+        assert_eq!(levels(&e, section), after);
+        assert_eq!((e.page_id(), e.ink()[0].id), (Some(c), ink));
+        assert_eq!(text(&path, "SELECT hex(data) FROM item"), original);
+        assert!(close(e, 19).clean());
+    }
+
+    #[test]
+    fn browser_reorders_moves_deletes_and_recovers_the_whole_group() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (book, home, a) = starter(&e);
+        let other = create(&mut e, K::Section, Some(book), "Other", P::End);
+        let [b, c, d] = ["B", "C", "D"].map(|name| create(&mut e, K::Page, Some(home), name, P::End));
+        e.apply_library_action(A::Indent { id: d }, 6).unwrap();
+        e.apply_library_action(A::Indent { id: c }, 7).unwrap();
+        e.select_page(d, 8).unwrap();
+        let ink = stroke(&mut e, 49.0, 9);
+        let group = [(b, 0), (c, 1), (d, 2)];
+        e.apply_library_action(A::Move { id: b, parent: Some(home), placement: P::Before(a) }, 10).unwrap();
+        assert_eq!(levels(&e, home), [(b, 0), (c, 1), (d, 2), (a, 0)]);
+        e.apply_library_action(A::Move { id: b, parent: Some(other), placement: P::End }, 11).unwrap();
+        assert_eq!(levels(&e, home), [(a, 0)]);
+        assert_eq!(levels(&e, other), group);
+        assert_eq!(e.apply_library_action(A::SoftDelete { id: b }, 12).unwrap().affected, [b, c, d]);
+        assert!(levels(&e, other).is_empty());
+        assert_eq!(e.page_id(), Some(a));
+        assert!(close(e, 13).clean());
+        let mut e = Editor::open(&path, 14).unwrap();
+        assert_eq!(e.library_snapshot(TRASH).unwrap().rows.len(), 3);
+        assert_eq!(e.apply_library_action(A::RestoreGroup { id: b }, 15).unwrap().affected, [b, c, d]);
+        assert!(e.library_snapshot(TRASH).unwrap().rows.is_empty());
+        assert!(close(e, 16).clean());
+        let mut e = Editor::open(&path, 17).unwrap();
+        assert_eq!(levels(&e, home), [(a, 0)]);
+        assert_eq!(levels(&e, other), group);
+        e.select_page(d, 18).unwrap();
+        assert_eq!(e.ink()[0].id, ink);
+        assert!(close(e, 19).clean());
+    }
+
     #[test]
     fn child_first_recovery_can_restore_parent_without_adoption() {
         recover_parent_and_child(true, false);
@@ -1650,6 +1730,25 @@ fn split_erase_is_atomic_and_restores_exact_ink_and_order() {
     assert_eq!(contents(&opened), saved);
     assert_eq!(bytes(), original_bytes);
     assert!(close(opened, 12).clean());
+}
+
+#[test]
+fn erasing_right_after_a_paper_change_saves_both() {
+    use nightink::page_edit::PageEdit;
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let id = stroke(&mut e, 40.0, 1);
+    assert!(e.set_lines(Lines::Grid, 100).unwrap());
+    let erase = PageEdit::Delete { ids: vec![id] };
+    assert!(e.page_edit(erase, 101, |_| true).unwrap().0);
+    assert!(e.ink().is_empty());
+    assert!(e.undo(102).unwrap());
+    assert_eq!(e.ink().len(), 1);
+    assert!(close(e, 103).clean());
+    let opened = Editor::open(&t.path(), 104).unwrap();
+    assert_eq!(opened.ink().len(), 1);
+    assert_eq!(opened.paper().unwrap().look().lines, Lines::Grid);
+    assert!(close(opened, 105).clean());
 }
 
 #[test]

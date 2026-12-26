@@ -208,6 +208,7 @@ pub fn erase_part(s: &Stroke, from: (f32, f32), to: (f32, f32), r: f32) -> Optio
     let mut parts: Vec<Vec<Sample>> = vec![];
     let mut cur: Vec<Sample> = vec![];
     let mut prev: Option<Sample> = None;
+    let mut touched = false;
     // Walk in steps small enough that the eraser cannot fit between two of them.
     let step = (r * 0.5).max(0.2);
     for (i, b) in s.samples.iter().enumerate() {
@@ -223,13 +224,19 @@ pub fn erase_part(s: &Stroke, from: (f32, f32), to: (f32, f32), r: f32) -> Optio
                 if k == n {
                     cur.push(q);
                 }
-            } else if !cur.is_empty() {
-                cur.push(edge(&last, &q));
-                parts.push(std::mem::take(&mut cur));
+            } else {
+                touched = true;
+                if !cur.is_empty() {
+                    cur.push(edge(&last, &q));
+                    parts.push(std::mem::take(&mut cur));
+                }
             }
             last = q;
         }
         prev = Some(*b);
+    }
+    if !touched {
+        return None;
     }
     parts.push(cur);
     // A crumb shorter than its own width is only the round end of what was erased.
@@ -364,6 +371,14 @@ mod tests {
             assert_eq!(again[0].samples[..8], s.samples[..8]);
             assert_eq!(again[0].samples.len(), 9);
         }
+    }
+
+    #[test]
+    fn part_eraser_leaves_a_tiny_mark_it_only_passes() {
+        let samples = vec![Sample { x: 0.0, y: 0.0, p: 0.35 }, Sample { x: 0.133, y: 0.0, p: 0.0 }];
+        let s = Stroke { samples, color: [0; 3], width_pt: 0.5, highlighter: false };
+        assert!(erase_part(&s, (4.213, 0.0), (4.213, 0.0), 4.0).is_none());
+        assert!(erase_part(&s, (4.0, 0.0), (4.0, 0.0), 4.0).unwrap().is_empty());
     }
 
     #[test]

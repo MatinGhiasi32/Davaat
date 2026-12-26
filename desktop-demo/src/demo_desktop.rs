@@ -111,7 +111,7 @@ impl Browser {
             eraser,
             title, snapshot: self.list.snapshot(), palette, unavailable, status: self.shown_status(), form,
             trash: self.trash, can_create, prior_items: self.offset != 0, moving: self.moving.is_some(),
-            moving_here: self.moving_here(), selected: self.selected.is_some(),
+            moving_here: self.moving_here(), selected: self.selected.as_ref(),
         }.scene(geometry, self.panel_page)
     }
 }
@@ -149,6 +149,8 @@ fn library_error(error: &LibraryError) -> &'static str {
         LibraryError::LastPage => "Keep at least one usable page",
         LibraryError::InvalidName => "Name is empty, too long, or invalid",
         LibraryError::InvalidParent | LibraryError::InvalidPosition => "Choose a valid destination or position",
+        LibraryError::NoPreviousPeer => "Needs a page above at the same level",
+        LibraryError::InvalidLevel => "Pages allow only two levels of indentation",
         LibraryError::InvalidPens => "Invalid pen colour, width or slot",
         LibraryError::StaleNode | LibraryError::UnsupportedNode => "That item is gone or unsupported",
         LibraryError::Budget => "Operation exceeds the safe library limit",
@@ -483,7 +485,7 @@ impl<P: DesktopPort> Shell<P> {
             },
             Act::Open(row) if self.browser.chain.len() < 2 => { self.browser.chain.push((row.id,row.name)); self.browser.clear_list(0); self.browser.panel_page = 0; }
             Act::Open(_) => return,
-            Act::Pick(row) => { self.browser.selected = Some(row); self.browser.status = "Choose Rename, Move or Delete"; }
+            Act::Pick(row) => { self.browser.selected = Some(row); self.browser.status = "Choose an action for this item"; }
             Act::New => {
                 let (kind, parent) = if let Some((kind, parent)) = controls_create { (kind, Some(parent)) }
                     else { (self.browser.kind(), self.browser.parent()) };
@@ -493,7 +495,10 @@ impl<P: DesktopPort> Shell<P> {
                 self.browser.form(FormKind::Rename(row.id), if row.name_truncated { "" } else { &row.name });
             },
             Act::Delete => if let Some(row) = self.browser.selected.as_ref() { self.browser.form(FormKind::Delete(row.id), ""); },
-            Act::Restore(id) => mutation = Some(LibraryAction::Restore { id }),
+            Act::Restore(id) => mutation = Some(if controls_only { LibraryAction::Restore { id } }
+                else { LibraryAction::RestoreGroup { id } }),
+            Act::Indent => if let Some(row) = &self.browser.selected { mutation = Some(LibraryAction::Indent { id: row.id }); },
+            Act::Outdent => if let Some(row) = &self.browser.selected { mutation = Some(LibraryAction::Outdent { id: row.id }); },
             Act::Move => { self.browser.moving = self.browser.selected.take(); self.browser.status = "Browse to a destination, then choose Before or End"; }
             Act::Place(placement) => if let Some(row) = self.browser.moving.as_ref() {
                 mutation = Some(LibraryAction::Move { id: row.id, parent: self.browser.parent(), placement });

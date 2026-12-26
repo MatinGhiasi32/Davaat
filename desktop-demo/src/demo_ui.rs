@@ -70,7 +70,7 @@ impl Geometry {
 pub(crate) enum Act {
     History(History),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
-    New, Rename, Delete, Restore(Id), Move, Place(Placement), Cancel, Confirm,
+    New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
     Eraser,
     Pen(usize), EditPen, ExportPdf, PanelPage(usize),
 }
@@ -121,7 +121,7 @@ pub(crate) struct Panel<'a> {
     pub prior_items: bool,
     pub moving: bool,
     pub moving_here: bool,
-    pub selected: bool,
+    pub selected: Option<&'a LibraryRow>,
 }
 impl Panel<'_> {
     pub(crate) fn scene(self, geometry: Geometry, panel_page: usize) -> Chrome {
@@ -192,16 +192,18 @@ impl Panel<'_> {
             for row in snapshot.rows.iter().take(ROWS) {
                 let mut line = Row::new(BUTTON_H);
                 let title = if row.name.is_empty() { "Untitled page" } else { &row.name };
+                let left = if row.kind == LibraryKind::Page { 8 + 20 * row.level.clamp(0, 2) as i32 } else { 8 };
                 if self.trash {
-                    line.put(8, 306, format!("{:?}: {title}", row.kind), None);
+                    line.put(left, 306, format!("{:?}: {title}", row.kind), None);
                     line.put(312, 416, "Recover", (self.unavailable.is_none() && row.deleted.is_some()).then_some(Act::Restore(row.id)));
                 } else {
                     let text = if snapshot.page == Some(row.id) { format!("* {title}") } else { title.into() };
                     let can_open = row.kind != LibraryKind::Page || (!pageless && !self.moving
                         && (!controls_only || snapshot.page != Some(row.id)));
-                    line.put(8, if controls_only { 416 } else { 306 }, text, can_open.then(|| Act::Open(row.clone())));
+                    line.put(left, if controls_only { 416 } else { 306 }, text, can_open.then(|| Act::Open(row.clone())));
                     if !controls_only {
                         let (text, act) = if self.moving_here { ("Before", Act::Place(Placement::Before(row.id))) }
+                            else if self.selected.is_some_and(|s| s.id == row.id) { ("Selected", Act::Pick(row.clone())) }
                             else { ("Manage", Act::Pick(row.clone())) };
                         line.put(312, 416, text, Some(act));
                     }
@@ -225,15 +227,19 @@ impl Panel<'_> {
             }
             return rows;
         };
-        if self.moving || self.selected {
+        if self.moving || self.selected.is_some() {
             let mut management = Row::new(BUTTON_H);
             if self.moving {
                 management.put(8, 187, "Move here at end", self.moving_here.then_some(Act::Place(Placement::End)));
                 management.put(193, 320, "Cancel move", Some(Act::Cancel));
             } else {
-                management.put(8, 110, "Rename", Some(Act::Rename));
-                management.put(116, 206, "Move", Some(Act::Move));
-                management.put(212, 310, "Delete", Some(Act::Delete));
+                management.put(8, 80, "Rename", Some(Act::Rename));
+                management.put(84, 137, "Move", Some(Act::Move));
+                management.put(141, 201, "Delete", Some(Act::Delete));
+                if self.selected.is_some_and(|row| row.kind == LibraryKind::Page) {
+                    management.put(205, 322, "Make subpage", Some(Act::Indent));
+                    management.put(326, 416, "Make page", Some(Act::Outdent));
+                }
             }
             rows.push(management);
         }
@@ -309,8 +315,8 @@ mod tests {
         Panel {
             eraser: false,
             title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
-            unavailable: None, status: "Choose Rename, Move or Delete", form: None, trash: false,
-            can_create: true, prior_items: true, moving: false, moving_here: false, selected: true,
+            unavailable: None, status: "Choose an action for this item", form: None, trash: false,
+            can_create: true, prior_items: true, moving: false, moving_here: false, selected: Some(&s.rows[1]),
         }
     }
 
@@ -384,7 +390,8 @@ mod tests {
             }
             for slot in 0..MAX_PRESETS { assert!(all.contains(&format!("Pen {slot}"))); }
             assert!(all.contains("Eraser"));
-            assert_eq!(all.len(), 15 + 2 * ROWS + MAX_PRESETS);
+            assert!(all.contains("Make subpage") && all.contains("Make page"));
+            assert_eq!(all.len(), 17 + 2 * ROWS + MAX_PRESETS);
             let first = normal(&snap).scene(geometry, 0);
             let export = first.cells.iter().find(|c| matches!(c.action, Some(Act::ExportPdf))).unwrap();
             assert_eq!(export.rect.h, m.px(BUTTON_H));
@@ -403,6 +410,22 @@ mod tests {
             for id in 1..=ROWS { assert!(moving.contains(&format!("Before {id}"))); }
             assert!(moving.contains("Move here at end") && moving.contains("Cancel move"));
         }
+    }
+
+    #[test]
+    fn subpages_indent_their_open_buttons_without_moving_manage() {
+        let mut snap = fixture();
+        for (row, level) in snap.rows.iter_mut().zip([0, 1, 2, i64::MAX, i64::MIN]) { row.level = level; }
+        let m = Metrics::new(192);
+        let geometry = Geometry::new(m, 2880, 1920).unwrap();
+        let chrome = normal(&snap).scene(geometry, 0);
+        validate(&chrome);
+        let left: Vec<_> = chrome.cells.iter().filter(|c| matches!(c.action, Some(Act::Open(_)))).map(|c| c.rect.x).collect();
+        assert_eq!(left, [8, 28, 48, 48, 8].map(|x| m.px(x)));
+        assert!(chrome.cells.iter().filter(|c| matches!(c.action, Some(Act::Pick(_)))).all(|c| c.rect.x == m.px(312)));
+        assert!(chrome.cells.iter().any(|c| c.text == "Selected" && matches!(&c.action, Some(Act::Pick(row)) if row.id == 2)));
+        snap.rows[1].kind = LibraryKind::Section;
+        assert!(!normal(&snap).scene(geometry, 0).cells.iter().any(|c| matches!(c.action, Some(Act::Indent | Act::Outdent))));
     }
 
     #[test]

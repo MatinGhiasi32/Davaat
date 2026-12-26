@@ -849,6 +849,7 @@ fn prepared_library_proof(db: &Db, plan: &LibraryPlan) -> Result<LibraryProof> {
                 let mut next = raw.clone();
                 next.parent = after.parent;
                 next.pos = after.pos;
+                next.level = after.level;
                 next.deleted = after.deleted;
                 if old.name != after.name { next.name = after.name.as_bytes().to_vec(); }
                 next.modified = modified;
@@ -891,8 +892,8 @@ fn apply_library_writes(db: &Db, plan: &LibraryPlan, proof: &LibraryProof) -> Re
         let Change::Node { before, after: Some(n), .. } = c else { return Err(library_db_error("invalid library action write")); };
         let modified = row.after.as_ref().expect("prepared node write").modified;
         if let Some(old) = before {
-            db.run("UPDATE node SET parent=?,pos=?,deleted=?,modified=?,name=CASE WHEN ? THEN ? ELSE name END WHERE id=?", &[
-                n.parent.into(), n.pos.into(), n.deleted.into(), modified.into(), i64::from(old.name != n.name).into(), n.name.as_str().into(), n.id.into(),
+            db.run("UPDATE node SET parent=?,pos=?,level=?,deleted=?,modified=?,name=CASE WHEN ? THEN ? ELSE name END WHERE id=?", &[
+                n.parent.into(), n.pos.into(), n.level.into(), n.deleted.into(), modified.into(), i64::from(old.name != n.name).into(), n.name.as_str().into(), n.id.into(),
             ])?;
         } else {
             db.run("INSERT INTO node(id,parent,kind,name,pos,level,color,created,modified,deleted,style) VALUES(?,?,?,?,?,?,?,?,?,?,?)", &[

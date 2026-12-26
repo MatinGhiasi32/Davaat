@@ -293,8 +293,12 @@ pub enum LibraryAction {
     Create { kind: LibraryKind, parent: Option<Id>, name: String, placement: Placement },
     Rename { id: Id, name: String },
     Move { id: Id, parent: Option<Id>, placement: Placement },
+    Indent { id: Id },
+    Outdent { id: Id },
     SoftDelete { id: Id },
     Restore { id: Id },
+    /// From the normal browser, also recover the subpages deleted with this page.
+    RestoreGroup { id: Id },
     SelectPage { id: Id },
     SetPens { pens: PenPalette },
     SelectPen { slot: usize },
@@ -344,6 +348,8 @@ pub enum LibraryError {
     InvalidName,
     InvalidParent,
     InvalidPosition,
+    NoPreviousPeer,
+    InvalidLevel,
     InvalidPens,
     InvalidState,
     StaleNode,
@@ -632,6 +638,35 @@ impl Library {
         Ok(group)
     }
 
+    fn change_level(&self, id: Id, indent: bool) -> Result<(Edit, PageOrder), LibraryError> {
+        let root = self.checked_node(id, true)?;
+        if root.kind != Kind::Page { return Err(LibraryError::UnsupportedNode); }
+        let siblings = self.slots(LibraryKind::Page, root.parent)?;
+        let group = self.subpage_group(root, &siblings)?;
+        if group.iter().any(|n| !bounded_node(n)) { return Err(LibraryError::Budget); }
+        let allowed = if indent { 0..=1 } else { 1..=2 };
+        if group.iter().any(|n| !allowed.contains(&n.level)) { return Err(LibraryError::InvalidLevel); }
+        let start = siblings.partition_point(|n| child_order(n, root).is_lt());
+        let mut rest = siblings.clone();
+        rest.drain(start..start + group.len());
+        let at = if indent {
+            // Skip the preceding sibling's children, but never skip across our parent.
+            let peer = rest[..start].iter().rev().find(|n| n.level <= root.level);
+            if peer.is_none_or(|n| n.level != root.level) { return Err(LibraryError::NoPreviousPeer); }
+            start
+        } else {
+            // Leave later siblings with their own parent instead of adopting them.
+            start + rest[start..].iter().take_while(|n| n.level >= root.level).count()
+        };
+        let mut moved: Vec<_> = group.into_iter().cloned().collect();
+        for n in &mut moved { n.level += if indent { 1 } else { -1 }; }
+        let after = rest[..at].iter().copied().chain(&moved).chain(rest[at..].iter().copied());
+        let order = PageOrder::checked(root.parent, &siblings, after, &[root])?;
+        let edit = if at == start { moved.into_iter().map(|n| self.put(n)).collect() }
+            else { self.placement_edit(root.parent, &rest, at, moved)? };
+        Ok((edit, order))
+    }
+
     fn placement_edit(&self, parent: Option<Id>, destination: &[&Node], at: usize, moving: Vec<Node>) -> Result<Edit, LibraryError> {
         let lo = at.checked_sub(1).map(|i| destination[i].pos);
         let hi = destination.get(at).map(|n| n.pos);
@@ -732,6 +767,12 @@ impl Library {
                 inputs.push(id);
                 edit = self.change(id, |n| n.name = name);
             }
+            LibraryAction::Indent { id } | LibraryAction::Outdent { id } => {
+                let (changes, order) = self.change_level(id, matches!(action, LibraryAction::Indent { .. }))?;
+                inputs.push(id);
+                edit = changes;
+                page_orders.push(order);
+            }
             LibraryAction::Move { id, parent, placement } => {
                 let root = self.checked_node(id, true)?;
                 let kind = LibraryKind::from_kind(root.kind).unwrap();
@@ -761,45 +802,68 @@ impl Library {
             }
             LibraryAction::SoftDelete { id } => {
                 let root = self.checked_node(id, true)?;
+                let mut when = unix_ms();
                 let group = if root.kind == Kind::Page {
-                    self.subpage_group(root, &self.slots(LibraryKind::Page, root.parent)?)?
+                    let siblings = self.slots(LibraryKind::Page, root.parent)?;
+                    let group = self.subpage_group(root, &siblings)?;
+                    let remaining = siblings.iter().copied().filter(|n| !group.iter().any(|g| g.id == n.id));
+                    page_orders.push(PageOrder::checked(root.parent, &siblings, remaining, &[])?);
+                    // A shared deletion time identifies one batch within this section, even
+                    // for two deletes in the same millisecond. No separate on-disk marker.
+                    if let Some(last) = self.nodes.values().filter(|n| n.parent == root.parent && n.kind == Kind::Page)
+                        .filter_map(|n| n.deleted).max() {
+                        when = when.max(last.checked_add(1).ok_or(LibraryError::InvalidState)?);
+                    }
+                    group
                 } else { vec![root] };
-                let when = unix_ms();
                 for n in group {
                     if !bounded_node(n) { return Err(LibraryError::Budget); }
                     inputs.push(n.id);
                     edit.extend(self.change(n.id, |node| node.deleted = Some(when)));
                 }
             }
-            LibraryAction::Restore { id } => {
+            LibraryAction::Restore { id } | LibraryAction::RestoreGroup { id } => {
                 let n = self.checked_node(id, false)?;
                 if n.deleted.is_none() { return Err(LibraryError::InvalidState); }
-                if !bounded_node(n) { return Err(LibraryError::Budget); }
-                inputs.push(id);
                 let kind = LibraryKind::from_kind(n.kind).unwrap();
-                if n.parent.is_none_or(|p| self.alive(p)) {
-                    let siblings = self.slots(kind, n.parent)?;
-                    growth = Some(SiblingGrowth::checked(kind, n.parent, siblings.len(), 1)?);
-                    let mut revived = n.clone();
-                    revived.deleted = None;
-                    if kind == LibraryKind::Page {
-                        page_orders.push(PageOrder::recover(&mut revived, &siblings)?);
-                    }
-                    edit = vec![self.put(revived)];
+                let group = if kind == LibraryKind::Page && matches!(action, LibraryAction::RestoreGroup { .. }) {
+                    let mut batch: Vec<_> = self.nodes.values().filter(|p| p.kind == Kind::Page
+                        && p.parent == n.parent && p.deleted == n.deleted).take(MAX_ORDERED_SIBLINGS + 1).collect();
+                    if batch.len() > MAX_ORDERED_SIBLINGS { return Err(LibraryError::Budget); }
+                    batch.sort_unstable_by(|a, b| child_order(a, b));
+                    self.subpage_group(n, &batch)?
+                } else { vec![n] };
+                if group.iter().any(|p| !bounded_node(p)) { return Err(LibraryError::Budget); }
+                inputs.extend(group.iter().map(|p| p.id));
+                // Never revive deleted ancestors implicitly. Find a living home instead.
+                let parent = if n.parent.is_none_or(|p| self.alive(p)) { n.parent }
+                    else { Some(self.recovery_parent(n, kind).ok_or(LibraryError::InvalidParent)?) };
+                let siblings = self.slots(kind, parent)?;
+                growth = Some(SiblingGrowth::checked(kind, parent, siblings.len(), group.len())?);
+                let mut revived: Vec<_> = group.into_iter().cloned().collect();
+                for p in &mut revived { p.deleted = None; }
+                let mut at = siblings.len();
+                if kind == LibraryKind::Page && parent == n.parent {
+                    let mut order = PageOrder::recover(&mut revived[0], &siblings)?;
+                    at = siblings.partition_point(|s| child_order(s, &revived[0]).is_lt());
+                    // Every descendant is deeper than the root, so inserting them together
+                    // at this checked boundary cannot adopt a stationary page.
+                    order.after.splice(at+1..at+1, revived[1..].iter().map(|p| (p.id, p.level)));
+                    page_orders.push(order);
+                } else if kind == LibraryKind::Page {
+                    let pages: Vec<_> = revived.iter().collect();
+                    page_orders.push(PageOrder::insert(parent, &siblings, &siblings, at, &pages)?);
+                }
+                // Keep original positions unless another page now splits the group.
+                let fits = revived.len() == 1 || (revived[0].pos == n.pos
+                    && siblings.get(at).is_none_or(|right| child_order(revived.last().unwrap(), right).is_lt()));
+                if parent == n.parent && fits {
+                    edit = revived.into_iter().map(|p| self.put(p)).collect();
                 } else {
-                    // Its original home is still in trash. Use a living typed home; never
-                    // revive ancestors implicitly or create a replacement for them.
-                    let parent = Some(self.recovery_parent(n, kind).ok_or(LibraryError::InvalidParent)?);
-                    let siblings = self.slots(kind, parent)?;
-                    growth = Some(SiblingGrowth::checked(kind, parent, siblings.len(), 1)?);
                     inputs.extend(parent);
-                    inputs.extend(siblings.last().map(|n| n.id));
-                    let mut revived = n.clone();
-                    revived.deleted = None;
-                    if kind == LibraryKind::Page {
-                        page_orders.push(PageOrder::insert(parent, &siblings, &siblings, siblings.len(), &[&revived])?);
-                    }
-                    edit = self.placement_edit(parent, &siblings, siblings.len(), vec![revived])?;
+                    inputs.extend(at.checked_sub(1).map(|i| siblings[i].id));
+                    inputs.extend(siblings.get(at).map(|p| p.id));
+                    edit = self.placement_edit(parent, &siblings, at, revived)?;
                 }
             }
             LibraryAction::SelectPage { id } => {

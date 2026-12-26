@@ -541,6 +541,8 @@ impl Editor {
         -> Result<(bool, Vec<Id>), EditError>
     {
         self.advance(now);
+        // Finish saving an earlier change (such as a new paper style) instead of refusing this one.
+        if !self.submitted.is_empty() { self.flush(now); }
         self.allow_edit()?;
         if !self.submitted.is_empty() { return Err(EditError::SaveBlocked); }
         let mut preview = self.loaded_current_page().ok_or(EditError::NoPage)?.clone();
