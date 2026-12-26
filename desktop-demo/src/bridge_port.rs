@@ -2,7 +2,7 @@
 //! At most one reservation/operation is outstanding in this port; Bridge owns the one-slot lanes.
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_lifecycle::{
-    valid_stroke, Ack, Disposition, Edit, History, Port, Scope, Submit, Ticket, Token,
+    valid_stroke, Ack, Disposition, Edit, History, InkBasis, Port, Scope, Submit, Ticket, Token,
 };
 use crate::demo_view::PageGuides;
 use crate::ink::Stroke;
@@ -116,10 +116,6 @@ impl BridgePort {
     }
     pub fn into_bridge(self) -> Bridge {
         self.bridge
-    }
-    #[cfg(test)]
-    pub(crate) fn failed(&self) -> bool {
-        self.failed
     }
     fn check_lift(&self, token: Token, stroke: &Stroke) -> Result<(), crate::demo_bitmap::Error> {
         use crate::demo_bitmap::{check_committed_lift, Error};
@@ -345,7 +341,7 @@ impl BridgePort {
                         Some(Ack::NoChange(ticket))
                     }
                     Err(nightink::demo_bridge::Reject::HistoryNeedsTargetPage) => {
-                        self.save_warning = Some("Open the original page to restore ink; nothing changed");
+                        self.save_warning = Some("Open the page where the ink would appear; nothing changed");
                         self.work = Work::Idle;
                         Some(Ack::NoChange(ticket))
                     }
@@ -453,6 +449,16 @@ impl BridgePort {
 }
 
 impl Port for BridgePort {
+    fn ink_basis(&self) -> Option<InkBasis> {
+        if self.failed || !matches!(self.work, Work::Ink { .. } | Work::InkWaiting { .. } | Work::Idle) { return None; }
+        let tag = self.bridge.frame()?.tag;
+        let scope = self.scope?;
+        if port_scope(tag.scope) != Some(scope) { return None; }
+        Some(InkBasis { scope, view: tag.spec, revision: self.bridge.library_version()?.revision })
+    }
+    fn reservation_ready(&self, token: Token) -> bool {
+        matches!(self.work, Work::Ink { token: current, lease: Lease::Ready, .. } if current == token)
+    }
     fn try_begin_contact(&mut self, token: Token, generation: u64) -> bool {
         if Some(token.scope) != self.scope {
             return false;
@@ -707,6 +713,7 @@ impl Port for BridgePort {
 }
 
 impl DesktopPort for BridgePort {
+    fn failed(&self) -> bool { self.failed }
     fn lasso(&self, generation: u64, path: &[(f32, f32)]) -> Result<Option<crate::demo_view::Selection>, TryError> {
         // A late side-button press can still be retiring the original ink reservation.
         let (view, _, FrameState::Ready) = self.frame.ok_or(TryError::NotReady)? else { return Err(TryError::NotReady) };
@@ -748,6 +755,14 @@ impl DesktopPort for BridgePort {
         let key = result?;
         self.work = Work::Library { key, action: true };
         Ok(())
+    }
+    fn last_writing(&self, generation: u64) -> Result<Option<(f32, f32)>, TryError> {
+        let tag = self.available(generation).ok_or(TryError::NotReady)?;
+        let frame = self.bridge.frame().filter(|f| f.tag == tag).ok_or(TryError::Stale)?;
+        Ok(frame.last_writing())
+    }
+    fn remember_on_close(&mut self, scope: Scope, view: crate::demo_view::Viewport) {
+        if self.scope == Some(scope) { self.bridge.remember_on_close(view); }
     }
     fn library_version(&self) -> Option<&LibraryVersion> { self.bridge.library_version() }
     fn try_library_query(&mut self, revision: u64, query: LibraryQuery) -> Result<(), TryError> {
@@ -946,6 +961,7 @@ mod custody {
     #[derive(Default)]
     pub(crate) struct FrontCustody {
         pending: Option<Pending>,
+        waiting: Vec<Pending>,
         accepted: [Option<Ticket>; MAX_ACCEPTED],
         unpublished: Option<(ContactKey, Stroke)>,
         incomplete_cancelled: bool,
@@ -957,9 +973,11 @@ mod custody {
             pending: Option<Pending>,
             accepted: [Option<Ticket>; MAX_ACCEPTED],
             incomplete_cancelled: bool,
+            waiting: Vec<Pending>,
         ) -> Self {
             Self {
                 pending,
+                waiting,
                 accepted,
                 incomplete_cancelled,
                 ..Self::default()
@@ -1008,6 +1026,9 @@ mod custody {
                 if matches!(pending.hold, Hold::InFlight | Hold::Uncertain) {
                     say("The pending request's adoption is unconfirmed; do not replay it.");
                 }
+            }
+            if !self.waiting.is_empty() {
+                say("Completed pen strokes are waiting in window memory; they were not offered or saved.");
             }
             if self.unpublished.is_some() {
                 say("The window kept a whole unpublished stroke in memory; it was not offered to the editor.");
@@ -1615,7 +1636,7 @@ mod admission_tests {
         assert_eq!(rows(b), before_b);
         assert_eq!(port.scope().unwrap().page, b as u64);
         assert!(!port.failed() && !port.owner_needs_settlement() && !port.has_unverified_ink());
-        assert_eq!(port.save_warning(), Some("Open the original page to restore ink; nothing changed"));
+        assert_eq!(port.save_warning(), Some("Open the page where the ink would appear; nothing changed"));
         assert!(!port.commit_presentation(other));
         assert!(!port.stage_history(wrong_page.token, other.generation));
         let (leave_b, _, identical_b) = frame(&mut port, 5, 1000);

@@ -112,8 +112,23 @@ pub struct Frame {
     index_visits: usize,
     guides: Option<GuideTicket>,
     page_name: String,
+    lowest: Option<Arc<Item>>,
 }
 impl Frame {
+    /// Include off-screen content. Aim at the actual low point even on a wide diagonal.
+    pub fn last_writing(&self) -> Option<(f32, f32)> {
+        let item = self.lowest.as_ref()?;
+        let (x, y) = match &item.body {
+            crate::model::Body::Image { rect, .. } => (rect.center().0, rect.y1),
+            crate::model::Body::Ink(s) if s.samples.len() <= MAX_VISIBLE_STROKE_SAMPLES => {
+                s.samples.iter().map(|p| (p.x, p.y + radius(s, p.p)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))?
+            }
+            _ => return None,
+        };
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+
     /// Lasso only items in this exact, bounded frame. Index shared items without copying samples.
     pub fn lasso(&self, path: &[(f32, f32)]) -> Option<crate::demo_view::Selection> {
         let mut page = Page::new(self.tag.scope.page);
@@ -265,6 +280,21 @@ pub struct LibraryVersion {
     pub scope: LibraryScope,
     pub revision: u64,
     pub palette: PenPalette,
+    pub position: Option<crate::library::PagePosition>,
+    /// Opening page only; scale here is a zoom ratio, independent of the screen DPI.
+    pub resume: Option<Viewport>,
+}
+
+fn decode_view(text: &str, page: Id) -> Option<Viewport> {
+    if text.len() > 128 { return None; }
+    let mut fields = text.split(':');
+    if fields.next()?.parse::<Id>().ok()? != page { return None; }
+    let zoom = fields.next()?.parse().ok()?;
+    let x = fields.next()?.parse().ok()?;
+    let y = fields.next()?.parse().ok()?;
+    if fields.next().is_some() || !(0.25..=4.0).contains(&zoom)
+        || x > f64::from(MAX_COORD) || y > f64::from(MAX_COORD) { return None; }
+    Viewport::with_offset(zoom, x, y).ok()
 }
 
 /// There is still one mailbox. A library intent is never retried once this key was issued.
@@ -437,7 +467,7 @@ impl PdfCollection {
     }
 }
 
-enum Payload { Pdf(mpsc::Sender<PdfReply>), Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
+enum Payload { View(Scope, Viewport), Pdf(mpsc::Sender<PdfReply>), Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
 struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
     Frame(Result<Frame, FrameIssue>),
@@ -487,6 +517,7 @@ pub struct Bridge {
     opening: bool,
     failed: bool,
     quitting: bool,
+    close_view: Option<(Scope, Viewport)>,
     scope: Option<Scope>,
     library: Option<LibraryVersion>,
     library_uncertain: bool,
@@ -535,6 +566,7 @@ fn launch_with(
             opening: true,
             failed: false,
             quitting: false,
+            close_view: None,
             scope: None,
             library: None,
             library_uncertain: false,
@@ -986,6 +1018,10 @@ impl Bridge {
         self.ready()?;
         self.send(Kind::Backup, now)
     }
+    /// Hold only a DPI-independent position; do no I/O until the normal close request.
+    pub fn remember_on_close(&mut self, view: Viewport) {
+        self.close_view = self.scope.map(|scope| (scope, view));
+    }
     pub fn try_close(&mut self, now: i64) -> Result<(), TryError> {
         if self
             .contact
@@ -994,7 +1030,8 @@ impl Bridge {
         {
             return Err(TryError::ContactActive);
         }
-        self.send(Kind::Close, now)?;
+        let view = self.close_view.map(|(scope, view)| Payload::View(scope, view));
+        self.send_with(Kind::Close, view, now)?;
         self.quitting = true;
         Ok(())
     }
@@ -1206,7 +1243,7 @@ impl Bridge {
         let same_scope = old.scope == version.scope;
         let next_scope = old.scope.opening == version.scope.opening && version.scope.page.is_some() && old.scope.page != version.scope.page
             && Some(version.scope.activation) == old.scope.activation.checked_add(1);
-        let same_version = old.revision == version.revision && same_scope && old.palette == version.palette;
+        let same_version = old.revision == version.revision && same_scope && old.palette == version.palette && old.position == version.position;
         if !(same_scope || next_scope) || !(same_version || Some(version.revision) == old.revision.checked_add(1))
             || (old.scope.page.is_none() && version.palette != old.palette) { return false; }
         if old.revision != version.revision {
@@ -1653,6 +1690,14 @@ fn owner_loop(
         let mut guide_request = None;
         let result = match request.kind {
             Kind::Close => {
+                if let Some(Payload::View(scope, view)) = payload {
+                    if !live.library_uncertain && live.same_scope(scope)
+                        && live.lease.as_ref().is_none_or(|l| l.state == LeaseState::Adopted)
+                    {
+                        live.editor.remember_view(format!("{}:{}:{}:{}", scope.page,
+                            view.scale(), view.scroll_x_pt(), view.scroll_y_pt()));
+                    }
+                }
                 return Stop {
                     cause: if live.library_uncertain { ExitCause::Handoff } else { ExitCause::RequestedClose },
                     request: Some(request),
@@ -1750,7 +1795,10 @@ fn root_library_query() -> LibraryQuery { LibraryQuery::Children { parent: None,
 
 impl Live {
     fn library_version(&self) -> LibraryVersion {
-        LibraryVersion { scope: self.scope, revision: self.revision, palette: self.palette.clone() }
+        let resume = self.scope.page.filter(|_| self.scope.activation == 1)
+            .and_then(|id| decode_view(self.editor.saved_view()?, id));
+        LibraryVersion { scope: self.scope, revision: self.revision, palette: self.palette.clone(),
+            position: self.editor.page_position(), resume }
     }
 
     // Called only after an exact settled mutation. No mute demotion from a live page.
@@ -2182,12 +2230,14 @@ fn history_frame(editor: &Editor, key: HistoryKey) -> Result<Option<Frame>, Fram
 fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
     let page = editor.loaded_current_page().ok_or(FrameIssue::Pending)?;
     let paper = *editor.paper().ok_or(FrameIssue::Scope)?.look();
-    query_indexed_frame(page, paper, tag, &ItemDelta::new())
+    let mut frame = query_indexed_frame(page, paper, tag, &ItemDelta::new())?;
+    frame.lowest = page.lowest_item().cloned();
+    Ok(frame)
 }
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut out = Frame { tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new() };
+    let mut out = Frame { tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(), lowest: None };
     // Overlay only the history entry's touched IDs, not the page. Unchanged items use the
     // original index; additions join its candidate stream according to their stored bounds.
     let base = page.view_candidates(rect).ok_or(FrameIssue::Unlocatable)?
@@ -2245,6 +2295,14 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    #[test]
+    fn invalid_or_old_view_settings_do_not_change_the_opening_page() {
+        for value in ["", "42:2:100", "41:1:0:100", "42:2:3:100:4", "42:1:-1:0", "42:1:0:NaN",
+                      "42:1:0:1000001", "42:2:inf:0", "42:0:0:0", "42:5:0:0"] {
+            assert_eq!(decode_view(value, 42), None, "{value}");
+        }
+    }
 
     struct Temp(PathBuf);
     impl Temp {

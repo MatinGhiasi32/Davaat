@@ -290,6 +290,8 @@ pub enum Placement { End, Before(Id) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LibraryAction {
+    /// A blank sibling of the current page; the editor then tries to select it.
+    NewPage,
     Create { kind: LibraryKind, parent: Option<Id>, name: String, placement: Placement },
     Rename { id: Id, name: String },
     Move { id: Id, parent: Option<Id>, placement: Placement },
@@ -332,6 +334,17 @@ pub struct LibrarySnapshot {
     pub truncated: bool,
     pub page: Option<Id>,
     pub pens: PenPalette,
+}
+
+/// The open page's position, independent of which five rows the browser is showing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PagePosition {
+    pub notebook: (Id, String),
+    pub section: (Id, String),
+    pub index: usize,
+    pub total: usize,
+    pub previous: Option<Id>,
+    pub next: Option<Id>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,6 +585,17 @@ impl Library {
         in_order_path(|id| self.node(id), id, true).is_some_and(|p| p[2].is_some())
     }
 
+    pub(crate) fn page_position(&self, id: Id) -> Option<PagePosition> {
+        let [Some(book), Some(section), Some(page)] = in_order_path(|id| self.node(id), id, true)? else { return None };
+        let siblings = self.slots(LibraryKind::Page, page.parent).ok()?;
+        let index = siblings.iter().position(|n| n.id == id)?;
+        let label = |n: &Node| (n.id, n.name[..n.name.floor_char_boundary(MAX_LIBRARY_NAME_BYTES.min(n.name.len()))].to_owned());
+        Some(PagePosition {
+            notebook: label(book), section: label(section), index, total: siblings.len(),
+            previous: index.checked_sub(1).map(|i| siblings[i].id), next: siblings.get(index + 1).map(|n| n.id),
+        })
+    }
+
     pub(crate) fn opening_page(&self) -> Option<Id> {
         self.settings.get(ACTIVE_PAGE_KEY).filter(|s| s.len() <= 19)
             .and_then(|s| s.parse::<Id>().ok().filter(|id| id.to_string() == *s))
@@ -757,14 +781,28 @@ impl Library {
         // never allow an action to take the last page away from an opening that has one.
         let recover_without_page = current.is_none() && matches!(action, LibraryAction::Create { .. } | LibraryAction::Restore { .. });
         match action {
-            LibraryAction::Create { kind, parent, name, placement } => {
+            LibraryAction::NewPage | LibraryAction::Create { .. } => {
+                let (kind, parent, name, placement, template) = if let LibraryAction::Create { kind, parent, name, placement } = action {
+                    (kind, parent, name, placement, None)
+                } else {
+                    let page = self.checked_node(current.ok_or(LibraryError::InvalidState)?, true)?;
+                    (LibraryKind::Page, page.parent, String::new(), Placement::End, Some(page))
+                };
                 self.parent(kind, parent)?;
                 if !name_ok(&name, kind) { return Err(LibraryError::InvalidName); }
                 if self.next_node <= 0 || self.next_node >= self.node_limit { return Err(LibraryError::Edit(EditError::IdsExhausted)); }
                 let siblings = self.slots(kind, parent)?;
                 growth = Some(SiblingGrowth::checked(kind, parent, siblings.len(), 1)?);
-                let at = index_of(placement, &siblings)?;
-                let like = at.checked_sub(1).and_then(|i| siblings.get(i)).filter(|_| kind == LibraryKind::Page);
+                let (at, like) = if let Some(page) = template {
+                    // Insert after the whole group: never take the old page's children away.
+                    let first = index_of(Placement::Before(page.id), &siblings)? + 1;
+                    let children = siblings[first..].iter().take_while(|n| n.level > page.level).count();
+                    (first + children, Some(page))
+                } else {
+                    let at = index_of(placement, &siblings)?;
+                    let like = at.checked_sub(1).and_then(|i| siblings.get(i)).copied().filter(|_| kind == LibraryKind::Page);
+                    (at, like)
+                };
                 let id = self.next_node;
                 let n = Node { id, parent, kind: kind.kind(), name, pos: 0.0, level: like.map_or(0, |n| n.level),
                     color: COLORS[(id + (id >> 32)) as usize % COLORS.len()], created: unix_ms(), deleted: None,

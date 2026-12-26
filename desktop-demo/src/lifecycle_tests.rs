@@ -125,7 +125,7 @@ fn fatal_owner_bundle_keeps_whole_b_and_drains_a_without_replay() {
         owner.drive_without_resubmitting();
         owner.drive_without_resubmitting();
         assert!(owner.accepted().next().is_none());
-        let (port, pending, accepted) = owner.hand_to_owner();
+        let (port, pending, accepted, _) = owner.hand_to_owner();
         let pending = pending.unwrap();
         assert_eq!((pending.ticket, pending.hold), (b, expected));
         assert_eq!(inks(&pending).samples.len(), 1);
@@ -296,6 +296,24 @@ fn geometry_over_editor_range_keeps_whole_rejected_lift_and_never_reserves() {
     assert_eq!(inks(p).samples[0].y, 1_000_001.0);
     life.drive();
     assert!(life.transport().out.is_empty());
+}
+
+#[test]
+fn changing_lasso_shape_preserves_the_selection_only_while_active() {
+    let mut life = ready();
+    life.select_lasso();
+    life.selection = Some(crate::demo_view::Selection {
+        ids: vec![27], bounds: nightink::model::Rect::new((10., 10.), (20., 20.)), has_picture: false,
+    });
+    for rectangle in [true, false] {
+        life.select_lasso();
+        assert_eq!(life.lasso.rectangle, rectangle);
+        assert_eq!(life.selection.as_ref().unwrap().ids, [27]);
+    }
+    life.lasso.selected = false;
+    life.eraser.selected = true;
+    life.select_lasso();
+    assert!(life.lasso.selected && !life.eraser.selected && life.selection.is_none());
 }
 
 #[test]

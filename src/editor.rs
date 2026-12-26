@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 mod images;
 
+const VIEW_KEY: &str = "nightink.view.v1";
 pub const RETRY_MS: i64 = 500;
 pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep NightInk open until they are saved.";
 pub const BACKUP_MS: i64 = 20 * 60 * 60 * 1_000;
@@ -332,6 +333,26 @@ impl Editor {
 
     pub fn opened(&self) -> &OpenInfo { &self.opened }
     pub fn path(&self) -> &Path { &self.store.path }
+    pub(crate) fn saved_view(&self) -> Option<&str> {
+        self.library.settings.get(VIEW_KEY).map(String::as_str)
+    }
+
+    /// One best-effort, settings-only transaction on normal close. Never enqueue it with ink,
+    /// retry it, or let a missing preference change the disposition of any user edit.
+    pub(crate) fn remember_view(&mut self, value: String) {
+        if !self.can_edit() || !self.submitted.is_empty() || !self.refused.is_empty() { return; }
+        let Some(id) = self.page_id() else { return };
+        let before = self.saved_view();
+        if before.is_some_and(|s| s == value || s.len() > crate::library::MAX_LIBRARY_ROW_BYTES) { return; }
+        let plan = Arc::new(LibraryPlan {
+            settings: vec![crate::library::SettingWrite { key: VIEW_KEY, before: before.map(str::to_owned), after: value }],
+            receipt: LibraryReceipt { page: Some(id), changed: true, affected: vec![], created: None },
+            before_page: Some(id), preload: false, fallback: false, growth: None,
+            edit: vec![], guards: vec![], page_orders: vec![],
+        });
+        let _ = self.call_store(|store| store.apply_library(plan));
+    }
+
     pub(crate) fn opening_session(&self) -> u64 { self.session }
     pub(crate) fn writer_available(&self) -> bool { !self.worker_lost }
     pub(crate) fn loaded_current_page(&self) -> Option<&Page> { self.page.as_ref().filter(|p| p.loaded) }
@@ -343,6 +364,7 @@ impl Editor {
         if undo { self.history.peek_undo() } else { self.history.peek_redo() }
     }
     pub fn page_id(&self) -> Option<Id> { self.page.as_ref().map(|p| p.id) }
+    pub(crate) fn page_position(&self) -> Option<crate::library::PagePosition> { self.library.page_position(self.page_id()?) }
     pub fn paper(&self) -> Option<&PageStyle> { self.library.nodes.get(&self.page_id()?).map(|n| &n.style) }
     pub fn contact_status(&self) -> Option<ContactStatus> { self.contact.as_ref().map(|c| c.status) }
 
@@ -428,12 +450,24 @@ impl Editor {
         }
         let current = self.page_id();
         let loaded = self.loaded_current_page().is_some();
+        let open_created = matches!(action, LibraryAction::NewPage);
         let plan = Arc::new(self.library.plan(action, current, loaded)?);
         self.pending_library = Some(LibraryHold { plan: plan.clone(), proof: None, why: "library action did not return a disposition".into() });
         let outcome = self.call_store(|store| store.apply_library(plan)).unwrap_or_else(|| LibraryWriteResult::Uncertain {
             proof: None, why: "the original Store did not confirm the action's disposition".into(),
         });
-        self.finish_library_action(outcome)
+        let mut receipt = self.finish_library_action(outcome)?;
+        if open_created {
+            // One owner request, two proved writes. A refused switch leaves the created
+            // page in the list and the old page active. Never retry an uncertain write.
+            let id = receipt.created.expect("new page receipt");
+            match self.apply_library_action(LibraryAction::SelectPage { id }, now) {
+                Ok(opened) => receipt.page = opened.page,
+                Err(error) if error.is_uncertain() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(receipt)
     }
 
     /// Ask the original writer to re-read the exact evidence. No action is issued again, and

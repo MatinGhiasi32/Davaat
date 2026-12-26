@@ -3,18 +3,26 @@
 
 use crate::defaults::{NARROW_SPACING_PT, RULE_SPACING_PT, WIDE_SPACING_PT};
 use crate::demo_lifecycle::{Eraser, History, Lasso};
+use crate::view_navigation::Jump;
 use crate::demo_view::{ViewSample, MAX_SCALE, MIN_SCALE};
 use nightink::demo_presets::PenPalette;
 use nightink::export_layout::ExportMode;
-use nightink::library::{LibraryAction, LibraryKind, LibraryRow, LibrarySnapshot, Placement};
+use nightink::library::{LibraryAction, LibraryKind, LibraryRow, LibrarySnapshot, PagePosition, Placement};
 use nightink::model::{hex, Id, Lines, Look, PenKind};
 
 pub(crate) mod paint;
 mod preset;
+mod strip;
 
 pub(crate) const ROWS: usize = 5;
+// Follow the active row even when a short client splits one list across panel pages.
+pub(crate) const FOLLOW_PAGE: usize = usize::MAX;
+pub(crate) fn page_list(p: &PagePosition) -> (Vec<(Id, String)>, usize) {
+    (vec![p.notebook.clone(), p.section.clone()], p.index / ROWS * ROWS)
+}
 const DPI_96: u32 = 96;
 const PANEL_W: i32 = 424;
+const STRIP_W: i32 = 160;
 const MIN_CANVAS_W: i32 = 160;
 const MIN_CLIENT_H: i32 = 232;
 const BUTTON_H: i32 = 40;
@@ -49,14 +57,18 @@ impl Box2 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Geometry { pub metrics: Metrics, pub panel: Box2, pub canvas: Box2 }
+pub(crate) struct Geometry { pub metrics: Metrics, pub panel: Box2, pub canvas: Box2, pub strip: bool }
 impl Geometry {
+    #[cfg(test)]
     pub(crate) fn new(metrics: Metrics, width: i32, height: i32) -> Option<Self> {
+        Self::layout(metrics, width, height, false)
+    }
+    pub(crate) fn layout(metrics: Metrics, width: i32, height: i32, strip: bool) -> Option<Self> {
         // Below tracking minimum, a forced snap can still show the full panel, with fewer rows
         // per panel page and a narrower canvas. Each body page always has room for a full row.
         if width < metrics.px(320) || height < metrics.px(180) { return None; }
-        let panel_width = metrics.px(PANEL_W).min(width - 1);
-        Some(Self { metrics,
+        let panel_width = metrics.px(if strip { STRIP_W } else { PANEL_W }).min(width - 1);
+        Some(Self { metrics, strip,
             panel: Box2 { x: 0, y: 0, w: panel_width, h: height },
             canvas: Box2 { x: panel_width, y: 0, w: width - panel_width, h: height },
         })
@@ -66,18 +78,24 @@ impl Geometry {
         point.y -= f64::from(self.canvas.y);
     }
     fn panel_x(self, dip: i32) -> i32 {
-        if self.panel.w == self.metrics.px(PANEL_W) { self.metrics.px(dip) }
+        if self.strip || self.panel.w == self.metrics.px(PANEL_W) { self.metrics.px(dip) }
         else { ((i64::from(self.panel.w) * i64::from(dip) + i64::from(PANEL_W / 2)) / i64::from(PANEL_W)) as i32 }
     }
 }
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Act {
-    History(History),
-    Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow),
+    History(History), TogglePanel, Jump(Jump),
+    Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow), Page(LibraryAction),
     New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
     Eraser, Lasso, CopyInk, CutInk, PasteInk, DeleteInk,
     Pen(usize), EditPen, Preset(preset::Edit), SetPdfMode(ExportMode), ExportPdf(Option<Id>), PanelPage(usize),
+}
+impl Act {
+    /// A canvas-only action must leave the displayed panel unchanged.
+    pub(crate) fn panel_status(&self, current: &'static str) -> &'static str {
+        if matches!(self, Self::Jump(_) | Self::ExportPdf(_)) { current } else { "" }
+    }
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), Rename(Id), Pen(PenPalette), Delete(Id) }
 pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16> }
@@ -137,9 +155,9 @@ pub(crate) struct Panel<'a> {
     pub paper: Look,
     pub lasso: Lasso,
     pub ink_selected: bool,
-    pub can_paste: bool,
     pub pdf_mode: ExportMode,
     pub title: String,
+    pub position: Option<&'a PagePosition>,
     pub snapshot: Option<&'a LibrarySnapshot>,
     pub palette: Option<&'a PenPalette>,
     pub unavailable: Option<&'static str>,
@@ -156,8 +174,9 @@ impl Panel<'_> {
     pub(crate) fn scene(self, geometry: Geometry, panel_page: usize) -> Chrome {
         let m = geometry.metrics;
         let mut out = Chrome { geometry, cells: Vec::new(), has_bitmap: self.palette.is_some() };
+        if geometry.strip { return self.strip(out); }
         let mut header = Row::new(BUTTON_H);
-        let body = if let Some(Form { kind: FormKind::Pen(draft), .. }) = self.form {
+        let mut body = if let Some(Form { kind: FormKind::Pen(draft), .. }) = self.form {
             preset::rows(&mut header, draft)
         } else if let Some(form) = self.form {
             // Forms are modal in the original UI. Show the existing prompt, field and complete
@@ -172,13 +191,37 @@ impl Panel<'_> {
             self.browser_rows()
         };
         out.push(m.px(PAD), header);
-        let body_top = m.px(PAD) + m.px(BUTTON_H) + m.px(GAP);
+        let mut body_top = m.px(PAD) + m.px(BUTTON_H) + m.px(GAP);
         let status_y = geometry.panel.h - m.px(PAD) - m.px(INFO_H);
         let body_bottom = status_y - m.px(GAP);
+        let pager_y = body_bottom - m.px(BUTTON_H);
+        if let Some(p) = self.position.filter(|_| self.palette.is_some() && self.form.is_none() && !self.moving) {
+            let mut quick = Row::new(BUTTON_H);
+            let step = |id| Act::Page(LibraryAction::SelectPage { id });
+            quick.put(8, 159, "Previous page", p.previous.map(step));
+            quick.put(165, 286, "Next page", p.next.map(step));
+            quick.put(292, 416, "New page", Some(Act::Page(LibraryAction::NewPage)));
+            // Separate ellipsized cells keep long notebook names from hiding the page number.
+            let mut line = Row::new(INFO_H);
+            line.put(8, 129, &p.notebook.1, None);
+            line.put(129, 260, format!("/ {}", p.section.1), None);
+            line.put(260, 416, format!("/ page {} of {}", p.index + 1, p.total), None);
+            // Pin the shortcuts where there is still room for a full row and the pager.
+            for row in [quick, line] {
+                let height = m.px(row.height) + m.px(GAP);
+                if body_top + height + m.px(BUTTON_H) <= pager_y - m.px(GAP) {
+                    out.push(body_top, row);
+                    body_top += height;
+                } else { body.insert(0, row); }
+            }
+        }
         let rows_height = |r: &Row| m.px(r.height) + m.px(GAP);
         let body_height: i32 = body.iter().map(rows_height).sum();
-        let paged = body_height - m.px(GAP) > body_bottom - body_top;
-        let pager_y = body_bottom - m.px(BUTTON_H);
+        let hide = self.form.is_none() && self.palette.is_some();
+        // The toggle shares the status row on a single page, or the page
+        // counter on short clients. Keep the pager and every button full size.
+        let footer_y = if hide { geometry.panel.h - m.px(PAD) - m.px(BUTTON_H) } else { status_y };
+        let paged = body_height > footer_y - body_top;
         let mut pages = vec![Vec::new()];
         let mut y = body_top;
         let available_bottom = if paged { pager_y - m.px(GAP) } else { body_bottom };
@@ -193,17 +236,53 @@ impl Panel<'_> {
             y += height;
         }
         let count = pages.len();
-        let page = panel_page.min(count - 1);
+        let page = if panel_page == FOLLOW_PAGE {
+            let active = self.snapshot.and_then(|s| s.page);
+            pages.iter().position(|rows| rows.iter().any(|(_, row)| row.cells.iter().any(|c|
+                matches!(&c.action, Some(Act::Open(r)) if Some(r.id) == active)))).unwrap_or(0)
+        } else { panel_page.min(count - 1) };
         for (y, row) in pages.swap_remove(page) { out.push(y, row); }
         if paged {
             let mut pager = Row::new(BUTTON_H);
             pager.put(8, 121, "Panel back", page.checked_sub(1).map(Act::PanelPage));
-            pager.put(127, 297, format!("Panel {} of {}", page + 1, count), None);
+            let label = if hide { "Hide panel" } else { "Panel" };
+            pager.put(127, 297, format!("{label} {}/{count}", page + 1), hide.then_some(Act::TogglePanel));
             pager.put(303, 416, "Panel next", (page + 1 < count).then_some(Act::PanelPage(page + 1)));
             out.push(pager_y, pager);
         }
-        out.push(status_y, Row::info(self.status));
+        if hide && !paged {
+            let mut footer = Row::new(BUTTON_H);
+            footer.put(8, 124, "Hide panel", Some(Act::TogglePanel));
+            footer.put(130, 416, self.status, None);
+            out.push(footer_y, footer);
+        } else { out.push(status_y, Row::info(self.status)); }
         out
+    }
+
+    fn tool_labels(&self) -> (&'static str, &'static str) {
+        let lasso = match (self.lasso.selected, self.lasso.rectangle) {
+            (false, false) => "Lasso",
+            (true, false) => "*Lasso",
+            (false, true) => "Rect",
+            (true, true) => "*Rect",
+        };
+        let eraser = match (self.eraser.selected, self.eraser.whole) {
+            (false, false) => "Eraser",
+            (false, true) => "Eraser: whole",
+            (true, false) => "*Eraser: part",
+            (true, true) => "*Eraser: whole",
+        };
+        (lasso, eraser)
+    }
+
+    fn pen(&self, row: &mut Row, left: i32, right: i32, palette: &PenPalette, i: usize, next: bool) {
+        let pen = &palette.presets()[i];
+        let selected = if !self.eraser.selected && !self.lasso.selected && !self.ink_selected && palette.selected() == i { "*" } else { "" };
+        let text = if next { "Next pen".into() } else {
+            format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1)
+        };
+        row.put(left, right, text, Some(Act::Pen(i)));
+        row.cells.last_mut().expect("new swatch").swatch = Some(Swatch::Line(pen.color));
     }
 
     fn browser_rows(&self) -> Vec<Row> {
@@ -220,7 +299,8 @@ impl Panel<'_> {
         let collection = self.selected.filter(|row| row.kind != LibraryKind::Page);
         let label = if collection.is_some() { "Export page" } else { "Export PDF" };
         heading.put(292, 416, label, (!controls_only).then_some(Act::ExportPdf(None)));
-        let mut rows = vec![heading, Row::info(&self.title)];
+        let mut rows = vec![heading];
+        if !self.title.is_empty() { rows.push(Row::info(&self.title)); }
         if let Some(snapshot) = self.snapshot {
             if snapshot.rows.is_empty() {
                 rows.push(Row::info(if self.trash { "Recycle bin is empty" }
@@ -282,32 +362,24 @@ impl Panel<'_> {
             }
             rows.push(management);
         }
+        let mut jumps = Row::new(BUTTON_H);
+        jumps.put(8, 118, "Top", Some(Act::Jump(Jump::Top)));
+        jumps.put(124, 300, "Last writing", Some(Act::Jump(Jump::Last)));
+        jumps.put(306, 416, "100%", Some(Act::Jump(Jump::Normal)));
+        rows.push(jumps);
         let mut pens = Row::new(BUTTON_H);
         pens.put(8, 80, if self.ink_selected { "Recolour" } else { "Pens" }, None);
-        let lasso = match (self.lasso.selected, self.lasso.rectangle) {
-            (false, false) => "Lasso",
-            (true, false) => "*Lasso",
-            (false, true) => "Rect",
-            (true, true) => "*Rect",
-        };
+        let (lasso, eraser) = self.tool_labels();
         pens.put(84, 154, lasso, Some(Act::Lasso));
-        let eraser = match (self.eraser.selected, self.eraser.whole) {
-            (false, false) => "Eraser",
-            (false, true) => "Eraser: whole",
-            (true, false) => "*Eraser: part",
-            (true, true) => "*Eraser: whole",
-        };
         pens.put(158, 302, eraser, Some(Act::Eraser));
         pens.put(306, 416, "Edit preset", Some(Act::EditPen));
         rows.push(pens);
         for (group, presets) in palette.presets().chunks(8).enumerate() {
             let mut choices = Row::new(BUTTON_H);
-            for (col, pen) in presets.iter().enumerate() {
+            for col in 0..presets.len() {
                 let i = group * 8 + col;
                 let x = 8 + col as i32 * 51;
-                let selected = if !self.eraser.selected && !self.lasso.selected && !self.ink_selected && palette.selected() == i { "*" } else { "" };
-                choices.put(x, x + 47, format!("{selected}{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1), Some(Act::Pen(i)));
-                choices.cells.last_mut().expect("new swatch").swatch = Some(Swatch::Line(pen.color));
+                self.pen(&mut choices, x, x + 47, palette, i, false);
             }
             rows.push(choices);
         }
@@ -325,7 +397,7 @@ impl Panel<'_> {
                 else if self.lasso.selected { "Lasso — tap again for Rect".into() }
                 else { format!("Selected: #{}   {} mm", hex(active.color), active.width_mm) }, None);
         }
-        if self.can_paste { selected.put(302, 416, "Paste", Some(Act::PasteInk)); }
+        selected.put(302, 416, "Paste", Some(Act::PasteInk));
         rows.push(selected);
         let mut paper = Row::new(BUTTON_H);
         paper.put(8, 160, "Paper", Some(Act::History(History::CyclePaper)));
@@ -367,7 +439,9 @@ mod tests {
     use nightink::model::Pen;
     use std::collections::BTreeSet;
 
+    const SURFACE_BARS: i32 = 2 * (32 + 48); // Title bar and taskbar, 192 DPI.
     const SCREENS: &[(u32, i32, i32)] = &[
+        (192, 1920, 2880 - SURFACE_BARS), (192, 2880, 1920 - SURFACE_BARS), (192, 1440, 1920 - SURFACE_BARS),
         (96, 1920, 1080), (120, 1920, 1080), (144, 2880, 1920), (192, 2880, 1920), (240, 2880, 1920),
         (192, 1440, 480), // small snapped client at 200%
         (120, 760, 360),  // small snapped client at 125%
@@ -386,9 +460,9 @@ mod tests {
 
     fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
-            eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), ink_selected: false, can_paste: false,
+            eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), ink_selected: false,
             pdf_mode: ExportMode::default(),
-            title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
+            position: None, title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
             can_create: true, prior_items: true, moving: false, moving_here: false, selected: Some(&s.rows[1]),
         }
@@ -402,6 +476,31 @@ mod tests {
         let c = g.canvas;
         let area = PaintRect { left: request.map_or(0, |r| r.x), top: 0, right: c.x + c.w, bottom: c.h };
         Damage::new(area, c, true)
+    }
+
+    #[test]
+    fn panel_noop_jump_keeps_saved_status_through_the_next_pen_preview() {
+        use crate::view_navigation::Limits;
+        let g = Geometry::new(Metrics::new(192), 2880, 1920 - SURFACE_BARS).unwrap();
+        let limits = Limits::new(g.canvas.w, g.canvas.h, g.metrics.page_scale());
+        let view = Viewport::new(limits.normal, 0.).unwrap();
+        let s = fixture();
+        let mut page = normal(&s);
+        page.status = "Library change saved";
+        let old = page.scene(g, 0);
+        let panel = PanelPaint::default();
+        panel.painted(repaint(g, None), Some(PaintTag { generation: 1, raster: 1 }));
+        for jump in [Jump::Top, Jump::Normal] {
+            assert_eq!(limits.jump(view, jump, None), view);
+            let mut preview = normal(&s);
+            preview.status = Act::Jump(jump).panel_status("Library change saved");
+            let next = preview.scene(g, 0);
+            let request = panel.set(Some((&old, &next)));
+            assert_eq!(request, Some(g.canvas));
+            let damage = repaint(g, request);
+            assert!(!damage.panel);
+            assert_eq!(panel.painted(damage, None), None);
+        }
     }
 
     #[test]
@@ -457,7 +556,7 @@ mod tests {
         let s = fixture();
         let old = normal(&s).scene(g, 0);
         let mut next = normal(&s);
-        next.can_paste = true;
+        next.ink_selected = true;
         let mut new = next.scene(g, 0);
         let panel = PanelPaint::default();
         let a = PaintTag { generation: 1, raster: 1 };
@@ -483,7 +582,7 @@ mod tests {
         assert_eq!(panel.set(Some((&new, &new))), Some(g.canvas));
         assert!(!repaint(g, Some(g.canvas)).panel);
         let mut other = normal(&s);
-        other.can_paste = true;
+        other.ink_selected = true;
         new.cells[0].action = Some(Act::Trash); // identical text, different destination
         assert_eq!(panel.set(Some((&new, &other.scene(g, 0)))), None);
     }
@@ -531,22 +630,25 @@ mod tests {
 
     #[test]
     fn panel_and_canvas_complex_damage_gets_one_whole_retry_per_raster() {
-        let g = Geometry::new(Metrics::new(96), 1920, 1080).unwrap();
-        let panel = PanelPaint::default();
-        let mut tag = PaintTag { generation: 1, raster: 1 };
-        assert_eq!(panel.painted(repaint(g, None), Some(tag)), Some(tag));
-        let mixed = || Damage::new(PaintRect { left: 8, top: 0, right: 1920, bottom: 1080 }, g.canvas, false);
-        for retry_succeeds in [true, false] {
-            tag.raster += 1;
-            assert_eq!(panel.navigation(g.canvas), Some(g.canvas));
-            assert_eq!(panel.painted(mixed(), Some(tag)), None);
-            assert_eq!(panel.get(), None);
-            assert!(panel.request_retry(tag));
-            assert!(panel.retry_pending(tag));
-            let retry = if retry_succeeds { repaint(g, None) } else { mixed() };
-            assert_eq!(panel.painted(retry, Some(tag)), retry_succeeds.then_some(tag));
-            assert!(!panel.request_retry(tag));
-            assert_eq!(panel.get(), retry_succeeds.then_some(tag));
+        for strip in [false, true] {
+            let g = Geometry::layout(Metrics::new(96), 1920, 1080, strip).unwrap();
+            let panel = PanelPaint::default();
+            let mut tag = PaintTag { generation: 1, raster: 1 };
+            assert_eq!(panel.painted(repaint(g, None), Some(tag)), Some(tag));
+            let mixed = || Damage::new(PaintRect { left: 8, top: 0, right: 1920, bottom: 1080 }, g.canvas, false);
+            for retry_succeeds in [true, false] {
+                tag.raster += 1;
+                assert_eq!(panel.navigation(g.canvas), Some(g.canvas));
+                assert_eq!(panel.painted(mixed(), Some(tag)), None);
+                assert_eq!(panel.get(), None);
+                assert!(panel.request_retry(tag));
+                assert!(panel.retry_pending(tag));
+                let retry = if retry_succeeds { repaint(g, None) } else { mixed() };
+                assert_eq!(panel.painted(retry, Some(tag)), retry_succeeds.then_some(tag));
+                assert!(!panel.request_retry(tag));
+                assert_eq!(panel.retry_pending(tag), !retry_succeeds);
+                assert_eq!(panel.get(), retry_succeeds.then_some(tag));
+            }
         }
     }
 
@@ -617,6 +719,11 @@ mod tests {
                     Some(Act::Restore(id)) => format!("Recover {id}"),
                     Some(Act::Place(Placement::Before(id))) => format!("Before {id}"),
                     Some(Act::Pen(i)) => format!("Pen {i}"),
+                    Some(Act::TogglePanel) => "Toggle panel".into(),
+                    Some(Act::Jump(jump)) => {
+                        assert_eq!(cell.text, match jump { Jump::Top => "Top", Jump::Last => "Last writing", Jump::Normal => "100%" });
+                        cell.text.clone()
+                    }
                     Some(_) => cell.text.clone(),
                 };
                 actions.insert(name);
@@ -658,13 +765,13 @@ mod tests {
                         let mut panel = normal(&snap);
                         panel.eraser = eraser;
                         panel.ink_selected = selected;
-                        panel.can_paste = selected;
                         panel.scene(geometry, i)
                     });
                     for name in [expected, "Edit preset", "Paper", "Spacing: Normal"] {
                         assert!(buttons.contains(name), "missing {name} at {dpi} DPI");
                     }
-                    for name in ["Copy", "Cut", "Delete items", "Paste"] { assert_eq!(buttons.contains(name), selected); }
+                    assert!(buttons.contains("Paste"));
+                    for name in ["Copy", "Cut", "Delete items"] { assert_eq!(buttons.contains(name), selected); }
                 }
             }
         };
@@ -701,19 +808,20 @@ mod tests {
             assert!(all.contains("Eraser"));
             assert!(all.contains("Make subpage") && all.contains("Make page"));
             assert!(all.contains("Lasso"));
-            assert_eq!(all.len(), 20 + 2 * ROWS + MAX_PRESETS);
+            assert!(all.contains("Toggle panel") && all.contains("Paste"));
+            for name in ["Top", "Last writing", "100%"] { assert!(all.contains(name)); }
+            assert_eq!(all.len(), 25 + 2 * ROWS + MAX_PRESETS);
             let (selected, _) = actions(|i| {
                 let mut panel = normal(&snap);
                 panel.ink_selected = true;
                 panel.scene(geometry, i)
             });
             assert!(selected.contains("Copy") && selected.contains("Delete items") && !selected.contains("Delete"));
-            assert!(selected.contains("Cut") && !selected.contains("Paste"));
+            assert!(selected.contains("Cut") && selected.contains("Paste"));
             for ink_selected in [true, false] {
                 let (clipboard, _) = actions(|i| {
                     let mut panel = normal(&snap);
                     panel.ink_selected = ink_selected;
-                    panel.can_paste = true;
                     panel.scene(geometry, i)
                 });
                 assert!(clipboard.contains("Paste") && clipboard.contains("Paper"));
@@ -744,6 +852,139 @@ mod tests {
             });
             for id in 1..=ROWS { assert!(moving.contains(&format!("Before {id}"))); }
             assert!(moving.contains("Move here at end") && moving.contains("Cancel move"));
+        }
+    }
+
+    #[test]
+    fn open_page_follows_the_right_list_and_panel_with_one_tap_controls() {
+        let mut snap = fixture();
+        snap.page = Some(5);
+        let mut p = PagePosition { notebook: (17, "Physics".into()), section: (23, "Week 3".into()),
+            index: 9, total: 11, previous: Some(4), next: Some(6) };
+        let (chain, offset) = page_list(&p);
+        assert_eq!(chain, [p.notebook.clone(), p.section.clone()]);
+        assert_eq!(offset, 5);
+        assert_eq!(snap.rows[p.index - offset].id, snap.page.unwrap());
+        let narrow = [96, 120, 144, 168, 192, 240].map(|dpi| (dpi, Metrics::new(dpi).px(320), Metrics::new(dpi).px(180)));
+        for &(dpi, width, height) in SCREENS.iter().chain(&narrow) {
+            let geometry = Geometry::new(Metrics::new(dpi), width, height).unwrap();
+            let scene = |page, position| {
+                let mut panel = normal(&snap);
+                panel.title.clear();
+                panel.position = Some(position);
+                panel.scene(geometry, page)
+            };
+            let initial = scene(FOLLOW_PAGE, &p);
+            validate(&initial);
+            assert!(initial.cells.iter().any(|c| c.text.starts_with("* Synthetic page 5:")));
+            if height >= geometry.metrics.px(MIN_CLIENT_H) {
+                assert!(initial.cells.iter().any(|c| c.text == "New page"));
+            }
+            let mut saw_position = false;
+            let (all, _) = actions(|i| {
+                let chrome = scene(i, &p);
+                if let Some(line) = chrome.cells.iter().find(|c| c.text == "Physics") {
+                    saw_position = true;
+                    for part in ["/ Week 3", "/ page 10 of 11"] {
+                        assert!(chrome.cells.iter().any(|c| c.text == part && c.rect.y == line.rect.y));
+                    }
+                }
+                for c in &chrome.cells {
+                    let expected = match c.text.as_str() {
+                        "Previous page" => LibraryAction::SelectPage { id: 4 },
+                        "Next page" => LibraryAction::SelectPage { id: 6 },
+                        "New page" => LibraryAction::NewPage,
+                        _ => continue,
+                    };
+                    assert!(matches!(&c.action, Some(Act::Page(a)) if *a == expected));
+                }
+                chrome
+            });
+            assert!(saw_position);
+            let (original, _) = actions(|i| normal(&snap).scene(geometry, i));
+            assert!(original.is_subset(&all));
+            for label in ["Previous page", "Next page", "New page"] { assert!(all.contains(label)); }
+            // Exercise the populated, selected page in both layouts, including
+            // the minimum-height client where only one body row fits at a time.
+            for strip in [false, true] {
+                let geo = Geometry::layout(geometry.metrics, width, height, strip).unwrap();
+                let mut recovery = normal(&snap);
+                recovery.palette = None;
+                assert!(!recovery.scene(geo, 0).has_bitmap);
+                let (buttons, _) = actions(|i| {
+                    let mut panel = normal(&snap);
+                    panel.position = Some(&p);
+                    panel.ink_selected = true;
+                    panel.lasso.select();
+                    panel.lasso.select();
+                    let scene = panel.scene(geo, i);
+                    assert!(scene.retain_bitmap(false, Some(geo)));
+                    assert!(scene.cells.iter().any(|c| matches!(c.action, Some(Act::TogglePanel))));
+                    for c in scene.cells.iter().filter(|c| c.action.is_some()) {
+                        let min = if strip { geo.metrics.px(70) } else { 47 * geo.panel.w / PANEL_W };
+                        assert!(c.rect.w >= min, "{} at {dpi} DPI", c.text);
+                    }
+                    scene
+                });
+                for name in ["*Rect", "Eraser", "Undo", "Redo", "Toggle panel"] { assert!(buttons.contains(name)); }
+                for name in ["Previous page", "Next page", "New page", "Copy", "Cut", "Delete items", "Paste", "Top", "Last writing", "100%"] {
+                    assert_eq!(buttons.contains(name), !strip, "{name} at {dpi} DPI");
+                }
+            }
+        }
+        let geo = Geometry::new(Metrics::new(192), 2880, 1920).unwrap();
+        for (index, previous, next, disabled) in [(0, None, Some(6), "Previous page"), (10, Some(4), None, "Next page")] {
+            p.index = index; p.previous = previous; p.next = next;
+            let mut panel = normal(&snap);
+            panel.position = Some(&p);
+            let chrome = panel.scene(geo, FOLLOW_PAGE);
+            assert!(chrome.cells.iter().any(|c| c.text == disabled && c.action.is_none()));
+        }
+    }
+
+    #[test]
+    fn strip_controls_and_all_pens_are_reachable_at_every_size() {
+        let mut snap = fixture();
+        let narrow = [96, 120, 144, 168, 192, 240].map(|dpi| (dpi, Metrics::new(dpi).px(320), Metrics::new(dpi).px(180)));
+        for &(dpi, w, h) in SCREENS.iter().chain(&narrow) {
+            let m = Metrics::new(dpi);
+            let full = Geometry::new(m, w, h).unwrap();
+            let (buttons, _) = actions(|i| {
+                let scene = normal(&snap).scene(full, i);
+                assert!(scene.cells.iter().any(|c| matches!(c.action, Some(Act::TogglePanel))));
+                for c in scene.cells.iter().filter(|c| c.text == "Paste") { assert!(matches!(c.action, Some(Act::PasteInk))); }
+                scene
+            });
+            assert!(buttons.contains("Paste"));
+            let strip = Geometry::layout(m, w, h, true).unwrap();
+            let edge = strip.canvas.x;
+            assert_eq!(edge, m.px(160));
+            assert_eq!(strip.canvas.w, w - edge);
+            assert!(strip.canvas.w > full.canvas.w);
+            assert!(strip.panel.contains(f64::from(edge - 1), 1.) && !strip.canvas.contains(f64::from(edge - 1), 1.));
+            assert!(!strip.panel.contains(f64::from(edge), 1.) && strip.canvas.contains(f64::from(edge), 1.));
+            let (buttons, count) = actions(|i| normal(&snap).scene(strip, i));
+            assert_eq!(count, 1);
+            for name in ["Toggle panel", "Eraser", "Lasso", "Undo", "Redo"] { assert!(buttons.contains(name)); }
+            assert!(!buttons.contains("Notebooks"));
+            let mut seen = BTreeSet::new();
+            for _ in 0..MAX_PRESETS {
+                let scene = normal(&snap).scene(strip, 99);
+                validate(&scene);
+                let mut next = None;
+                for c in &scene.cells {
+                    assert!(c.rect.w >= m.px(70));
+                    if let Some(Act::Pen(i)) = c.action {
+                        assert!(c.swatch.is_some());
+                        seen.insert(i);
+                        if c.text == "Next pen" { next = Some(i); }
+                    }
+                }
+                let Some(i) = next else { break };
+                assert_eq!(i, (snap.pens.selected() + 1) % MAX_PRESETS);
+                assert!(snap.pens.select(i));
+            }
+            assert_eq!(seen.len(), MAX_PRESETS);
         }
     }
 

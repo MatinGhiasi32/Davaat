@@ -1852,3 +1852,112 @@ fn measure_handwriting(per_line: i64, points: i64, write_file: bool) {
     assert_eq!(xref.next(), Some("trailer"));
     clean_close(bridge, owner, 3);
 }
+
+#[test]
+fn new_page_double_tap_ink_and_reopen_use_only_settled_page_frames() {
+    use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery, Placement};
+    let t = Temp::new(); let path = t.file();
+    let (mut b, owner, _) = start(&path);
+    let section = b.library_version().unwrap().position.as_ref().unwrap().section.0;
+    // Put the old page at the bottom of the first five-row list.
+    let [_, _, _, old, after] = ["2", "3", "4", "5", "After"].map(|name| {
+        let tag = frame(&mut b, 0., 1);
+        library_act(&mut b, tag, A::Create { kind: LibraryKind::Page, parent: Some(section),
+            name: name.into(), placement: Placement::End }, 1).created.unwrap()
+    });
+    let tag = frame(&mut b, 0., 2);
+    library_act(&mut b, tag, A::SelectPage { id: old }, 2);
+    for (time, direction) in [(3, Direction::CyclePaper), (605, Direction::CycleSpacing)] {
+        frame(&mut b, 0., time);
+        let key = b.try_history_checked(direction, time, |_| true).unwrap();
+        assert!(matches!(next(&mut b), Update::History(k, Ok(true)) if k == key));
+        b.drive(time + 600, true);
+        assert_eq!(status(&mut b, time + 600).history, Some(HistoryReceipt { key, phase: SavePhase::Durable }));
+    }
+    let tag = frame(&mut b, 0., 1206);
+    let paper = b.frame().unwrap().paper;
+    let key = reserve(&mut b, tag, 1207);
+    let rev = b.library_version().unwrap().revision;
+    assert!(b.try_library_action(rev, tag, A::NewPage, 1207).is_err());
+    let original = lift(&mut b, key, 18.);
+    assert!(b.try_library_action(rev, tag, A::NewPage, 1208).is_err());
+    adopt(&mut b, key, 1209);
+    expect_ink(&mut b, key, SavePhase::Durable, 1810);
+    let tag = frame(&mut b, 0., 1811);
+    let sent = b.try_library_action(rev, tag, A::NewPage, 1812).unwrap();
+    assert!(b.try_library_action(rev, tag, A::NewPage, 1812).is_err());
+    assert!(b.try_reserve(tag, 88, 1812).is_err());
+    let Update::Library(reply) = next(&mut b) else { panic!("expected one library reply") };
+    assert_eq!(reply.key, sent);
+    let LibraryResult::Action(Ok(receipt)) = reply.result else { panic!("expected saved page") };
+    let fresh = receipt.created.unwrap();
+    assert_eq!(b.scope().unwrap().page, fresh);
+    assert_eq!(b.try_reserve(tag, 89, 1813), Err(TryError::Stale));
+    let tag = frame(&mut b, 0., 1814);
+    assert!(b.frame().unwrap().ink.is_empty());
+    assert_eq!(b.frame().unwrap().paper, paper);
+    let key = reserve(&mut b, tag, 1815);
+    let written = lift(&mut b, key, 44.);
+    adopt(&mut b, key, 1816);
+    expect_ink(&mut b, key, SavePhase::Durable, 2417);
+    clean_close(b, owner, 2418);
+
+    let (mut b, owner, opened) = start(&path);
+    assert_eq!(opened.scope.page, fresh);
+    let p = b.library_version().unwrap().position.as_ref().unwrap();
+    assert_eq!((p.section.0, p.index, p.total, p.previous, p.next), (section, 5, 7, Some(old), Some(after)));
+    let list = library_rows(&mut b, LibraryQuery::Children { parent: Some(section), offset: 5, limit: 5 }, 2419);
+    assert_eq!(list.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [fresh, after]);
+    for (page, stroke) in [(fresh, written), (old, original)] {
+        let tag = frame(&mut b, 0., 2420);
+        assert_eq!(tag.scope.page, page);
+        assert_eq!(b.frame().unwrap().paper, paper);
+        assert_eq!(b.frame().unwrap().ink.len(), 1);
+        assert_eq!(encode_ink(b.frame().unwrap().ink[0].stroke()), encode_ink(&stroke));
+        if page == fresh { library_act(&mut b, tag, A::SelectPage { id: old }, 2420); }
+    }
+    clean_close(b, owner, 2421);
+}
+
+#[test]
+fn page_neighbours_include_subpages_skip_deleted_and_preserve_the_group_on_insert() {
+    use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery, Placement};
+    let t = Temp::new(); let (mut b, owner, opened) = start(&t.file());
+    let first = opened.scope.page;
+    let section = b.library_version().unwrap().position.as_ref().unwrap().section.0;
+    let act = |b: &mut Bridge, action| { let tag = frame(b, 0., 1); library_act(b, tag, action, 1) };
+    let [sub, deleted, last] = ["Sub", "Deleted", "Last"].map(|name| act(&mut b, A::Create {
+        kind: LibraryKind::Page, parent: Some(section), name: name.into(), placement: Placement::End,
+    }).created.unwrap());
+    act(&mut b, A::Indent { id: sub });
+    act(&mut b, A::SoftDelete { id: deleted });
+    for (page, before, after, forward) in [(first, None, Some(sub), true), (sub, Some(first), Some(last), true),
+        (last, Some(sub), None, false), (sub, Some(first), Some(last), false)] {
+        let p = b.library_version().unwrap().position.as_ref().unwrap();
+        assert_eq!((b.scope().unwrap().page, p.previous, p.next), (page, before, after));
+        let id = (if forward { p.next } else { p.previous }).unwrap();
+        act(&mut b, A::SelectPage { id });
+    }
+    let fresh = act(&mut b, A::NewPage).created.unwrap();
+    let list = library_rows(&mut b, LibraryQuery::Children { parent: Some(section), offset: 0, limit: 5 }, 2);
+    assert_eq!(list.rows.iter().map(|r| (r.id, r.level)).collect::<Vec<_>>(), [(first, 0), (sub, 1), (fresh, 0), (last, 0)]);
+    clean_close(b, owner, 3);
+}
+
+#[test]
+fn new_page_survives_a_refused_open_without_changing_the_active_page() {
+    use nightink::library::LibraryAction as A;
+    let t = Temp::new(); let path = t.file();
+    let (b, owner, _) = start(&path);
+    clean_close(b, owner, 1);
+    Db::open_existing(&path).unwrap().exec("CREATE TRIGGER refuse_open BEFORE INSERT ON setting \
+        WHEN NEW.key='nightink.active_page.v1' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+    let (mut b, owner, opened) = start(&path);
+    let tag = frame(&mut b, 0., 2);
+    let receipt = library_act(&mut b, tag, A::NewPage, 3);
+    assert_eq!(receipt.page, Some(opened.scope.page));
+    assert_eq!(b.scope(), Some(opened.scope));
+    let p = b.library_version().unwrap().position.as_ref().unwrap();
+    assert_eq!((p.total, p.next), (2, receipt.created));
+    clean_close(b, owner, 4);
+}

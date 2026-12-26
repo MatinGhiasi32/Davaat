@@ -679,12 +679,22 @@ impl Renderer {
         Ok(())
     }
 
-    /// Preserve A/B's drop-an-undrawable-preview fallback; it is unrelated to guides.
+    /// Following pen samples are display-only, never part of a paint receipt or save preflight.
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     pub(crate) fn render_with_preview(
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], preview: Option<&Stroke>,
-        rows: &GuideRows,
+        following: &[&Stroke], rows: &GuideRows,
     ) -> Result<(), Error> {
+        if let (Some(first), Some((last, rest))) = (preview, following.split_last()) {
+            let mut strokes = Vec::new();
+            if strokes.try_reserve_exact(committed.len() + following.len()).is_ok() {
+                strokes.extend_from_slice(committed);
+                strokes.push(first);
+                strokes.extend_from_slice(rest);
+                if self.render_with_rows(width, height, view, &strokes, Some(last), rows).is_ok() { return Ok(()); }
+            }
+        }
+        // Keep the existing drop-an-undrawable-preview fallback.
         if let Some(overlay) = preview {
             if self.render_with_rows(width, height, view, committed, Some(overlay), rows).is_ok() { return Ok(()); }
         }
@@ -1428,7 +1438,7 @@ mod tests {
         let bad = pen(&[pt(8.0, f32::NAN, 1.0)], 2.0);
         r.render_with_page_guides(60, 90, v, &[&stroke], None, Some(&guide)).unwrap();
         let baseline = r.front().unwrap().bytes().to_vec();
-        r.render_with_preview(60, 90, v, &[&stroke], Some(&bad), &GuideRows::from_plan(&guide, v, 90)).unwrap();
+        r.render_with_preview(60, 90, v, &[&stroke], Some(&bad), &[], &GuideRows::from_plan(&guide, v, 90)).unwrap();
         assert_eq!(r.front().unwrap().bytes(), baseline);
         assert_eq!(pixel(&r, 4, row), bgrx(INK));
         assert_eq!(pixel(&r, 15, row), bgrx(PDF_END_COLOR));

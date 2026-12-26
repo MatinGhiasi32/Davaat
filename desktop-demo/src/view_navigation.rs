@@ -1,7 +1,7 @@
 //! Portable page navigation. Coordinates are physical canvas pixels, not screen pixels.
 //! No touch routed here can produce an ink packet; the panel gets only a qualified tap.
 
-use crate::demo_lifecycle::{PaintHit, DEMO_COORD_PT};
+use crate::demo_lifecycle::{PaintHit, Scope, DEMO_COORD_PT};
 use crate::demo_view::{Viewport, MAX_SCALE, MIN_SCALE, PAGE_WIDTH_PT};
 
 const WHEEL_STEP: f64 = 120.0;
@@ -15,6 +15,14 @@ pub(crate) struct Point { pub x: f64, pub y: f64 }
 impl Point {
     fn distance(self, b: Self) -> f64 { (self.x - b.x).hypot(self.y - b.y) }
     fn midpoint(self, b: Self) -> Self { Self { x: (self.x + b.x) * 0.5, y: (self.y + b.y) * 0.5 } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Jump { Top, Last, Normal }
+
+/// Scroll in page points and zoom relative to the monitor, not physical pixels.
+pub(crate) fn bookmark(view: Viewport, normal: f64) -> Viewport {
+    Viewport::with_offset(view.scale() / normal, view.scroll_x_pt(), view.scroll_y_pt()).expect("bounded zoom")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +50,20 @@ impl Limits {
         let max_x = (page_width - self.width / scale).max(0.0);
         let max_y = (f64::from(DEMO_COORD_PT) - self.height / scale).max(0.0);
         Viewport::with_offset(scale, x.clamp(0.0, max_x), y.clamp(0.0, max_y)).expect("bounded view")
+    }
+
+    pub(crate) fn restore(self, saved: Viewport) -> Viewport {
+        self.bound(saved.scale() * self.normal, saved.scroll_x_pt(), saved.scroll_y_pt())
+    }
+
+    pub(crate) fn jump(self, view: Viewport, jump: Jump, last: Option<(f32, f32)>) -> Viewport {
+        if matches!(jump, Jump::Normal) { return self.reset(view); }
+        if let (Jump::Last, Some((x, y))) = (jump, last) {
+            // Center the low point horizontally, leaving the bottom third for new writing.
+            return self.bound(view.scale(), f64::from(x) - self.width * 0.5 / view.scale(),
+                f64::from(y) - self.height * (2.0 / 3.0) / view.scale());
+        }
+        self.bound(view.scale(), 0.0, 0.0)
     }
 
     fn anchor(self, view: Viewport, before: Point, after: Point, scale: f64) -> Viewport {
@@ -84,6 +106,8 @@ struct Tap { finger: Finger, hit: PaintHit }
 /// the target raster succeeds. Cancel/loss/pen arrival discards the unpainted tail of a gesture.
 #[derive(Default)]
 pub(crate) struct Navigation {
+    pages: std::collections::HashMap<u64, Viewport>,
+    pub restore: Option<Viewport>,
     fingers: [Option<Finger>; 2],
     tap: Option<Tap>,
     moved: bool,
@@ -94,6 +118,12 @@ pub(crate) struct Navigation {
 }
 
 impl Navigation {
+    /// Called only after change_scope succeeds. Activation changes, page ID does not.
+    pub(crate) fn switched(&mut self, old: Option<Scope>, view: Viewport, normal: f64, next: Scope) {
+        if let Some(old) = old { self.pages.insert(old.page, bookmark(view, normal)); }
+        self.restore = self.pages.remove(&next.page);
+    }
+
     pub(crate) fn active(&self) -> bool { self.fingers[0].is_some() || self.fingers[1].is_some() }
     pub(crate) fn pen_near(&mut self, id: u32, time: u32) {
         self.pen = Some(id);
@@ -286,6 +316,23 @@ mod tests {
         send(Down, 10.0, hit, true);
         assert_eq!(send(Up, 10.0, hit, false), None);
         assert!(!n.active() && n.target.is_none());
+    }
+
+    #[test]
+    fn view_jumps_keep_zoom_and_leave_room_except_at_the_pan_limit() {
+        let limits = Limits::new(900, 600, 1.5);
+        let here = limits.bound(3.0, 1000.0, 3000.0);
+        let top = Viewport::new(3.0, 0.0).unwrap();
+        assert_eq!(limits.jump(here, Jump::Top, Some((900., 800.))), top);
+        assert_eq!(limits.jump(here, Jump::Last, None), top);
+        assert_eq!(limits.jump(here, Jump::Last, Some((40., 20.))), top);
+        let long = limits.jump(here, Jump::Last, Some((2500., 950_000.)));
+        assert_eq!(long.to_page(450., 400.).unwrap(), (2500., 950_000.));
+        assert_eq!(limits.jump(long, Jump::Normal, None), limits.reset(long));
+        let end = limits.jump(here, Jump::Last, Some((3000., DEMO_COORD_PT)));
+        assert_eq!(end.scroll_y_pt(), f64::from(DEMO_COORD_PT) - 200.);
+        let larger = Limits::new(1800, 1200, 1.5);
+        assert_eq!(larger.restore(bookmark(end, 1.5)), larger.bound(3., 3000., 1_000_000.));
     }
 
     #[test]

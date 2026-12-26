@@ -33,6 +33,10 @@ const ACKS_PER_TURN: usize = 8;
 /// same library and page on every command and maps Token once to any eventual editor reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope { pub session: u64, pub library: u64, pub page: u64, pub activation: u64 }
+/// Same page activation, canvas geometry, transform and pen settings across ink-only repaints.
+/// The bridge accepts a changed palette only with a new library revision.
+#[derive(Clone, Copy, PartialEq)]
+pub struct InkBasis { pub scope: Scope, pub view: nightink::demo_bridge::ViewSpec, pub revision: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token { pub scope: Scope, pub serial: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +76,9 @@ pub trait Port {
     /// Real input reserves one exact previously presented frame. While the owner replies, Life
     /// may collect this same occurrence, bounded and volatile; it cannot start from a later tail.
     fn try_begin_contact(&mut self, _token: Token, _generation: u64) -> bool { true }
+    /// Only a live, same-view ink frame can anchor a volatile follow-up. No lease implied.
+    fn ink_basis(&self) -> Option<InkBasis> { None }
+    fn reservation_ready(&self, _token: Token) -> bool { false }
     fn retire_contact(&mut self, _token: Token) {}
     fn stage_history(&mut self, _token: Token, _generation: u64) -> bool { true }
     fn cancel_history(&mut self, _token: Token) {}
@@ -125,7 +132,7 @@ pub(crate) struct PaintHit { pub tag: PaintTag, pub index: usize }
 pub(crate) enum Surface { Canvas, Controls(Option<PaintHit>) }
 
 #[derive(Clone, Copy)]
-enum Binding { Canvas(Option<Token>), Eraser, Control(PaintHit) }
+enum Binding { Canvas { token: Option<Token>, waiting: bool }, Eraser, Control(PaintHit) }
 #[derive(Clone, Copy)]
 struct Bound {
     binding: Binding, start: Packet, last: Packet, last_turn: u64,
@@ -222,6 +229,9 @@ pub struct Life<P: Port> {
     incomplete_cancelled: bool,
     handoff: bool,
     pending: Option<Pending>,
+    // Up to two following lifts. Only pending has a reservation or can receive an ack.
+    waiting: Vec<Pending>,
+    ink_run: Option<(usize, InkBasis)>,
     accepted: [Option<Ticket>; MAX_ACCEPTED],
     wanted: Option<u64>,
     shown: Option<u64>,
@@ -249,7 +259,7 @@ impl<P: Port> Life<P> {
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, incomplete_cancelled: false,
-            handoff: false, pending: None, accepted: [None; MAX_ACCEPTED], wanted: Some(1),
+            handoff: false, pending: None, waiting: Vec::new(), ink_run: None, accepted: [None; MAX_ACCEPTED], wanted: Some(1),
             shown: None, provisional: None, save_failed: false, notice: Notice::NotReady, missed: None,
         }
     }
@@ -259,7 +269,9 @@ impl<P: Port> Life<P> {
     pub fn bound(&self) -> Option<Device> { self.contact.map(|b| b.start.device) }
     pub(crate) fn control_needs_recheck(&self) -> bool { self.control_in_dispatch.is_some() }
     pub(crate) fn set_pen(&mut self, pen: nightink::model::Pen) -> bool {
-        self.scope.is_some() && !self.dispatching && self.contact.is_none() && self.view.set_pen(pen).is_ok()
+        if self.scope.is_none() || self.dispatching || self.contact.is_some() || !self.waiting.is_empty() { return false; }
+        self.ink_run = None;
+        self.view.set_pen(pen).is_ok()
     }
     pub(crate) fn bound_to_control(&self) -> bool { self.contact.is_some_and(|b| matches!(b.binding, Binding::Control(_))) }
     /// Keep a just-staged lift visible to callback loss until its dispatch settles. Clearing at
@@ -280,13 +292,13 @@ impl<P: Port> Life<P> {
     pub fn shown(&self) -> Option<u64> { self.shown }
     pub fn is_current(&self) -> bool { self.wanted.is_some() && self.wanted == self.shown }
     pub fn save_failed(&self) -> bool { self.save_failed }
-    pub fn pending(&self) -> Option<&Pending> { self.pending.as_ref() }
+    pub fn pending(&self) -> Option<&Pending> { self.pending.as_ref().or(self.waiting.first()) }
     pub fn accepted(&self) -> impl Iterator<Item = Ticket> + '_ { self.accepted.iter().flatten().copied() }
     pub fn idle_for_edit(&self) -> bool {
         self.scope.is_some() && self.idle_for_gesture() && self.accepted.iter().any(Option::is_none)
     }
     fn idle_for_gesture(&self) -> bool {
-        !self.closing && self.contact.is_none() && self.pending.is_none() && self.is_current()
+        !self.closing && self.contact.is_none() && self.pending().is_none() && self.is_current()
     }
     pub(crate) fn idle_for_capture(&self, surface: Surface) -> bool {
         match surface {
@@ -298,14 +310,26 @@ impl<P: Port> Life<P> {
 
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
     pub fn transport(&mut self) -> &mut P { &mut self.port }
-    pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>) -> R) -> R {
-        let preview = self.eraser_trail.as_ref().or_else(|| self.view.lasso_trail()).or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
-            .or_else(|| completed_overlay(self.pending.as_ref()));
-        work(&mut self.port, preview)
+    pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>, &[&Stroke]) -> R) -> R {
+        let draft = self.eraser_trail.as_ref().or_else(|| self.view.lasso_trail()).or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke));
+        let lift = completed_overlay(self.pending.as_ref());
+        let saving = lift.is_some() || self.accepted().next().is_some();
+        if self.waiting.is_empty() && (draft.is_none() || !saving) {
+            return work(&mut self.port, draft.or(lift), &[]);
+        }
+        // While saving, show the whole run over the same base. Once durable, an exact
+        // committed-only repaint must authorize the next reservation (never a preview).
+        let following: Vec<_> = self.waiting.iter().filter_map(|p| completed_overlay(Some(p))).chain(draft).collect();
+        work(&mut self.port, lift, &following)
     }
-    pub fn has_local_overlay(&self) -> bool { self.preview().is_some() || completed_overlay(self.pending.as_ref()).is_some() }
+    pub fn has_local_overlay(&self) -> bool { self.preview().is_some() || completed_overlay(self.pending()).is_some() }
     pub fn preview(&self) -> Option<&Stroke> {
         self.eraser_trail.as_ref().or_else(|| self.view.lasso_trail()).or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
+    }
+    pub(crate) fn select_lasso(&mut self) {
+        if !self.lasso.selected { self.selection = None; }
+        self.eraser.selected = false;
+        self.lasso.select();
     }
     pub(crate) fn editing_overlay(&self) -> bool { self.eraser_trail.is_some() || self.view.lasso_trail().is_some() }
 
@@ -333,7 +357,7 @@ impl<P: Port> Life<P> {
             self.recovery_opening.is_some_and(|(opening, activation)| next.session == opening && next.library == opening
                 && Some(next.activation) == activation.checked_add(1))
         };
-        if !same_opening || self.dispatching || self.contact.is_some() || self.pending.is_some() || self.accepted().next().is_some() {
+        if !same_opening || self.dispatching || self.contact.is_some() || self.pending().is_some() || self.accepted().next().is_some() {
             return false;
         }
         self.selection = None;
@@ -383,6 +407,11 @@ impl<P: Port> Life<P> {
     }
 
     pub fn invalidate(&mut self) {
+        self.cancel_following();
+        self.retire_frame();
+    }
+    /// Adoption and withdrawal of its preview change only the ink, not the input mapping.
+    pub(crate) fn retire_frame(&mut self) {
         self.port.revoke_presentation();
         self.wanted = self.wanted.and_then(|n| n.checked_add(1));
         self.shown = None;
@@ -395,7 +424,7 @@ impl<P: Port> Life<P> {
         self.invalidate();
     }
     pub fn set_viewport(&mut self, viewport: Viewport) -> bool {
-        if self.scope.is_none() || self.closing || self.view.set_viewport(viewport).is_err() { return false; }
+        if self.scope.is_none() || self.closing || !self.waiting.is_empty() || self.view.set_viewport(viewport).is_err() { return false; }
         self.invalidate();
         true
     }
@@ -403,7 +432,7 @@ impl<P: Port> Life<P> {
     /// Wheel escape needs a settled page, but deliberately does not require paint authority.
     /// A controls-only scene, or no scene yet, must not trap a dense page at this scroll origin.
     pub(crate) fn can_scroll_page(&self) -> bool {
-        self.scope.is_some() && !self.closing && self.contact.is_none() && self.pending.is_none()
+        self.scope.is_some() && !self.closing && self.contact.is_none() && self.pending().is_none()
             && self.accepted().next().is_none() && !self.port.owner_needs_settlement()
             && self.loss.is_none() && !self.discard_retrieved && !self.save_failed
     }
@@ -454,6 +483,7 @@ impl<P: Port> Life<P> {
             }
             if matches { ReceiptAction::Keep } else { ReceiptAction::Retire(stage.tag) }
         } else {
+            if self.pending().is_none() && self.accepted().next().is_none() && self.contact.is_none() { self.ink_run = None; }
             ReceiptAction::Retire(stage.tag)
         }
     }
@@ -471,7 +501,9 @@ impl<P: Port> Life<P> {
         if self.provisional.is_some() { self.presentation_after(PaintProbe::default()); }
         let prompt = self.lift_in_dispatch.is_some() || self.history_in_dispatch;
         self.end_dispatch(false, false);
-        if prompt || event.maintenance {
+        let reserved = self.pending.as_ref().is_some_and(|p| p.hold == Hold::Retryable && self.port.reservation_ready(p.ticket.token));
+        let painted = !self.waiting.is_empty() && self.pending.is_none() && self.is_current();
+        if prompt || event.maintenance || reserved || painted {
             self.port.try_drain();
             if !self.handoff { self.offer(); }
         }
@@ -518,7 +550,7 @@ impl<P: Port> Life<P> {
         if self.handoff { return Close::OwnerHandoff; }
         if self.contact.is_some() { return Close::AwaitingContact; }
         if self.loss.is_some() { return Close::ConfirmCancellation; }
-        if self.pending.is_some() || self.accepted().next().is_some() || self.port.owner_needs_settlement() { return Close::RetainingEdits; }
+        if self.pending().is_some() || self.accepted().next().is_some() || self.port.owner_needs_settlement() { return Close::RetainingEdits; }
         Close::Clean
     }
 
@@ -571,7 +603,7 @@ impl<P: Port> Life<P> {
             });
             // No contact loss or receipt rollback from a veto alone. Keep any unrelated
             // drawing/lift/loss status; the missed-entry warning is separate.
-            if self.contact.is_none() && self.pending.is_none() && !self.discard_retrieved {
+            if self.contact.is_none() && self.pending().is_none() && !self.discard_retrieved {
                 self.notice = Notice::NotReady;
             }
             return;
@@ -708,7 +740,8 @@ impl<P: Port> Life<P> {
             }
             return;
         }
-        let Binding::Canvas(token) = bound.binding else { return };
+        let Binding::Canvas { token, waiting } = bound.binding else { return };
+        if waiting && p.buttons != PenButtons::default() { self.lose_contact(); return; }
         if let Some(point) = p.point {
             if !same_sample(p, bound.last) {
                 match self.view.update(point, p.buttons, f64::from(age)) {
@@ -738,11 +771,21 @@ impl<P: Port> Life<P> {
                 self.contact = None;
                 self.lift_in_dispatch = Some(p.device);
                 let valid = valid_stroke(&stroke);
-                self.pending = Some(Pending {
-                    ticket: Ticket { token: token, attempt: 0 }, edit: Edit::Ink(stroke),
+                let lift = Pending {
+                    ticket: Ticket { token, attempt: 0 }, edit: Edit::Ink(stroke),
                     hold: if valid { Hold::Retryable } else { Hold::Rejected },
-                });
-                if !valid { self.port.retire_contact(token); }
+                };
+                if waiting {
+                    self.waiting.push(lift);
+                } else {
+                    self.ink_run = match p.device {
+                        Device::Pen { native_device, .. } if valid && native_device != 0 =>
+                            self.port.ink_basis().map(|basis| (native_device, basis)),
+                        _ => None,
+                    };
+                    self.pending = Some(lift);
+                    if !valid { self.port.retire_contact(token); }
+                }
                 self.notice = if valid { Notice::LiftHeld } else { Notice::Invalid };
             }
             Ok(Lift::Unsupported(_)) => { self.epochs.record_tail(p); self.contact = None; if let Some(token) = token { self.port.retire_contact(token); } self.notice = Notice::Unsupported; }
@@ -770,6 +813,10 @@ impl<P: Port> Life<P> {
     fn observe_queue(&mut self, time: u32) {
         if self.fence.is_none_or(|last| strictly_after(time, last)) { self.fence = Some(time); }
     }
+    fn same_ink_run(&self) -> bool {
+        self.ink_run.is_some_and(|(_, basis)| self.scope == Some(basis.scope)
+            && self.viewport() == basis.view.viewport && self.port.ink_basis() == Some(basis))
+    }
     fn start(&mut self, p: Packet, surface: Surface) {
         let Some(point) = p.point.filter(|_| p.verified_start) else {
             self.miss(Missed::CaptureUnverified, Notice::NotReady); return;
@@ -781,8 +828,16 @@ impl<P: Port> Life<P> {
         // begin installs the mark; a decoded-but-gated Down proves no admitted occurrence.
         let pen_admission = if p.device == Device::Mouse { self.epochs.admit(admission); None } else { Some(admission) };
         if self.closing { self.miss(Missed::Closing, Notice::Closing); return; }
-        if !self.is_current() { self.miss(Missed::FrameNotReady, Notice::NotReady); return; }
-        if !self.idle_for_capture(surface) {
+        // An ink-only repaint may still be provisional. Capture samples, not edit permission.
+        let idle = self.idle_for_capture(surface);
+        let waiting = (!idle || self.provisional.is_some()) && matches!(surface, Surface::Canvas)
+            && matches!(p.device, Device::Pen { native_device, .. } if self.ink_run.is_some_and(|(pen, _)| pen == native_device))
+            && p.buttons == PenButtons::default() && !self.eraser.selected && !self.lasso.selected && self.selection.is_none()
+            && self.waiting.len() < 2 && !self.save_failed && self.loss.is_none()
+            && self.pending.as_ref().is_none_or(|p| matches!(p.edit, Edit::Ink(_)) && matches!(p.hold, Hold::Retryable | Hold::InFlight))
+            && self.same_ink_run();
+        if !waiting && !self.is_current() { self.miss(Missed::FrameNotReady, Notice::NotReady); return; }
+        if !waiting && !idle {
             if matches!(surface, Surface::Canvas) && self.scope.is_some() { self.miss(Missed::EditorBusy, Notice::Busy); }
             return;
         }
@@ -816,7 +871,7 @@ impl<P: Port> Life<P> {
                 let token = (progress != Progress::Lasso).then_some(token);
                 let admitted = match token {
                     None => self.idle_for_library(),
-                    Some(t) => self.wanted.is_some_and(|generation| self.port.try_begin_contact(t, generation)),
+                    Some(t) => waiting || self.wanted.is_some_and(|generation| self.port.try_begin_contact(t, generation)),
                 };
                 if !admitted {
                     let _ = self.view.cancel();
@@ -824,7 +879,7 @@ impl<P: Port> Life<P> {
                     return;
                 }
                 if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-                self.contact = Some(Bound { binding: Binding::Canvas(token), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+                self.contact = Some(Bound { binding: Binding::Canvas { token, waiting }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
                 self.missed = None;
                 self.progress(progress);
             }
@@ -851,6 +906,15 @@ impl<P: Port> Life<P> {
     fn progress(&mut self, p: Progress) {
         self.notice = match p { Progress::Draft | Progress::Lasso => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
     }
+    fn cancel_following(&mut self) {
+        self.ink_run = None;
+        if matches!(self.contact.map(|b| b.binding), Some(Binding::Canvas { waiting: true, .. })) { self.lose_contact(); }
+        if !self.waiting.is_empty() {
+            self.waiting.clear();
+            self.loss.get_or_insert(Loss::Contact);
+            self.notice = Notice::Cancelled;
+        }
+    }
     fn lose_contact(&mut self) { self.lose_with(Loss::Contact); }
     fn lose_with(&mut self, reason: Loss) {
         let preview = self.contact.take();
@@ -859,20 +923,20 @@ impl<P: Port> Life<P> {
             self.notice = Notice::Idle;
             return;
         }
-        let lost_preview = if let Some(Binding::Canvas(token)) = preview.map(|contact| contact.binding) {
+        let lost_preview = if let Some(Binding::Canvas { token, waiting }) = preview.map(|contact| contact.binding) {
             let _ = self.view.cancel();
             let Some(token) = token else { self.notice = Notice::Idle; return };
             self.incomplete_cancelled = true;
-            self.port.retire_contact(token);
+            if !waiting { self.port.retire_contact(token); }
             true
         } else { false };
         // A lift is not eligible until its retrieved event is disposed. Loss inside that event
         // still vetoes it, but never touches an older completed or in-flight stroke.
         let lost_lift = self.dispatching && self.lift_in_dispatch.take().is_some();
         let lost_history = self.dispatching && std::mem::take(&mut self.history_in_dispatch);
-        if lost_lift || lost_history {
+        if lost_history || (lost_lift && self.waiting.pop().is_none()) {
             if let Some(pending) = self.pending.take() {
-                if lost_lift { self.port.retire_contact(pending.ticket.token); }
+                if lost_lift { self.ink_run = None; self.port.retire_contact(pending.ticket.token); }
                 if lost_history { self.port.cancel_history(pending.ticket.token); }
             }
         }
@@ -896,6 +960,7 @@ impl<P: Port> Life<P> {
         if !self.wanted.is_some_and(|generation| self.port.stage_history(token, generation)) {
             self.notice = Notice::NotReady; return false;
         }
+        self.ink_run = None;
         self.pending = Some(Pending { ticket: Ticket { token, attempt: 0 }, edit, hold: Hold::Retryable });
         self.history_in_dispatch |= self.dispatching;
         true
@@ -923,6 +988,15 @@ impl<P: Port> Life<P> {
     }
     fn offer(&mut self) {
         if self.accepted.iter().all(Option::is_some) { return; }
+        if self.pending.is_none() {
+            let Some(first) = self.waiting.first() else { return };
+            let token = first.ticket.token;
+            // The queue never reserves against the old base, nor ahead of a durable receipt.
+            if first.hold != Hold::Retryable || self.save_failed || self.accepted().next().is_some() || self.port.owner_needs_settlement()
+                || self.scope != Some(token.scope) || !self.is_current() || !self.same_ink_run()
+                || !self.shown.is_some_and(|g| self.port.try_begin_contact(token, g)) { return; }
+            self.pending = Some(self.waiting.remove(0));
+        }
         let Some(p) = self.pending.as_mut().filter(|p| p.hold == Hold::Retryable) else { return };
         let Some(attempt) = p.ticket.attempt.checked_add(1) else { p.hold = Hold::Rejected; return };
         let next = Ticket { attempt, ..p.ticket };
@@ -936,6 +1010,7 @@ impl<P: Port> Life<P> {
                 // to retain or replay. Leave the prior committed page and history intact.
                 use crate::demo_bitmap::Error;
                 self.pending = None;
+                self.cancel_following();
                 self.notice = match why {
                     Error::SampleLimit | Error::WorkLimit => Notice::RasterLimit,
                     _ => Notice::RasterUnverified,
@@ -989,7 +1064,7 @@ impl<P: Port> Life<P> {
             *slot = Some(ticket);
             self.selection = None;
             self.pending = None;
-            self.invalidate();
+            self.retire_frame(); // only ink adoption may carry a pen run across repaint
             self.notice = Notice::Idle;
         }
     }
@@ -997,15 +1072,15 @@ impl<P: Port> Life<P> {
     pub fn into_owner(mut self, reason: ExitReason) -> Owner<P> {
         // The native lane may fail between complete Up and its final recheck. Keep that whole
         // local candidate as explicitly not offered; it cannot be redeemed or retried as ink.
-        let staged = if self.dispatching && self.lift_in_dispatch.take().is_some() {
-            self.pending.take().map(|mut p| {
+        if self.dispatching && self.lift_in_dispatch.take().is_some() {
+            if let Some(last) = self.waiting.last_mut() {
+                last.hold = Hold::Rejected;
+            } else if let Some(p) = &mut self.pending {
                 self.port.retire_contact(p.ticket.token);
                 p.hold = Hold::Rejected;
-                p
-            })
-        } else { None };
+            }
+        }
         self.lose_contact();
-        if staged.is_some() { self.pending = staged; }
         self.closing = true;
         self.handoff = true;
         Owner { reason, life: self }
@@ -1026,12 +1101,27 @@ impl<P: Port> Owner<P> {
     pub fn drive_without_resubmitting(&mut self) { self.life.progress_port(false); }
     /// One ownership transfer. Caller must retain the port and pending edit together, even if the
     /// latter was not acknowledged. These are not instructions to insert a second stroke.
-    pub fn hand_to_owner(self) -> (P, Option<Pending>, [Option<Ticket>; MAX_ACCEPTED]) {
-        (self.life.port, self.life.pending, self.life.accepted)
+    pub fn hand_to_owner(self) -> (P, Option<Pending>, [Option<Ticket>; MAX_ACCEPTED], Vec<Pending>) {
+        (self.life.port, self.life.pending, self.life.accepted, self.life.waiting)
     }
 }
 
 impl<P: crate::demo_adapter::DesktopPort> Life<P> {
+    /// On terminal snapshot rejection, withdraw authority without treating completed
+    /// waiting lifts as lost geometry. They stay unoffered for owner handoff.
+    pub(crate) fn withdraw_failed_snapshot(&mut self) -> bool {
+        if !self.port.failed() { return false; }
+        self.lose_contact();
+        self.ink_run = None;
+        self.retire_frame();
+        true
+    }
+
+    pub(crate) fn can_toggle_panel(&self, tag: PaintTag) -> bool {
+        self.shown == Some(tag.generation) && self.idle_for_library()
+            && !self.has_local_overlay() && !self.port.has_unverified_ink()
+    }
+
     /// Call after pump_after: only a complete, uncancelled lift can still own the trail.
     pub(crate) fn finish_eraser(&mut self) {
         if self.dispatching || self.contact.is_some() { return; }
@@ -1107,7 +1197,17 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         self.submit_page_edit(edit, effect);
     }
 
-    pub(crate) fn can_paste(&self) -> bool { self.clipboard.is_some() }
+    /// Only read Windows when the app copy is absent or older. A picture still
+    /// needs a focus and generation recheck after delayed clipboard rendering.
+    pub(crate) fn paste_or_read_picture(&mut self, sequence: u32,
+        read: impl FnOnce() -> Result<Option<nightink::image_asset::Picture>, &'static str>,
+    ) -> Option<Result<nightink::image_asset::Picture, &'static str>> {
+        if self.paste_internal(sequence) {
+            self.paste_selection();
+            return None;
+        }
+        Some(read().and_then(|picture| picture.ok_or("Nothing to paste")))
+    }
     pub(crate) fn paste_internal(&self, sequence: u32) -> bool {
         self.clipboard.is_some_and(|clip| clip.sequence == sequence)
     }
@@ -1199,7 +1299,7 @@ pub(crate) mod control_list {
                 return true;
             }
             // No movement (including a clamped wheel) must not delay an idle list refresh.
-            if self.needs_query() && !action_pending && life.close() == Close::Open && life.bound().is_none()
+            if self.needs_query() && !action_pending && life.close() == Close::Open && life.bound().is_none() && life.pending().is_none()
                 && life.transport().try_library_query(revision, query).is_ok()
             {
                 self.requested(query);

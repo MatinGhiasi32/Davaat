@@ -48,6 +48,8 @@ pub trait DesktopPort: Port {
     /// A duplicate or paste returns its new IDs. Other successful gestures return an empty list.
     fn take_page_edit_reply(&mut self) -> Option<Result<Vec<nightink::model::Id>, nightink::demo_bridge::Reject>> { None }
 
+    fn last_writing(&self, _generation: u64) -> Result<Option<(f32, f32)>, TryError> { Err(TryError::NotReady) }
+    fn remember_on_close(&mut self, _scope: Scope, _view: Viewport) {}
     fn library_version(&self) -> Option<&LibraryVersion> { None }
     fn try_library_query(&mut self, _revision: u64, _query: LibraryQuery) -> Result<(), TryError> { Err(TryError::NotReady) }
     fn try_library_action(&mut self, _revision: u64, _generation: u64, _action: LibraryAction) -> Result<(), TryError> {
@@ -86,6 +88,8 @@ pub trait DesktopPort: Port {
     fn try_unverified<R>(&self, _wanted: Visible, _lift: Option<&Stroke>,
         _consume: impl FnOnce(&[&Stroke], &Stroke) -> R) -> Option<R> { None }
     fn has_unverified_ink(&self) -> bool { false }
+    /// Terminal owner failure, not a recoverable save warning or a drawing limit.
+    fn failed(&self) -> bool { false }
     fn save_warning(&self) -> Option<&'static str> { None }
 
 }

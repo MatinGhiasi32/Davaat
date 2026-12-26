@@ -114,10 +114,10 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
         ),
         Some(RunExit::OwnerRequired { detail, custody }) => {
             let cancelled = custody.incomplete_cancelled();
-            let (port, pending, accepted) = custody.hand_to_owner();
+            let (port, pending, accepted, waiting) = custody.hand_to_owner();
             (
                 Some(port.into_bridge()),
-                FrontCustody::from_window(pending, accepted, cancelled),
+                FrontCustody::from_window(pending, accepted, cancelled, waiting),
                 false,
                 detail,
                 None,

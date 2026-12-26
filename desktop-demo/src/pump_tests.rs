@@ -216,7 +216,7 @@ fn frame_loss_latch_coexists_with_later_uncertain_whole_edit_and_owner_transfer(
     assert_eq!(t.life.close(), Close::RetainingEdits);
     let owner = t.life.into_owner(ExitReason::WindowDestroyed);
     assert_eq!(owner.pending().unwrap().ticket, b);
-    let (port, held, _) = owner.hand_to_owner();
+    let (port, held, _, _) = owner.hand_to_owner();
     assert_eq!(port.submitted, [b]);
     assert_eq!(held.unwrap().hold, Hold::Uncertain);
 }
@@ -384,7 +384,7 @@ fn guide_fixture(t: &mut Trace, initially_ready: bool) -> (crate::guide_paint::G
     let chosen = if initially_ready { rows.clone() } else { GuideRows::default() };
     let key = GuideKey { tag, view };
     let display = GuidePaint::default();
-    t.renderer.render_with_preview(view.width, view.height, viewport, &[], None, &chosen).unwrap();
+    t.renderer.render_with_preview(view.width, view.height, viewport, &[], None, &[], &chosen).unwrap();
     display.stage(key, chosen.clone(), !initially_ready);
     display.painted(key); // headless model: the ordinary CPU raster was fully copied once
     assert_eq!(display.shown_rows(view), chosen);

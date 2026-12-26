@@ -39,6 +39,8 @@ pub struct Page {
     seen: HashSet<Id>,
     max_z: i64,
     pub extent: Option<Rect>,
+    // Unlike extent, this must shrink on erase/move. Never scan the whole page on a pan.
+    lowest: Option<(f32, Id)>,
     pub loaded: bool,
     /// What changed since the renderer last looked: (band, z, id, still there).
     pub log: Vec<(i32, i64, Id, bool)>,
@@ -67,7 +69,20 @@ impl Page {
         any
     }
 
+    fn bottom(i: &Item) -> Option<(f32, Id)> {
+        let y = match &i.body {
+            Body::Ink(s) if !s.samples.is_empty() => i.bounds.y1,
+            Body::Image { rect, .. } => rect.y1,
+            _ => return None,
+        };
+        y.is_finite().then_some((y, i.id))
+    }
+
+    pub(crate) fn lowest_item(&self) -> Option<&Arc<Item>> { self.items.get(&self.lowest?.1) }
+
     fn insert(&mut self, i: Arc<Item>) {
+        let bottom = Self::bottom(&i);
+        if bottom > self.lowest { self.lowest = bottom; }
         if !locatable(i.bounds) { self.unlocatable += 1; }
         let b = band_of(&i.bounds);
         self.bands.entry(b).or_default().insert((i.z, i.id));
@@ -90,17 +105,22 @@ impl Page {
 
     pub fn apply(&mut self, e: &[Change]) {
         let mut changed = false;
+        let mut removed_lowest = false;
         for c in e {
             if let Change::Item { page, id, after, .. } = c {
                 if *page == self.id {
                     changed = true;
                     self.seen.insert(*id);
+                    removed_lowest |= self.lowest.is_some_and(|(_, last)| last == *id);
                     self.remove(*id);
                     if let Some(i) = after {
                         self.insert(i.clone());
                     }
                 }
             }
+        }
+        if removed_lowest {
+            self.lowest = self.items.values().filter_map(|i| Self::bottom(i)).reduce(|a, b| if a > b { a } else { b });
         }
         if changed { self.guide_stamp = Arc::new(()); }
     }

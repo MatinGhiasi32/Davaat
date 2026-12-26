@@ -343,11 +343,14 @@ fn v4_library_lift_switch_return_and_reopen_preserve_rows() {
     assert_eq!(visible(bridge), saved_a);
     // Leave the non-default page selected, so reopen cannot pass merely by falling back to A.
     select(bridge, return_frame, PAGE_B, 1325);
+    let saved_view = Viewport::with_offset(1.5, 65.0, 48.0).unwrap();
+    bridge.remember_on_close(saved_view);
     session.close(1326);
 
     let (mut session, reopened) = Session::open(&path, 2000);
     let bridge = session.bridge();
     assert_eq!(reopened.scope.page, PAGE_B);
+    assert_eq!(bridge.library_version().unwrap().resume, Some(saved_view));
     assert_ne!(reopened.scope.opening, opened.scope.opening);
     let b = present(bridge, LOOK_B, 2001);
     assert_eq!(b.scope, reopened.scope);
