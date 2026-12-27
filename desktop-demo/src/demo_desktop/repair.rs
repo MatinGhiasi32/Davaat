@@ -41,7 +41,7 @@ impl<P: DesktopPort> Shell<P> {
             self.browser.measured = Some(g.metrics);
         }
         let palette = version.palette.clone();
-        let next = self.browser.scene(
+        let mut next = self.browser.scene(
             g,
             self.pdf.mode,
             Some(&palette),
@@ -66,6 +66,7 @@ impl<P: DesktopPort> Shell<P> {
             if !current() {
                 return false;
             }
+            self.browser.stabilize(&mut next, cb.chrome.borrow().as_ref());
             let Some(regions) = cb.chrome.borrow().as_ref().and_then(|old| old.repairs(&next, frame.outline, outline))
             else {
                 return false;

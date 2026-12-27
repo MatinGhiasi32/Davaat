@@ -11,6 +11,7 @@ use nightink::library::{LibraryAction, LibraryError, LibraryKind, LibraryRow, Li
 use nightink::model::{ Id, Lines, Look, PenKind};
 
 pub(crate) mod browser;
+pub(crate) mod transition;
 pub(crate) mod interaction;
 pub(crate) mod paint;
 pub(crate) mod shelf;

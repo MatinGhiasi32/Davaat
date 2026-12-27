@@ -283,7 +283,7 @@ fn mixed_group_reveals_a_hidden_top_picture_but_not_one_already_visible() {
 #[test]
 fn queued_pen_cannot_bind_across_paste_even_when_the_new_paint_arrives_first() {
     use crate::demo_lifecycle::{PenMessage, PenRead};
-    use crate::paint_receipt::PastePaint;
+    use crate::paint_receipt::PaintFence;
     let t = Temp::new();
     let marks = [stroke(50., 50.), stroke(650., 550.)];
     let (_, dst) = setup(&t.path(), false, true, &marks, None);
@@ -295,7 +295,7 @@ fn queued_pen_cannot_bind_across_paste_even_when_the_new_paint_arrives_first() {
     paste(&mut life, bounds);
     assert_ne!(life.viewport(), prior);
     assert!(!life.is_current());
-    let guard = PastePaint::default();
+    let guard = PaintFence::default();
     guard.arm(life.desired().unwrap());
     guard.painted(old, || panic!("a stale paint must not release the guard"));
     let down = |life: &mut Life<BridgePort>, ms, paint: Option<PaintTag>| {

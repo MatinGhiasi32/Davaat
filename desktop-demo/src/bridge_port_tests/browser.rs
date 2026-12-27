@@ -392,3 +392,6 @@ mod shelf;
 
 #[path = "interaction.rs"]
 mod interaction;
+
+#[path = "visibility.rs"]
+mod visibility;

@@ -5,6 +5,7 @@ use crate::defaults::PAGE;
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::{Bitmap, Error as BitmapError, GuideRows, Renderer, BASE_PAGE_SCALE, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
+use crate::demo_ui::transition::Waiting;
 use crate::demo_ui::{browser::Browser, Act, Box2, Chrome, FormKind, Geometry, Metrics, Status};
 use crate::demo_ui::{pages::Lists, painter::Cache};
 use crate::demo_lifecycle::SelectionAction;
@@ -97,11 +98,12 @@ struct Callbacks {
     front: Cell<Option<Frame>>,
     motion: Cell<Option<crate::view_navigation::Preview>>,
     touch_losses: Cell<[u32; 4]>,
+    waiting: RefCell<Option<Waiting>>, // Damage only. No front, receipt or command map.
     focus_lost: Cell<bool>,
     chrome: RefCell<Option<Chrome>>,
     pictures: RefCell<Cache>,
     chrome_painted: PanelPaint,
-    paste_paint: crate::paint_receipt::PastePaint,
+    paint_fence: crate::paint_receipt::PaintFence,
     controls_full_paint: Cell<Option<PaintTag>>,
     painted: Cell<Option<PaintTag>>,
     painting: Cell<bool>,
@@ -256,7 +258,7 @@ impl<P: DesktopPort> Shell<P> {
             let signal = take_signals();
             self.life.pump_before(Before { close: signal.close, lost: signal.lost(), presented: None });
             // A retrieved Down can be older than a newly available paint receipt.
-            if let Some(time) = CB.with(|cb| cb.paste_paint.take()) { self.life.retire_unrouted(time); }
+            if let Some(time) = CB.with(|cb| cb.paint_fence.take()) { self.life.retire_unrouted(time); }
             self.publish_pen_binding();
             self.geometry_signal(hwnd, &signal);
             self.withdraw_damaged_controls(hwnd, probe);
@@ -298,7 +300,7 @@ impl<P: DesktopPort> Shell<P> {
             let prior = self.life.viewport();
             self.life.finish_lasso(self.pt_per_dip());
             if self.life.viewport() != prior {
-                if let Some(generation) = self.life.desired() { CB.with(|cb| cb.paste_paint.arm(generation)); }
+                if let Some(generation) = self.life.desired() { CB.with(|cb| cb.paint_fence.arm(generation)); }
                 self.dirty = true;
             }
             if self.life.take_clipboard_success() && self.browser.status.text() == crate::demo_lifecycle::NOTHING_TO_PASTE {
@@ -355,7 +357,7 @@ impl<P: DesktopPort> Shell<P> {
         let Some(version) = self.life.transport().library_version().cloned() else { return false };
         let changed_scope = next != self.life.scope();
         if changed_scope {
-            self.hide(hwnd); // Even a withdrawn frame may still have pixels from the previous page.
+            if !self.wait_for_scene(hwnd) { return false; }
             self.stop_navigation();
             self.scroll = 0.0; // A wheel from the preceding page cannot cross activation.
             let viewport = Viewport::new(self.normal_scale, 0.0).expect("valid DPI scale");
@@ -952,9 +954,33 @@ impl<P: DesktopPort> Shell<P> {
 
     fn controls_only(&self) -> bool { self.life.scope().is_none() || self.canvas_refusal.is_some() }
 
+    // A scope switch or internal relayout needs a new full paint. Never use
+    // this path for external geometry loss, failed frames or recovery.
+    fn wait_for_scene(&mut self, hwnd: HWND) -> bool {
+        let scope = self.life.transport().library_version().map(|v| v.scope);
+        let Some((g, scope)) = self.geometry.zip(scope).filter(|_| !self.controls_only()
+            && self.life.close() == Close::Open && self.life.lost_strokes() == 0) else {
+            self.hide(hwnd);
+            return true;
+        };
+        self.withdraw();
+        let clear = CB.with(|cb| Waiting::withdraw(
+            &mut cb.chrome.borrow_mut(), &mut cb.waiting.borrow_mut(), &cb.chrome_painted, g, scope,
+        ));
+        // Clear previous-page pixels and highlights promptly. Same-page
+        // relayout keeps its old, intact display without another repaint.
+        if clear && !invalidate_frame(hwnd, None) {
+            self.frame_failure(hwnd, "Cannot refresh the page.");
+            return false;
+        }
+        true
+    }
+
     fn withdraw_content(&self, hwnd: HWND) {
         let keep = CB.with(|cb| cb.chrome.borrow().as_ref().is_some_and(|scene|
-            scene.retain_bitmap(self.controls_only(), self.geometry)));
+            scene.retain_bitmap(self.controls_only(), self.geometry))
+            || cb.waiting.borrow().is_some() && !self.controls_only() && self.life.lost_strokes() == 0
+                && !self.browser.status.panel().1 && !self.browser.query_status.panel().1);
         if keep { self.withdraw(); } else { self.hide(hwnd); }
     }
 
@@ -971,7 +997,11 @@ impl<P: DesktopPort> Shell<P> {
 
     fn hide(&self, hwnd: HWND) {
         self.withdraw();
-        let had_pixels = CB.with(|cb| { cb.chrome_painted.clear(); cb.chrome.take().is_some() });
+        let had_pixels = CB.with(|cb| {
+            cb.chrome_painted.clear();
+            let held = cb.waiting.take();
+            cb.chrome.take().is_some() || held.is_some()
+        });
         // Clear even if the front was already withdrawn. Never spin on a failed empty paint.
         if had_pixels { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
     }
@@ -1020,7 +1050,9 @@ impl<P: DesktopPort> Shell<P> {
         if resized {
             self.life.resize_or_presentation_lost();
             self.browser.retire_list();
-            self.withdraw_canvas_geometry(hwnd);
+            if !self.wait_for_scene(hwnd) { return; }
+            self.canvas_refusal = None;
+            self.frame_message = "";
         }
         // Refresh runs after geometry loss has cancelled a live contact. For recovery (no active
         // page) or closing, retry applying the base DPI when the lifecycle next allows a view.
@@ -1139,8 +1171,11 @@ impl<P: DesktopPort> Shell<P> {
                     cb.painted.set(None);
                     let previous = cb.chrome.take();
                     cb.controls_full_paint.set(None);
-                    *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, Some(&palette), paper, self.life.eraser,
-                        self.life.lasso, self.life.selection.as_ref().map(|s| s.ids.as_slice()), self.life.lost_strokes(), None));
+                    let waiting = Waiting::take_for_frame(&mut cb.waiting.borrow_mut(), &cb.paint_fence, generation);
+                    let mut scene = self.browser.scene(geometry, self.pdf.mode, Some(&palette), paper, self.life.eraser,
+                        self.life.lasso, self.life.selection.as_ref().map(|s| s.ids.as_slice()), self.life.lost_strokes(), None);
+                    self.browser.stabilize(&mut scene, previous.as_ref().or_else(|| waiting.as_ref().map(|w| &w.0)));
+                    *cb.chrome.borrow_mut() = Some(scene);
                     let tag = PaintTag { generation, raster };
                     let guide_key = authoritative.then_some(GuideKey { view: query, tag });
                     if let Some(key) = guide_key { cb.guides.stage(key, rows, awaiting); }
@@ -1251,6 +1286,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             cb.painted.set(None);
             cb.chrome_painted.set(None);
+            cb.waiting.take();
             *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, None, Look::default(), self.life.eraser, self.life.lasso, None, self.life.lost_strokes(), unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
             cb.guides.withdraw();
@@ -1449,6 +1485,7 @@ fn paint(hwnd: HWND) {
             return;
         }
         if controls.is_some_and(|frame| armed != Some(frame.tag)) { cb.rebuild.set(true); return; }
+        if cb.waiting.borrow().is_some() { return; } // Damage repair is not evidence for the next scene.
         let authoritative = cb.front.get().filter(|f| f.authoritative && cb.motion.get().is_none());
         if let Some(tag) = cb.chrome_painted.painted(damage, authoritative.map(|f| f.tag)) {
             // Includes synchronous UpdateWindow paints with no retrieved WM_PAINT.
@@ -1458,7 +1495,7 @@ fn paint(hwnd: HWND) {
             if let Some(key) = authoritative.and_then(|f| f.guide_key) { cb.guides.painted(key); }
             cb.painted.set(Some(tag));
             if controls.is_none() {
-                cb.paste_paint.painted(tag, || unsafe { windows::Win32::System::SystemInformation::GetTickCount() });
+                cb.paint_fence.painted(tag, || unsafe { windows::Win32::System::SystemInformation::GetTickCount() });
             }
         } else if controls.is_some() {
             cb.paint_failed.set(true);
@@ -1474,7 +1511,8 @@ fn paint_pixels(cb: &Callbacks, hdc: HDC, area: RECT) -> Result<Damage, ()> {
     if stock.0.is_null() { return Err(()); }
     let brush = HBRUSH(stock.0);
     let scene = cb.chrome.try_borrow().map_err(|_| ())?;
-    let Some(scene) = scene.as_ref() else {
+    let waiting = cb.waiting.try_borrow().map_err(|_| ())?;
+    let Some(scene) = scene.as_ref().or_else(|| waiting.as_ref().map(|w| &w.0)) else {
         solid(hdc, brush, &area, PAGE)?;
         return Ok(Damage::default());
     };

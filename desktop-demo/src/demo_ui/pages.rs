@@ -4,7 +4,7 @@ use super::painter::{Rgb, EDGE};
 use super::*;
 use nightink::library::{LibraryLists, ListRows, MAX_LIBRARY_ROWS};
 
-#[derive(PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Nav {
     Shelf(shelf::Tile),
     Menu,

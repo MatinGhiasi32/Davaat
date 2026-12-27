@@ -162,6 +162,20 @@ impl LibraryLists {
         })
     }
 
+    /// Distinguish an in-flight replacement from an intentionally absent or
+    /// failed window. Never expose the retired snapshot as an accepted row.
+    pub fn refreshing(&self) -> bool {
+        let mut pending = false;
+        for window in self.windows.iter().flatten() {
+            match window.state {
+                State::Needed | State::Pending(_) => pending = true,
+                State::Failed => return false,
+                State::Ready(_) => (),
+            }
+        }
+        pending
+    }
+
     /// Offer one missing part when idle. A busy mailbox doesn't consume the request.
     pub fn send_next(
         &mut self,
