@@ -175,6 +175,38 @@ fn loss_dims_both_flags_and_subpage_branch_and_only_acknowledgement_hits() {
         assert!(s.fills.iter().any(|(b, c)| b.x == x && b.w == 4 && b.h == 44 && *c == OFF));
     }
     assert!(s.fills.iter().any(|(b, c)| b.x == 1226 && b.h == 10 && *c == EDGE));
+
+    // On the hidden strip the warning is the entire hit. Even its second
+    // line, showing the sticky shape, acknowledges the same exact count.
+    let mut cache = Cache::default();
+    for dpi in [96, 101, 110, 120, 144, 192, 240, 288] {
+        let m = Metrics::new(dpi);
+        for h in [232, 880] {
+            let g = Geometry::layout(m, m.px(320), m.px(h), true).unwrap();
+            for lost in [1, 2, 9999, usize::MAX] {
+                let mut p = a.panel();
+                p.lost = lost;
+                p.shape = Some(Shape::Rectangle);
+                let scene = p.scene(g, 0);
+                validate(&scene);
+                assert_eq!(scene.cells.len(), 1);
+                assert!(scene.cells[0].action == Some(Act::Acknowledge(lost)));
+                let probe = inspect(&scene, &mut cache, true);
+                let [first, second, ok] = &probe.labels[..] else { panic!("two lines and OK") };
+                assert!(first.1.starts_with(&format!("{lost} stroke")));
+                assert!(first.1.contains("not saved") || second.1.starts_with("Not saved"));
+                assert!(second.1.ends_with("Rectangle active"));
+                assert_eq!(ok.1, "OK");
+                assert_eq!(first.0.y + first.0.h, second.0.y);
+                assert!(second.0.x + second.0.w <= ok.0.x);
+                assert_eq!(probe.styles[1].1, painter::WARNING);
+                for (rect, label, _) in &probe.labels {
+                    assert!(rect.w >= m.px(8 * label.chars().count() as i32));
+                    assert_eq!(scene.hit(rect.x.into(), rect.y.into()), Some(0));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -389,6 +421,7 @@ fn review_9_reused_rectangles_bind_the_item_operation_and_destination_not_the_ty
         sample.pages.rows[0].level = 1;
         sample.pages.page = Some(id);
         sample.pages.rows[1].id = id;
+        super::super::tests::with_level_actions(&mut sample.pages, id);
         let mut shelf = Shelf::default();
         shelf.picked = Some(sample.pages.rows[1].clone());
         let make = |shelf: &Shelf, form: Option<&Form>| {
@@ -477,6 +510,141 @@ fn menu_highlight_is_not_a_second_active_row_and_format_has_its_own_field() {
             assert!((field.x - x - m.px(if page { 144 } else { 184 })).abs() <= 1);
             assert!(proof.fills.contains(&(field, painter::RAISED)));
             assert!(proof.styles.contains(&(field, TEXT, 14, 400)));
+        }
+    }
+}
+
+#[test]
+fn new_section_dims_page_count_and_both_arrows_until_dismissed() {
+    let sample = Sample::new(4, 1, 1);
+    let g = Geometry::new(Metrics::new(96), 1100, 680).unwrap();
+    let mut shelf = Shelf { open: true, ..Default::default() };
+    let form = Form::new(FormKind::TabSection(sample.position.notebook.0), "");
+    for editing in [false, true, false] {
+        let mut panel = sample.panel();
+        panel.form = editing.then_some(&form);
+        shelf.creating = editing.then_some(LibraryKind::Section);
+        let scene = panel.workspace(shelf.geometry(g), &sample.lists(), &Widths::default(), None, false, &shelf);
+        let paint = inspect(&scene, &mut Cache::default(), true);
+        for nav in [Nav::Up, Nav::Count, Nav::Down] {
+            let cell = scene.cells.iter().find(|c| c.nav == Some(nav)).unwrap();
+            assert_eq!(cell.disabled(false), editing);
+            assert_eq!(cell.action.is_some(), nav != Nav::Count && !editing);
+            if nav == Nav::Count {
+                let color = if editing { OFF } else { painter::SOFT };
+                assert!(paint.styles.contains(&(cell.rect, color, 14, 400)));
+            }
+        }
+    }
+}
+
+#[test]
+fn overflow_preserves_the_toggle_and_selected_pen_beside_guarded_edits() {
+    let sample = fixture(); // 16 presets, with the last one active
+    let mut cache = Cache::default();
+    for dpi in [96, 110, 120, 144, 192, 240] {
+        let m = Metrics::new(dpi);
+        for (width, height) in [(480, 880), (720, 880), (480, 232), (720, 232)] {
+            for strip in [false, true] {
+                let g = Geometry::layout(m, m.px(width), m.px(height), strip).unwrap();
+                let band = |selected| {
+                    let mut panel = normal(&sample);
+                    panel.ink_selected = selected;
+                    let mut scene = Chrome { targets: Default::default(), section_line: None, geometry: g,
+                        cells: Vec::new(), has_bitmap: true };
+                    assert!(panel.band(&mut scene));
+                    scene
+                };
+                let plain = band(false);
+                let edit = band(true);
+                inspect(&plain, &mut cache, false);
+                inspect(&edit, &mut cache, dpi == 96);
+                assert_eq!(plain.cells.len(), edit.cells.len());
+                for (before, after) in plain.cells.iter().zip(&edit.cells) {
+                    assert_eq!(before.rect, after.rect);
+                    if before.role == Role::Pen {
+                        assert_eq!(before.art, after.art);
+                    }
+                }
+                assert!(plain.cells.iter().any(|c| c.selected && c.action == Some(Act::EditPen)));
+                assert!(edit.cells.iter().any(|c| c.action == Some(Act::Pen(15))));
+                let toggle = |scene: &Chrome| scene.cells.iter().find(|c| c.action == Some(Act::TogglePanel)).unwrap().rect;
+                assert_eq!(toggle(&plain), toggle(&edit));
+                let proof = PanelPaint::default();
+                proof.presented_commands(&plain, || 100);
+                proof.presented_commands(&edit, || 500);
+                for action in [Act::CopyInk, Act::CutInk, Act::DeleteInk] {
+                    let (i, c) = edit.cells.iter().enumerate().find(|(_, c)| c.action.as_ref() == Some(&action)).unwrap();
+                    let r = c.rect;
+                    let hit = |t| proof.command_hit(&edit, (r.x + r.w / 2).into(), (r.y + r.h / 2).into(), Some(t), || 750);
+                    assert!(hit(499).is_none() && hit(699).is_none());
+                    assert_eq!(hit(700), Some(i));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn smallest_strip_reaches_all_clipboard_actions_through_show_and_more() {
+    let pens = fixture().pens;
+    let m = Metrics::new(96);
+    for height in [180, 232, 880] {
+        let mut b = browser::Browser::default();
+        b.position = Some(Sample::new(1, 0, 1).position);
+        b.strip = true;
+        let mut needed = vec![Act::CopyInk, Act::CutInk, Act::DeleteInk, Act::PasteInk];
+        for step in 0..32 {
+            let g = b.geometry(m, 320, height, false).unwrap();
+            let scene = b.scene(g, ExportMode::A4, Some(&pens), Default::default(), Default::default(),
+                Default::default(), Some(&[7]), 0, None);
+            inspect(&scene, &mut Cache::default(), false);
+            assert_eq!(scene.targets.ink.as_deref(), Some(&[7][..]));
+            if step == 0 {
+                assert!(scene.cells.iter().any(|c| c.text == "Show" && c.action == Some(Act::TogglePanel)));
+                b.toggle_strip();
+                continue;
+            }
+            needed.retain(|a| !scene.cells.iter().any(|c| c.action.as_ref() == Some(a)));
+            if needed.is_empty() { break; }
+            let next = scene.cells.iter().find(|c| c.text == "More").unwrap();
+            let Some(Act::PanelPage(page)) = next.action else { panic!("clipboard unreachable at {height}") };
+            b.panel_page = page;
+        }
+        assert!(needed.is_empty());
+    }
+}
+
+#[test]
+fn compact_done_follows_the_open_section_even_without_tabs_or_a_list_query() {
+    use nightink::demo_bridge::{LibraryScope, LibraryVersion};
+    let a = Sample::new(1, 0, 1);
+    let mut b = browser::Browser::default();
+    // Cold open; another section; a new colour on that same section; no colour.
+    for (revision, section, color, fill) in [
+        (1, 100, Some([47, 167, 181]), [34, 122, 132]),
+        (2, 101, Some([216, 155, 43]), [143, 102, 28]),
+        (3, 101, Some([194, 91, 201]), [163, 76, 169]),
+        (4, 102, None, painter::RAISED),
+    ] {
+        let mut position = a.position.clone();
+        position.section.0 = section;
+        let scope = LibraryScope { opening: 1, activation: section as u64, page: Some(section + 900) };
+        b.follow(LibraryVersion {
+            scope, revision, position: Some(position), section_color: color,
+            palette: a.pages.pens.clone(), resume: None, start: Default::default(), whole_eraser: false,
+        }, revision != 3);
+        for (w, h) in [(320, 232), (800, 400), (480, 650)] {
+            let m = Metrics::new(96);
+            b.fit_client(m, w, h, true, false);
+            b.form(FormKind::Pen(a.pages.pens.clone()), "");
+            let g = b.geometry(m, w, h, false).unwrap();
+            let scene = b.scene(g, ExportMode::A4, Some(&a.pages.pens), Default::default(), Default::default(),
+                Default::default(), None, 0, None);
+            let done = scene.cells.iter().find(|c| c.action == Some(Act::Confirm)).unwrap().rect;
+            let probe = inspect(&scene, &mut Cache::default(), true);
+            assert!(probe.fills.iter().any(|(r, c)| done.contains(r.x.into(), r.y.into()) && *c == fill));
+            b.route(Act::Cancel, false, None);
         }
     }
 }

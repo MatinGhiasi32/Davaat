@@ -66,7 +66,7 @@ impl Browser {
         let top = if out.targets.chooser {
             let mut bottom = col.y;
             for c in &mut out.cells {
-                if c.nav == Some(Nav::ExportChoice) {
+                if matches!(c.nav, Some(Nav::ExportChoice { .. })) {
                     bottom = bottom.max(c.rect.y + c.rect.h);
                     if working {
                         c.selected = c.action.as_ref() == Some(&receipt.action);
@@ -111,7 +111,7 @@ impl Browser {
             }
             return;
         };
-        let bottom = col.y + col.h;
+        let bottom = if out.targets.chooser { out.chooser_bottom() } else { col.y + col.h };
         // The two active 40-DIP rows are rounded separately at odd DPI.
         let full = if !out.targets.chooser && !compact { 2 * m.px(40) } else { m.px(80) };
         let min = m.px(44);
@@ -128,7 +128,7 @@ impl Browser {
             // provide a Back of our own instead of hiding an active pager.
             let chooser = out.targets.chooser;
             out.cells
-                .retain(|c| c.rect.x < col.x || c.rect.y < col.y || chooser && c.nav != Some(Nav::ExportChoice));
+                .retain(|c| c.rect.x < col.x || c.rect.y < col.y || chooser && !matches!(c.nav, Some(Nav::ExportChoice { .. })));
             if !chooser {
                 out.add(
                     Box2 { x: col.x + m.px(8), w: m.px(76), h: m.px(40), ..col },
@@ -143,7 +143,10 @@ impl Browser {
                     }
                 }
             }
-            area.y = col.y + m.px(48);
+            area.y = if chooser {
+                // Never cover Back or the reserved warning line.
+                (col.y + m.px(if col.h >= m.px(300) { 56 } else { 48 })).min(bottom - min)
+            } else { col.y + m.px(48) };
             area.h = full.min(bottom - area.y);
         }
         if area.h < full {

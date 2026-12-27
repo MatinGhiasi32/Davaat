@@ -220,3 +220,137 @@ fn the_read_wait_keeps_two_more_lifts_in_order_and_a_page_switch_separate() {
     assert_eq!(frame(&mut life).1.iter().map(|s| s.samples[0].x).collect::<Vec<_>>(), [10., 20., 30.]);
     quit(life, owner);
 }
+
+// Like the Children traces above, keep the production owner reply unpolled
+// until the entire occurrence has been disposed of. Use the actual search key.
+fn pending_names(life: &mut Life<BridgePort>) -> crate::demo_ui::browser::Browser {
+    let mut b = crate::demo_ui::browser::Browser::default();
+    b.follow(life.transport().library_version().unwrap().clone(), true);
+    b.open_find();
+    for unit in "Untitled".encode_utf16() {
+        b.shelf.search.as_mut().unwrap().edit(unit);
+    }
+    assert!(b.send_find(|revision, text, window| life.transport().try_find_names(revision, text, window)));
+    assert!(life.transport().owner_needs_settlement());
+    assert!(life.transport().ink_basis().is_none()); // still Work::Library
+    b
+}
+
+fn lift_behind_names(life: &mut Life<BridgePort>) -> Vec<u8> {
+    quick_lift(life, 1, 16., false);
+    assert!(life.transport().take_library_reply().is_none());
+    // The read hasn't drained, so the accepted contact can only be InkWaiting.
+    assert!(life.transport().ink_basis().is_some());
+    assert!(!life.transport().has_unverified_ink());
+    let pending = life.pending().unwrap();
+    assert_eq!(pending.hold, Hold::Retryable);
+    let Edit::Ink(stroke) = &pending.edit else { panic!("expected a whole lift") };
+    assert_eq!(stroke.samples.len(), 2);
+    nightink::model::encode_ink(stroke)
+}
+
+fn ink_bytes(path: &Path) -> Vec<(i64, Vec<u8>)> {
+    let db = Db::open_existing(path).unwrap();
+    let mut q = db.prepare("SELECT page,data FROM item WHERE kind=1 ORDER BY id").unwrap();
+    let mut rows = Vec::new();
+    while q.next().unwrap() {
+        rows.push((q.int(0), q.blob(1).to_vec()));
+    }
+    rows
+}
+
+#[test]
+fn retired_names_read_keeps_the_whole_lift_through_close_and_reopen() {
+    let t = Temp::new();
+    let (mut life, owner, opened) = open(&t.path());
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    let mut b = pending_names(&mut life);
+    b.shelf.search.as_mut().unwrap().edit(b'x' as u16); // retire the issued key
+    let expected = [(opened.scope.page, lift_behind_names(&mut life))];
+    life.begin_dispatch(true, false);
+    life.pump_after(After::default());
+    assert_eq!(life.close(), Close::RetainingEdits);
+    settle(&mut life);
+    let late = life.transport().take_library_reply().unwrap();
+    assert!(matches!(&late.result, bridge::LibraryResult::Names(Ok(r)) if r.hits.len() == 1));
+    b.receive_find(late);
+    assert!(!b.querying_search && b.shelf.search.as_ref().unwrap().current().is_none());
+    assert_eq!(life.close(), Close::Clean);
+    quit(life, owner);
+    assert_eq!(ink_bytes(&t.path()), expected);
+    let (mut life, owner, again) = open(&t.path());
+    assert_eq!(again.scope.page, opened.scope.page);
+    let ink = frame(&mut life).1;
+    assert_eq!(ink.len(), 1);
+    assert_eq!(nightink::model::encode_ink(&ink[0]), expected[0].1);
+    quit(life, owner);
+}
+
+#[test]
+fn cancelled_contact_returns_the_pending_names_read_without_ink() {
+    let t = Temp::new();
+    let (mut life, owner, opened) = open(&t.path());
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    let mut b = pending_names(&mut life);
+    life.begin_dispatch(false, false);
+    quick_packet(&mut life, Kind::Down, 1, 16.);
+    assert!(life.preview().is_some() && life.transport().ink_basis().is_some());
+    life.pump_after(After { lost: true, ..After::default() });
+    assert!(life.loss_needs_ack() && life.pending().is_none() && life.preview().is_none());
+    life.acknowledge_cancel();
+    assert!(life.transport().owner_needs_settlement() && life.transport().ink_basis().is_none());
+    b.receive_find(owner_list_reply(&mut life));
+    assert_eq!(b.shelf.search.as_ref().unwrap().current(), Some(opened.scope.page));
+    assert!(!life.transport().failed());
+    quit(life, owner);
+    assert!(ink_bytes(&t.path()).is_empty());
+}
+
+#[test]
+fn late_names_reply_cannot_transfer_ink_or_undo_to_a_subpage() {
+    fn switch(life: &mut Life<BridgePort>, action: LibraryAction) {
+        let tag = frame(life).0;
+        paint(life, tag, false);
+        let revision = life.transport().library_version().unwrap().revision;
+        life.transport().try_library_action(revision, tag.generation, action).unwrap();
+        assert!(matches!(owner_list_reply(life).result, bridge::LibraryResult::Action(Ok(_))));
+        let next = life.transport().scope().unwrap();
+        assert!(life.change_scope(next, life.viewport()));
+    }
+    fn history(life: &mut Life<BridgePort>, action: History) {
+        let tag = frame(life).0;
+        paint(life, tag, false);
+        life.begin_dispatch(false, false);
+        assert!(life.history(action));
+        life.pump_after(After::default());
+        settle(life);
+    }
+
+    let t = Temp::new();
+    let (mut life, owner, opened) = open(&t.path());
+    let parent = opened.scope.page;
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    let mut b = pending_names(&mut life);
+    let expected = [(parent, lift_behind_names(&mut life))];
+    let child = LibraryAction::NewSubpage { parent };
+    assert!(life.transport().try_library_action(b.revision, tag.generation, child.clone()).is_err());
+    assert!(!life.history(History::Undo));
+    settle(&mut life);
+    b.receive_find(life.transport().take_library_reply().unwrap());
+    assert_eq!(b.shelf.search.as_ref().unwrap().current(), Some(parent));
+    assert_eq!(ink_bytes(&t.path()), expected);
+    switch(&mut life, child);
+    assert_ne!(life.scope().unwrap().page, parent as u64);
+    history(&mut life, History::Undo);
+    assert_eq!(life.transport().save_warning(), Some("Nothing to undo on this page"));
+    assert_eq!(ink_bytes(&t.path()), expected);
+    switch(&mut life, LibraryAction::SelectPage { id: parent });
+    history(&mut life, History::Undo);
+    assert!(ink_bytes(&t.path()).is_empty());
+    history(&mut life, History::Redo);
+    quit(life, owner);
+    assert_eq!(ink_bytes(&t.path()), expected);
+}

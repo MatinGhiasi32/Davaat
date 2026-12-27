@@ -63,7 +63,7 @@ fn accept(d: &mut Desk<'_>, action: A) {
 fn send(d: &mut Desk<'_>, action: A, tag: PaintTag) {
     let b = &mut d.browser;
     b.creating_section = b.from_tab_plus(&action);
-    b.new_page_pending = matches!(action, A::NewPage | A::NewPageIn { .. });
+    b.new_page_pending = matches!(action, A::NewPage | A::NewPageIn { .. } | A::NewSubpage { .. });
     b.section_pending = b.destination(&action);
     d.life.transport().try_library_action(b.revision, tag.generation, action).unwrap();
     b.retire_list();
@@ -83,7 +83,6 @@ fn receive(d: &mut Desk<'_>) {
     if changed || version.revision != b.revision {
         b.follow(version, changed);
     }
-    b.new_page_pending = false;
     assert!(matches!(update.result, bridge::LibraryResult::Action(Ok(_))));
     b.finish_form_action(&update.result);
     b.status = crate::demo_ui::Status::Info("Library updated");

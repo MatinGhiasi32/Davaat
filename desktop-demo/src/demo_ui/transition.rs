@@ -27,7 +27,7 @@ fn tab(n: Nav) -> bool {
     matches!(n, Nav::Book(_) | Nav::Tab { .. } | Nav::Plus | Nav::Overflow)
 }
 fn page(n: Nav) -> bool {
-    matches!(n, Nav::New | Nav::Page { .. })
+    matches!(n, Nav::New | Nav::Subpage | Nav::Fold { .. } | Nav::Page { .. })
 }
 fn shelf_row(n: Nav) -> bool {
     matches!(n, Nav::Shelf(Tile::Book(..) | Tile::Section(..) | Tile::Add(_)))

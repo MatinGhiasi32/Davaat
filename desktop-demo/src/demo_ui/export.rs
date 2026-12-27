@@ -4,6 +4,12 @@ use super::*;
 use browser::Browser;
 use nightink::demo_bridge::{LibraryScope, LibraryVersion, PdfTarget};
 
+// Keep the pre-warning cutoff: the third compact hit starts at 98 DIP
+// and needs a full 44 DIP. The notebook is also available from Tools.
+fn card_count(m: Metrics, room: i32) -> i32 {
+    if room >= m.px(98) + m.px(44) { 3 } else { 2 }
+}
+
 pub(super) fn format_choice(mode: ExportMode) -> (&'static str, ExportMode) {
     match mode {
         ExportMode::A4 => ("PDF: A4", ExportMode::Continuous),
@@ -30,7 +36,7 @@ impl Browser {
     pub(super) fn row_choice(&self, g: Geometry, id: Id, mode: ExportMode, blocked: bool) -> Option<RowChoice> {
         let scope = self.scope?;
         if blocked || scope.page.is_none() || self.export_open || self.action_pending || self.section_pending.is_some()
-            || self.querying_lists || self.list.awaiting_reply() || self.form.is_some() || self.trash || self.strip
+            || self.querying_search || self.querying_lists || self.list.awaiting_reply() || self.form.is_some() || self.trash || self.strip
             || self.moving.is_some() || self.shelf.moving.is_some() || self.shelf.tools
         {
             return None;
@@ -76,12 +82,7 @@ impl Browser {
             // The compact browser has no tabs / three-window query. Its
             // accepted page position and current children query must agree.
             self.book() == Some(p.notebook.0)
-                && self.query()
-                    == nightink::library::LibraryQuery::Children {
-                        parent: Some(p.section.0),
-                        offset: self.offset,
-                        limit: ROWS,
-                    }
+                && matches!(self.query(), nightink::library::LibraryQuery::PageList { section, .. } if section == p.section.0)
                 && self.list.snapshot().is_some_and(|s| s.page == Some(page) && !s.rows.is_empty())
         }
     }
@@ -93,7 +94,7 @@ impl Browser {
             || self.action_pending
             || self.section_pending.is_some()
             || ink_selected
-            || self.querying_lists
+            || self.querying_search || self.querying_lists
             || self.list.awaiting_reply()
             || self.form.is_some()
             || scope.page.is_none()
@@ -126,13 +127,12 @@ impl Browser {
         (self.choice(g, mode, ink_selected, shown.root)? == shown).then_some(shown.root)
     }
 
-    pub(super) fn export_scene(&self, g: Geometry, panel: Panel<'_>, warning: bool) -> Chrome {
+    pub(super) fn chooser_frame(&self, g: Geometry, mut panel: Panel<'_>, warning: bool) -> Chrome {
         let m = g.metrics;
-        let p = self.position.as_ref().unwrap();
         let tall = g.panel.h >= m.px(300);
-        let (pdf_mode, ink_selected, lost) = (panel.pdf_mode, panel.ink_selected, panel.lost);
+        let lost = panel.lost;
         let status = panel.status;
-        let regular = Geometry::fits_lists(m, g.band.w, g.client().h);
+        let regular = self.normal() && Geometry::fits_lists(m, g.band.w, g.client().h);
         let mut out = if regular {
             // Keep the accepted, measured workspace header, including the
             // active tab, section line and loss gate. Replace only the list.
@@ -154,18 +154,43 @@ impl Browser {
                 cells: vec![],
                 has_bitmap: true,
             };
-            if lost != 0 || tall {
-                panel.context(&mut frame, warning, 0, &self.widths);
+            // The chooser controls occupy only the right column on a short
+            // window. Keep the path on the left; a warning still takes priority.
+            let reserved = if tall || lost != 0 { 0 } else { g.panel.w };
+            let room = g.band.w - reserved;
+            if room >= m.px(280) {
+                if room < m.px(600) && !warning && panel.status == "Saved" {
+                    panel.status = "";
+                }
+                panel.context(&mut frame, warning, reserved, &self.widths);
             }
             panel.band(&mut frame);
             frame
         };
-        // Hidden tabs and narrow workspaces lack room for status in the header.
-        if (regular || g.strip) && lost == 0 && !status.is_empty() && g.panel.h >= m.px(314) + m.px(28)
+        // With the header hidden or too narrow, give important status its
+        // own line inside the borrowed column, not on top of the canvas.
+        // Reserve every existing command first, including the third card
+        // whenever it would have fitted before a warning arrived.
+        if lost == 0 && !status.is_empty() && (warning || status != "Saved" || g.panel.h >= m.px(342))
             && !out.cells.iter().any(|c| c.nav == Some(Nav::Message))
         {
-            out.add(Box2 { y: g.panel.y + m.px(314), h: m.px(28), ..g.panel }, status, Role::Info, None);
+            let inset = if g.strip { m.px(40) } else { 0 };
+            let needed = if tall { m.px(216) + m.px(64) } else {
+                inset + card_count(m, g.panel.h - inset) * m.px(40)
+            };
+            let h = m.px(22).min(g.panel.h - needed);
+            let line = Box2 { y: g.panel.y + g.panel.h - h, h, ..g.panel }.inset(m.px(8), 0);
+            out.add(line, status, if warning { Role::Warning } else { Role::Info }, None).nav = Some(Nav::Message);
         }
+        out
+    }
+
+    pub(super) fn export_scene(&self, g: Geometry, panel: Panel<'_>, warning: bool) -> Chrome {
+        let m = g.metrics;
+        let p = self.position.as_ref().unwrap();
+        let tall = g.panel.h >= m.px(300);
+        let (pdf_mode, ink_selected, lost) = (panel.pdf_mode, panel.ink_selected, panel.lost);
+        let mut out = self.chooser_frame(g, panel, warning);
         out.targets.chooser = true;
         for c in &mut out.cells {
             if c.action == Some(Act::OpenExport) {
@@ -191,43 +216,49 @@ impl Browser {
             let at = |left, right| Box2 { x: row.x + m.px(left), w: m.px(right) - m.px(left), ..row };
             out.add(at(8, 84), "Back", Role::Quiet, Some(Act::CloseExport));
             out.add(at(84, 144), "Tools", Role::Quiet, Some(Act::Utilities));
-            out.add(at(144, 232), mode, Role::Button, Some(Act::SetPdfMode(next)));
+            out.add(at(144, 232), mode, Role::Button, Some(Act::SetPdfMode(next)))
+                .nav = Some(Nav::Shelf(shelf::Tile::Format { compact: true }));
         }
         let pages = self.lists.rows(LibraryKind::Page);
         let page_name = self.page_name()
             .unwrap_or_else(|| format!("Page {} of {}", p.index + 1, p.total));
-        let section = if self.current_section(g) {
-            p.section.1.clone()
+        let (section, chip) = if self.current_section(g) {
+            (p.section.1.clone(), self.shelf.active_color)
         } else if let Some(row) = self.listed_section().filter(|r| r.id != p.section.0) {
-            pages::name(row)
+            (pages::name(row), Some(row.color))
         } else {
-            "Section unavailable".into()
+            ("Section unavailable".into(), None)
         };
-        let (start, pitch, height) = if tall {
-            (64, 76, 64)
-        } else if g.panel.h - inset >= m.px(192) {
-            (4, 62, 56)
-        } else {
-            (2, 48, 44)
-        };
-        for (i, (text, name, root)) in [
-            ("Export current page", page_name, None),
-            ("Export whole section", section, Some(p.section.0)),
-            ("Export notebook", p.notebook.1.clone(), Some(p.notebook.0)),
+        let bottom = out.chooser_bottom();
+        let room = bottom - g.panel.y - inset;
+        let cards = card_count(m, g.panel.h - inset);
+        for (i, (text, name, root, chip)) in [
+            ("Export current page", page_name, None, None),
+            ("Export whole section", section, Some(p.section.0), chip),
+            ("Export notebook", p.notebook.1.clone(), Some(p.notebook.0), None),
         ]
         .into_iter()
         .enumerate()
         {
-            let top = inset + m.px(start + i as i32 * pitch);
             // Below the normal minimum height, notebook is still in Tools.
-            if top + m.px(height) > g.panel.h {
-                break;
-            }
-            let rect =
-                Box2 { x: g.panel.x + m.px(12), y: g.panel.y + top, w: g.panel.w - m.px(24), h: m.px(height) };
+            let i = i as i32;
+            if i >= cards { break; }
+            let (top, h) = if tall {
+                (m.px(64 + i * 76), m.px(64))
+            } else if room >= m.px(192) {
+                (m.px(4 + i * 62), m.px(56))
+            } else if room >= m.px(2 + (cards - 1) * 48) + m.px(44) {
+                (m.px(2 + i * 48), m.px(44))
+            } else {
+                // A short strip can have as little as 80 DIP for two cards.
+                let pitch = room / cards;
+                let gap = m.px(4).min(pitch - m.px(40));
+                (i * pitch + gap / 2, pitch - gap)
+            };
+            let rect = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + inset + top, w: g.panel.w - m.px(24), h };
             let command = action(root);
             let c = out.add(rect, text, if command.is_some() { Role::Button } else { Role::Disabled }, command);
-            c.nav = Some(Nav::ExportChoice);
+            c.nav = Some(Nav::ExportChoice { chip });
             c.subtitle = Some(name.into_boxed_str());
         }
         if tall
@@ -235,11 +266,20 @@ impl Browser {
             && pages.as_ref().is_some_and(|r| r.offset == 0 && r.snapshot.rows.is_empty())
         {
             let note = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + m.px(282), w: g.panel.w - m.px(24), h: m.px(28) };
-            if note.y + note.h <= g.client().h {
+            if note.y + note.h <= bottom {
                 out.add(note, "No pages in this section", Role::Info, None);
             }
         }
         out
+    }
+}
+
+impl Chrome {
+    // Cards, shape tiles and PDF receipts share the same lower edge.
+    pub(super) fn chooser_bottom(&self) -> i32 {
+        let col = self.geometry.panel;
+        self.cells.iter().find(|c| c.nav == Some(Nav::Message) && c.rect.y >= col.y)
+            .map_or(col.y + col.h, |c| c.rect.y)
     }
 }
 
@@ -254,7 +294,7 @@ impl Browser {
         self.export_open || self.shelf.picked.is_some() || self.selected.is_some()
     }
 
-    pub(crate) fn reading_lists(&self) -> bool { self.querying_lists || self.list.awaiting_reply() }
+    pub(crate) fn reading_lists(&self) -> bool { self.querying_search || self.querying_lists || self.list.awaiting_reply() }
 
     /// Only a waiting PDF command may cross an outstanding read. A frame,
     /// the clock guard, and matching Down/Up are still required by the shell.

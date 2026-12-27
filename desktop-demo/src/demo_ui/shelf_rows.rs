@@ -41,6 +41,10 @@ impl Panel<'_> {
         let m = g.metrics;
         let area = Box2 { x: 0, w: g.canvas.x, ..g.canvas };
         let head = Box2 { h: m.px(60), ..area };
+        if let Some(search) = &shelf.search {
+            search.paint(out, area, false);
+            return;
+        }
         if shelf.bin {
             self.recycle(out, head, shelf);
             return;
@@ -56,7 +60,9 @@ impl Panel<'_> {
                 Some(Section) => "New section",
                 _ => "Notebooks",
             };
-            out.tile(head, heading, Tile::Title, None, false);
+            out.tile(Box2 { w: m.px(226), ..head }, heading, Tile::Title, None, false);
+            let find = moving.is_none() && self.form.is_none() && self.lost == 0;
+            out.tile(Box2 {x:m.px(228), y:head.y+m.px(8), w:m.px(44), h:m.px(44)}, "", Tile::FindIcon, find.then_some(Act::Find), false);
         }
         let bottom = area.y + area.h - m.px(60);
         let footer = Box2 { y: bottom, w: m.px(166), ..head };

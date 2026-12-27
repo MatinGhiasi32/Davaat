@@ -6,7 +6,7 @@ use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::{Bitmap, Error as BitmapError, GuideRows, Renderer, BASE_PAGE_SCALE, MAX_DIMENSION, MAX_FRAME_BYTES};
 use crate::demo_input;
 use crate::demo_ui::transition::Waiting;
-use crate::demo_ui::{browser::Browser, Act, Box2, Chrome, FormKind, Geometry, Metrics, Status};
+use crate::demo_ui::{browser::Browser, Act, Box2, Chrome, FindEnter, FormKind, Geometry, Metrics, Status};
 use crate::demo_ui::{pages::Lists, painter::Cache};
 use crate::demo_lifecycle::SelectionAction;
 use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, ExitReason, History, Kind, Life, Owner, PaintProbe, PaintTag, PenDownVeto, PenRead, ReceiptAction, SentPenKind, DEMO_COORD_PT};
@@ -267,10 +267,16 @@ impl<P: DesktopPort> Shell<P> {
                 && demo_input::promoted_mouse();
             let lost = self.life.lost_strokes();
             let probe = self.probe_presentation(hwnd);
-            if self.browser.receipt.is_some() && !probe.damaged && probe.front.is_some() {
+            if !probe.damaged && probe.front.is_some() {
                 CB.with(|cb| {
                     if cb.chrome_painted.get() == probe.front {
-                        if let Some(scene) = cb.chrome.borrow().as_ref() { self.browser.note_pdf_drawn(scene); self.pdf.observed(&self.browser); }
+                        if let Some(scene) = cb.chrome.borrow().as_ref() {
+                            self.browser.note_band_drawn(scene);
+                            if self.browser.receipt.is_some() {
+                                self.browser.note_pdf_drawn(scene);
+                                self.pdf.observed(&self.browser);
+                            }
+                        }
                     }
                 });
             }
@@ -283,7 +289,8 @@ impl<P: DesktopPort> Shell<P> {
             self.geometry_signal(hwnd, &signal);
             self.withdraw_damaged_controls(hwnd, probe);
             retire_receipt(self.life.presentation_before(probe));
-            let handled = msg.hwnd == hwnd && self.input(hwnd, &msg, promoted, probe);
+            let mut enter = None;
+            let handled = msg.hwnd == hwnd && self.input(hwnd, &msg, promoted, probe, &mut enter);
             CB.with(|cb| cb.pen_down.set(None)); // Never carry a raw candidate into dispatch/recheck.
             // Publish a newly admitted pen before dispatch or GetUpdateRect can deliver a sent
             // capture change or Up. Publication is TLS only; it cannot reenter user32.
@@ -308,7 +315,9 @@ impl<P: DesktopPort> Shell<P> {
             let choice = self.life.finish_control((!final_probe.damaged).then_some(final_probe.front).flatten()
                 .filter(|tag| CB.with(|cb| cb.chrome_painted.get() == Some(*tag))));
             self.publish_pen_binding();
-            let choice = choice.filter(|_| !CB.with(|cb| cb.destroyed.get())).and_then(|hit| self.stage_choice(hwnd, hit));
+            let choice = choice.filter(|_| !CB.with(|cb| cb.destroyed.get()))
+                .filter(|&hit| enter.is_none_or(|mark| mark.rechecked(self.find_enter(hwnd, final_probe, None), hit, None)))
+                .and_then(|hit| self.stage_choice(hwnd, hit));
             if CB.with(|cb| cb.destroyed.get()) {
                 // No new offer on this path. Transfer even a just-disposed complete lift with the port.
                 self.life.end_dispatch(false, false);
@@ -336,7 +345,12 @@ impl<P: DesktopPort> Shell<P> {
                 self.browser.status = Status::default();
                 self.dirty = true;
             }
-            if let Some((hit, action, controls_only)) = choice { self.choose(hwnd, hit, action, controls_only); }
+            if let Some((hit, action, controls_only)) = choice {
+                // Maintenance can retire the front or change owner readiness.
+                if enter.is_none_or(|mark| mark.rechecked(self.find_enter(hwnd, final_probe, None), hit, Some(&action))) {
+                    self.choose(hwnd, hit, action, controls_only);
+                }
+            }
             // The final control proof preceded pump_after. Resolve against the owner
             // *after* that pump, and again on each turn while a single intent waits.
             if CB.with(|cb| cb.cancel_dialog.take()) { self.pdf.cancel_dialog(); }
@@ -442,11 +456,19 @@ impl<P: DesktopPort> Shell<P> {
         if !self.browser.action_pending && (self.navigation.holding_export() || self.navigation.active() || self.navigation.target.is_some()
             || navigation::preview_visible()) { return true; }
         if let Some(reply) = self.life.transport().take_library_reply() {
+            if self.browser.querying_search {
+                self.browser.receive_find(reply);
+                self.redraw_chrome(hwnd);
+                return true;
+            }
             if std::mem::take(&mut self.browser.querying_lists) {
                 match self.browser.lists.receive(reply) {
                     Ok(false) if !self.browser.pdf_visible() => return true,
                     Ok(false) => {} // A retired final read can also lift the PDF interlock.
-                    Ok(true) => self.browser.measured = None,
+                    Ok(true) => {
+                        self.browser.measured = None;
+                        self.browser.query_status = Status::default(); // Current rows, not a retired reply.
+                    }
                     Err(LibraryResult::Snapshot(Err(error))) => self.browser.query_status = Status::library_error(&error),
                     Err(LibraryResult::Uncertain) => self.browser.query_status = Status::Uncertain,
                     Err(_) => self.browser.query_status = Status::Warning("List unavailable. Try again."),
@@ -455,14 +477,14 @@ impl<P: DesktopPort> Shell<P> {
                 return true;
             }
             self.browser.action_pending = false;
-            let new_page = std::mem::take(&mut self.browser.new_page_pending);
-            let query = self.browser.query();
+            let query = self.browser.query_for(self.controls_only());
             match self.browser.list.receive(query, self.browser.revision, reply) {
                 ListReply::Refreshed => self.browser.query_status = Status::default(), // Never clear the action result.
                 ListReply::Retired => {} // Drain only: it was requested for an older scene.
                 ListReply::Failed(error) => self.browser.query_status = Status::library_error(&error),
                 ListReply::Stale => self.browser.query_status = Status::Warning("List unavailable. Try again."),
                 ListReply::Action(result) => {
+                    let new_page = self.browser.new_page_pending;
                     self.browser.finish_form_action(&result);
                     let text = action_status(&result, new_page);
                     self.browser.status = match &result {
@@ -524,6 +546,24 @@ impl<P: DesktopPort> Shell<P> {
             Some(Event::Disconnected) => self.restore_modal(hwnd),
             None => {}
         }
+    }
+
+    fn find_enter(&mut self, hwnd: HWND, probe: PaintProbe, when: Option<u32>) -> Option<FindEnter> {
+        if self.controls_only() || probe.receipt.is_some() { return None; }
+        let focused = unsafe { GetFocus() } == hwnd;
+        CB.with(|cb| {
+            let interrupted = cb.destroyed.get() || cb.close.get() || cb.loss.get() || cb.focus_lost.get()
+                || cb.rebuild.get() || cb.paint_failed.get() || cb.painted.get().is_some();
+            if !self.browser.find_ready(&mut self.life, focused, interrupted) { return None; }
+            let frame = cb.front.get()?;
+            if !frame.authoritative || frame.preview || frame.controls_only || cb.motion.get().is_some()
+                || !cb.chrome_painted.permits(probe, frame.tag, self.life.shown()) { return None; }
+            let chrome = cb.chrome.try_borrow().ok()?;
+            let scene = chrome.as_ref()?;
+            let mark = self.browser.marked_result(scene, frame.tag, self.life.transport().library_version()?)?;
+            cb.chrome_painted.command_index(scene, mark.hit.index, when, || unsafe { GetTickCount64() })?;
+            Some(mark)
+        })
     }
 
     fn stage_choice(&mut self, hwnd: HWND, hit: PaintHit) -> Option<(PaintHit, Act, bool)> {
@@ -618,7 +658,10 @@ impl<P: DesktopPort> Shell<P> {
                 FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent)))),
             _ => false,
         } { return; }
-        if !self.browser.pen_open() && action != Act::EditPen {
+        // A chooser is an overlay, not an acknowledgement of a save warning.
+        if !self.browser.pen_open() && action != Act::EditPen
+            && !matches!(self.browser.dismissal(), Some(Act::CloseShapes | Act::CloseExport))
+        {
             self.browser.status = action.panel_status(self.browser.status);
         }
         let palette = &version.palette;
@@ -638,7 +681,8 @@ impl<P: DesktopPort> Shell<P> {
             Act::OpenExport | Act::ExportTool(_) | Act::ExportRow(_) | Act::ExportCurrent(_) | Act::ExportPdf(_) | Act::SetPdfMode(_) =>
                 unreachable!("handled as a proved PDF intent"),
             Act::Open(row) if row.kind == LibraryKind::Page && pageless => return,
-            Act::Eraser | Act::Lasso => action.select_tool(&mut self.life),
+            Act::Shapes | Act::OpenShapes | Act::PickShape(_) | Act::Eraser | Act::Lasso =>
+                self.browser.take_tool(&mut self.life, action),
             Act::CopyInk | Act::CutInk | Act::DeleteInk => action.edit_ink(&mut self.life, crate::clipboard_image::sequence),
             Act::Pen(slot) if self.life.selection.is_some() => {
                 if let Some(pen) = palette.presets().get(slot) {
@@ -646,11 +690,13 @@ impl<P: DesktopPort> Shell<P> {
                 }
             }
             Act::Pen(slot) => {
+                self.browser.leave_shapes(&mut self.life);
                 self.life.lasso.selected = false;
                 self.life.eraser.selected = false;
-                mutation = Some(LibraryAction::SelectPen { slot });
+                if slot != palette.selected() { mutation = Some(LibraryAction::SelectPen { slot }); }
             }
             Act::EditPen => {
+                self.browser.leave_shapes(&mut self.life);
                 self.browser.form(FormKind::Pen(version.palette), "");
                 self.pen_view = self.geometry.filter(|g|
                     self.browser.geometry(g.metrics, g.client().w, g.client().h, false) != Some(*g)
@@ -660,7 +706,7 @@ impl<P: DesktopPort> Shell<P> {
             other => if let Some(g)=self.geometry { mutation = self.browser.route_at(g,other,controls_only,controls_create); },
         }
         if let Some(action) = mutation {
-            let new_page = matches!(action, LibraryAction::NewPage | LibraryAction::NewPageIn { .. });
+            let new_page = matches!(action, LibraryAction::NewPage | LibraryAction::NewPageIn { .. } | LibraryAction::NewSubpage { .. });
             let new_section = self.browser.from_tab_plus(&action);
             let section = self.browser.destination(&action);
             let result = if controls_only {
@@ -681,6 +727,10 @@ impl<P: DesktopPort> Shell<P> {
             } else {
                 self.life.transport().try_library_action(self.browser.revision, hit.tag.generation, action)
             };
+            if result.is_err() {
+                self.browser.page_anchor = None;
+                self.browser.opening_match = None;
+            }
             match result {
                 Ok(()) => {
                     self.browser.retire_list(); // The owner consumes the proof even if revision stays the same.
@@ -759,7 +809,7 @@ impl<P: DesktopPort> Shell<P> {
         }))
     }
 
-    fn input(&mut self, hwnd: HWND, msg: &MSG, promoted: bool, probe: PaintProbe) -> bool {
+    fn input(&mut self, hwnd: HWND, msg: &MSG, promoted: bool, probe: PaintProbe, enter: &mut Option<FindEnter>) -> bool {
         // No queued owner input from the modal interval can become a fresh
         // command, a touch tap, or an ink Down. A later real Down has no delay.
         if matches!(msg.message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_LBUTTONDOWN | WM_LBUTTONUP
@@ -887,6 +937,13 @@ impl<P: DesktopPort> Shell<P> {
                 }
                 true
             }
+            WM_CHAR if self.browser.shelf.search.is_some() && self.browser.form.is_none() => {
+                if !self.controls_only() && self.life.close() == Close::Open && self.life.lost_strokes() == 0
+                    && self.browser.can_change(&mut self.life) && unsafe { GetFocus() } == hwnd
+                    && self.browser.shelf.search.as_mut().is_some_and(|s| s.edit(msg.wParam.0 as u16))
+                { self.redraw_chrome(hwnd); }
+                true
+            }
             WM_CHAR if self.browser.form.is_some() && self.life.close() == Close::Open && self.browser.can_change(&mut self.life) => {
                 let unit = msg.wParam.0 as u16;
                 if let Some(form) = self.browser.form.as_mut().filter(|f| matches!(f.kind, FormKind::New(..) | FormKind::TabSection(_) | FormKind::Rename(_) | FormKind::ReplaceClipped(_))) {
@@ -899,13 +956,13 @@ impl<P: DesktopPort> Shell<P> {
                 }
                 true
             }
-            WM_KEYDOWN => self.key(hwnd, msg),
+            WM_KEYDOWN => self.key(hwnd, msg, probe, enter),
             WM_TIMER if msg.wParam.0 == WAKE_ID => true,
             _ => false,
         }
     }
 
-    fn key(&mut self, hwnd: HWND, msg: &MSG) -> bool {
+    fn key(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe, enter: &mut Option<FindEnter>) -> bool {
         let key = msg.wParam.0;
         let repeat = (msg.lParam.0 as usize) & (1usize << 30) != 0;
         let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
@@ -917,6 +974,37 @@ impl<P: DesktopPort> Shell<P> {
         }
         if key == usize::from(VK_ESCAPE.0) {
             if !repeat && self.browser.escape(&mut self.life) { self.redraw_chrome(hwnd); }
+            return true;
+        }
+        if ctrl && !shift && key == usize::from(b'F') {
+            // Never replace a draft or interrupt an ink contact. In particular,
+            // Ctrl+F inside Rename is not a request to discard that name.
+            if !repeat && !self.controls_only() && !self.navigation.active() {
+                let focused = unsafe { GetFocus() } == hwnd;
+                let interrupted = CB.with(|cb| cb.destroyed.get() || cb.close.get() || cb.loss.get()
+                    || cb.focus_lost.get() || cb.rebuild.get() || cb.paint_failed.get());
+                if !self.browser.find_ready(&mut self.life, focused, interrupted) { return true; }
+                self.browser.open_find();
+                self.redraw_chrome(hwnd);
+            }
+            return true;
+        }
+        if !ctrl && self.browser.shelf.search.is_some() && self.browser.form.is_none()
+            && matches!(key, 0x0d | 0x26 | 0x28) // Enter, Up, Down
+        {
+            if self.controls_only() || self.life.close() != Close::Open || self.life.lost_strokes() != 0
+                || !self.browser.can_change(&mut self.life) || unsafe { GetFocus() } != hwnd { return true; }
+            if key != 0x0d {
+                if let Some(s) = &mut self.browser.shelf.search { s.step(key == 0x28); }
+                self.redraw_chrome(hwnd);
+            } else if !repeat {
+                // No dispatch here. The exact marked row must survive the same
+                // final probe, signal drain and single-use gate as a touch tap.
+                if let Some(mark) = self.find_enter(hwnd, probe, Some(msg.time)) {
+                    self.life.stage_touch_control(mark.hit);
+                    *enter = Some(mark);
+                }
+            }
             return true;
         }
         let shortcut = interaction::pen_shortcut(key, shift);
@@ -1057,7 +1145,9 @@ impl<P: DesktopPort> Shell<P> {
     fn finish_wheel_and_list(&mut self, hwnd: HWND) {
         let normal = !self.controls_only() && self.browser.normal() && self.geometry.is_some_and(|g|
             Geometry::fits_lists(g.metrics, g.client().w, g.client().h));
-        if normal && (!self.browser.shelf.bin || self.browser.list.snapshot().is_some()) || self.browser.querying_lists {
+        let finding = !self.controls_only() && self.browser.shelf.search.is_some();
+        if normal && (!self.browser.shelf.bin || self.browser.list.snapshot().is_some()) || self.browser.querying_lists
+            || finding || self.browser.querying_search {
             let delta = std::mem::take(&mut self.scroll);
             if !self.browser.action_pending && self.browser.form.is_none() && self.life.scroll_page(delta) {
                 self.browser.retire_list();
@@ -1066,17 +1156,20 @@ impl<P: DesktopPort> Shell<P> {
                 return;
             }
             // Exactly one request in the same mailbox as actions and recovery.
-            if !self.browser.querying_lists && !self.browser.list.awaiting_reply() && !self.browser.action_pending
+            if !self.browser.reading_lists() && !self.browser.action_pending
                 && self.life.close() == Close::Open && self.life.bound().is_none() && self.life.pending().is_none()
                 && self.life.accepted().next().is_none() && !self.navigation.active()
                 && self.navigation.target.is_none() && !navigation::preview_visible() {
                 let life = &mut self.life;
+                if finding && self.browser.send_find(|revision, text, window|
+                    life.transport().try_find_names(revision, text, window)) { return; }
+                if !normal { return; }
                 self.browser.querying_lists = self.browser.lists.send_next(|revision, query|
                     life.transport().try_library_query(revision, query)).unwrap_or(false);
             }
             return;
         }
-        let query = self.browser.query();
+        let query = self.browser.query_for(self.controls_only());
         if self.browser.list.finish_dispatch(&mut self.life, &mut self.scroll, query, self.browser.revision,
             self.browser.form.is_some(), self.browser.action_pending)
         {
@@ -1204,7 +1297,7 @@ impl<P: DesktopPort> Shell<P> {
         let resized = self.geometry.replace(geometry).is_some_and(|old| old != geometry);
         if resized {
             self.life.resize_or_presentation_lost();
-            self.browser.retire_list();
+            self.browser.retire_list_for_geometry();
             if !self.wait_for_scene(hwnd) { return; }
             self.canvas_refusal = None;
             self.frame_message = "";
@@ -1224,6 +1317,7 @@ impl<P: DesktopPort> Shell<P> {
             let viewport = returning.filter(|(g, _)| *g == geometry && start == self.navigation.start)
                 .map_or_else(|| self.navigation.reflow(limits, old, scale, start), |(_, view)| view);
             if self.life.apply_layout(viewport, geometry.canvas.w as u32, geometry.canvas.h as u32) {
+                self.life.pixels_per_dip = f64::from(dpi.dpi()) / 96.;
                 self.page_dpi = dpi;
                 if let Some(message) = self.navigation.applied(limits, start) {
                     self.browser.status = Status::Info(message);
@@ -1330,8 +1424,8 @@ impl<P: DesktopPort> Shell<P> {
                     let previous = cb.chrome.take();
                     cb.controls_full_paint.set(None);
                     let waiting = Waiting::take_for_frame(&mut cb.waiting.borrow_mut(), &cb.paint_fence, generation);
-                    let mut scene = self.browser.scene(geometry, self.pdf.mode, Some(&palette), paper, self.life.eraser,
-                        self.life.lasso, self.life.selection.as_ref().map(|s| s.ids.as_slice()), self.life.lost_strokes(), None);
+                    let mut scene = self.browser.scene_with_shape(geometry, self.pdf.mode, Some(&palette), paper, self.life.eraser,
+                        self.life.lasso, self.life.shape, self.life.selection.as_ref().map(|s| s.ids.as_slice()), self.life.lost_strokes(), None);
                     self.browser.stabilize(&mut scene, previous.as_ref().or_else(|| waiting.as_ref().map(|w| &w.0)));
                     *cb.chrome.borrow_mut() = Some(scene);
                     let tag = PaintTag { generation, raster };
@@ -1445,7 +1539,7 @@ impl<P: DesktopPort> Shell<P> {
             cb.painted.set(None);
             cb.chrome_painted.set(None);
             cb.waiting.take();
-            *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, None, Look::default(), self.life.eraser, self.life.lasso, None, self.life.lost_strokes(), unavailable));
+            *cb.chrome.borrow_mut() = Some(self.browser.scene_with_shape(geometry, self.pdf.mode, None, Look::default(), self.life.eraser, self.life.lasso, None, None, self.life.lost_strokes(), unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
             cb.guides.withdraw();
             cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas: geometry.canvas, controls_only: true, guide_key: None, outline: None }));

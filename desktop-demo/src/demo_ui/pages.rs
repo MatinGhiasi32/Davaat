@@ -10,7 +10,7 @@ pub(super) enum Nav {
     Shelf(shelf::Tile),
     Menu,
     Export,
-    ExportChoice,
+    ExportChoice { chip: Option<Rgb> },
     PdfBadge(crate::pdf_export::Phase),
     Receipt(crate::pdf_export::Phase),
     Book(Rgb),
@@ -23,6 +23,8 @@ pub(super) enum Nav {
     List,
     Message,
     New,
+    Subpage,
+    Fold { folded: bool, raised: bool },
     Page { indent: i32, flag: Rgb },
     Dots,
     Earlier,
@@ -126,7 +128,7 @@ pub(super) fn name(row: &LibraryRow) -> String {
 
 impl Chrome {
     pub(super) fn nav(&mut self, rect: Box2, text: impl Into<String>, nav: Nav, action: Option<Act>, selected: bool) {
-        let role = if matches!(nav, Nav::New | Nav::Export) && action.is_none() { Role::Disabled } else { Role::Info };
+        let role = if matches!(nav, Nav::New | Nav::Subpage | Nav::Fold { .. } | Nav::Export) && action.is_none() { Role::Disabled } else { Role::Info };
         let cell = self.add(rect, text, role, action);
         cell.selected = selected;
         if matches!(nav, Nav::Up | Nav::Down) {
@@ -258,11 +260,16 @@ impl Panel<'_> {
         // A form has exactly two live choices. A Move keeps navigation, not
         // unrelated edits or a second menu, available.
         for c in &mut out.cells {
+            if self.form.is_some() && c.nav == Some(Nav::Count) {
+                c.role = Role::Disabled;
+            }
             let Some(a) = &c.action else { continue };
             if matches!(a, Act::Acknowledge(_)) {
                 continue;
             }
-            if !book_known && matches!(a, Act::NewSection(_) | Act::Page(LibraryAction::NewPageIn { .. }))
+            if lists.pages.as_ref().and_then(|r| r.snapshot.page_list.as_ref()).is_some_and(|p| !p.complete)
+                    && (matches!(a, Act::Put(..) | Act::NamedPage(_)) || shelf.page_editor() && matches!(a, Act::Move | Act::Delete))
+                || !book_known && matches!(a, Act::NewSection(_) | Act::Page(LibraryAction::NewPageIn { .. }))
                 || self.form.is_some() && !matches!(a, Act::Confirm | Act::Cancel)
                 || shelf.moving.as_ref().is_some_and(|source| !match a {
                     Act::Put(..) | Act::Cancel | Act::PagePart(Part::Shelf(_) | Part::Window(..)) => true,
@@ -453,13 +460,7 @@ impl Panel<'_> {
         } else {
             section.map(|_| Act::Page(LibraryAction::NewPageIn { section: parent }))
         };
-        out.nav(
-            Box2 { x: col.x + m.px(12), y: col.y + m.px(12), w: col.w - m.px(24), h: m.px(44) },
-            "New page",
-            Nav::New,
-            new,
-            false,
-        );
+        out.page_buttons(list.snapshot, new);
         let mut row = Box2 { y: col.y + m.px(68), h: m.px(44), ..col };
         let capacity = ((col.h - m.px(68)) / row.h) as usize;
         let s = list.snapshot;
@@ -484,10 +485,12 @@ impl Panel<'_> {
         let has_next = s.next_offset.is_some() || s.truncated;
         let stride = capacity - 2; // at least three places, including both navigation rows
         let mut start = first.filter(|i| (base..stop).contains(i)).unwrap_or(base);
-        if first.is_none() && current && (base..stop).contains(&p.index) {
+        let folded = s.page_list.as_ref().is_some_and(|p| p.any_folded);
+        let active = s.rows.iter().position(|r| Some(r.id) == s.page).map(|i| base + i);
+        if let Some(index) = active.filter(|_| first.is_none() && current) {
             let last_fits = stop - base + usize::from(base > 0) + usize::from(has_next) <= capacity;
-            if !last_fits && p.index - base >= capacity - 1 - usize::from(base > 0) {
-                start = (p.index - stride / 2).max(base);
+            if !last_fits && index - base >= capacity - 1 - usize::from(base > 0) {
+                start = (index - stride / 2).max(base);
                 if !has_next {
                     start = start.min(stop - (capacity - 1));
                 }
@@ -498,7 +501,7 @@ impl Panel<'_> {
             let first = start.saturating_sub(stride).max(offset);
             out.nav(
                 row,
-                format!("{start} earlier pages"),
+                if folded { "Earlier pages".into() } else { format!("{start} earlier pages") },
                 Nav::Earlier,
                 Some(Act::PagePart(Part::Pages { offset, first })),
                 false,
@@ -508,12 +511,14 @@ impl Panel<'_> {
         let room = capacity - usize::from(start > 0);
         let more = stop - start > room || has_next;
         let end = stop.min(start + room - usize::from(more));
-        for (index, r) in list.indexed().skip(start - base).take(end - start) {
-            let open = current && index == p.index && s.page == Some(r.id);
+        for (_, r) in list.indexed().skip(start - base).take(end - start) {
+            let open = current && s.page == Some(r.id);
             let nav = Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color };
             let action = Act::Page(LibraryAction::SelectPage { id: r.id });
             let w = row.w - m.px(58);
-            out.nav(Box2 { w, ..row }, name(r), nav, Some(action), open);
+            let name_width = w - if subpages::group(s, r.id).is_some() { m.px(40) } else { 0 };
+            out.nav(Box2 { w: name_width, ..row }, name(r), nav, Some(action), open);
+            out.fold_arrow(row, w, s, r.id, open, start);
             let menu = if open { Act::OpenPageMenu(r.clone()) } else { Act::ExportMenu(r.clone()) };
             out.tile(Box2 { x: row.x + w, w: m.px(44), ..row }, "", shelf::Tile::Dots(open), Some(menu), false);
             row.y += row.h;
@@ -522,7 +527,7 @@ impl Panel<'_> {
             let next = if end < stop { Some(base) } else { s.next_offset };
             let text = if next.is_none() {
                 "More pages cannot be shown".into()
-            } else if current && p.total > end {
+            } else if !folded && current && p.total > end {
                 format!("{} more pages", p.total - end)
             } else {
                 "More pages".into()

@@ -52,6 +52,7 @@ pub trait DesktopPort: Port {
     fn remember_on_close(&mut self, _scope: Scope, _view: Viewport) {}
     fn library_version(&self) -> Option<&LibraryVersion> { None }
     /// Return the exact issued key so independent display lists can retire old replies.
+    fn try_find_names(&mut self, _revision: u64, _text: &str, _window: nightink::library::NameWindow) -> Result<LibraryKey, TryError> { Err(TryError::NotReady) }
     fn try_library_query(&mut self, _revision: u64, _query: LibraryQuery) -> Result<LibraryKey, TryError> { Err(TryError::NotReady) }
     fn try_library_action(&mut self, _revision: u64, _generation: u64, _action: LibraryAction) -> Result<(), TryError> {
         Err(TryError::NotReady)

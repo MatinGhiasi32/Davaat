@@ -8,13 +8,18 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
 mod navigation;
+mod subpages;
+mod search;
+pub use search::{NameHit, NameResults, NameWindow};
 mod names;
 pub use navigation::{LibraryLists, ListRows};
+pub use subpages::{PageGroup, PageList};
 pub use names::name_is_rtl;
 
 pub struct Library {
     pub nodes: HashMap<Id, Node>,
     pub settings: HashMap<String, String>,
+    folded: std::collections::HashSet<Id>, // Per opening; never serialized.
     next_node: Id,
     node_limit: Id,
     next_item: Id,
@@ -26,11 +31,24 @@ const COLORS: [[u8; 3]; 8] = [
     [0xE0, 0x5A, 0x5A], [0x2F, 0xA7, 0xB5], [0x8B, 0x7F, 0xE8], [0x9A, 0x8C, 0x7C],
 ];
 
+fn display_name(n: &Node) -> &str {
+    &n.name[..n.name.floor_char_boundary(MAX_LIBRARY_NAME_BYTES.min(n.name.len()))]
+}
+
+impl LibraryRow {
+    fn display(n: &Node) -> Self {
+        let name = display_name(n);
+        LibraryRow { id: n.id, parent: n.parent, kind: LibraryKind::from_kind(n.kind).expect("query filtered kind"),
+            name: name.to_owned(), name_truncated: name.len() != n.name.len(), color: n.color, level: n.level, deleted: n.deleted }
+    }
+}
+
 impl Library {
     pub fn new(c: Contents) -> Library {
         Library {
             nodes: c.nodes.into_iter().map(|n| (n.id, n)).collect(),
             settings: c.settings,
+            folded: Default::default(),
             next_node: c.next_id,
             node_limit: c.next_id.saturating_add(1 << 32),
             next_item: c.next_id,
@@ -299,6 +317,9 @@ pub enum LibraryAction {
     NewPage,
     /// Append a blank page in the browsed section, then try to open it.
     NewPageIn { section: Id },
+    /// Append directly under this page, after all of its descendants, then try to open it.
+    NewSubpage { parent: Id },
+    SetPageFold { id: Id, folded: bool },
     Create { kind: LibraryKind, parent: Option<Id>, name: String, placement: Placement },
     Rename { id: Id, name: String },
     Move { id: Id, parent: Option<Id>, placement: Placement },
@@ -317,6 +338,8 @@ pub enum LibraryAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryQuery {
+    /// Visible rows only. `focus` locates a page without translating raw indices on the UI thread.
+    PageList { section: Id, offset: usize, limit: usize, focus: Option<Id> },
     Children { parent: Option<Id>, offset: usize, limit: usize },
     Trash { offset: usize, limit: usize },
 }
@@ -337,6 +360,7 @@ pub struct LibraryRow {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibrarySnapshot {
+    pub page_list: Option<PageList>,
     pub rows: Vec<LibraryRow>,
     pub next_offset: Option<usize>,
     /// A later offset exists but is beyond the query budget. A smaller scope may still be read.
@@ -372,6 +396,7 @@ pub enum LibraryError {
     InvalidPosition,
     NoPreviousPeer,
     InvalidLevel,
+    GroupFull,
     ParentDeleted,
     InvalidPens,
     InvalidState,
@@ -415,6 +440,7 @@ pub(crate) struct LibraryPlan {
     pub fallback: bool,
     pub growth: Option<SiblingGrowth>,
     pub page_orders: Vec<PageOrder>,
+    pub reveal: Option<Id>,
 }
 
 /// One destination can gain living siblings in a single action. Retain the checked counts so
@@ -598,7 +624,7 @@ impl Library {
         let [Some(book), Some(section), Some(page)] = in_order_path(|id| self.node(id), id, true)? else { return None };
         let siblings = self.slots(LibraryKind::Page, page.parent).ok()?;
         let index = siblings.iter().position(|n| n.id == id)?;
-        let label = |n: &Node| (n.id, n.name[..n.name.floor_char_boundary(MAX_LIBRARY_NAME_BYTES.min(n.name.len()))].to_owned());
+        let label = |n: &Node| (n.id, display_name(n).to_owned());
         Some(PagePosition {
             notebook: label(book), section: label(section), index, total: siblings.len(),
             previous: index.checked_sub(1).map(|i| siblings[i].id), next: siblings.get(index + 1).map(|n| n.id),
@@ -745,6 +771,7 @@ impl Library {
 
     pub(crate) fn bounded_snapshot(&self, query: LibraryQuery, page: Option<Id>) -> Result<LibrarySnapshot, LibraryError> {
         let (parent, offset, limit, trash, expected) = match query {
+            LibraryQuery::PageList { section, offset, limit, focus } => return self.page_list(section, offset, limit, focus, page),
             LibraryQuery::Children { parent, offset, limit } => {
                 let expected = match parent {
                     None => Kind::Notebook,
@@ -767,14 +794,9 @@ impl Library {
             else if best.peek().is_some_and(|max| row < *max) { *best.peek_mut().unwrap() = row; }
         }
         let has_more = best.len() == take;
-        let rows = best.into_sorted_vec().into_iter().skip(offset).take(limit).map(|row| {
-            let n = row.node;
-            let end = n.name.floor_char_boundary(MAX_LIBRARY_NAME_BYTES.min(n.name.len()));
-            LibraryRow { id: n.id, parent: n.parent, kind: LibraryKind::from_kind(n.kind).expect("query filtered kind"),
-                name: n.name[..end].to_owned(), name_truncated: end != n.name.len(), color: n.color, level: n.level, deleted: n.deleted }
-        }).collect();
+        let rows = best.into_sorted_vec().into_iter().skip(offset).take(limit).map(|row| LibraryRow::display(row.node)).collect();
         let next = offset + limit;
-        Ok(LibrarySnapshot { rows, next_offset: (has_more && next <= MAX_LIBRARY_OFFSET).then_some(next),
+        Ok(LibrarySnapshot { rows, page_list: None, next_offset: (has_more && next <= MAX_LIBRARY_OFFSET).then_some(next),
             truncated: has_more && next > MAX_LIBRARY_OFFSET, page, pens: self.owned_pen_palette() })
     }
 
@@ -786,17 +808,28 @@ impl Library {
         let mut explicit_page = None;
         let mut growth = None;
         let mut page_orders = vec![];
+        let reveal = match action {
+            LibraryAction::Indent { id } | LibraryAction::Outdent { id } | LibraryAction::Move { id, .. }
+            | LibraryAction::Restore { id } | LibraryAction::RestoreGroup { id } => Some(id),
+            _ => None,
+        };
         // A legacy disk may already have no living page. Permit explicit recovery steps, but
         // never allow an action to take the last page away from an opening that has one.
         let recover_without_page = current.is_none() && matches!(action, LibraryAction::Create { .. } | LibraryAction::Restore { .. });
         match action {
-            LibraryAction::NewPage | LibraryAction::NewPageIn { .. } | LibraryAction::Create { .. } => {
+            LibraryAction::NewPage | LibraryAction::NewPageIn { .. } | LibraryAction::NewSubpage { .. } | LibraryAction::Create { .. } => {
+                let subpage = matches!(action, LibraryAction::NewSubpage { .. });
                 let (kind, parent, name, placement, template) = if let LibraryAction::Create { kind, parent, name, placement } = action {
                     (kind, parent, name, placement, None)
                 } else {
                     let page = self.checked_node(current.ok_or(LibraryError::InvalidState)?, true)?;
                     let (parent, template) = match action {
                         LibraryAction::NewPageIn { section } => (Some(section), None),
+                        LibraryAction::NewSubpage { parent } => {
+                            if parent != page.id || page.kind != Kind::Page { return Err(LibraryError::InvalidParent); }
+                            if !(0..=1).contains(&page.level) { return Err(LibraryError::InvalidLevel); }
+                            (page.parent, Some(page))
+                        }
                         _ => (page.parent, Some(page)),
                     };
                     (LibraryKind::Page, parent, String::new(), Placement::End, template)
@@ -817,7 +850,7 @@ impl Library {
                     (at, like)
                 };
                 let id = self.next_node;
-                let n = Node { id, parent, kind: kind.kind(), name, pos: 0.0, level: like.map_or(0, |n| n.level),
+                let n = Node { id, parent, kind: kind.kind(), name, pos: 0.0, level: like.map_or(0, |n| n.level) + i64::from(subpage),
                     color: COLORS[(id + (id >> 32)) as usize % COLORS.len()], created: unix_ms(), deleted: None,
                     style: like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page()) };
                 if !bounded_node(&n) { return Err(LibraryError::Budget); }
@@ -828,6 +861,8 @@ impl Library {
                 edit = self.placement_edit(parent, &siblings, at, vec![n])?;
                 created = Some(id);
             }
+            // Session actions are handled before the editor asks for a write plan.
+            LibraryAction::SetPageFold { .. } => return Err(LibraryError::InvalidState),
             LibraryAction::Rename { id, name } => {
                 let n = self.checked_node(id, true)?;
                 if !name_ok(&name, LibraryKind::from_kind(n.kind).unwrap()) { return Err(LibraryError::InvalidName); }
@@ -960,6 +995,7 @@ impl Library {
                 self.plan_setting(&mut settings, PEN_PALETTE_KEY, encoded)?;
             }
         }
+        for order in &page_orders { order.check_group_sizes()?; }
         let after = |id| edit.iter().find_map(|c| match c {
             Change::Node { id: changed, after: Some(n), .. } if *changed == id => Some(n.as_ref()), _ => None,
         }).or_else(|| self.node(id));
@@ -968,7 +1004,9 @@ impl Library {
         let page = explicit_page.or(have_page).or_else(|| self.first_after(&edit));
         if page.is_none() && !recover_without_page { return Err(LibraryError::LastPage); }
         if let Some(page) = page {
-            if explicit_page.is_some() || current != Some(page) { self.plan_setting(&mut settings, ACTIVE_PAGE_KEY, page.to_string())?; }
+            if explicit_page.is_some() || current != Some(page) {
+                self.plan_setting(&mut settings, ACTIVE_PAGE_KEY, page.to_string())?;
+            }
         }
         let mut affected: Vec<_> = edit.iter().filter_map(|c| match c { Change::Node { id, .. } => Some(*id), _ => None }).collect();
         affected.sort_unstable();
@@ -988,7 +1026,7 @@ impl Library {
         if let Some(id) = created { self.next_node = id + 1; }
         Ok(LibraryPlan { receipt: LibraryReceipt { changed: !edit.is_empty() || settings.iter().any(|w| w.before.as_ref() != Some(&w.after)), affected,
             created, page }, before_page: current, preload: page.is_some() && (current != page || !loaded),
-            fallback, growth, page_orders, edit, settings, guards })
+            fallback, growth, page_orders, edit, settings, guards, reveal: created.or(reveal) })
     }
 
     fn plan_setting(&self, out: &mut Vec<SettingWrite>, key: &'static str, after: String) -> Result<(), LibraryError> {
@@ -1003,6 +1041,8 @@ impl Library {
 mod tests {
     use super::*;
     mod navigation;
+    mod subpages;
+    mod search;
     mod paper;
 
     fn lib() -> Library {

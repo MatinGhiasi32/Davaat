@@ -39,13 +39,14 @@ impl Browser {
 
     /// Check before touching the form, selection, contact or paint generation.
     pub(crate) fn escape<P: DesktopPort>(&mut self, life: &mut Life<P>) -> bool {
+        if life.cancel_shape_drag() { return true; }
         if !self.can_change(life) {
             return false;
         }
         if let Some(cancel) = self.dismissal() {
-            let pen = self.pen_open();
+            let preserve = self.pen_open() || matches!(cancel, Act::CloseShapes | Act::CloseExport | Act::CloseFind);
             self.route(cancel, false, None);
-            if !pen { self.status = Status::default(); }
+            if !preserve { self.status = Status::default(); }
             return true;
         }
         let selected = life.selection.is_some() || life.lasso.selected;
@@ -90,7 +91,8 @@ impl Browser {
         {
             self.strip = false;
         }
-        if !Geometry::fits_lists(m, w, h) && self.form.is_none() && self.shelf.moving.is_none() {
+        if controls_only { self.shelf.search = None; }
+        if self.shelf.search.is_none() && !Geometry::fits_lists(m, w, h) && self.form.is_none() && self.shelf.moving.is_none() {
             self.compact_fallback();
         }
     }

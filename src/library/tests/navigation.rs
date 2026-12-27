@@ -22,6 +22,7 @@ fn section_taps_remember_only_this_session_and_fall_back_to_the_first_live_page(
         },
         revision: 1,
         position: library.page_position(c),
+        section_color: None,
         palette: PenPalette::default(),
         resume: None,
         start: Default::default(),

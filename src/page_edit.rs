@@ -1,6 +1,6 @@
 //! A complete gesture in page points. Plan it on a scratch index; unchanged strokes stay shared.
 use crate::editor::{EditError, MAX_COORD, MAX_ATOMIC_ITEMS};
-use crate::model::{Body, Edit, Id, Item, Xform};
+use crate::model::{Body, Edit, Id, Item, Rect, Xform};
 use crate::page::{Gather, Page};
 use std::sync::Arc;
 
@@ -14,6 +14,24 @@ pub enum PageEdit {
     Transform { ids: Vec<Id>, by: Xform },
     Recolor { ids: Vec<Id>, color: [u8; 3] },
     Duplicate { ids: Vec<Id>, dx: f32, dy: f32 },
+}
+
+// Every segment and its radius fit inside this box. Index nearby ink once so
+// a short rub doesn't walk a whole dense band for every point. A broad gesture
+// can keep using the full index instead of allocating another large one.
+fn erase_candidates(page: &Page, path: &[(f32, f32)], radius: f32) -> Option<Page> {
+    // A tap or one or two movements is cheaper on the existing index.
+    if path.len() <= 3 { return None; }
+    let area = path.iter().fold(Rect::EMPTY, |r, &p| r.union(&Rect::new(p, p))).grow(radius);
+    // One bounded pass: borrow first, before paying for a second index that
+    // would exceed the cap or duplicate the entire page (including previews).
+    let candidates: Vec<_> = page.near(area).take(MAX_ATOMIC_ITEMS + 1).collect();
+    if candidates.len() > MAX_ATOMIC_ITEMS || candidates.len() == page.items.len() { return None; }
+    let mut local = Page::new(page.id);
+    for item in candidates {
+        local.apply(&[local.change(item.id, Some(item.clone()))]);
+    }
+    Some(local)
 }
 
 impl PageEdit {
@@ -31,17 +49,22 @@ impl PageEdit {
             || !(*radius_pt > 0.0 && *radius_pt <= MAX_COORD)
             || !path.iter().all(|(x, y)| x.abs() <= MAX_COORD && y.abs() <= MAX_COORD)
         { return Err(EditError::InvalidInk); }
+        let mut local = erase_candidates(page, path, *radius_pt);
+        let scratch = local.as_mut().unwrap_or(page);
         let mut from = path[0];
         // A tap is a single zero-length segment.
         let segments = if path.len() == 1 { &path[..] } else { &path[1..] };
         for &to in segments {
-            let part = page.erase(from, to, *radius_pt, *whole, &mut new_id);
+            let part = scratch.erase(from, to, *radius_pt, *whole, &mut new_id);
             if part.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
-            page.apply(&part);
+            scratch.apply(&part);
             changes.add(part);
             from = to;
         }
-        Ok((changes.finish(), vec![], vec![]))
+        let edit = changes.finish();
+        // Admission must still see the entire page, including untouched items.
+        if local.is_some() { page.apply(&edit); }
+        Ok((edit, vec![], vec![]))
     }
 
     // Unlike successive eraser segments, a selection needs only the original items.

@@ -38,6 +38,7 @@ pub(in crate::demo_ui) fn reachable(g: Geometry, n: usize) {
     let mut paths = vec![Vec::<Edit>::new()];
     let mut seen = Vec::new();
     let mut edits = Vec::new();
+    let mut chips = Vec::new();
     let mut channels = Vec::new();
     let mut neighbours = vec![];
     while let Some(path) = paths.pop() {
@@ -46,12 +47,13 @@ pub(in crate::demo_ui) fn reachable(g: Geometry, n: usize) {
             edit.apply(&mut form);
         }
         let st = &form.column;
-        let key = (st.part, st.row, st.leaf, st.fine);
+        let FormKind::Pen(draft) = &form.kind else { panic!() };
+        let key = (st.part, st.row, st.leaf, st.fine, draft.active_pen().kind);
         if seen.contains(&key) {
             continue;
         }
         seen.push(key);
-        assert!(seen.len() < 40);
+        assert!(seen.len() < 80); // Up to 40 states for each tool kind.
         let scene = render(&form);
         for c in scene.cells {
             let Some(Act::Preset(edit)) = c.action else { continue };
@@ -63,21 +65,30 @@ pub(in crate::demo_ui) fn reachable(g: Geometry, n: usize) {
                     channels.push((k, delta));
                 }
             }
-            if matches!(edit, Edit::Part(_) | Edit::Leaf(_) | Edit::Fine(_) | Edit::Row(_)) {
+            if matches!(edit, Edit::Part(_) | Edit::Leaf(_) | Edit::Fine(_) | Edit::Row(_) | Edit::Kind(_)) {
                 let mut next = path.clone();
                 next.push(edit);
                 paths.push(next);
-            } else if !edits.contains(&edit) {
+            }
+            if let (Edit::Colour(raw), Some(Nav::Preset(Face::Disc(shown)))) = (edit, c.nav) {
+                let kind = draft.active_pen().kind;
+                assert_eq!(shown, CURRENT.swatch(kind, raw));
+                if !chips.contains(&(kind, raw)) { chips.push((kind, raw)); }
+            }
+            if !edits.contains(&edit) {
                 edits.push(edit);
             }
         }
     }
     assert_eq!(channels.len(), 12);
     for pen in PENS {
-        assert!(edits.contains(&Edit::Colour(pen.color)));
+        assert!(chips.contains(&(PenKind::Pen, pen.color)));
     }
-    for c in COLORS {
-        assert!(edits.contains(&Edit::Colour(rgb(c))));
+    assert_eq!(chips.len(), PEN_COLORS.len() + MARKER_COLORS.len());
+    for (kind, colors) in [(PenKind::Pen, PEN_COLORS), (PenKind::Highlighter, MARKER_COLORS)] {
+        for c in colors {
+            assert!(chips.contains(&(kind, rgb(c))), "unreachable {kind:?} chip {c:06X} at {g:?}");
+        }
     }
     for w in [2., 3., 4., 5., 6., 8.] {
         assert!(edits.contains(&Edit::Width(w)));
@@ -123,6 +134,50 @@ fn column_reaches_every_action_at_every_supported_size() {
             }
         }
     }
+}
+
+#[test]
+fn pen_discs_edit_stored_values_even_when_two_discs_look_the_same() {
+    let saved = PenPalette::default();
+    let mut b = Browser::default();
+    b.form(FormKind::Pen(saved.clone()), "");
+    let dark = [0xEDEBE9, 0xFFF421, 0x3E78F8, 0x75BFFF, 0xFF66E3, 0xFE22C4, 0x0ED83E, 0xE71225, 0x201F1E];
+    for (def, expected) in PENS.into_iter().zip(dark) {
+        let page = scene(&b, &saved, 1440, 960, 0);
+        let cell = page.cells.iter().find(|c| c.action == Some(Act::Preset(Edit::Colour(def.color)))).unwrap();
+        let Some(Nav::Preset(Face::Disc(shown))) = cell.nav else { panic!("missing swatch") };
+        assert_eq!(shown, rgb(expected));
+        Edit::Colour(def.color).apply(b.form.as_mut().unwrap());
+        let FormKind::Pen(draft) = &b.form.as_ref().unwrap().kind else { panic!() };
+        assert_eq!(draft.active_pen().color, def.color);
+        assert_eq!(Stroke::new(draft.active_pen()).color, shown);
+    }
+    // The last preset stores #FFFFFF, not the visually identical #201F1E.
+    let page = scene(&b, &saved, 1440, 960, 0);
+    for raw in [[255; 3], PAGE] {
+        let cell = page.cells.iter().find(|c| c.action == Some(Act::Preset(Edit::Colour(raw)))).unwrap();
+        assert!(matches!(cell.nav, Some(Nav::Preset(Face::Disc(c))) if c == PAGE));
+        assert_eq!(cell.selected, raw == [255; 3]);
+    }
+}
+
+#[test]
+fn fine_editor_keeps_raw_channels_and_hex_when_the_preview_changes() {
+    let saved = PenPalette::decode("v1:0;p:004f8a:3eb33333").unwrap();
+    let mut b = Browser::default();
+    b.form(FormKind::Pen(saved.clone()), "");
+    Edit::Fine(true).apply(b.form.as_mut().unwrap());
+    let initial = scene(&b, &saved, 1440, 960, 0);
+    let plus = initial.cells.iter().find(|c| c.intent == Some(Intent::Channel(2, 1))).unwrap();
+    let Some(Act::Preset(edit)) = plus.action else { panic!() };
+    assert_eq!(edit, Edit::Colour([0, 79, 139]));
+    edit.apply(b.form.as_mut().unwrap());
+    let after = scene(&b, &saved, 1440, 960, 0);
+    assert!(after.cells.iter().any(|c| c.text == "#004F8B" && c.nav == Some(Nav::Preset(Face::Hex([117, 191, 255])))));
+    assert!(after.cells.iter().any(|c| c.nav == Some(Nav::Preset(Face::Channel(2, 139)))));
+    let LibraryAction::SetPens { pens } = b.form.as_ref().unwrap().confirm().unwrap() else { panic!() };
+    assert_eq!(pens.encode(), "v1:0;p:004f8b:3eb33333");
+    assert_eq!(saved.encode(), "v1:0;p:004f8a:3eb33333");
 }
 
 #[test]
@@ -211,7 +266,7 @@ fn pen_column_does_not_transfer_commands_between_parts_or_across_a_resize() {
     b.form(FormKind::Pen(saved.clone()), "");
     let mut t = 500;
     for name in
-        ["Colour", "More colours", "Fine colour", "-16", "Colour", "Pen or marker", "Add", "Next pen", "Thickness", "+"]
+        ["Colour", "More colours", "Fine colour", "+16", "Colour", "Pen or marker", "Add", "Next pen", "Thickness", "+"]
     {
         let chrome = scene(&b, &saved, 320, 232, 0);
         let hit = chrome.cells.iter().position(|c| c.text == name).unwrap();
@@ -290,7 +345,7 @@ fn sample_width_colour_and_rim_are_physical_not_rounded_dips() {
                 let mut exact = false;
                 for y in 0..b.h {
                     let rgb = pixel(x, y);
-                    exact |= rgb == sample_color(&pen);
+                    exact |= rgb == if kind == PenKind::Highlighter { [132, 127, 31] } else { color };
                     span += (rgb[0] as f32 - PAGE[0] as f32) / (ink.color[0] as f32 - PAGE[0] as f32);
                 }
                 assert!(exact);

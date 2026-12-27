@@ -43,7 +43,7 @@ impl PenPalette {
         true
     }
 
-    /// A missing V4 setting (or any invalid setting) gets the measured dark defaults and White.
+    /// A missing V4 setting (or any invalid setting) gets the stored defaults and Black.
     pub fn from_setting(text: Option<&str>) -> Self {
         text.and_then(Self::decode).unwrap_or_default()
     }
@@ -105,7 +105,7 @@ mod tests {
     fn marker(width_mm: f32) -> Pen { Pen { kind: PenKind::Highlighter, color: [0, 0x7f, 0xff], width_mm } }
 
     #[test]
-    fn old_or_invalid_settings_keep_white_and_all_measured_defaults() {
+    fn missing_or_invalid_settings_select_black_and_all_stored_defaults() {
         let old = PenPalette::from_setting(None);
         assert_eq!(old.presets(), default_pens());
         assert_eq!(old.selected(), 0);

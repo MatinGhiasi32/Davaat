@@ -26,10 +26,12 @@ pub fn mm_to_pt(mm: f32) -> f32 {
 
 /// OneNote's pressure response, measured from its screen output: the line is a quarter of its
 /// nominal width at zero pressure, nominal at half and 1.75 times nominal at full pressure.
+#[inline]
 pub fn pen_radius(width_pt: f32, pressure: f32) -> f32 {
     0.5 * width_pt * (0.25 + 1.5 * pressure.clamp(0.0, 1.0))
 }
 
+#[inline]
 pub fn radius(s: &Stroke, pressure: f32) -> f32 {
     if s.highlighter { s.width_pt / 2.0 } else { pen_radius(s.width_pt, pressure) }
 }

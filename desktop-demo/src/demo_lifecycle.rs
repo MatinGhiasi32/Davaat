@@ -6,6 +6,7 @@ pub use crate::paint_receipt::{PaintProbe, PaintTag, ReceiptAction};
 use crate::paint_receipt::Provisional;
 use crate::tool::PenButtons;
 use crate::demo_view::Selection;
+use crate::shape_tool::Shape;
 use nightink::model::{Rect, Xform};
 use nightink::page_edit::PageEdit;
 use nightink::demo_bridge::{Frame, FrameTag, VisibleInk};
@@ -304,6 +305,9 @@ pub struct Life<P: Port> {
     edit_cut: u64, // new local edits only, not owner adoption or paint generations
     view: DemoView,
     contact: Option<Bound>,
+    pub(crate) shape: Option<Shape>,
+    shape_preview: Option<Stroke>,
+    pub(crate) pixels_per_dip: f64,
     pub(crate) eraser: Eraser,
     eraser_trail: Option<EraserTrail>,
     pub(crate) lasso: Lasso,
@@ -357,7 +361,7 @@ impl<P: Port> Life<P> {
         let eraser = Eraser { selected: false, whole: port.whole_eraser() };
         Self {
             port, scope, recovery_opening, seq: 0, edit_cut: 0, view: DemoView::new(viewport), contact: None, fence: None,
-            eraser, eraser_trail: None,
+            shape: None, shape_preview: None, pixels_per_dip: 1., eraser, eraser_trail: None,
             lasso: Lasso::default(), selection: None, lasso_lift: None, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
             paste_follow: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
@@ -417,7 +421,7 @@ impl<P: Port> Life<P> {
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
     pub fn transport(&mut self) -> &mut P { &mut self.port }
     pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>, &[&Stroke]) -> R) -> R {
-        let draft = self.view.lasso_trail().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke));
+        let draft = live_preview(&self.view, self.shape, self.shape_preview.as_ref());
         let lift = completed_overlay(self.pending.as_ref());
         let saving = lift.is_some() || self.accepted().next().is_some();
         if self.waiting.is_empty() && (draft.is_none() || !saving) {
@@ -450,9 +454,26 @@ impl<P: Port> Life<P> {
         Some(ink)
     }
     pub fn preview(&self) -> Option<&Stroke> {
-        self.view.lasso_trail().or_else(|| self.view.draft().filter(|d| d.error.is_none()).map(|d| d.stroke))
+        live_preview(&self.view, self.shape, self.shape_preview.as_ref())
+    }
+    pub(crate) fn cancel_shape_drag(&mut self) -> bool {
+        if self.shape.is_none() || self.view.draft().is_none() { return false; }
+        let Some(Binding::Canvas { token: Some(token), waiting }) = self.contact.map(|b| b.binding) else { return false };
+        self.contact = None;
+        let _ = self.view.cancel();
+        self.shape_preview = None;
+        if !waiting { self.port.retire_contact(token); }
+        self.notice = Notice::Idle;
+        true
+    }
+    pub(crate) fn select_shape(&mut self, shape: Shape) {
+        self.selection = None;
+        self.lasso.selected = false;
+        self.eraser.selected = false;
+        self.shape = Some(shape);
     }
     pub(crate) fn select_lasso(&mut self) {
+        self.shape = None;
         if !self.lasso.selected { self.selection = None; }
         self.eraser.selected = false;
         self.lasso.select();
@@ -1015,6 +1036,16 @@ impl<P: Port> Life<P> {
                 let Some(token) = token else { self.lose_contact(); return };
                 self.epochs.record_tail(p);
                 self.contact = None;
+                let stroke = if self.shape.is_some() {
+                    // The raw path is only for contact validation and late barrel
+                    // conversion. A tap or a drag back to the start places nothing.
+                    let Some(outline) = self.shape_preview.take() else {
+                        if !waiting { self.port.retire_contact(token); }
+                        self.notice = Notice::Idle;
+                        return;
+                    };
+                    outline
+                } else { stroke };
                 self.lift_in_dispatch = Some(p.device);
                 let valid = valid_stroke(&stroke);
                 self.edit_cut = self.edit_cut.wrapping_add(1);
@@ -1153,6 +1184,10 @@ impl<P: Port> Life<P> {
         Some(Token { scope, serial: self.seq })
     }
     fn progress(&mut self, p: Progress) {
+        if let Some(shape) = self.shape {
+            self.view.keep_freehand(); // Never apply hold-to-straighten to shape input.
+            self.shape_preview = self.view.draft().and_then(|d| shape.outline(d.stroke, self.viewport().scale() / self.pixels_per_dip));
+        }
         self.notice = match p { Progress::Draft | Progress::Lasso => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
     }
     fn cancel_following(&mut self) {
@@ -1175,6 +1210,7 @@ impl<P: Port> Life<P> {
         }
         let lost_preview = if let Some(Binding::Canvas { token, waiting }) = preview.map(|contact| contact.binding) {
             let _ = self.view.cancel();
+            self.shape_preview = None;
             let Some(token) = token else { self.notice = Notice::Idle; return };
             self.incomplete_cancelled = true;
             if !waiting { self.port.retire_contact(token); }
@@ -1588,6 +1624,11 @@ pub(crate) fn exact_overlays<'a>(preview: Option<&'a Stroke>, following: &'a [&'
     }
 }
 
+fn live_preview<'a>(view: &'a DemoView, shape: Option<Shape>, outline: Option<&'a Stroke>) -> Option<&'a Stroke> {
+    if let Some(trail) = view.lasso_trail() { return Some(trail); }
+    let draft = view.draft().filter(|d| d.error.is_none())?;
+    if shape.is_some() { outline } else { Some(draft.stroke) }
+}
 fn completed_overlay(pending: Option<&Pending>) -> Option<&Stroke> {
     match &pending?.edit { Edit::Ink(stroke) if valid_stroke(stroke) => Some(stroke), _ => None }
 }
@@ -1640,6 +1681,7 @@ pub(crate) mod control_list {
             LibraryError::ParentDeleted => "Recover the page above it first",
             LibraryError::InvalidPens => "Nothing changed. Check pen settings.",
             LibraryError::StaleNode | LibraryError::UnsupportedNode => "That item is gone or unsupported",
+            LibraryError::GroupFull => "Page group full (64). Move a page out first.",
             LibraryError::Budget => "Change too large for this library.",
             LibraryError::Busy(_) => "Library busy. Nothing changed.",
             LibraryError::Uncertain(_) => super::SAVE_UNCONFIRMED,

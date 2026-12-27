@@ -135,7 +135,12 @@ impl Chrome {
                     captions,
                 };
                 out.patch(r, cache.get(pic)?)?;
-                if captions && !cell.text.is_empty() && !matches!(art, Art::Tool(_)) {
+                if matches!(art, Art::ShapeTile(_) | Art::Write(..)) {
+                    let y = if r.h >= m.px(64) { m.px(40) } else { r.h - m.px(21) };
+                    let label = Box2 { y: r.y + y, h: m.px(18), ..r };
+                    out.label(label, &cell.text, if disabled { OFF } else { TEXT }, 12,
+                        if cell.selected { 600 } else { 400 }, Align::Center)?;
+                } else if captions && !cell.text.is_empty() && !matches!(art, Art::Tool(_)) {
                     let y = if matches!(art, Art::Slot(_)) { 38 } else { 40 };
                     let color = if disabled {
                         OFF
@@ -241,11 +246,13 @@ mod tests {
     fn tips_and_barrels_use_the_selected_ink_at_native_size() {
         for dpi in [96, 144, 192, 288] {
             let m = Metrics::new(dpi);
-            for i in [0, 3, 7, 8, 9] {
+            for (i, color) in [
+                (0, [237, 235, 233]), (3, [117, 191, 255]), (4, [255, 102, 227]),
+                (7, [231, 18, 37]), (8, PAGE), (9, [255, 244, 33]),
+            ] {
                 let marker = i == 9;
-                let color = PENS[if marker { 1 } else { i }].color;
                 let pen = Pen {
-                    color,
+                    color: PENS[if marker { 1 } else { i }].color,
                     width_mm: if marker { 4. } else { 0.35 },
                     kind: if marker { PenKind::Highlighter } else { PenKind::Pen },
                 };
@@ -281,8 +288,8 @@ mod tests {
             let mid = m.px(44) / 2;
             let tip = m.px(50);
             let cut = tip - m.px(23);
-            for color in [PAGE, PENS[0].color] {
-                let pen = Pen { color, width_mm: 0.35, kind: PenKind::Pen };
+            for (stored, color) in [([255; 3], PAGE), ([0; 3], [237, 235, 233])] {
+                let pen = Pen { color: stored, width_mm: 0.35, kind: PenKind::Pen };
                 let pic = tool_picture(Tool::Pen(pen), m, 68, false);
                 let data = pic.render().unwrap();
                 let at = |x, y| pixel(&data, pic.w, x, y);
@@ -343,12 +350,54 @@ mod tests {
     }
 
     #[test]
+    fn write_and_shape_slot_cache_the_pen_but_picker_and_command_stay_neutral() {
+        use crate::shape_tool::Shape::Rectangle;
+        let mut cache = Cache::default();
+        for dpi in [96, 120, 192] {
+            let m = Metrics::new(dpi);
+            let mut shown = |art, width, height| {
+                let pic = Picture { art, metrics: m, w: m.px(width), h: m.px(height),
+                    selected: true, disabled: false, captions: height == 68 };
+                cache.get(pic).unwrap().chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect::<Vec<_>>()
+            };
+            let picker = shown(Art::ShapeTile(Rectangle), 40, 44);
+            let mut neutral = None;
+            for (kind, color, expected) in [
+                (PenKind::Pen, [0, 79, 139], [117, 191, 255]),
+                (PenKind::Highlighter, [0, 79, 139], [18, 53, 79]),
+                (PenKind::Highlighter, [112, 118, 128], [68, 70, 74]), // #707680 at 45% over paper
+                (PenKind::Pen, [255; 3], PAGE),
+            ] {
+                let pen = Pen { kind, color, width_mm: 2. };
+                let shape = Tool::Shape(Some(Rectangle), pen.clone());
+                let command = shown(Art::Tool(shape.clone()), 40, 44);
+                if let Some(previous) = &neutral { assert_eq!(previous, &command); }
+                neutral = Some(command);
+                let slot = shown(Art::Slot(shape), 84, 68);
+                if color == [112, 118, 128] {
+                    let ordinary = shown(Art::Slot(Tool::Pen(pen.clone())), 84, 68);
+                    assert!(ordinary.contains(&expected));
+                    assert!(ordinary.iter().all(|p| p[0] <= expected[0]), "unexpected ordinary marker rim");
+                }
+                let write = shown(Art::Write(Rectangle, pen), 40, 44);
+                assert_ne!(write, picker);
+                for pixels in [&write, &slot] {
+                    assert!(pixels.contains(&expected));
+                    if color == [255; 3] || color == [112, 118, 128] {
+                        assert!(pixels.iter().any(|p| p[0] > 100), "missing cue rim for {color:?} at {dpi}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn slot_is_opaque_and_preserves_marker_blend_and_line_width() {
         let m = Metrics::new(192);
         let mut cache = Cache::default();
         for marker in [false, true] {
             let pen = Pen {
-                color: PENS[1].color,
+                color: PENS[if marker { 1 } else { 3 }].color,
                 width_mm: if marker { 4. } else { 2. },
                 kind: if marker { PenKind::Highlighter } else { PenKind::Pen },
             };
@@ -363,7 +412,7 @@ mod tests {
             };
             let pixels = cache.get(pic.clone()).unwrap();
             let sample = |y| pixel(pixels, pic.w, pic.w / 2, y);
-            assert_eq!(sample(m.px(28)), if marker { [132, 127, 31] } else { pen.color });
+            assert_eq!(sample(m.px(28)), if marker { [132, 127, 31] } else { [117, 191, 255] });
             let span = (m.px(12)..m.px(42)).filter(|&y| sample(y) != RAISED).count() as i32;
             let expected = if marker { m.px(14) } else { m.px(8) };
             assert!((span - expected).abs() <= 2);

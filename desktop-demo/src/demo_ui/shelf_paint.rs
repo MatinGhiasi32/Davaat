@@ -76,6 +76,35 @@ impl<S: Surface> Drawing<'_, S> {
         let soft = if disabled { OFF } else { SOFT };
         let pad = |n| Box2 { x: x + m.px(n), w: r.w - m.px(n + 8), ..r };
         match tile {
+            Tile::FindIcon => self.icon(Glyph::Find, x + r.w / 2, cy, 20, if cell.action.is_none() { OFF } else { soft }, CHROME)?,
+            Tile::FindClose => self.icon(Glyph::Cross, x + r.w / 2, cy, 20, soft, CHROME)?,
+            Tile::FindField => {
+                self.field(r, text, soft, fg)?;
+                if text.is_empty() {
+                    self.out.label(r.inset(m.px(16), 0), "Find by name", OFF, 15, 400, Align::Left)?;
+                }
+            }
+            Tile::Found(kind, color, current) => {
+                let bg = if open { RAISED } else { CHROME };
+                if open { self.rounded(r.inset(m.px(6), m.px(2)), 8, bg, CHROME, false)?; }
+                match kind {
+                    LibraryKind::Notebook => self.cover(Box2 { x: x + m.px(18), y: cy - m.px(11), w: m.px(18), h: m.px(22) }, color, bg)?,
+                    LibraryKind::Section => self.rounded(Box2 { x: x + m.px(20), y: cy - m.px(7), w: m.px(14), h: m.px(14) }, 4, color, bg, false)?,
+                    LibraryKind::Page => self.icon(Glyph::Page, x + m.px(27), cy, 18, soft, bg)?,
+                }
+                let label = Box2 { x: x + m.px(46), y: cy - m.px(20), w: r.w - m.px(60), h: m.px(22) };
+                self.out.label(label, text, fg, 15, if current { 600 } else { 400 }, Align::Left)?;
+                let book = cell.subtitle.as_deref().ok_or(())?;
+                let line = Box2 { y: cy + m.px(2), h: m.px(18), ..label };
+                // Independent labels keep Persian and Latin breadcrumbs in path order.
+                if let Some(section) = &cell.section_name {
+                    let w = (self.out.advance_at(book, m, 12)? + m.px(2)).clamp(m.px(8), m.px(96));
+                    self.out.label(Box2 { w, ..line }, book, soft, 12, 400, Align::Left)?;
+                    self.icon(Glyph::Right, line.x + w + m.px(8), line.y + line.h / 2, 10, soft, bg)?;
+                    let indent = w + m.px(16);
+                    self.out.label(Box2 { x: line.x + indent, w: line.w - indent, ..line }, section, soft, 12, 400, Align::Left)?;
+                } else { self.out.label(line, book, soft, 12, 400, Align::Left)?; }
+            }
             Tile::Title | Tile::Back => {
                 let back = tile == Tile::Back;
                 if back {
@@ -185,7 +214,9 @@ impl<S: Surface> Drawing<'_, S> {
             Tile::Format { compact } => {
                 // A smaller field inside the unchanged 100 x 40 menu target.
                 let h = m.px(32);
-                let field = Box2 { x: x + m.px(4), y: cy - h / 2, w: r.w - m.px(if compact { 8 } else { 16 }), h };
+                // Leave an extra DIP below the field in the shared path row.
+                let y = if compact && !g.strip && r.y == g.band.h { r.y + m.px(3) } else { cy - h / 2 };
+                let field = Box2 { x: x + m.px(4), y, w: r.w - m.px(if compact { 8 } else { 16 }), h };
                 self.rounded(field, 8, RAISED, if compact { CHROME } else { PAGE }, false)?;
                 self.out.label(field, text, if cell.action.is_none() { OFF } else { fg }, 14, 400, Align::Center)?;
             }

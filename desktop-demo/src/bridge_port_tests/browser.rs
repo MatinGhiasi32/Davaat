@@ -194,6 +194,18 @@ fn manage_section(next: bool) {
         matches!(desk.tap(|c| matches!(c.action, Some(Act::Place(Placement::End)))), Some(A::Move { id: target, .. }) if target == id)
     );
     desk.choose(desk.browser.dismissal().unwrap());
+    // Find pushes Recycle bin onto the next panel only for the full five-section
+    // window. Use the actual More hit, not Next (which would change the list).
+    let menu = desk.scene();
+    assert!(menu.cells.iter().any(|c| c.action == Some(Act::Find)));
+    assert!(menu.cells.iter().any(|c| c.action == Some(Act::Shapes)));
+    assert_eq!(menu.cells.iter().any(|c| c.action == Some(Act::Trash)), next);
+    let proof = desk.browser.list.proof().unwrap();
+    if !next {
+        desk.choose(Act::PanelPage(1));
+    }
+    assert_eq!(desk.browser.query(), query);
+    assert_eq!(desk.browser.list.proof(), Some(proof));
     desk.choose(Act::Trash);
     assert_eq!(desk.tap(|c| c.action == Some(Act::Restore(ids[6]))), Some(A::RestoreGroup { id: ids[6] }));
     quit(life, owner);
@@ -369,7 +381,7 @@ impl Desk<'_> {
         paint(self.life, tag, false);
         let b = &mut self.browser;
         b.creating_section = b.from_tab_plus(&action);
-        b.new_page_pending = matches!(action, A::NewPage | A::NewPageIn { .. });
+        b.new_page_pending = matches!(action, A::NewPage | A::NewPageIn { .. } | A::NewSubpage { .. });
         b.section_pending = b.destination(&action);
         self.life.transport().try_library_action(b.revision, tag.generation, action).unwrap();
         b.retire_list();
@@ -383,7 +395,6 @@ impl Desk<'_> {
         if changed || version.revision != b.revision {
             b.follow(version, changed);
         }
-        b.new_page_pending = false;
         let crate::demo_lifecycle::control_list::ListReply::Action(result) =
             b.list.receive(b.query(), b.revision, update)
         else {
@@ -415,7 +426,7 @@ fn pen_column_done_is_the_only_owner_write_including_close_and_escape() {
         let before = d.scene();
         assert!(before.cells.iter().any(|c| c.action == Some(Act::EditPen)));
         d.browser.form(FormKind::Pen(original.clone()), "");
-        for name in ["Add", "+", "Marker", "Left", "Fine colour", "-16", "Right"] {
+        for name in ["Add", "+", "Marker", "Left", "Fine colour", "+16", "Right"] {
             let scene = d.scene();
             let cell = scene.cells.iter().find(|c| c.text == name).unwrap();
             let hit = scene.hit(cell.rect.x.into(), cell.rect.y.into()).unwrap();
@@ -455,3 +466,200 @@ fn pen_column_done_is_the_only_owner_write_including_close_and_escape() {
 
 #[path = "pen_exit.rs"]
 mod pen_exit;
+
+#[test]
+fn compact_refused_child_switch_keeps_active_window_but_named_create_seeks_new_row() {
+    let t = Temp::new();
+    let path = t.path();
+    let mut editor = Editor::open(&path, 0).unwrap();
+    let parent = editor.page_id().unwrap();
+    let section = editor.nodes().find(|r| r.id == parent).unwrap().parent.unwrap();
+    for i in 0..6 {
+        editor.apply_library_action(A::NewSubpage { parent }, i * 2 + 1).unwrap();
+        editor.select_page(parent, i * 2 + 2).unwrap();
+    }
+    assert!(matches!(editor.close(13), CloseOutcome::Closed(r) if r.clean()));
+    Db::open_existing(&path).unwrap().exec("CREATE TRIGGER refuse_open BEFORE INSERT ON setting \
+        WHEN NEW.key='nightink.active_page.v1' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+    let (mut life, owner, _) = open(&path);
+    let mut desk = Desk::new(&mut life, 420);
+    desk.browser.strip = false;
+    let action = desk.tap(|c| c.text == "Subpage").unwrap();
+    assert_eq!(action, A::NewSubpage { parent });
+    let refused = desk.commit(action);
+    assert!(refused.created.is_some() && refused.created != refused.page);
+    assert_eq!(refused.page, Some(parent));
+    let scene = desk.scene();
+    assert!(scene.cells.iter().any(|c| c.selected && matches!(&c.action, Some(Act::Open(row)) if row.id == parent)));
+    let list = desk.browser.list.snapshot().unwrap();
+    assert_eq!(list.page_list.as_ref().unwrap().offset, 0);
+    assert!(!list.rows.iter().any(|row| Some(row.id) == refused.created));
+
+    let named = desk.commit(A::Create {
+        kind: Page, parent: Some(section), name: "Named page".into(), placement: Placement::End,
+    });
+    assert_eq!(named.page, Some(parent));
+    desk.scene();
+    let list = desk.browser.list.snapshot().unwrap();
+    assert_eq!(list.page_list.as_ref().unwrap().offset, 5);
+    assert!(list.rows.iter().any(|row| Some(row.id) == named.created));
+    // Exercise geometry retirement on a real, owner-proved compact window.
+    assert!(desk.browser.list.proof().is_some());
+    desk.browser.retire_list_for_geometry();
+    assert!(desk.browser.list.proof().is_none() && desk.browser.list.snapshot().is_none());
+    assert!(desk.browser.list.needs_query());
+    assert!(!desk.current_scene().cells.iter().any(|c|
+        matches!(&c.action, Some(Act::Open(row) | Act::Pick(row)) if Some(row.id) == named.created)));
+    quit(life, owner);
+}
+
+#[test]
+fn find_retries_busy_and_never_uses_retired_or_uncertain_results() {
+    use nightink::library::NameWindow;
+    let t = Temp::new();
+    seed(&t.path());
+    let (mut life, owner, _) = open(&t.path());
+    let mut b = Browser::default();
+    b.follow(life.transport().library_version().unwrap().clone(), true);
+    b.open_find();
+    for unit in "Flowers".encode_utf16() {
+        b.shelf.search.as_mut().unwrap().edit(unit);
+    }
+    let send = |b: &mut Browser, life: &mut Life<BridgePort>| {
+        b.send_find(|revision, text, window| life.transport().try_find_names(revision, text, window))
+    };
+    let busy = life.transport().try_find_names(b.revision, "Clay", NameWindow::First).unwrap();
+    assert!(!send(&mut b, &mut life));
+    assert!(!b.querying_search);
+    assert_eq!(owner_list_reply(&mut life).key, busy);
+    assert!(send(&mut b, &mut life));
+    let s = b.shelf.search.as_mut().unwrap();
+    s.edit(8);
+    s.edit(b's' as u16); // same spelling, retired key
+    let retired = owner_list_reply(&mut life);
+    assert!(matches!(&retired.result, bridge::LibraryResult::Names(Ok(r)) if r.hits.len() == 1));
+    b.receive_find(retired);
+    assert!(b.shelf.search.as_ref().unwrap().current().is_none());
+    assert!(send(&mut b, &mut life));
+    let mut stale = owner_list_reply(&mut life);
+    stale.key.revision += 1;
+    b.receive_find(stale);
+    assert!(b.shelf.search.as_ref().unwrap().current().is_none());
+    assert!(send(&mut b, &mut life));
+    b.receive_find(owner_list_reply(&mut life));
+    assert!(b.shelf.search.as_ref().unwrap().current().is_some());
+    b.shelf.search.as_mut().unwrap().edit(8);
+    assert!(send(&mut b, &mut life));
+    let mut uncertain = owner_list_reply(&mut life);
+    uncertain.result = bridge::LibraryResult::Uncertain; // inject at the browser seam only
+    b.receive_find(uncertain);
+    assert!(matches!(b.query_status, crate::demo_ui::Status::Uncertain));
+    assert!(b.shelf.search.as_ref().unwrap().current().is_none());
+    assert!(!b.send_find(|_, _, _| panic!("no automatic uncertain retry")));
+    quit(life, owner);
+}
+
+#[test]
+fn wide_find_activation_keeps_both_rows_and_reseeks_a_displaced_mark() {
+    use nightink::library::NameWindow;
+
+    fn refresh(d: &mut Desk<'_>, expected: NameWindow) {
+        let life = &mut *d.life;
+        assert!(d.browser.send_find(|revision, text, window| {
+            assert_eq!(window, expected);
+            life.transport().try_find_names(revision, text, window)
+        }));
+        let reply = owner_list_reply(life);
+        assert_eq!(reply.key.revision, d.browser.revision);
+        assert_eq!(Some(reply.key.scope), d.browser.activation());
+        assert!(matches!(&reply.result, bridge::LibraryResult::Names(Ok(r)) if r.hits.len() <= 64));
+        d.browser.receive_find(reply);
+    }
+    fn visible(d: &mut Desk<'_>) -> Vec<(Id, bool)> {
+        d.current_scene().cells.into_iter().filter_map(|cell| match cell.action {
+            Some(Act::Found(id)) => Some((id, cell.selected)),
+            _ => None,
+        }).collect()
+    }
+
+    let t = Temp::new();
+    let mut editor = Editor::open(&t.path(), 0).unwrap();
+    let first = editor.page_id().unwrap();
+    let section = editor.nodes().find(|r| r.id == first).unwrap().parent;
+    editor.apply_library_action(A::Rename { id: first, name: "topic pair A".into() }, 1).unwrap();
+    let mut create = |name, time| editor.apply_library_action(A::Create {
+        kind: Page, parent: section, name, placement: Placement::End,
+    }, time).unwrap().created.unwrap();
+    let second = create("topic pair B".into(), 2);
+    for i in 0..64 {
+        create(format!("topic {i}"), i + 3);
+    }
+    assert!(matches!(editor.close(70), CloseOutcome::Closed(r) if r.clean()));
+
+    let (mut life, owner, opened) = open(&t.path());
+    assert_eq!(opened.scope.page, first);
+    let mut d = Desk::new(&mut life, 1000);
+    d.browser.open_find();
+    for unit in "topic pair".encode_utf16() {
+        d.browser.shelf.search.as_mut().unwrap().edit(unit);
+    }
+    refresh(&mut d, NameWindow::First);
+    assert_eq!(visible(&mut d), [(first, true), (second, false)]);
+    let action = d.tap(|c| c.action == Some(Act::Found(second))).unwrap();
+    assert_eq!(d.commit(action).page, Some(second)); // real owner switch + follow
+    assert!(visible(&mut d).is_empty()); // no rows from the old activation
+    refresh(&mut d, NameWindow::First);
+    assert_eq!(visible(&mut d), [(first, false), (second, true)]);
+    d.width = 1440;
+    assert_eq!(visible(&mut d), [(first, false), (second, true)]);
+
+    let search = d.browser.shelf.search.as_mut().unwrap();
+    for _ in " pair".chars() { search.edit(8); }
+    refresh(&mut d, NameWindow::First);
+    d.browser.shelf.search.as_mut().unwrap().step(true);
+    assert_eq!(visible(&mut d)[1], (second, true));
+    // Move the marked name behind 65 prefix matches. Never expose a wrong mark
+    // between the fresh window and the keyed seek.
+    d.commit(A::Rename { id: second, name: "tail topic".into() });
+    refresh(&mut d, NameWindow::First);
+    assert!(visible(&mut d).is_empty());
+    refresh(&mut d, NameWindow::At(second));
+    assert_eq!(visible(&mut d), [(second, true)]);
+    d.commit(A::Rename { id: second, name: "unrelated".into() });
+    refresh(&mut d, NameWindow::At(second));
+    assert_eq!(visible(&mut d)[0], (first, true));
+
+    // There are now 65 matching names. Retire the cursor of the last window
+    // while leaving its marked neighbour in the query.
+    let search = d.browser.shelf.search.as_mut().unwrap();
+    for _ in 1..64 { search.step(true); }
+    let anchor = search.current().unwrap();
+    search.step(true);
+    refresh(&mut d, NameWindow::After(anchor));
+    let neighbour = d.browser.shelf.search.as_ref().unwrap().current().unwrap();
+    d.commit(A::Rename { id: anchor, name: "outside".into() });
+    let send = |d: &mut Desk<'_>, expected| {
+        let life = &mut *d.life;
+        assert!(d.browser.send_find(|revision, text, window| {
+            assert_eq!((text, window), ("topic", expected));
+            life.transport().try_find_names(revision, text, window)
+        }));
+    };
+    send(&mut d, NameWindow::After(anchor));
+    let stale = owner_list_reply(d.life);
+    assert!(matches!(&stale.result, bridge::LibraryResult::Names(Err(nightink::library::LibraryError::StaleNode))));
+    d.browser.receive_find(stale);
+    assert!(visible(&mut d).is_empty());
+    send(&mut d, NameWindow::At(neighbour));
+    assert!(!d.browser.send_find(|_, _, _| panic!("duplicate seek")));
+    assert!(d.browser.shelf.search.as_mut().unwrap().edit(b'x' as u16));
+    let late = owner_list_reply(d.life);
+    assert!(matches!(&late.result, bridge::LibraryResult::Names(Ok(r)) if r.hits[0].row.id == neighbour));
+    d.browser.receive_find(late);
+    assert!(visible(&mut d).is_empty());
+    assert!(!d.browser.send_find(|_, text, window| {
+        assert_eq!((text, window), ("topicx", NameWindow::First));
+        Err(TryError::Busy)
+    }));
+    quit(life, owner);
+}

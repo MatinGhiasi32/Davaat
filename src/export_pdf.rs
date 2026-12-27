@@ -467,7 +467,7 @@ fn connector(out: &mut Buffer, s: &SheetLayout, a: Dot, b: Dot, digits: usize) -
 }
 
 fn stroke(out: &mut Buffer, sheet: &SheetLayout, s: &Stroke) -> fmt::Result {
-    color(out, s.color)?;
+    color(out, crate::ink_display::CURRENT.stroke(s))?;
     // Keep fine ink at its original precision and avoid removing large discs where
     // the existing cubic approximation itself can use up the remaining tolerance.
     let fine = f64::from(s.width_pt) * sheet.scale < 0.4;
@@ -617,6 +617,34 @@ pub(crate) mod tests {
             width_pt: 2.,
             color: [72, 4, 215],
         })
+    }
+
+    #[test]
+    fn solid_blue_maps_only_outside_the_marker_alpha_group() {
+        use crate::model::encode_ink;
+        let items = [false, true].map(|highlighter| {
+            let id = if highlighter { 2 } else { 1 };
+            Item::ink(id, id, Stroke {
+                samples: vec![Sample { x: 50., y: 40., p: 0.5 }],
+                highlighter, width_pt: 2., color: [0, 79, 139],
+            })
+        });
+        let doc = DocumentBuilder::default()
+            .push_page(7, &PageStyle::default(), &items, None)
+            .and_then(DocumentBuilder::finish).unwrap();
+        let layout = plan(&doc, ExportMode::A4).unwrap();
+        let stored = || layout.sheet_parts(0).2.map(encode_ink).collect::<Vec<_>>();
+        let before = stored();
+        assert_eq!(&before[0][..5], &[1, 1, 0, 79, 139]);
+        assert_eq!(&before[1][..5], &[1, 0, 0, 79, 139]);
+        let pdf = encode_pdf(&layout).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/ca 0.45 /BM /Normal"));
+        let decoded = streams(&pdf);
+        let page = std::str::from_utf8(&decoded[0]).unwrap();
+        assert_eq!(page.matches("/HL gs").count(), 1);
+        assert!(page.contains("q\n/HL gs\n0.000000000 0.309803922 0.545098039 rg\n")); // #004F8B
+        assert!(page.contains("Q\n0.458823529 0.749019608 1.000000000 rg\n")); // #75BFFF
+        assert_eq!(stored(), before);
     }
 
     #[test]

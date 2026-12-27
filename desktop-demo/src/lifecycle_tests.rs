@@ -331,3 +331,75 @@ fn paste_clears_the_previous_selection_on_adoption() {
     assert!(life.selection.is_none());
     assert!(!life.is_current());
 }
+
+#[test]
+fn shape_tool_is_explicit_sticky_and_cancellable_without_affecting_ink() {
+    use crate::demo_ui::{browser::Browser, Act};
+    use crate::shape_tool::Shape;
+    let mut life = ready();
+    let mut browser = Browser::default();
+    assert_eq!(life.shape, None);
+    browser.take_tool(&mut life, Act::Shapes);
+    assert_eq!(life.shape, Some(Shape::Line));
+    assert!(browser.dismissal() == Some(Act::CloseShapes));
+    browser.take_tool(&mut life, Act::PickShape(Shape::Triangle));
+    assert!(browser.dismissal().is_none());
+    browser.take_tool(&mut life, Act::Lasso);
+    assert_eq!(life.shape, None);
+    browser.take_tool(&mut life, Act::Shapes);
+    assert!(browser.dismissal().is_none());
+    assert_eq!(life.shape, Some(Shape::Triangle));
+    browser.take_tool(&mut life, Act::Shapes);
+    assert!(browser.dismissal() == Some(Act::CloseShapes));
+    browser.take_tool(&mut life, Act::Shapes);
+    assert!(browser.dismissal().is_none());
+    life.pixels_per_dip = 2.;
+    route(&mut life, packet(Kind::Down, 1));
+    let at = |t, x| Packet { point: Some(ViewSample { x, y: 17., pressure: 0.9 }), ..packet(Kind::Move, t) };
+    route(&mut life, at(2, 18.)); // 5 DIP at this density
+    assert!(life.preview().is_none());
+    route(&mut life, at(3, 20.));
+    assert!(life.preview().is_some());
+    assert!(life.cancel_shape_drag());
+    route(&mut life, packet(Kind::Up, 4));
+    assert!(life.pending().is_none() && !life.loss_needs_ack());
+    assert_eq!(life.shape, Some(Shape::Triangle));
+    browser.leave_shapes(&mut life);
+    lift(&mut life, 6);
+    assert_eq!(inks(life.pending().unwrap()).samples.len(), 1);
+}
+
+#[test]
+fn browsing_shapes_never_replaces_unselected_handwriting_with_a_line() {
+    use crate::demo_ui::{browser::Browser, Act, Status};
+    use crate::shape_tool::Shape;
+    for remembered in [false, true] {
+        let mut life = ready();
+        let mut browser = Browser::default();
+        if remembered {
+            browser.take_tool(&mut life, Act::PickShape(Shape::Ellipse));
+            browser.leave_shapes(&mut life);
+        }
+        browser.take_tool(&mut life, Act::OpenShapes);
+        assert_eq!(life.shape, None);
+        assert!(browser.dismissal() == Some(Act::CloseShapes));
+        assert!(browser.route(Act::CloseShapes, false, None).is_none());
+        assert_eq!(life.shape, None);
+        // A short mark would be intentionally discarded by an armed shape.
+        lift(&mut life, 10);
+        assert_eq!(inks(life.pending().unwrap()).samples.len(), 1);
+    }
+    let mut life = ready();
+    let mut browser = Browser::default();
+    browser.take_tool(&mut life, Act::OpenShapes);
+    browser.take_tool(&mut life, Act::PickShape(Shape::Arrow));
+    browser.take_tool(&mut life, Act::OpenShapes);
+    browser.route(Act::CloseShapes, false, None);
+    assert_eq!(life.shape, Some(Shape::Arrow));
+    browser.leave_shapes(&mut life);
+    assert_eq!(life.shape, None);
+    for action in [Act::Shapes, Act::OpenShapes, Act::PickShape(Shape::Arrow), Act::CloseShapes,
+        Act::OpenExport, Act::CloseExport] {
+        assert_eq!(action.panel_status(Status::Uncertain).panel(), Status::Uncertain.panel());
+    }
+}

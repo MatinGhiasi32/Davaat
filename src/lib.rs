@@ -14,6 +14,7 @@ pub mod export_layout;
 pub mod export_pdf;
 pub mod gate;
 pub mod ink;
+pub mod ink_display;
 pub mod image_asset;
 pub mod library;
 mod lock;

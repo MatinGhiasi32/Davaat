@@ -6,6 +6,7 @@ mod half_ink;
 #[cfg(target_os = "linux")]
 mod recovery;
 mod straighten;
+mod shapes;
 mod writing;
 mod paste_view;
 use crate::bridge_port::{BridgePort, FrontCustody};
@@ -2869,7 +2870,7 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             let paper = life.transport().paper();
             let lost = life.lost_strokes();
             let v = life.transport().library_version().unwrap();
-            Panel { receipt_row: None, eraser, lasso, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
+            Panel { receipt_row: None, eraser, lasso, shape: None, first_pen: 0, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
                 snapshot: list.snapshot(), title: String::new(), pdf_mode: Default::default(), status: "",
                 unavailable: None, form: None, trash: false, create: v.position.as_ref().map(|p| (nightink::library::LibraryKind::Page, Some(p.section.0))), prior_items: false,
                 moving: None, moving_here: false, selected: None }.scene(g, 0)

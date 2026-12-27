@@ -7,6 +7,7 @@ use super::{Act, Box2, CellPaint, Chrome, Form, FormKind, Intent, Nav, Role};
 pub(super) use draw::{Face, Stamp};
 use nightink::defaults::PAGE;
 use nightink::demo_presets::{PenPalette, MAX_PRESETS, MAX_WIDTH_MM, MIN_WIDTH_MM};
+use nightink::ink_display::CURRENT;
 use nightink::model::{hex, Pen, PenKind, HIGHLIGHT_ALPHA};
 pub(super) use sample::Preview;
 use sample::Stroke;
@@ -17,8 +18,18 @@ const WIDTHS: &[f32] = &[
     2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0, MAX_WIDTH_MM,
 ];
 
+// Picker entries are edit targets, not rendered pixels. Keep the existing
+// highlighter choices, including their original RGB values, independent.
 #[rustfmt::skip]
-const COLORS: [u32;24] = [
+const PEN_COLORS: [u32; 24] = [
+    0xFFFFFF, 0x000000, 0xBDC1C8, 0x707680, 0x201F1E,
+    0xFFF421, 0xFFBA31, 0xFF8B5E, 0xCC9D75, 0xE71225,
+    0xFE22C4, 0xAB008B, 0xFFBDCB, 0xE1B3FF, 0xA882FF,
+    0x8387FF, 0x3E78F8, 0x5FA9FF, 0x004F8B, 0x34E1E1,
+    0x53C8BE, 0x68EFB1, 0x0ED83E, 0xCCF75B,
+];
+#[rustfmt::skip]
+const MARKER_COLORS: [u32; 24] = [
     0xFFFFFF, 0xEDEBE9, 0xBDC1C8, 0x707680, 0x201F1E,
     0xFFF421, 0xFFBA31, 0xFF8B5E, 0xCC9D75, 0xE71225,
     0xFE22C4, 0xFF66E3, 0xFFBDCB, 0xE1B3FF, 0xA882FF,
@@ -131,13 +142,17 @@ impl Edit {
     }
 }
 
-/// Marker over blank paper, using the same rounding as the CPU page raster.
-pub(super) fn sample_color(pen: &Pen) -> [u8; 3] {
+/// Compute the sample and its UI rim once. The existing marker rim uses the
+/// unblended color; only the sample itself includes the blank paper beneath it.
+pub(super) fn sample_ink(pen: &Pen) -> (Rgb, bool) {
+    let color = CURRENT.swatch(pen.kind, pen.color);
+    let rim = super::shapes::dim(color);
     if pen.kind == PenKind::Pen {
-        return pen.color;
+        return (color, rim);
     }
     let a = (HIGHLIGHT_ALPHA * 100.0).round() as u16;
-    std::array::from_fn(|k| ((u16::from(pen.color[k]) * a + u16::from(PAGE[k]) * (100 - a) + 50) / 100) as u8)
+    let mixed = std::array::from_fn(|k| ((u16::from(color[k]) * a + u16::from(PAGE[k]) * (100 - a) + 50) / 100) as u8);
+    (mixed, rim)
 }
 
 /// All x/y coordinates are relative to the column. Round shared edges, not
@@ -201,14 +216,16 @@ impl Column<'_> {
     }
 
     fn colours(&mut self, y: i32, room: i32) {
-        let color = self.draft.active_pen().color;
+        let pen = self.draft.active_pen();
+        let color = pen.color;
+        let colors = if pen.kind == PenKind::Pen { &PEN_COLORS } else { &MARKER_COLORS };
         if self.state.fine {
             self.fine(y, room);
             return;
         }
         let rows = (room / 40).min(5) as usize;
         let per_leaf = if rows == 5 { 25 } else { rows * 5 - 1 };
-        let active = COLORS.iter().position(|&v| rgb(v) == color).unwrap_or(24);
+        let active = colors.iter().position(|&v| rgb(v) == color).unwrap_or(24);
         let pages = 25usize.div_ceil(per_leaf);
         let page = self.state.leaf.unwrap_or(active / per_leaf).min(pages - 1);
         for slot in 0..rows * 5 {
@@ -226,10 +243,10 @@ impl Column<'_> {
                     continue;
                 }
                 if i == 24 {
-                    ("Fine colour", Face::Fine((active == 24).then_some(color)), Edit::Fine(true), active == 24)
+                    ("Fine colour", Face::Fine((active == 24).then(|| CURRENT.swatch(pen.kind, color))), Edit::Fine(true), active == 24)
                 } else {
-                    let c = rgb(COLORS[i]);
-                    ("", Face::Disc(c), Edit::Colour(c), i == active)
+                    let c = rgb(colors[i]);
+                    ("", Face::Disc(CURRENT.swatch(pen.kind, c)), Edit::Colour(c), i == active)
                 }
             };
             let edge = |i: usize| 12 + ((216 * i + 2) / 5) as i32;
@@ -240,7 +257,8 @@ impl Column<'_> {
     }
 
     fn fine(&mut self, y: i32, room: i32) {
-        let color = self.draft.active_pen().color;
+        let pen = self.draft.active_pen();
+        let color = pen.color;
         for (k, name) in ["Red", "Green", "Blue"].into_iter().enumerate() {
             if room < 132 && k != self.state.row % 3 {
                 continue;
@@ -259,7 +277,7 @@ impl Column<'_> {
             }
         }
         if room >= 200 {
-            self.add(12, y + 156, 172, 44, format!("#{}", hex(color)), Face::Hex(color), None);
+            self.add(12, y + 156, 172, 44, format!("#{}", hex(color)), Face::Hex(CURRENT.swatch(pen.kind, color)), None);
             self.add(184, y + 156, 44, 44, "Colours", Face::Grid, Some(Edit::Fine(false)));
         }
     }
@@ -375,6 +393,7 @@ impl Column<'_> {
         let start = if low { 48 } else { 60 };
         let room = h - start;
         let cramped = room < 136;
+        let swatch = CURRENT.swatch(pen.kind, pen.color);
         for (i, (part, label)) in
             [(Part::Thickness, "Thickness"), (Part::Colour, "Colour"), (Part::Tools, "Pen or marker")]
                 .into_iter()
@@ -390,7 +409,7 @@ impl Column<'_> {
                 Part::Colour if selected && self.state.fine && room < 132 && row < 2 => Edit::Row(row + 1),
                 _ => Edit::Part(part),
             };
-            self.add(96 + 46 * i as i32, header, 46, 44, label, Face::Switch(part, pen.color), Some(edit)).selected =
+            self.add(96 + 46 * i as i32, header, 46, 44, label, Face::Switch(part, swatch), Some(edit)).selected =
                 selected;
         }
         match self.state.part {

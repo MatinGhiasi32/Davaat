@@ -373,7 +373,7 @@ impl Editor {
             settings: vec![crate::library::SettingWrite { key, before: before.map(str::to_owned), after: value }],
             receipt: LibraryReceipt { page: Some(id), changed: true, affected: vec![], created: None },
             before_page: Some(id), preload: false, fallback: false, growth: None,
-            edit: vec![], guards: vec![], page_orders: vec![],
+            edit: vec![], guards: vec![], page_orders: vec![], reveal: None,
         });
         let _ = self.call_store(|store| store.apply_library(plan));
     }
@@ -382,6 +382,7 @@ impl Editor {
     pub(crate) fn writer_available(&self) -> bool { !self.worker_lost }
     pub(crate) fn loaded_current_page(&self) -> Option<&Page> { self.page.as_ref().filter(|p| p.loaded) }
     pub fn nodes(&self) -> impl Iterator<Item = &Node> { self.library.nodes.values() }
+    pub(crate) fn node_color(&self, id: Id) -> Option<[u8; 3]> { self.library.nodes.get(&id).map(|n| n.color) }
     pub(crate) fn node_by_id(&self, id: Id) -> Option<&Node> { self.library.nodes.get(&id) }
 
     pub fn page_id(&self) -> Option<Id> { self.page.as_ref().map(|p| p.id) }
@@ -451,12 +452,22 @@ impl Editor {
     /// One bounded, authoritative list. An unresolved transaction deliberately publishes neither
     /// a prospective snapshot nor a stale snapshot that could authorize a new page revision.
     pub fn library_snapshot(&self, query: LibraryQuery) -> Result<LibrarySnapshot, LibraryError> {
+        self.allow_library_read()?;
+        self.library.bounded_snapshot(query, self.page_id())
+    }
+
+    pub(crate) fn find_names(&self, text: &str, window: crate::library::NameWindow) -> Result<crate::library::NameResults, LibraryError> {
+        self.allow_library_read()?;
+        self.library.find_names(text, window)
+    }
+
+    fn allow_library_read(&self) -> Result<(), LibraryError> {
         if let Some(hold) = &self.pending_library { return Err(LibraryError::Uncertain(hold.why.clone())); }
         if self.worker_lost { return Err(LibraryError::Edit(EditError::StoreUnavailable)); }
         if self.repair_required || self.reload || self.read_error.is_some() || self.proof_failure.is_some() {
             return Err(LibraryError::Edit(EditError::SaveBlocked));
         }
-        self.library.bounded_snapshot(query, self.page_id())
+        Ok(())
     }
 
     /// Runs on the owner, not the UI thread. The Store drains and independently proves prior
@@ -464,6 +475,13 @@ impl Editor {
     pub fn apply_library_action(&mut self, action: LibraryAction, now: i64) -> Result<LibraryReceipt, LibraryError> {
         if let Some(hold) = &self.pending_library { return Err(LibraryError::Uncertain(hold.why.clone())); }
         if self.unsettled() { return Err(LibraryError::Edit(EditError::ContactUnresolved)); }
+        // The bridge has already checked the opening, activation, revision and
+        // frame. Folding changes only the owner's view, not Store or ink history.
+        if let LibraryAction::SetPageFold { id, folded } = action {
+            self.allow_write().map_err(LibraryError::Edit)?;
+            let active = self.page_id().ok_or(LibraryError::InvalidState)?;
+            return self.library.set_fold(id, folded, active);
+        }
         let status = self.flush(now);
         self.allow_write().map_err(LibraryError::Edit)?;
         if status.waiting_ops != 0 || !self.submitted.is_empty() || self.unsettled() {
@@ -471,7 +489,7 @@ impl Editor {
         }
         let current = self.page_id();
         let loaded = self.loaded_current_page().is_some();
-        let open_created = matches!(action, LibraryAction::NewPage | LibraryAction::NewPageIn { .. });
+        let open_created = matches!(action, LibraryAction::NewPage | LibraryAction::NewPageIn { .. } | LibraryAction::NewSubpage { .. });
         let plan = Arc::new(self.library.plan(action, current, loaded)?);
         self.pending_library = Some(LibraryHold { plan: plan.clone(), proof: None, why: "library action did not return a disposition".into() });
         let outcome = self.call_store(|store| store.apply_library(plan)).unwrap_or_else(|| LibraryWriteResult::Uncertain {
@@ -514,7 +532,12 @@ impl Editor {
                     return Err(LibraryError::Uncertain(hold.why.clone()));
                 }
                 if let Some(items) = items { self.page = Some(loaded_page(&self.store, plan.receipt.page.expect("checked page"), items)); }
-                self.library.apply(&plan.edit);
+                // A move to the existing slot still has an order witness, but
+                // no revision change. Its accepted list must remain identical.
+                if !plan.edit.is_empty() {
+                    self.library.apply(&plan.edit);
+                    self.library.update_folds(&plan.page_orders, plan.reveal);
+                }
                 for setting in &plan.settings { self.library.settings.insert(setting.key.into(), setting.after.clone()); }
                 let receipt = plan.receipt.clone();
                 self.pending_library = None;
@@ -1340,6 +1363,43 @@ mod tests {
     use super::*;
     use crate::model::Rect;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn mixed_recolor_and_clipboard_keep_raw_rgb_and_marker_bytes() {
+        use crate::ink_display::CURRENT;
+        use crate::model::encode_ink;
+        use crate::page_edit::PageEdit::{Paste, Recolor, Remember};
+
+        // The same in-memory plans as page_edit_with_ids, without opening a store.
+        let mut page = Page::new(7);
+        let ids = vec![1, 2];
+        page.load(ids.iter().map(|&id| Item::ink(id, id, Stroke {
+            color: [3, 5, 7], highlighter: id == 2, width_pt: 2.,
+            samples: vec![Sample { x: 16., y: 32., p: 0.5 }],
+        })).collect());
+        let raw = [0, 79, 139];
+        let (edit, _, _) = Recolor { ids: ids.clone(), color: raw }
+            .plan_items(&page, &[], || unreachable!()).unwrap();
+        page.apply(&edit);
+        let (_, _, clipboard) = Remember { ids: ids.clone() }
+            .plan_items(&page, &[], || unreachable!()).unwrap();
+        // Recolour the originals again. Pasting must keep the captured raw style.
+        let (edit, _, _) = Recolor { ids, color: [0; 3] }
+            .plan_items(&page, &[], || unreachable!()).unwrap();
+        page.apply(&edit);
+        let mut next = 3..=4;
+        let (edit, pasted, _) = Paste { dx: 0., dy: 0. }
+            .plan_items(&page, &clipboard, || next.next().unwrap()).unwrap();
+        page.apply(&edit);
+        assert_eq!(pasted, [3, 4]);
+        for (i, id) in pasted.iter().enumerate() {
+            let before = encode_ink(clipboard[i].stroke().unwrap());
+            assert_eq!(&before[..5], &[1, i as u8, 0, 79, 139]);
+            let stroke = page.items[id].stroke().unwrap();
+            assert_eq!(CURRENT.stroke(stroke), if i == 0 { [117, 191, 255] } else { raw });
+            assert_eq!(encode_ink(stroke), before);
+        }
+    }
 
     struct Dir(PathBuf);
     impl Dir {

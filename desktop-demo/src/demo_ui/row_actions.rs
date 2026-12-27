@@ -99,14 +99,9 @@ impl Chrome {
             add("Move", Tile::Move, Act::Move, true);
         }
         if row.kind == Page {
-            let all = &rows.snapshot.rows;
-            let Some(i) = all.iter().position(|r| r == row) else { return };
-            let peer = all[..i].iter().rev().find(|r| r.level <= row.level);
-            let indent = row.level < 2
-                && peer.map_or(rows.offset != 0, |p| p.level == row.level)
-                && !all[i + 1..].iter().take_while(|r| r.level > row.level).any(|r| r.level >= 2);
+            let (indent, outdent) = subpages::levels(rows.snapshot, row.id);
             add("Make subpage", Tile::Indent, Act::Indent, indent);
-            add("Make page", Tile::Outdent, Act::Outdent, row.level > 0);
+            add("Make page", Tile::Outdent, Act::Outdent, outdent);
         }
         add("Delete", Tile::Delete, Act::Delete, true);
     }
@@ -194,13 +189,7 @@ impl Panel<'_> {
         if let Some(r) = source {
             out.note(col, r);
         } else {
-            out.nav(
-                Box2 { x: col.x + m.px(12), y: col.y + m.px(12), w: col.w - m.px(24), h: m.px(44) },
-                "New page",
-                Nav::New,
-                pages.snapshot.page.map(|_| Act::Page(LibraryAction::NewPage)),
-                false,
-            );
+            out.page_buttons(pages.snapshot, pages.snapshot.page.map(|_| Act::Page(LibraryAction::NewPage)));
         }
         if let Some(to) = destination {
             out.tile(
@@ -261,7 +250,14 @@ impl Panel<'_> {
         for i in range.clone() {
             let area = Box2 { h: heights[i], ..row };
             if let Some(src) = source {
-                out.target(row, entries[i], pages.parent, src);
+                let group = entries[i].and_then(|r| subpages::group(s, r.id));
+                let mut target = row;
+                if let Some(g) = group {
+                    target.w -= m.px(98);
+                    let (count, nav, _) = subpages::fold(g, base + range.start, false);
+                    out.nav(Box2 { x: row.x + target.w, w: m.px(40), ..row }, count, nav, None, false);
+                }
+                out.target(target, entries[i], pages.parent, src);
             } else if let Some(r) = entries[i] {
                 let open = s.page == Some(r.id);
                 // Both rows share the raised background and joined corners.
@@ -269,10 +265,14 @@ impl Panel<'_> {
                 if open || Some(r) == picked {
                     out.row_back(area, open.then_some(color));
                 }
+                let w = row.w - m.px(58);
+                let title = if self.form.is_none() {
+                    out.fold_arrow(row, w, s, r.id, open || Some(r) == picked, base + range.start)
+                } else { w };
                 if Some(r) == picked {
                     if self.form.is_none_or(|f| matches!(f.kind, FormKind::Delete(_))) {
-                        let w = if self.form.is_none() { row.w - m.px(58) } else { row.w };
-                        out.tile(Box2 { w, ..row }, name(r), Tile::Page(r.level.clamp(0, 2) as i32), None, open);
+                        let title = if self.form.is_none() { title } else { row.w };
+                        out.tile(Box2 { w: title, ..row }, name(r), Tile::Page(r.level.clamp(0, 2) as i32), None, open);
                         if self.form.is_none() {
                             out.nav(
                                 Box2 { x: row.x + w, w: m.px(44), ..row },
@@ -289,7 +289,11 @@ impl Panel<'_> {
                         out.actions(area, r, pages, !self.ink_selected, self.pdf_mode, open);
                     }
                 } else {
-                    out.entry(row, r, open, Some(Act::Page(LibraryAction::SelectPage { id: r.id })), Some(false));
+                    let nav = if open { Nav::Shelf(Tile::Page(r.level.clamp(0, 2) as i32)) }
+                        else { Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color } };
+                    out.nav(Box2 { w: title, ..row }, name(r), nav, Some(Act::Page(LibraryAction::SelectPage { id: r.id })), open);
+                    let menu = if open { Act::OpenPageMenu(r.clone()) } else { Act::ExportMenu(r.clone()) };
+                    out.tile(Box2 { x: row.x + w, w: m.px(44), ..row }, "", Tile::Dots(open), Some(menu), false);
                 }
             }
             row.y += area.h;

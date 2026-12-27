@@ -21,6 +21,7 @@ pub(super) struct Targets {
     pub selected: Option<Id>,
     pub moving: Option<Id>,
     pub pen: Option<usize>,
+    pub first_pen: Option<usize>,
     pub preset: u64,
     pub book: Option<Id>,
     pub form: Option<Target>,
@@ -60,7 +61,7 @@ impl Targets {
                 Target::Page(self.scope, self.ink.clone())
             }
             (Some(Act::History(_) | Act::Jump(_) | Act::PasteInk | Act::OpenExport
-                | Act::Page(LibraryAction::NewPage)), _) => Target::Page(self.scope, None),
+                | Act::Page(LibraryAction::NewPage | LibraryAction::NewSubpage { .. })), _) => Target::Page(self.scope, None),
             (Some(Act::ExportPdf(_)), _) => Target::Pdf(self.scope, self.pdf_mode),
             (Some(Act::Rename | Act::Delete | Act::Move | Act::Indent | Act::Outdent), _) => Target::Item(self.selected),
             (Some(Act::Shelf), _) => Target::Shelf(self.book, c.selected),
@@ -166,7 +167,11 @@ impl PanelPaint {
         &self, scene: &Chrome, x: f64, y: f64, down_ms: Option<u32>, clock: impl FnOnce() -> u64,
     ) -> Option<usize> {
         let index = scene.hit(x, y)?;
-        let cell = &scene.cells[index];
+        self.command_index(scene, index, down_ms, clock)
+    }
+
+    pub(crate) fn command_index(&self, scene: &Chrome, index: usize, down_ms: Option<u32>, clock: impl FnOnce() -> u64) -> Option<usize> {
+        let cell = scene.cells.get(index)?;
         if let Some(down) = down_ms {
             let now = clock();
             if !self.editor_ready(down, now) { return None; }

@@ -282,6 +282,19 @@ mod b28_new_only {
         fs::create_dir(&folder).unwrap();
         folder
     }
+    // Validate the entire fixture before deleting a known name. Do not
+    // sweep the parent, follow a substituted directory, or clean on panic.
+    fn contains_only(dir: &Path, expected: &[&Path]) {
+        assert!(fs::symlink_metadata(dir).unwrap().is_dir());
+        let entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(entries.len(), expected.len());
+        assert!(entries.iter().all(|p| expected.contains(&p.as_path())));
+    }
+    fn fixture_file(path: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert!(meta.is_file() && meta.nlink() == 1);
+    }
     #[test]
     fn b28_integrated_alias_to_either_protected_directory_never_stages() {
         use std::os::unix::fs::MetadataExt;
@@ -299,7 +312,7 @@ mod b28_new_only {
             let m = File::open(path).unwrap().metadata().unwrap();
             DirectoryId { volume: m.dev(), index: m.ino() }
         });
-        for alias in aliases {
+        for alias in &aliases {
             let path = alias.join("private.pdf");
             assert!(Destination::outside_library(path.clone(), &library).is_ok()); // spelling alone would admit it
             let result = Destination::outside_pinned(path, &library, excluded).and_then(|d| d.save(b"must not write"));
@@ -309,7 +322,15 @@ mod b28_new_only {
         let normal = Destination::outside_pinned(docs.join("new.pdf"), &library, excluded).unwrap();
         assert_eq!(normal.folder(), "Documents");
         assert_eq!(normal.save(b"ok").unwrap(), "new.pdf");
-        assert_eq!(fs::read(docs.join("new.pdf")).unwrap(), b"ok");
+        let output = docs.join("new.pdf");
+        contains_only(&dir, &[&named, &aliases[0], &aliases[1], &docs]);
+        for path in [&named, &aliases[0], &aliases[1]] { contains_only(path, &[]); }
+        contains_only(&docs, &[&output]);
+        fixture_file(&output);
+        assert_eq!(fs::read(&output).unwrap(), b"ok");
+        drop(normal);
+        fs::remove_file(output).unwrap();
+        for path in [&docs, &named, &aliases[0], &aliases[1], &dir] { fs::remove_dir(path).unwrap(); }
     }
     #[test]
     fn between_dialog_and_first_stat() {
@@ -317,8 +338,12 @@ mod b28_new_only {
         let path = dir.join("notes.pdf");
         fs::write(&path, b"other").unwrap();
         let result = Destination::chosen(path.clone()).and_then(|d| d.save(b"mine"));
-        assert_eq!(fs::read(path).unwrap(), b"other");
+        contains_only(&dir, &[&path]);
+        fixture_file(&path);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
         assert_eq!(result.unwrap_err(), "File already exists. Choose a different name.");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn substituted_parent_before_staging() {
@@ -331,7 +356,17 @@ mod b28_new_only {
         fs::rename(&parent, dir.join("old")).unwrap();
         std::os::unix::fs::symlink(&private, &parent).unwrap();
         assert!(d.save(b"mine").is_err());
-        assert_eq!(fs::read_dir(private).unwrap().count(), 0);
+        let old = dir.join("old");
+        contains_only(&dir, &[&parent, &private, &old]);
+        contains_only(&old, &[]);
+        contains_only(&private, &[]);
+        assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
+        assert_eq!(fs::read_link(&parent).unwrap(), private);
+        drop(d);
+        fs::remove_file(parent).unwrap(); // unlink the fixture symlink itself
+        fs::remove_dir(old).unwrap();
+        fs::remove_dir(private).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     fn substitute(fail: bool) {
         let dir = root(if fail { "cleanup" } else { "publish" });
@@ -350,7 +385,16 @@ mod b28_new_only {
             }
         });
         assert!(result.is_err() && !path.exists());
-        assert_eq!(fs::read(temp).unwrap(), b"other");
+        let moved = dir.join("moved");
+        contains_only(&dir, &[&temp, &moved]);
+        fixture_file(&temp);
+        fixture_file(&moved);
+        assert_eq!(fs::read(&temp).unwrap(), b"other");
+        assert_eq!(fs::read(&moved).unwrap(), b"mine");
+        drop(d);
+        fs::remove_file(temp).unwrap();
+        fs::remove_file(moved).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn substituted_temp_never_published() {

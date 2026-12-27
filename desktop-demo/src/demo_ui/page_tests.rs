@@ -348,3 +348,70 @@ fn pen_column_preserves_workspace_controls() {
     b.route(Act::Cancel, false, None);
     assert!(scene(&b) == before);
 }
+
+#[test]
+fn subpage_and_fold_targets_fit_both_lists_at_every_scale() {
+    use nightink::library::{PageGroup, PageList};
+    let mut a = Sample::new(5, 0, 1);
+    let id = a.pages.page.unwrap();
+    a.pages.page_list = Some(PageList {
+        complete: true, focus: None, offset: 0, total: 5, any_folded: true, new_subpage: Some(id),
+        groups: vec![PageGroup { id, descendants: 12, folded: true, can_indent: false, can_outdent: false }],
+    });
+    for dpi in [96, 120, 144, 192, 240, 288] {
+        let m = Metrics::new(dpi);
+        for (w, h) in [(480, 530), (720, 880), (1440, 880), (320, 232)] {
+            let g = Geometry::new(m, m.px(w), m.px(h)).unwrap();
+            let mut found = [false; 2];
+            let mut check = |scene: Chrome| {
+                validate(&scene);
+                for c in &scene.cells {
+                    if c.action == Some(Act::Page(LibraryAction::NewSubpage { parent: id })) { found[0] = true; }
+                    if c.action == Some(Act::Fold { id, folded: false, first: 0 }) {
+                        found[1] = true;
+                        assert_eq!(c.text, "12");
+                        assert_eq!(c.rect.w, m.px(40));
+                    }
+                }
+                scene
+            };
+            if w == 320 {
+                super::tests::actions(|i| check(a.panel().scene(g, i)));
+            } else {
+                check(a.scene(g, None));
+            }
+            assert_eq!(found, [true; 2]);
+        }
+    }
+    a.pages.page_list.as_mut().unwrap().new_subpage = None;
+    let g = Geometry::new(Metrics::new(96), 720, 880).unwrap();
+    assert!(a.scene(g, None).cells.iter().any(|c| c.nav == Some(Nav::Subpage) && c.action.is_none()));
+}
+
+#[test]
+fn manage_fold_and_edit_anchors_never_move_the_active_column_to_a_different_section() {
+    use super::browser::{Browser,PageAnchor};
+    use nightink::demo_bridge::{LibraryScope,LibraryVersion};
+    use nightink::library::LibraryQuery;
+    let a=Sample::new(1,0,1);
+    let version = |revision| LibraryVersion { scope:LibraryScope {opening:1,activation:1,page:a.pages.page},revision,
+        position:Some(a.position.clone()),section_color:None,palette:Default::default(),resume:None,start:Default::default(),whole_eraser:true };
+    let mut b=Browser::default();
+    b.follow(version(1),true);
+    b.route(Act::Up,false,None);
+    let mut other=a.sections.rows[0].clone();
+    other.id=200;
+    b.route(Act::Open(other),false,None);
+    for (rev,focus) in [(2,None),(3,Some(9067))] {
+        b.page_anchor=Some(PageAnchor::Manage {section:200,offset:65,focus});
+        b.follow(version(rev),false);
+        assert_eq!(b.query(),LibraryQuery::PageList {section:200,offset:65,limit:ROWS,focus});
+        assert_eq!(b.first,None);
+    }
+    b.route(Act::ReturnToPages,false,None);
+    assert_eq!(b.query(),LibraryQuery::PageList {section:a.position.section.0,offset:0,limit:ROWS,focus:a.pages.page});
+    b.page_anchor=Some(PageAnchor::Column {section:200,first:65});
+    b.follow(version(4),false);
+    assert_eq!(b.first,None);
+    assert!(matches!(b.query(),LibraryQuery::PageList {section:100,offset:0,..}));
+}

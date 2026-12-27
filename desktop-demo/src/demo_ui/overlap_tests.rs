@@ -24,6 +24,8 @@ fn sample(shift: Id) -> Sample {
     a.position.previous = a.position.previous.map(|i| i + shift);
     a.position.next = a.position.next.map(|i| i + shift);
     a.pages.page = Some(a.pages.rows[3].id);
+    let id = a.pages.page.unwrap();
+    super::super::tests::with_level_actions(&mut a.pages, id);
     a
 }
 
@@ -33,6 +35,7 @@ fn draw(a: &Sample, g: Geometry, shelf: &Shelf, form: Option<&Form>, bin: Option
         scope: LibraryScope { opening: 1, activation: 3, page: a.pages.page },
         revision: 8,
         position: Some(a.position.clone()),
+        section_color: Some(a.sections.rows[0].color),
         palette: a.pages.pens.clone(),
         resume: None,
         start: Default::default(),

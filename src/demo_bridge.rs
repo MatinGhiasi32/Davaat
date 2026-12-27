@@ -321,7 +321,7 @@ fn sole_page_parent(scope: LibraryScope, query: LibraryQuery, snapshot: &Library
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum LibraryIntent { Query(LibraryQuery), Page(FrameTag), Recovery(RecoveryProof) }
+enum LibraryIntent { FindNames, Query(LibraryQuery), Page(FrameTag), Recovery(RecoveryProof) }
 
 #[derive(Clone, Debug)]
 pub struct LibraryVersion {
@@ -329,6 +329,8 @@ pub struct LibraryVersion {
     pub revision: u64,
     pub palette: PenPalette,
     pub position: Option<crate::library::PagePosition>,
+    /// Stored item colour of the open page's section, even without a tab query.
+    pub section_color: Option<[u8; 3]>,
     /// Opening page only; scale here is a zoom ratio, independent of the screen DPI.
     pub resume: Option<Viewport>,
     /// Available before the first frame; refreshed on an accepted paper edit or replay.
@@ -359,6 +361,7 @@ pub struct LibraryKey {
 
 #[derive(Debug)]
 pub enum LibraryResult {
+    Names(Result<crate::library::NameResults, LibraryError>),
     Snapshot(Result<LibrarySnapshot, LibraryError>),
     Action(Result<LibraryReceipt, LibraryError>),
     Rejected(Reject),
@@ -503,7 +506,7 @@ struct Request {
     kind: Kind,
     now: i64,
 }
-enum LibraryPayload { Query(LibraryQuery), Action(LibraryAction) }
+enum LibraryPayload { FindNames(String, crate::library::NameWindow), Query(LibraryQuery), Action(LibraryAction) }
 pub use crate::store::pdf::{CollectionPlan, PdfTarget};
 type PdfReply = Result<crate::store::pdf::Snapshot, &'static str>;
 
@@ -667,6 +670,15 @@ impl Bridge {
         let (tx, rx) = mpsc::channel();
         self.send_with(Kind::Pdf(frame, root), Some(Payload::Pdf(tx)), now)?;
         Ok(PdfCollection(rx))
+    }
+
+    /// One serial per keystroke batch. Never mint a recovery proof from a name search;
+    /// the text belongs to this payload, not the keys carried by every input request.
+    pub fn try_find_names(&mut self, revision: u64, text: &str, window: crate::library::NameWindow, now: i64) -> Result<LibraryKey, TryError> {
+        if text.len() > crate::library::MAX_LIBRARY_NAME_BYTES { return Err(TryError::NotReady); }
+        let sent = self.send_library(revision, LibraryIntent::FindNames, LibraryPayload::FindNames(text.to_owned(), window), now)?;
+        self.retire_recovery();
+        Ok(sent)
     }
 
     pub fn try_library_query(&mut self, revision: u64, query: LibraryQuery, now: i64) -> Result<LibraryKey, TryError> {
@@ -1244,6 +1256,8 @@ impl Bridge {
             (Kind::Library(key), ResultBody::Library(reply)) if key == reply.key => {
                 let page = reply.version.scope.page;
                 let (coherent, expected_proof) = match (&reply.result, key.intent) {
+                    (LibraryResult::Names(Ok(_)), LibraryIntent::FindNames) => (page == key.scope.page, None),
+                    (LibraryResult::Names(Err(error)), LibraryIntent::FindNames) => (!error.is_uncertain(), None),
                     (LibraryResult::Snapshot(Ok(snapshot)), LibraryIntent::Query(query)) => {
                         let unavailable_sibling_parent = reply.recovery.and_then(|proof| proof.unavailable_sibling_parent);
                         let valid_hint = unavailable_sibling_parent.is_none()
@@ -1897,8 +1911,10 @@ impl Live {
             let saved = self.editor.saved_view()?;
             decode_view(if start.right() { saved.strip_suffix(":r")? } else { saved }, id)
         });
+        let position = self.editor.page_position();
+        let section_color = position.as_ref().and_then(|p| self.editor.node_color(p.section.0));
         LibraryVersion { start, scope: self.scope, revision: self.revision, palette: self.palette.clone(),
-            position: self.editor.page_position(), resume, whole_eraser: self.editor.whole_eraser() }
+            position, section_color, resume, whole_eraser: self.editor.whole_eraser() }
     }
 
     // Called only after an exact settled mutation. No mute demotion from a live page.
@@ -1928,6 +1944,13 @@ impl Live {
             LibraryResult::Rejected(Reject::Stale)
         } else {
             match (key.intent, payload) {
+                (LibraryIntent::FindNames, LibraryPayload::FindNames(text, window)) => {
+                    let result = self.editor.find_names(&text, window);
+                    if result.as_ref().is_err_and(LibraryError::is_uncertain) {
+                        self.library_uncertain = true;
+                        LibraryResult::Uncertain
+                    } else { LibraryResult::Names(result) }
+                }
                 (LibraryIntent::Query(expected), LibraryPayload::Query(query)) if expected == query => {
                     let snapshot = self.editor.library_snapshot(query);
                     if snapshot.as_ref().is_err_and(LibraryError::is_uncertain) {

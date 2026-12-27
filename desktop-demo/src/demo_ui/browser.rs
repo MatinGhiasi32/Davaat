@@ -5,10 +5,19 @@ use crate::demo_lifecycle::control_list::ControlList;
 use nightink::demo_bridge::{LibraryResult, LibraryScope, LibraryVersion};
 use nightink::library::{LibraryLists, LibraryQuery};
 
+// A five-row Manage offset is never a 64-row column offset, even in the same section.
+pub(crate) enum PageAnchor {
+    Manage { section: Id, offset: usize, focus: Option<Id> },
+    Column { section: Id, first: usize },
+}
+
 #[derive(Default)]
 pub(crate) struct Browser {
     pub(super) scope: Option<LibraryScope>,
     pub(super) export_open: bool,
+    pub(super) shapes_open: bool,
+    pub(super) last_shape: Option<Shape>,
+    first_pen: usize,
     pub(crate) receipt: Option<crate::pdf_export::Receipt>,
     chain: Vec<(Id, String)>,
     pub(crate) trash: bool,
@@ -19,6 +28,8 @@ pub(crate) struct Browser {
     pub(crate) revision: u64,
     pub(crate) list: ControlList, // Old forms, move destinations, bin and owner-proved recovery only.
     pub(crate) lists: LibraryLists,
+    pub(crate) querying_search: bool,
+    pub(crate) opening_match: Option<search::OpeningMatch>,
     pub(crate) querying_lists: bool, // One outstanding route until its exact keyed reply is drained.
     pub(crate) widths: Widths,
     pub(crate) measured: Option<Metrics>,
@@ -32,6 +43,8 @@ pub(crate) struct Browser {
     pub(crate) pen_redraw: bool, // Wait for a staged outside edit to leave the offer queue.
     pub(crate) action_pending: bool,
     pub(crate) new_page_pending: bool,
+    pub(crate) page_anchor: Option<PageAnchor>,
+    focus: Option<Id>,
     pub(crate) position: Option<nightink::library::PagePosition>,
     pub(super) selected: Option<LibraryRow>,
     pub(crate) moving: Option<LibraryRow>,
@@ -59,9 +72,19 @@ impl Browser {
     }
 
     pub(crate) fn finish_form_action(&mut self, result: &LibraryResult) {
+        let open_created = std::mem::take(&mut self.new_page_pending);
+        self.page_anchor = None;
+        self.finish_find(result);
         let section = self.section_pending.take();
         let new_section = std::mem::take(&mut self.creating_section);
         if let LibraryResult::Action(Ok(receipt)) = result {
+            if receipt.created.is_some() && self.kind() == LibraryKind::Page && self.shelf.creating.is_none()
+                && !self.trash && !new_section && section.is_none() {
+                // A blank page may have been created but its switch refused.
+                // A named Create intentionally leaves the current page open.
+                self.focus = if open_created { receipt.page } else { receipt.created };
+                self.panel_page = FOLLOW_PAGE;
+            }
             self.leave_form();
             if self.shelf.creating.take() == Some(LibraryKind::Notebook) {
                 if let Some(book) = receipt.created {
@@ -121,19 +144,17 @@ impl Browser {
         self.first = None;
         self.listed = Some(true);
         self.lists.show_section(id);
-        if let Some(p) = self.position.as_ref().filter(|p| p.section.0 == id) {
-            use nightink::library::MAX_LIBRARY_ROWS;
-            self.lists.show_part(LibraryKind::Page, p.index / MAX_LIBRARY_ROWS * MAX_LIBRARY_ROWS);
+        if self.position.as_ref().is_some_and(|p| p.section.0 == id) {
+            if let Some(page) = self.scope.and_then(|scope| scope.page) {
+                self.lists.reveal(LibraryKind::Page, page);
+            }
         }
     }
     pub(crate) fn follow_page_part(&mut self) {
-        use nightink::library::MAX_LIBRARY_ROWS;
         self.first = None;
         let Some(p) = &self.position else { return };
-        let offset = p.index / MAX_LIBRARY_ROWS * MAX_LIBRARY_ROWS;
-        if self.lists.rows(LibraryKind::Page).is_some_and(|r| r.parent == Some(p.section.0) && r.offset != offset) {
-            self.lists.show_part(LibraryKind::Page, offset);
-        }
+        let Some(id) = self.scope.and_then(|scope| scope.page) else { return };
+        self.lists.seek_active(p.section.0, id);
     }
     pub(crate) fn leave_form(&mut self) {
         if self.form.take().is_some() && std::mem::take(&mut self.restore_strip) {
@@ -150,7 +171,12 @@ impl Browser {
             _ => LibraryKind::Page,
         }
     }
-    pub(crate) fn query(&self) -> LibraryQuery {
+    pub(crate) fn query(&self) -> LibraryQuery { self.query_for(false) }
+    pub(crate) fn query_for(&self, controls_only: bool) -> LibraryQuery {
+        // Recovery grants require the original, unfiltered Children query.
+        if !controls_only && !self.trash && self.kind() == LibraryKind::Page && self.scope.is_some_and(|s| s.page.is_some()) {
+            return LibraryQuery::PageList { section: self.parent().unwrap(), offset: self.offset, limit: ROWS, focus: self.focus };
+        }
         if self.trash {
             LibraryQuery::Trash {
                 offset: self.offset,
@@ -162,13 +188,24 @@ impl Browser {
     }
     pub(crate) fn clear_list(&mut self, offset: usize) {
         self.offset = offset;
+        self.focus = None;
         self.retire_list();
         self.selected = None;
         self.leave_form();
     }
+    fn visible_offset(&self) -> usize {
+        self.list.snapshot().and_then(|s| s.page_list.as_ref()).map_or(self.offset, |p| p.offset)
+    }
     pub(crate) fn retire_list(&mut self) {
         self.list.retire();
         self.query_status = Status::default();
+    }
+    // A changed layout invalidates the row proof, not a same-scope warning.
+    // Owner changes and navigation still use the ordinary retirement above.
+    pub(crate) fn retire_list_for_geometry(&mut self) {
+        let status = self.query_status;
+        self.retire_list();
+        if status.panel().1 { self.query_status = status; }
     }
     fn moving_here(&self) -> bool {
         !self.trash && self.moving.as_ref().is_some_and(|r| r.kind == self.kind())
@@ -181,7 +218,8 @@ impl Browser {
         }
     }
     pub(crate) fn form(&mut self, kind: FormKind, text: &str) {
-        self.close_export();
+        self.shelf.search = None;
+        self.close_chooser();
         if matches!(kind, FormKind::Pen(_)) {
             // No temporary Show for pens. Do not inherit a prior chooser's restoration.
             self.restore_strip = false;
@@ -192,8 +230,9 @@ impl Browser {
         self.form = Some(Form::new(kind, text));
     }
     pub(crate) fn controls_create(&self, current: Option<Id>) -> Option<(LibraryKind, Id)> {
-        self.list.controls_create(self.query(), self.kind(), current)
+        self.list.controls_create(self.query_for(true), self.kind(), current)
     }
+    #[cfg(test)]
     pub(crate) fn scene(
         &self,
         geometry: Geometry,
@@ -202,6 +241,21 @@ impl Browser {
         paper: Look,
         eraser: Eraser,
         lasso: Lasso,
+        selection: Option<&[Id]>,
+        lost: usize,
+        unavailable: Option<&'static str>,
+    ) -> Chrome {
+        self.scene_with_shape(geometry, pdf_mode, palette, paper, eraser, lasso, None, selection, lost, unavailable)
+    }
+    pub(crate) fn scene_with_shape(
+        &self,
+        geometry: Geometry,
+        pdf_mode: ExportMode,
+        palette: Option<&PenPalette>,
+        paper: Look,
+        eraser: Eraser,
+        lasso: Lasso,
+        shape: Option<Shape>,
         selection: Option<&[Id]>,
         lost: usize,
         unavailable: Option<&'static str>,
@@ -233,7 +287,9 @@ impl Browser {
             && !self.trash
             && self.moving.is_none()
             && self.position.as_ref().is_some_and(|p| self.parent() == Some(p.section.0));
-        let status = if self.status.text().is_empty() || self.query_status.panel().1 && !self.status.panel().1 {
+        let status = if self.status.text().is_empty() || matches!(self.query_status, Status::Uncertain)
+            || self.query_status.panel().1 && !self.status.panel().1
+        {
             self.query_status
         } else {
             self.status
@@ -243,6 +299,8 @@ impl Browser {
             position: self.position.as_ref(),
             eraser,
             lasso,
+            shape,
+            first_pen: self.first_pen,
             ink_selected: selection.is_some(),
             lost,
             pdf_mode,
@@ -256,7 +314,7 @@ impl Browser {
             form,
             trash: self.trash,
             create,
-            prior_items: self.offset != 0,
+            prior_items: self.visible_offset() != 0,
             moving: self.moving.as_ref().map(|r| (r.id, self.parent())),
             moving_here: self.moving_here(),
             selected: self.selected.as_ref().filter(|row| self.list.snapshot().is_some_and(|s| s.rows.contains(row))),
@@ -265,8 +323,18 @@ impl Browser {
             panel.title = pages::name(row);
         }
         let regular = Geometry::fits_lists(geometry.metrics, geometry.client().w, geometry.client().h);
-        let mut scene = if self.export_open && !controls_only && self.normal() && self.form.is_none() {
+        let mut scene = if self.shapes_open && !controls_only && self.form.is_none() {
+            let mut out = self.chooser_frame(geometry, panel, warning);
+            out.shape_column(shape, lost);
+            out
+        } else if self.export_open && !controls_only && self.normal() && self.form.is_none() {
             self.export_scene(geometry, panel, warning)
+        } else if let Some(search) = self.shelf.search.as_ref().filter(|_| !controls_only && (!regular || !self.normal())) {
+            let mut out = Chrome { targets: Default::default(), section_line: None, geometry, cells: vec![], has_bitmap: true };
+            panel.context(&mut out, warning, 0, &self.widths);
+            panel.band(&mut out);
+            search.paint(&mut out, geometry.panel, true);
+            out
         } else if !controls_only && self.normal() && (regular || self.shelf.tools) {
             if self.shelf.tools {
                 let shown = self.tools_position(regular).unwrap();
@@ -320,7 +388,25 @@ impl Browser {
                 for c in &mut scene.cells {
                     if c.nav == Some(Nav::List) { c.selected = under.panel.w > 0; }
                     if matches!(c.nav, Some(Nav::Book(_))) { c.selected = under.canvas.x > 0; }
+                    // Compact and Tools columns have no tab line to supply Done's tint.
+                    if let Some(Nav::Preset(preset::Face::Exit { confirm: true, fill, .. })) = &mut c.nav {
+                        if let Some(color) = self.shelf.active_color {
+                            *fill = page_paint::colors(color).0;
+                        }
+                    }
                 }
+            }
+        }
+        for cell in &mut scene.cells {
+            if cell.action == Some(Act::OpenShapes) && cell.art.is_none() {
+                cell.text = if let Some(active) = shape {
+                    cell.selected = true;
+                    format!("Shapes: {} (active)", active.label())
+                } else if let Some(last) = self.last_shape {
+                    format!("Shapes: {} (last)", last.label())
+                } else {
+                    "Choose a shape".into()
+                };
             }
         }
         if !self.can_open_export(controls_only) || selection.is_some() || lost != 0 {
@@ -365,6 +451,8 @@ impl Browser {
             _ => palette.map(|p| p.selected()),
         };
         if !controls_only && lost == 0 { self.show_receipt(&mut scene); }
+        // Share the pager guard, but do not paint PDF results over the shape tiles.
+        scene.targets.chooser |= self.shapes_open;
         if lost != 0 || selection.is_some() {
             for cell in &mut scene.cells {
                 if matches!(cell.action, Some(Act::ExportPdf(_) | Act::ExportTool(_))) {
@@ -376,10 +464,23 @@ impl Browser {
         scene
     }
 
+    // A speculative layout or an unsaved pen draft must not scroll the saved bank.
+    pub(crate) fn note_band_drawn(&mut self, scene: &Chrome) {
+        if !matches!(scene.targets.form, Some(paint::Target::Palette(_))) {
+            if let Some(first) = scene.targets.first_pen { self.first_pen = first; }
+        }
+    }
+
     pub(crate) fn follow(&mut self, version: LibraryVersion, changed_scope: bool) {
-        self.close_export();
+        self.close_chooser();
         let follow = changed_scope || self.revision == 0 || self.new_page_pending;
+        let anchor = self.page_anchor.take();
+        if let Some(search) = &mut self.shelf.search {
+            search.active = version.scope.page;
+            search.refresh();
+        }
         self.scope = Some(version.scope);
+        self.shelf.active_color = version.section_color;
         if self.pen_open() && !follow {
             // SetPens changes the owner revision, not the page being browsed.
             // Re-query the same windows; never carry snapshots to a new key.
@@ -394,14 +495,11 @@ impl Browser {
             self.measured = None;
             self.revision = version.revision;
             self.position = version.position;
-            self.clear_list(self.offset);
+            self.clear_list(self.visible_offset());
             return;
         }
         self.lists.follow(&version);
         self.shelf.first = None;
-        if self.position.as_ref().map(|p| p.section.0) != version.position.as_ref().map(|p| p.section.0) {
-            self.shelf.active_color = None;
-        }
         self.shelf.picked = None;
         self.shelf.moving = None;
         if follow || self.shelf.creating.is_none() && self.section_pending.is_none() {
@@ -427,14 +525,30 @@ impl Browser {
             self.trash = false;
             self.panel_page = crate::demo_ui::FOLLOW_PAGE;
             self.clear_list(offset);
+            self.focus = self.scope.and_then(|s| s.page);
         } else {
-            self.clear_list(0);
+            match anchor {
+                Some(PageAnchor::Manage {section,offset,focus}) if self.parent() == Some(section) => {
+                    self.clear_list(offset);
+                    self.focus = focus;
+                    if focus.is_some() { self.panel_page = FOLLOW_PAGE; }
+                }
+                Some(PageAnchor::Column {section,first}) if self.position.as_ref().is_some_and(|p| p.section.0 == section) => {
+                    let limit = nightink::library::MAX_LIBRARY_ROWS;
+                    self.lists.show_part(LibraryKind::Page, first / limit * limit);
+                    self.first = Some(first);
+                    self.clear_list(0);
+                    self.focus = self.scope.and_then(|s|s.page);
+                }
+                _ => self.clear_list(0),
+            }
         }
         self.moving = None;
     }
 
     pub(crate) fn toggle_strip(&mut self) {
         self.leave_receipt();
+        self.shapes_open = false;
         self.export_open = false;
         self.close_shelf();
         self.shelf.close_row();
@@ -457,13 +571,16 @@ impl Browser {
             && (self.form.is_none() || self.pen_open()) && self.shelf.moving.is_none() && !self.trash
     }
 
-    pub(super) fn close_export(&mut self) {
+    pub(super) fn close_chooser(&mut self) {
         if self.export_open { self.leave_receipt(); }
+        self.shapes_open = false;
         self.export_open = false;
     }
 
     pub(crate) fn dismissal(&self) -> Option<Act> {
+        if self.shapes_open { return Some(Act::CloseShapes); }
         if self.export_open { return Some(Act::CloseExport); }
+        if self.shelf.search.is_some() { return Some(Act::CloseFind); }
         (self.form.is_some() || self.shelf.editing() || self.shelf.moving.is_some() || self.moving.is_some())
             .then_some(Act::Cancel)
     }
@@ -475,6 +592,15 @@ impl Browser {
         controls_only: bool,
         controls_create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
+        if action == Act::Find {
+            if !controls_only { self.open_find(); }
+            return None;
+        }
+        if matches!(action, Act::Found(_) | Act::MoreResults(_)) { return None; }
+        if action == Act::CloseFind { self.shelf.search = None; return None; }
+        if matches!(action, Act::Shelf | Act::OpenPageMenu(_) | Act::ExportMenu(_) | Act::NewSection(_) | Act::OpenExport) {
+            self.shelf.search = None;
+        }
         if action == Act::DismissReceipt {
             if let Some(r) = &mut self.receipt {
                 if r.phase == crate::pdf_export::Phase::Working { r.action = Act::OpenExport; }
@@ -495,23 +621,24 @@ impl Browser {
                 _ => None,
             };
         }
-        if self.export_open && matches!(action, Act::Shelf | Act::Sections(_) | Act::NewSection(_) | Act::Section(..)
+        if (self.shapes_open || self.export_open) && matches!(action, Act::Shelf | Act::Sections(_) | Act::NewSection(_) | Act::Section(..)
             | Act::Page(_) | Act::ShelfBook(_) | Act::ShelfDots(_) | Act::ShelfBin | Act::NewBook | Act::ExportMenu(_)
             | Act::PagePart(_) | Act::Rename | Act::Move | Act::Delete)
         {
-            self.close_export();
+            self.close_chooser();
             self.shelf.tools = false;
         }
         if action == Act::OpenExport {
             if self.can_open_export(controls_only) {
                 // Overlay only: Back and the same button restore the exact
                 // underlying strip, shelf, row, list part and tools page.
+                self.shapes_open = false;
                 self.export_open = true;
             }
             return None;
         }
-        if action == Act::CloseExport {
-            self.close_export();
+        if action == Act::CloseShapes || action == Act::CloseExport {
+            self.close_chooser();
             return None;
         }
         if matches!(action, Act::Rename | Act::Move | Act::Delete | Act::Indent | Act::Outdent) {
@@ -551,11 +678,18 @@ impl Browser {
                 self.shelf.tools = false;
                 self.browsing = false;
                 self.trash = false;
-                self.follow_page_part();
                 if let Some(p) = &self.position {
+                    self.shelf.book = None;
+                    self.lists.reveal(LibraryKind::Notebook, p.notebook.0);
+                    self.lists.show_notebook(p.notebook.0);
+                    self.lists.reveal(LibraryKind::Section, p.section.0);
+                    self.lists.show_section(p.section.0);
+                    if let Some(id) = self.scope.and_then(|s| s.page) { self.lists.reveal(LibraryKind::Page,id); }
+                    self.first = None;
                     let (chain, offset) = crate::demo_ui::page_list(p);
                     self.chain = chain;
                     self.clear_list(offset);
+                    self.focus = self.scope.and_then(|s| s.page);
                     self.panel_page = crate::demo_ui::FOLLOW_PAGE;
                 }
             }
@@ -611,7 +745,7 @@ impl Browser {
             }
             Act::Prev | Act::PagePart(Part::BinPrev) => {
                 self.shelf.first = None;
-                self.clear_list(self.offset.saturating_sub(if self.shelf.bin {
+                self.clear_list(self.visible_offset().saturating_sub(if self.shelf.bin {
                     nightink::library::MAX_LIBRARY_ROWS
                 } else {
                     ROWS
@@ -623,6 +757,7 @@ impl Browser {
                     self.clear_list(offset);
                 }
             }
+            Act::Fold { .. } => return None, // Only route_at has the displayed layout and row witness.
             Act::Page(action) => mutation = Some(action),
             Act::Open(row) if row.kind == LibraryKind::Page => {
                 mutation = Some(LibraryAction::SelectPage { id: row.id });
@@ -704,6 +839,29 @@ impl Browser {
             }
             _ => unreachable!("not a browser action"),
         }
+        if !controls_only && !self.trash && self.kind() == LibraryKind::Page {
+            let focus = match mutation.as_ref() {
+                Some(LibraryAction::Indent { id } | LibraryAction::Outdent { id } | LibraryAction::Rename { id, .. }
+                    | LibraryAction::Move { id, .. }) => Some(*id),
+                Some(LibraryAction::SoftDelete { .. } | LibraryAction::Create { .. }) => None,
+                _ => return mutation,
+            };
+            self.page_anchor = Some(PageAnchor::Manage {section:self.parent()?,offset:self.visible_offset(),focus});
+        }
         mutation
+    }
+}
+
+impl Browser {
+    pub(super) fn browse_found(&mut self, hit: &nightink::library::NameHit) {
+        self.chain = hit.notebook.iter().cloned().collect();
+        if let (Some(id), Some(name)) = (hit.row.parent, &hit.section) {
+            self.chain.push((id, name.clone()));
+        } else {
+            self.chain.push((hit.row.id, hit.row.name.clone()));
+        }
+        self.browsing = true;
+        self.panel_page = 0;
+        self.clear_list(0);
     }
 }

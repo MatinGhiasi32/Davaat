@@ -3,12 +3,12 @@
 use super::browser::Browser;
 use super::painter::Rgb;
 use super::*;
-use nightink::library::MAX_LIBRARY_ROWS;
 use LibraryKind::{Notebook, Page, Section};
 
 #[derive(Default)]
 pub(crate) struct Shelf {
     pub open: bool,
+    pub search: Option<search::Search>,
     pub tools: bool,
     pub bin: bool,
     pub book: Option<Id>,
@@ -53,7 +53,7 @@ impl Shelf {
 impl Browser {
     pub(crate) fn geometry(&self, m: Metrics, width: i32, height: i32, controls_only: bool) -> Option<Geometry> {
         let mut g = self.ordinary_geometry(m, width, height, controls_only)?;
-        if (self.pen_open() || self.export_open) && !controls_only {
+        if (self.pen_open() || self.shapes_open || self.export_open) && !controls_only {
             // Keep the strip (and the paper's top) exactly as it was. Borrow
             // only the page-list width. A narrow shelf returns on dismissal.
             if width < m.px(1000) { g.canvas.x = 0; }
@@ -82,8 +82,8 @@ impl Browser {
     }
     pub(crate) fn toggle_list(&mut self, g: Geometry) {
         self.leave_receipt();
-        if self.export_open {
-            self.close_export();
+        if self.shapes_open || self.export_open {
+            self.close_chooser();
             self.shelf.tools = false;
             if g.band.w < g.metrics.px(1000) {
                 // Unlike Back, choosing the list dismisses the covered shelf.
@@ -105,6 +105,7 @@ impl Browser {
         }
     }
     pub(super) fn close_shelf(&mut self) {
+        self.shelf.search = None;
         if self.shelf.bin {
             self.trash = false;
             self.retire_list();
@@ -167,17 +168,24 @@ impl Browser {
         controls_only: bool,
         create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
-        if let Some(section) = self.position.as_ref().map(|p| p.section.0) {
-            if let Some(rows) = self.lists.rows(Section) {
-                if let Some(r) = rows.snapshot.rows.iter().find(|r| r.id == section) {
-                    self.shelf.active_color = Some(r.color);
-                }
-            }
+        if !controls_only && matches!(action, Act::Found(_) | Act::MoreResults(_)) {
+            return self.find_action(g, action);
+        }
+        if let Act::Fold {id, folded, first} = action {
+            if controls_only || self.form.is_some() || self.shelf.moving.is_some() || self.moving.is_some() { return None; }
+            let column = self.normal() && Geometry::fits_lists(g.metrics,g.client().w,g.client().h);
+            let s = if column { self.lists.rows(Page)?.snapshot } else { self.list.snapshot()? };
+            let group = subpages::group(s,id)?;
+            let section = s.rows.iter().find(|r| r.id == id && r.kind == Page)?.parent?;
+            if group.folded == folded { return None; }
+            self.page_anchor = Some(if column { super::browser::PageAnchor::Column {section,first} }
+                else { super::browser::PageAnchor::Manage {section,offset:first,focus:None} });
+            return Some(LibraryAction::SetPageFold {id,folded});
         }
         if g.band.w < g.metrics.px(1000) && self.shelf.open {
             // A covered shelf returns on its own button just as on Back.
-            if self.export_open && action == Act::Shelf {
-                self.close_export();
+            if (self.shapes_open || self.export_open) && action == Act::Shelf {
+                self.close_chooser();
                 return None;
             }
             if matches!(action, Act::Section(..)) {
@@ -207,6 +215,7 @@ impl Browser {
                 self.shelf.open = !close;
             }
             Act::Utilities => {
+                self.shapes_open = false;
                 self.export_open = false;
                 self.strip = false;
                 self.close_shelf();
@@ -243,7 +252,9 @@ impl Browser {
                     if let Some(p) = self.position.as_ref().filter(|p| p.notebook.0 == row.id) {
                         self.lists.reveal(Section, p.section.0);
                         self.lists.show_section(p.section.0);
-                        self.lists.show_part(Page, p.index / MAX_LIBRARY_ROWS * MAX_LIBRARY_ROWS);
+                        if let Some(page) = self.scope.and_then(|scope| scope.page) {
+                            self.lists.reveal(Page, page);
+                        }
                         self.first = None;
                     }
                 }
@@ -363,6 +374,10 @@ impl Browser {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Tile {
     Title,
+    FindIcon,
+    FindField,
+    FindClose,
+    Found(LibraryKind, Rgb, bool),
     Back,
     Page(i32),
     Book(Rgb, bool),

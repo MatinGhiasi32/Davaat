@@ -324,6 +324,95 @@ mod tests {
         assert_eq!((original.band(2).count(), preview.band(2).count()), (2, 1));
     }
 
+    // Compare the planner with replaying every movement on the full page,
+    // including the IDs consumed by fragments that disappear before lift.
+    fn check_erase(original: &Page, path: &[(f32, f32)], whole: bool) -> Result<(Page, Edit), crate::editor::EditError> {
+        use crate::editor::{EditError, MAX_ATOMIC_ITEMS};
+        use crate::page_edit::PageEdit;
+        let mut reference = original.clone();
+        let mut expected_ids = 9000..;
+        let mut changes = Gather::default();
+        let expected = path.windows(2).try_for_each(|pair| {
+            let part = reference.erase(pair[0], pair[1], 1., whole, || expected_ids.next().unwrap());
+            if part.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
+            reference.apply(&part);
+            changes.add(part);
+            Ok(())
+        }).map(|_| changes.finish());
+        let mut preview = original.clone();
+        let mut ids = 9000..;
+        let erase = PageEdit::Erase { path: path.to_vec(), radius_pt: 1., whole };
+        let actual = erase.plan(&mut preview, &[], || ids.next().unwrap()).map(|r| r.0);
+        assert_eq!(actual, expected);
+        assert_eq!(ids.next(), expected_ids.next());
+        let edit = actual?;
+        assert_eq!(preview.items, reference.items);
+        assert_eq!(preview.bands, reference.bands);
+        assert_eq!(preview.lowest, reference.lowest);
+        Ok((preview, edit))
+    }
+
+    #[test]
+    fn dense_erase_matches_full_band_replay_including_new_pieces() {
+        let mut items: Vec<_> = (10..8010).map(|id| line(id, 180., 390., 20.)).collect();
+        items.extend([line(1, 0., 399., 100.), line(2, 0., 401., 100.)]);
+        let mut tall = line(3, 0., 0., 25.).stroke().unwrap().clone();
+        tall.samples.push(Sample { x: 25., y: 900., p: 0.5 });
+        items.push(Item::ink(3, 3, tall));
+        let original = page(items);
+        // Cross the band edge, then cut the right-hand fragments a second time.
+        let path = vec![(25., 395.), (25., 405.), (75., 405.), (75., 395.)];
+        for whole in [false, true] {
+            let (preview, _) = check_erase(&original, &path, whole).unwrap();
+            assert!(Arc::ptr_eq(&original.items[&10], &preview.items[&10]));
+        }
+    }
+
+    #[test]
+    fn broad_erase_matches_full_replay_either_side_of_candidate_and_edit_limits() {
+        use crate::editor::{EditError, MAX_ATOMIC_ITEMS};
+        let cap = MAX_ATOMIC_ITEMS as Id;
+        for n in [cap - 1, cap, cap + 1] {
+            let mut items: Vec<_> = (1..=n).map(|id| line(id, 20., 200., 4.)).collect();
+            items.push(line(cap + 2, 480., 200., 4.)); // outside the candidate box
+            let original = page(items);
+            // All n strokes are in the box but miss both legs of this L.
+            let short = [(0., 0.), (300., 0.), (300., 300.)];
+            let long = [(0., 0.), (150., 0.), (300., 0.), (300., 300.)];
+            assert!(check_erase(&original, &short, true).unwrap().1.is_empty());
+            assert!(check_erase(&original, &long, false).unwrap().1.is_empty());
+            // A single movement hits every candidate; the edit limit still applies.
+            let hit = [(10., 200.), (30., 200.), (40., 200.), (50., 200.)];
+            let result = check_erase(&original, &hit, true);
+            if n > cap {
+                assert!(matches!(result, Err(EditError::QueueFull)));
+            } else {
+                assert_eq!(result.unwrap().1.len(), n as usize);
+            }
+            if n == cap {
+                // The candidate set fits, but splitting each line into two exceeds the edit cap.
+                let cut = [(22., 190.), (22., 210.), (22., 220.), (22., 230.)];
+                assert!(matches!(check_erase(&original, &cut, false), Err(EditError::QueueFull)));
+            }
+        }
+    }
+
+    #[test]
+    fn local_erase_keeps_tangencies_and_drops_a_split_erased_before_lift() {
+        let tangent = page(vec![line(1, 0., 1.5, 20.), line(2, 0., 1.51, 20.)]);
+        let along = [(0., 0.), (5., 0.), (10., 0.), (20., 0.)];
+        let (preview, _) = check_erase(&tangent, &along, true).unwrap();
+        assert!(!preview.items.contains_key(&1));
+        assert!(preview.items.contains_key(&2));
+
+        let split = page(vec![line(1, 0., 10., 40.), line(2, 0., 50., 40.)]);
+        let path = [(20., 5.), (20., 15.), (20., 10.), (41., 10.)];
+        assert_eq!(split.erase(path[0], path[1], 1., false, || 9000).len(), 2);
+        let (preview, edit) = check_erase(&split, &path, false).unwrap();
+        assert_eq!(edit.len(), 1);
+        assert!(!preview.items.contains_key(&9000));
+    }
+
     #[test]
     fn late_loading_never_revives_deleted_items() {
         let mut p = page(vec![line(1, 0.0, 0.0, 9.0)]);

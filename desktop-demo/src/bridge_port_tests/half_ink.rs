@@ -585,7 +585,7 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
     visible(&show(&mut life, &b, 320, 700), Act::EditPen);
     b.form(FormKind::Pen(life.transport().library_version().unwrap().palette.clone()), "");
     let form = show(&mut life, &b, 320, 1000);
-    let x = if done { 235. } else { 260. };
+    let x = if done { 245. } else { 260. };
     let exit_x = if done { 144. } else { 260. };
     let exit = form.cells[form.hit(exit_x, 142.).unwrap()].action.clone().unwrap();
     assert!(exit == if done { Act::Confirm } else { Act::Cancel });

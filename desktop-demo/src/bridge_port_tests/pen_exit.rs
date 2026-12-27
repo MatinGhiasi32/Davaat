@@ -306,7 +306,9 @@ fn short_wide_header() {
             if strip {
                 d.browser.toggle_strip();
             }
-            for page in [0, 1] {
+            // Find starts a fresh utility page. Six 44-DIP pitches fit, so
+            // the “Writing starts” row spills to page three even without rule spacing.
+            for page in 0..3 {
                 d.browser.panel_page = page;
                 let before = scene(&d.browser, 0);
                 d.browser.form(FormKind::Pen(palette.clone()), "");
@@ -323,8 +325,16 @@ fn short_wide_header() {
                 };
                 assert_eq!(pager(&during).is_some(), !strip && w >= 840);
                 if w == 1440 && !strip {
-                    let count = if lines == Blank { 2 } else { 3 };
-                    let number = format!("{}/{count}", page + 1);
+                    let number = format!("{}/3", page + 1);
+                    assert_eq!(before.cells.iter().any(|c| c.action == Some(Act::Find)), page == 1);
+                    assert_eq!(
+                        before.cells.iter().any(|c| matches!(c.action, Some(Act::History(History::SwitchStart(_))))),
+                        page == 2
+                    );
+                    assert_eq!(
+                        before.cells.iter().any(|c| c.action == Some(Act::History(History::CycleSpacing))),
+                        page == 2 && lines != Blank
+                    );
                     for (label, x) in [("Saved", 920), ("Back", 1208), (number.as_str(), 1284), ("More", 1356)] {
                         assert!(
                             during.cells.iter().any(|c| c.text == label && c.rect.x == x && c.rect.y == 68),
@@ -344,7 +354,16 @@ fn short_wide_header() {
                     assert!(d.browser.outside_pen(&cmd, &palette, during.geometry));
                     assert!(!d.browser.pen_open());
                     d.browser.panel_page = n;
-                    assert_eq!(pager(&scene(&d.browser, 0)), Some(page));
+                    if page == 2 {
+                        // Page two offers Back first; More is the return trip to page three.
+                        assert_eq!(n, 1);
+                        assert!(scene(&d.browser, 0)
+                            .cells
+                            .iter()
+                            .any(|c| c.text == "More" && c.action == Some(Act::PanelPage(page))));
+                    } else {
+                        assert_eq!(pager(&scene(&d.browser, 0)), Some(page));
+                    }
                     d.browser.panel_page = page;
                     d.browser.form(FormKind::Pen(palette.clone()), "");
                     let FormKind::Pen(p) = &mut d.browser.form.as_mut().unwrap().kind else { panic!() };

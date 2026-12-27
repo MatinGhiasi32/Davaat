@@ -2,10 +2,10 @@
 //! once, so crossings do not darken, and keep only the current preview.
 use super::super::{
     painter::{Rgb, RIM},
-    shapes::{dim, mix, path_distance},
+    shapes::{mix, path_distance},
     Box2, Metrics,
 };
-use super::sample_color;
+use super::sample_ink;
 use nightink::{
     defaults::PAGE,
     model::{Pen, PenKind},
@@ -22,11 +22,12 @@ pub(in crate::demo_ui) struct Stroke {
 }
 impl Stroke {
     pub(super) fn new(pen: &Pen) -> Self {
+        let (color, rim) = sample_ink(pen);
         Self {
-            color: sample_color(pen),
+            color,
             width: pen.width_mm * 96. / 25.4,
             marker: pen.kind == PenKind::Highlighter,
-            rim: dim(pen.color),
+            rim,
         }
     }
     fn shade(self, bg: Rgb, distance: f32, scale: f32) -> Rgb {

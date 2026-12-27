@@ -47,13 +47,14 @@ impl<P: DesktopPort> Shell<P> {
             self.browser.measured = Some(g.metrics);
         }
         let palette = version.palette.clone();
-        let mut next = self.browser.scene(
+        let mut next = self.browser.scene_with_shape(
             g,
             self.pdf.mode,
             Some(&palette),
             self.life.transport().paper(),
             self.life.eraser,
             self.life.lasso,
+            self.life.shape,
             self.life.selection.as_ref().map(|s| s.ids.as_slice()),
             0,
             None,

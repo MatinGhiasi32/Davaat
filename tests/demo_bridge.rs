@@ -913,7 +913,7 @@ fn actual_library_page_activations_and_pen_palette_preserve_v4_ink() {
     use nightink::library::{LibraryAction as A, LibraryKind as K, LibraryQuery as Q, Placement};
     use nightink::model::{Pen, PenKind};
     let t = Temp::new(); let path = t.file();
-    // V4-shaped schema/rows: starter and original ordinary White lift, no palette or selection.
+    // V4-shaped schema/rows: starter and default ordinary pen lift, no palette or selection.
     let (mut bridge, owner, opened) = start(&path);
     let a = opened.scope.page;
     let first = frame(&mut bridge, 0.0, 1);
@@ -2110,4 +2110,95 @@ fn writing_start_is_per_page_in_saved_section_and_notebook_pdfs() {
         }
     }
     clean_close(bridge, owner, 5);
+}
+
+#[test]
+fn no_op_move_preserves_fold_and_revision_until_explicit_unfold() {
+    use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery, Placement};
+    let t = Temp::new();
+    let (mut bridge, owner, opened) = start(&t.file());
+    let parent = opened.scope.page;
+    let section = bridge.library_version().unwrap().position.as_ref().unwrap().section.0;
+    let act = |b: &mut Bridge, action| {
+        let tag = frame(b, 0., 1);
+        library_act(b, tag, action, 1)
+    };
+    let visible = |b: &mut Bridge| {
+        let query = LibraryQuery::PageList { section, offset: 0, limit: 5, focus: None };
+        library_rows(b, query, 1).rows.into_iter().map(|r| r.id).collect::<Vec<_>>()
+    };
+    let [hidden, active, boundary] = ["H", "A", "B"].map(|name| {
+        act(&mut bridge, A::Create {
+            kind: LibraryKind::Page, parent: Some(section), name: name.into(), placement: Placement::End,
+        }).created.unwrap()
+    });
+    act(&mut bridge, A::Indent { id: hidden });
+    act(&mut bridge, A::Indent { id: active });
+    act(&mut bridge, A::SelectPage { id: active });
+    act(&mut bridge, A::SetPageFold { id: parent, folded: true });
+    let revision = bridge.library_version().unwrap().revision;
+    assert_eq!(visible(&mut bridge), [parent, active, boundary]);
+    let receipt = act(&mut bridge, A::Move {
+        id: active, parent: Some(section), placement: Placement::Before(boundary),
+    });
+    assert!(!receipt.changed && receipt.affected.is_empty());
+    assert_eq!(bridge.library_version().unwrap().revision, revision);
+    assert_eq!(visible(&mut bridge), [parent, active, boundary]);
+    assert!(act(&mut bridge, A::SetPageFold { id: parent, folded: false }).changed);
+    assert_eq!(bridge.library_version().unwrap().revision, revision + 1);
+    assert_eq!(visible(&mut bridge), [parent, hidden, active, boundary]);
+    clean_close(bridge, owner, 2);
+}
+
+#[test]
+fn pending_name_search_cannot_switch_paper_or_take_custody_of_ink_or_undo() {
+    use nightink::library::{LibraryAction as A, NameWindow};
+    let t = Temp::new();
+    let (mut b, owner, opened) = start(&t.file());
+    let parent = opened.scope.page;
+    let tag = frame(&mut b, 0., 1);
+    let child = library_act(&mut b, tag, A::NewSubpage { parent }, 2).created.unwrap();
+    let tag = frame(&mut b, 0., 3);
+    library_act(&mut b, tag, A::Rename { id: child, name: "Needle".into() }, 4);
+    let tag = frame(&mut b, 0., 5);
+    library_act(&mut b, tag, A::SelectPage { id: parent }, 6);
+    let tag = frame(&mut b, 0., 7);
+    library_act(&mut b, tag, A::SetPageFold { id: parent, folded: true }, 8);
+    let tag = frame(&mut b, 0., 9);
+    let rev = b.library_version().unwrap().revision;
+    let key = reserve(&mut b, tag, 10);
+    let original = lift(&mut b, key, 18.);
+    assert_eq!(b.try_find_names(rev, "Needle", NameWindow::First, 11), Err(TryError::Busy));
+    assert_eq!(b.held_ink().unwrap().0, key);
+    adopt(&mut b, key, 12);
+    assert_eq!(b.try_find_names(rev, "Needle", NameWindow::First, 13), Err(TryError::Busy));
+    b.drive(650, true);
+    expect_ink(&mut b, key, SavePhase::Durable, 650);
+    let tag = frame(&mut b, 0., 651);
+    let find = b.try_find_names(rev, "needle", NameWindow::First, 652).unwrap();
+    assert_eq!(b.try_library_action(rev, tag, A::SelectPage { id: child }, 653), Err(TryError::Full));
+    assert_eq!(b.try_history(Direction::Undo, 653), Err(TryError::Full));
+    assert_eq!(b.try_reserve(tag, 88, 653), Err(TryError::Full));
+    let Update::Library(reply) = next(&mut b) else { panic!("expected name reply") };
+    assert_eq!(reply.key, find);
+    assert!(reply.recovery.is_none());
+    let LibraryResult::Names(Ok(names)) = reply.result else { panic!("expected names") };
+    assert_eq!(names.hits.len(), 1);
+    let row = &names.hits[0].row;
+    assert_eq!((row.id, row.level), (child, 1));
+    assert_eq!(b.scope().unwrap().page, parent);
+    assert_eq!(b.library_version().unwrap().revision, rev);
+    assert_eq!(encode_ink(b.frame().unwrap().ink[0].stroke()), encode_ink(&original));
+    library_act(&mut b, tag, A::SelectPage { id: row.id }, 654);
+    let tag = frame(&mut b, 0., 655);
+    assert_eq!(b.scope().unwrap().page, child);
+    assert!(b.frame().unwrap().ink.is_empty());
+    assert!(!status(&mut b, 656).can_undo);
+    library_act(&mut b, tag, A::SelectPage { id: parent }, 657);
+    frame(&mut b, 0., 658);
+    assert_eq!(encode_ink(b.frame().unwrap().ink[0].stroke()), encode_ink(&original));
+    history(&mut b, Direction::Undo, 659);
+    frame(&mut b, 0., 1260);
+    assert!(b.frame().unwrap().ink.is_empty());
+    clean_close(b, owner, 1261);
 }

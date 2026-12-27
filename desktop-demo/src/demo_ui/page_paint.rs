@@ -35,6 +35,7 @@ pub(super) fn colors(item: Rgb) -> (Rgb, Rgb) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Glyph {
+    Find,
     Up,
     Down,
     Right,
@@ -90,6 +91,11 @@ impl Mark {
                 }
                 let p = (12. + x * 24. / w, 12. + y * 24. / h);
                 let paths: &[&[(f32, f32)]] = match g {
+                    Glyph::Find => {
+                        let lens = ((p.0 - 10.5).hypot(p.1 - 10.5) - 6.).abs();
+                        let handle = path_distance(p, &[(15., 15.), (20., 20.)]);
+                        return blend(bg, ink, 0.8 - lens.min(handle) * w / 24.);
+                    }
                     Glyph::Up => &[&[(6., 15.), (12., 9.), (18., 15.)]],
                     Glyph::Down => &[&[(6., 9.), (12., 15.), (18., 9.)]],
                     Glyph::Right => &[&[(9., 6.), (15., 12.), (9., 18.)]],
@@ -223,7 +229,7 @@ pub(super) fn draw(
             };
             let fill = if active { PRESS } else { RAISED };
             let short = r.h == m.px(44);
-            let w = m.px(if short { 60 } else if r.w >= m.px(52) { 52 } else { 42 });
+            let w = m.px(if short { 60 } else if r.w >= m.px(52) { 52 } else { 42 }).min(r.w);
             let h = m.px(if short { 32 } else { 52 });
             let field = Box2 { x: x + (r.w - w) / 2, y: y + (r.h - h) / 2, w, h };
             d.rounded(field, 8, fill, CHROME, false)?;
@@ -234,14 +240,27 @@ pub(super) fn draw(
                 d.out.label(Box2 { y: y + m.px(40), h: m.px(20), ..r }, text, fg, 12, 600, Align::Center)?;
             }
         }
-        Nav::ExportChoice => {
+        Nav::ExportChoice { chip } => {
             let name = cell.subtitle.as_deref().ok_or(())?;
-            d.rounded(r, 8, if active { PRESS } else { RAISED }, CHROME, false)?;
+            let fill = if active { PRESS } else { RAISED };
+            d.rounded(r, 8, fill, CHROME, false)?;
             let label = r.inset(m.px(12), 0);
-            // The caption and name have independent reading order and ellipses.
-            let title = Box2 { y: cy - m.px(21), h: m.px(22), ..label };
+            // Only the caption shares its line with the section colour.
+            // Round the shared baseline edge once. A compact warning can
+            // also reduce a card to its 40-DIP hit target.
+            let split = cy + m.px(1);
+            let top = (cy - m.px(21)).max(r.y);
+            let mut title = Box2 { y: top, h: split - top, ..label };
+            if let Some(item) = chip {
+                // Match the shelf's section tab: rounded top, square foot.
+                let w = m.px(20);
+                let chip = Box2 { x: label.x + label.w - w, y: cy - m.px(18), w, h: m.px(16) };
+                d.rounded(chip, 5, if disabled { OFF } else { colors(item).0 }, fill, true)?;
+                title.w -= w + m.px(8);
+            }
             d.out.label(title, text, fg, 14, 600, Align::Left)?;
-            d.out.label(Box2 { y: cy + m.px(1), h: m.px(20), ..label }, name, soft, 14, 400, Align::Left)?;
+            let name_line = Box2 { y: split, h: m.px(20).min(r.y + r.h - split), ..label };
+            d.out.label(name_line, name, soft, 14, 400, Align::Left)?;
         }
         Nav::Menu => {
             let back = matches!(cell.action, Some(Act::ReturnToPages));
@@ -317,7 +336,7 @@ pub(super) fn draw(
             if cell.action.is_none() { OFF } else { fg },
             CHROME,
         )?,
-        Nav::Count => d.out.label(r, text, SOFT, 14, 400, Align::Center)?,
+        Nav::Count => d.out.label(r, text, soft, 14, 400, Align::Center)?,
         Nav::List => {
             if active {
                 d.rounded(Box2 { y: y + m.px(2), h: m.px(33), ..r }, 8, RAISED, CHROME, false)?;
@@ -327,10 +346,23 @@ pub(super) fn draw(
         Nav::Message => {
             d.out.label(r, text, if cell.role == Role::Warning { WARNING } else { SOFT }, 14, 400, Align::Right)?
         }
-        Nav::New => {
+        Nav::New | Nav::Subpage => {
+            let child = *nav == Nav::Subpage;
+            let wide = !child && r.w > m.px(110);
+            let inset = m.px(if wide { 34 } else { 30 });
             d.rounded(r, 8, RAISED, CHROME, false)?;
-            d.icon(Glyph::Plus, x + m.px(22), cy, 18, fg, RAISED)?;
-            d.out.label(Box2 { x: x + m.px(40), w: r.w - m.px(48), ..r }, text, fg, 15, 600, Align::Left)?;
+            d.icon(if child { Glyph::Indent } else { Glyph::Plus }, x + m.px(if wide { 18 } else { 16 }), cy, 18, fg, RAISED)?;
+            d.out.label(Box2 { x: x + inset, w: r.w - inset - m.px(2), ..r }, text, fg, 14, 600, Align::Left)?;
+        }
+        Nav::Fold { folded, raised } => {
+            let ink = if raised { fg } else { soft };
+            let bg = if raised { PAGE } else { CHROME };
+            if folded {
+                d.out.label(Box2 { x: x - m.px(8), w: m.px(24), ..r }, text, ink, 12, 400, Align::Right)?;
+                d.icon(Glyph::Right, x + m.px(26), cy, 14, ink, bg)?;
+            } else {
+                d.icon(Glyph::Down, x + m.px(22), cy, 14, ink, bg)?;
+            }
         }
         Nav::Page { indent, flag } => {
             if active {
@@ -401,9 +433,26 @@ pub(super) fn loss(out: &mut impl Surface, cache: &mut Cache, g: Geometry, cell:
     let cy = r.y + r.h / 2;
     d.out.fill(r, WARN_BG)?;
     d.out.fill(Box2 { w: m.px(4), ..r }, [224, 101, 92])?;
-    d.icon(Glyph::Warn, r.x + m.px(26), cy, 22, WHITE, WARN_BG)?;
-    let ok = Box2 { x: r.x + r.w - m.px(84), y: cy - m.px(16), w: m.px(72), h: m.px(32) };
+    let ok = if let (Some(mode), Some(Act::Acknowledge(count))) = (cell.subtitle.as_deref(), &cell.action) {
+        // Two separate lines, never an ellipsized suffix on the loss message.
+        // The cue uses warning chrome, independent of the selected ink colour.
+        d.icon(Glyph::Warn, r.x + m.px(18), cy, 20, WHITE, WARN_BG)?;
+        let first = Box2 { x: r.x + m.px(34), w: r.w - m.px(94), h: cy - r.y, ..r };
+        let second = Box2 { y: cy, h: r.y + r.h - cy, ..first };
+        if *count >= 10_000 {
+            // Even the largest usize fits: 20 digits plus " strokes".
+            d.out.label(first, &format!("{count} strokes"), WHITE, 12, 600, Align::Left)?;
+            d.out.label(second, &format!("Not saved · {mode}"), WARNING, 12, 600, Align::Left)?;
+        } else {
+            d.out.label(first, &cell.text, WHITE, 14, 600, Align::Left)?;
+            d.out.label(second, mode, WARNING, 14, 600, Align::Left)?;
+        }
+        Box2 { x: r.x + r.w - m.px(56), y: cy - m.px(16), w: m.px(48), h: m.px(32) }
+    } else {
+        d.icon(Glyph::Warn, r.x + m.px(26), cy, 22, WHITE, WARN_BG)?;
+        d.out.label(Box2 { x: r.x + m.px(48), w: r.w - m.px(138), ..r }, &cell.text, WHITE, 15, 600, Align::Left)?;
+        Box2 { x: r.x + r.w - m.px(84), y: cy - m.px(16), w: m.px(72), h: m.px(32) }
+    };
     d.rounded(ok, 8, [126, 49, 42], WARN_BG, false)?;
-    d.out.label(Box2 { x: r.x + m.px(48), w: r.w - m.px(138), ..r }, &cell.text, WHITE, 15, 600, Align::Left)?;
     d.out.label(ok, "OK", WHITE, 14, 600, Align::Center)
 }

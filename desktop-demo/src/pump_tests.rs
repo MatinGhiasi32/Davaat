@@ -14,14 +14,20 @@ const SCOPE: Scope = Scope { session: 11, library: 22, page: 33, activation: 1 }
 const PEN: Device = Device::Pen { id: 8, native_device: 90 };
 const TIP: PenButtons = PenButtons { barrel: false, eraser: false };
 
-struct Fake { replies: VecDeque<Ack>, submitted: Vec<Ticket>, calls: usize, drains: usize, submit: Submit, basis: Option<InkBasis> }
+pub(crate) struct Fake {
+    replies: VecDeque<Ack>, submitted: Vec<Ticket>, calls: usize, drains: usize, submit: Submit, basis: Option<InkBasis>,
+    retired: Vec<Token>, delay_discard: bool,
+}
 impl Default for Fake {
     fn default() -> Self {
-        Self { replies: VecDeque::new(), submitted: Vec::new(), calls: 0, drains: 0, submit: Submit::Queued, basis: None }
+        Self { replies: VecDeque::new(), submitted: Vec::new(), calls: 0, drains: 0, submit: Submit::Queued, basis: None,
+            retired: Vec::new(), delay_discard: false }
     }
 }
 impl Port for Fake {
     fn ink_basis(&self) -> Option<InkBasis> { self.basis }
+    fn retire_contact(&mut self, token: Token) { self.retired.push(token); }
+    fn owner_needs_settlement(&self) -> bool { self.delay_discard && !self.retired.is_empty() }
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit {
         assert_eq!(ticket.token.scope, SCOPE);
         assert!(self.submitted.len() < 12);
@@ -1203,4 +1209,203 @@ fn navigation_touch_before_queued_pen_and_eraser_keeps_the_copy_veto_until_drain
     assert_eq!(t.life.missed(), None);
     let sample = t.life.preview().unwrap().samples[0];
     assert_eq!((sample.x, sample.y), viewport.to_page(8., 7.).unwrap());
+}
+
+#[test]
+fn escape_shape_preserves_saving_and_waiting_lifts_across_repaint_and_failure() {
+    use crate::{demo_ui::browser::Browser, shape_tool::Shape};
+    use nightink::demo_bridge::ViewSpec;
+    fn ready() -> Life<Fake> {
+        let view = ViewSpec { viewport: Viewport::new(1., 0.).unwrap(), width: 128, height: 64 };
+        let mut life = Life::new(SCOPE, view.viewport, Fake::default());
+        life.transport().basis = Some(InkBasis { scope: SCOPE, view, revision: 1 });
+        life.select_shape(Shape::Line);
+        life.show(life.desired().unwrap());
+        life
+    }
+    // Pure state transitions: no renderer or native event source.
+    fn step(life: &mut Life<Fake>, kind: Kind, tick: u32, x: f64) {
+        let mut p = pen(kind, tick, 20 + tick, 100 + u64::from(tick));
+        if let Some(point) = p.point.as_mut() { point.x = x; }
+        life.pump_before(Before::default());
+        life.packet(p);
+        life.pump_after(After::default());
+    }
+    let mut browser = Browser::default();
+    for fail in [false, true] {
+        let mut life = ready();
+        for (tick, x) in [(1, 10.), (4, 30.)] {
+            step(&mut life, Kind::Down, tick, x);
+            step(&mut life, Kind::Move, tick + 1, x + 12.);
+            step(&mut life, Kind::Up, tick + 2, x + 12.);
+        }
+        let a = life.pending().unwrap().ticket;
+        assert_eq!(samples(&life)[0].x, 10.);
+        life.transport().replies.push_back(Ack::Offer(a, Disposition::Adopted));
+        life.drive();
+        let b = life.pending().unwrap().ticket;
+        assert_ne!(a.token, b.token);
+        assert_eq!(b.attempt, 0);
+        assert_eq!(samples(&life)[0].x, 30.);
+        step(&mut life, Kind::Down, 7, 50.);
+        step(&mut life, Kind::Move, 8, 62.);
+        assert_eq!(life.preview().unwrap().samples[0].x, 50.);
+        life.snapshot(|_, _, following| assert_eq!(following.len(), 2));
+        assert!(browser.escape(&mut life));
+        let stale = life.desired().unwrap();
+        life.retire_frame();
+        step(&mut life, Kind::Up, 9, 62.);
+        assert!(life.preview().is_none() && life.bound().is_none() && !life.loss_needs_ack());
+        assert!(life.transport().retired.is_empty()); // C held no reservation to discard.
+        assert_eq!(life.accepted().collect::<Vec<_>>(), [a]);
+        assert_eq!(life.transport().submitted, [a]);
+        let held = life.snapshot(|_, _, following| {
+            assert_eq!(following.len(), 1);
+            (*following[0]).clone()
+        });
+        assert_eq!(held.samples[0].x, 30.);
+        if fail {
+            life.transport().replies.push_back(Ack::DrainFailed(a));
+            life.show(life.desired().unwrap());
+            life.drive();
+            life.pump_before(Before { close: true, ..Before::default() });
+            life.pump_after(After { maintenance: true, ..After::default() });
+            assert!(life.save_failed() && life.window_title("", "", "").contains(SAVE_UNCONFIRMED));
+            assert_eq!(life.close(), Close::RetainingEdits);
+            assert_eq!(life.transport().calls, 1);
+            let (port, pending, accepted, waiting) = life.into_owner(ExitReason::LoopFailed).hand_to_owner();
+            assert_eq!(port.submitted, [a]);
+            assert_eq!(accepted.into_iter().flatten().collect::<Vec<_>>(), [a]);
+            assert!(pending.is_none());
+            assert_eq!(waiting, [Pending { ticket: b, edit: Edit::Ink(held), hold: Hold::Retryable }]);
+            continue;
+        }
+        life.transport().replies.push_back(Ack::Durable(a));
+        life.show(stale);
+        life.drive();
+        assert!(!life.is_current());
+        assert_eq!(life.transport().calls, 1);
+        life.transport().submit = Submit::Full;
+        life.show(life.desired().unwrap());
+        life.drive();
+        assert_eq!(life.transport().calls, 2);
+        assert_eq!(life.pending().unwrap().ticket, b); // Full consumes no attempt.
+        assert_eq!(life.pending().unwrap().edit, Edit::Ink(held));
+        life.transport().submit = Submit::Queued;
+        life.drive();
+        let offered = Ticket { attempt: 1, ..b };
+        assert_eq!(life.transport().submitted, [a, offered]);
+        life.transport().replies.extend([Ack::Offer(offered, Disposition::Adopted), Ack::Durable(offered)]);
+        life.drive();
+        life.begin_dispatch(true, false);
+        life.end_dispatch(false, false);
+        assert_eq!(life.close(), Close::Clean);
+        assert_eq!(life.transport().submitted, [a, offered]);
+    }
+    // Unlike waiting C, a standalone shape holds a reservation. Close must
+    // wait for its delayed empty discard, and the late Up cannot submit it.
+    let mut life = ready();
+    life.transport().delay_discard = true;
+    step(&mut life, Kind::Down, 1, 10.);
+    step(&mut life, Kind::Move, 2, 22.);
+    assert!(browser.escape(&mut life));
+    step(&mut life, Kind::Up, 3, 22.);
+    life.begin_dispatch(true, false);
+    life.end_dispatch(false, false);
+    assert_eq!(life.transport().retired.len(), 1);
+    assert_eq!(life.close(), Close::RetainingEdits);
+    life.transport().delay_discard = false;
+    life.drive();
+    assert_eq!(life.close(), Close::Clean);
+    assert_eq!(life.transport().calls, 0);
+}
+
+#[test]
+fn hidden_shape_loss_keeps_one_ack_and_fresh_shape_before_ok() {
+    use crate::{demo_ui::{browser::Browser, Act, Metrics}, shape_tool::Shape};
+    use nightink::demo_presets::PenPalette;
+    let mut life = Life::new(SCOPE, Viewport::new(1., 0.).unwrap(), Fake::default());
+    let mut browser = Browser::default();
+    browser.take_tool(&mut life, Act::PickShape(Shape::Rectangle));
+    browser.toggle_strip();
+    let pens = PenPalette::default();
+    let m = Metrics::new(120);
+    let g = browser.geometry(m, m.px(320), m.px(232), false).unwrap();
+    let scene = |life: &Life<Fake>| browser.scene_with_shape(g, Default::default(), Some(&pens),
+        Default::default(), life.eraser, life.lasso, life.shape, None, life.lost_strokes(), None);
+    let event = |life: &mut Life<Fake>, kind, tick| {
+        let mut p = pen(kind, tick, 20 + tick, 100 + u64::from(tick));
+        if kind == Kind::Move { p.point = Some(ViewSample { x: 25., y: 30., pressure: 0.6 }); }
+        life.pump_before(Before::default());
+        life.packet(p);
+        life.pump_after(After::default());
+    };
+    life.show(life.desired().unwrap());
+    event(&mut life, Kind::Down, 1);
+    event(&mut life, Kind::Move, 2);
+    assert!(life.preview().is_some());
+    life.pump_before(Before { lost: true, ..Before::default() });
+    life.pump_after(After::default());
+    life.retire_frame();
+    event(&mut life, Kind::Up, 3);
+    life.show(life.desired().unwrap());
+    assert!(life.preview().is_none() && life.pending().is_none());
+    assert_eq!(life.loss_reason(), Some(Loss::Contact));
+    let warning = scene(&life);
+    assert!(warning.geometry.strip && warning.cells.len() == 1);
+    assert!(warning.cells[0].action == Some(Act::Acknowledge(1)));
+    assert_eq!(warning.cells[0].text, "1 stroke not saved");
+    assert_eq!(warning.cells[0].rect, g.band);
+    event(&mut life, Kind::Down, 4);
+    assert_eq!(life.bound(), Some(PEN));
+    event(&mut life, Kind::Move, 5);
+    assert_eq!(life.shape, Some(Shape::Rectangle));
+    let rect = life.preview().unwrap();
+    assert_eq!(rect.samples.first(), rect.samples.last());
+    assert!(scene(&life) == warning);
+    event(&mut life, Kind::Up, 6);
+    assert_eq!(life.transport().submitted.len(), 1);
+    let ticket = life.pending().unwrap().ticket;
+    life.transport().replies.extend([Ack::Offer(ticket, Disposition::Adopted), Ack::Durable(ticket)]);
+    life.drive();
+    life.show(life.desired().unwrap());
+    assert_eq!(life.lost_strokes(), 1);
+    life.begin_dispatch(false, false);
+    life.acknowledge_loss(1);
+    life.end_dispatch(false, false);
+    assert!(!life.loss_needs_ack());
+    assert_eq!(life.shape, Some(Shape::Rectangle));
+    assert!(scene(&life).cells.iter().any(|c| c.text == "Write" && c.selected));
+}
+
+#[test]
+fn deferred_find_enter_is_single_use_and_rejects_provisional_lost_or_changed_paint() {
+    for case in ["same", "provisional", "damaged", "changed", "loss", "close", "cancel"] {
+        let mut life = Life::new(SCOPE, Viewport::new(1.0, 0.0).unwrap(), Fake::default());
+        let tag = PaintTag { generation: life.desired().unwrap(), raster: 7 };
+        let hit = PaintHit { tag, index: 4, lost: 0, export: false };
+        life.show(tag.generation);
+        life.pump_before(Before::default());
+        let probe = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
+        if case == "provisional" {
+            life.presentation_before(probe);
+            assert!(life.presentation_needs_recheck());
+        }
+        life.stage_touch_control(hit);
+        assert_eq!(life.control_needs_recheck(), case != "provisional");
+        life.during_dispatch(case == "close", case == "loss");
+        if case == "cancel" {
+            life.cancel_touch_control();
+        }
+        life.presentation_after(probe);
+        let exact = match case {
+            "damaged" => None,
+            "changed" => Some(PaintTag { raster: 8, ..tag }),
+            _ => Some(tag),
+        };
+        assert_eq!(life.finish_control(exact), (case == "same").then_some(hit), "{case}");
+        assert_eq!(life.finish_control(Some(tag)), None);
+        life.pump_after(After::default());
+        assert!(life.transport().submitted.is_empty());
+    }
 }

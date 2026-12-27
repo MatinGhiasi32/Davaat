@@ -1010,6 +1010,7 @@ fn backup_due_uses_the_caller_clock_without_replacing_retention_policy() {
 }
 
 mod library_action {
+    mod subpages;
     use super::*;
     use nightink::demo_presets::{PenPalette, PEN_PALETTE_KEY};
     use nightink::library::{LibraryAction as A, LibraryError as E, LibraryKind as K, LibraryQuery as Q, Placement as P, MAX_LIBRARY_NAME_BYTES, MAX_LIBRARY_ROWS};

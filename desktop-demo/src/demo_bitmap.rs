@@ -330,7 +330,7 @@ impl Band<'_> {
             if stroke.samples.iter().all(|p| y(p) < self.rows.start as f64 - r) ||
                stroke.samples.iter().all(|p| y(p) > self.rows.end as f64 + r) { return Ok(()); }
         }
-        let mut brush = Brush { color: bgrx(stroke.color), coverage };
+        let mut brush = Brush { color: bgrx(nightink::ink_display::CURRENT.stroke(stroke)), coverage };
         let mut stationary = false;
         segments(view, stroke, false, |a, b| {
             // Consecutive stationary segments share the same dot. Charge them all but paint once.
@@ -517,6 +517,8 @@ impl RowOrigin {
 struct Dot { x: f64, y: f64, r: f64, row: usize }
 
 impl Dot {
+    // Let the segment loop hoist view constants out of per-sample projection.
+    #[inline(always)]
     fn checked(view: Viewport, stroke: &Stroke, sample: &Sample, committing: bool) -> Result<Self, Error> {
         if !(0.0..=1.0).contains(&sample.p) {
             return Err(Error::InvalidStroke);
@@ -1533,6 +1535,27 @@ mod tests {
     }
 
     #[test]
+    fn dense_writing_admits_the_last_whole_lift_but_never_a_prefix() {
+        let view = Viewport::new(1.0, 0.).unwrap();
+        let strokes = short_strokes(MAX_VISIBLE_STROKES, 64);
+        let mut ink: Vec<_> = strokes[..8100].iter().collect();
+        for lift in &strokes[8100..] {
+            check_committed_lift(1200, 900, view, &ink, lift).unwrap();
+            ink.push(lift);
+        }
+        assert_eq!(ink.len() * 64, MAX_FRAME_SAMPLES);
+        let dot = pen(&[pt(1., 1., 0.5)], 1.);
+        assert_eq!(check_committed_lift(1200, 900, view, &ink, &dot), Err(Error::SampleLimit));
+        ink.pop();
+        let mut oversized = strokes.last().unwrap().clone();
+        oversized.samples.push(dot.samples[0]);
+        assert_eq!(check_committed_lift(1200, 900, view, &ink, &oversized), Err(Error::SampleLimit));
+        check_committed_lift(1200, 900, view, &ink, &dot).unwrap();
+        ink.push(&dot);
+        assert_eq!(check_committed_lift(1200, 900, view, &ink, &dot), Err(Error::SampleLimit));
+    }
+
+    #[test]
     fn dense_lift_bound_and_exact_row_walk_agree_on_admission() {
         for (scale, budget) in [(BASE_PAGE_SCALE, MAX_INK_WORK), (crate::demo_view::MAX_SCALE, MAX_NATIVE_INK_WORK)] {
             let view = Viewport::new(scale, 0.0).unwrap();
@@ -1963,6 +1986,34 @@ mod tests {
         }
         r.render(44, 40, view(0.0), &[&straight, &straight], None).unwrap();
         assert_ne!(r.front().unwrap().bytes(), expected); // Different stroke occurrences blend again.
+    }
+
+    #[test]
+    fn shape_brush_maps_only_solid_blue_and_keeps_raw_marker_alpha() {
+        use crate::shape_tool::Shape;
+        use nightink::model::{decode_ink, encode_ink};
+        let layout = Layout::checked(16, 16).unwrap();
+        for highlighter in [false, true] {
+            let draft = Stroke { color: [0, 79, 139], highlighter,
+                ..pen(&[pt(2.5, 9.5, 0.5), pt(13.5, 9.5, 0.5)], 2.) };
+            let outline = Shape::Line.outline(&draft, 1.).unwrap();
+            let bytes = encode_ink(&outline);
+            assert_eq!(&bytes[..5], &[1, highlighter as u8, 0, 79, 139]);
+            let reopened = decode_ink(&bytes).unwrap();
+            for stroke in [&outline, &reopened] {
+                let mut buf = vec![0; layout.bytes];
+                let mut mask = [CoverageWord::default(); 4];
+                let mut band = Band { layout, rows: 0..16, paper: Look::default(),
+                    bytes: &mut buf, ink_rows: &mut GuideRows::default() };
+                band.draw(view(0.), &[], std::iter::once(stroke), &mut mask,
+                    MAX_INK_WORK, &GuideRows::default(), None).unwrap();
+                // #004F8B at 45% over #201F1E, or opaque #75BFFF.
+                let expected = if highlighter { [18, 53, 79] } else { [117, 191, 255] };
+                let i = 9 * layout.stride + 9 * 4;
+                assert_eq!(&buf[i..i + 4], &bgrx(expected));
+                assert_eq!(encode_ink(stroke), bytes);
+            }
+        }
     }
 
     #[test]

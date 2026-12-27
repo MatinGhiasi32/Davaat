@@ -50,14 +50,15 @@ fn exact_full_layout_and_cached_patches_at_each_scale() {
         let hit = |x| &scene.cells[scene.hit(m.px(x).into(), m.px(26).into()).unwrap()];
         assert!(matches!(hit(34).art, Some(Art::Command(Icon::Undo))));
         assert!(matches!(hit(86).art, Some(Art::Command(Icon::Redo))));
-        assert!(matches!(hit(426).action, Some(Act::Lasso)));
-        assert!(matches!(hit(474).action, Some(Act::Eraser)));
+        assert!(matches!(hit(402).action, Some(Act::Lasso)));
+        assert!(matches!(hit(450).action, Some(Act::Eraser)));
+        assert!(matches!(hit(498).action, Some(Act::Shapes)));
         assert!(matches!(hit(996).action, Some(Act::EditPen)));
-        assert_eq!(hit(996).rect.x, m.px(954));
+        assert_eq!(hit(996).rect.x, m.px(978));
         assert_eq!(hit(996).text, "0.35 mm");
         for i in 0..10 {
-            let cell = hit(528 + i * 44);
-            assert_eq!(cell.rect, Box2 { x: m.px(506 + i * 44), y: 0, w: m.px(44), h: m.px(68) });
+            let cell = hit(552 + i * 44);
+            assert_eq!(cell.rect, Box2 { x: m.px(530 + i * 44), y: 0, w: m.px(44), h: m.px(68) });
             assert_eq!(cell.selected, i == 3);
             assert_eq!(cell.art, Some(Art::Tool(Tool::Pen(s.pens.presets()[i as usize].clone()))));
             if i == 3 {
@@ -73,17 +74,17 @@ fn exact_full_layout_and_cached_patches_at_each_scale() {
             out.patches
         };
         let first = draw(&scene);
-        assert_eq!(first.len(), 27); // including the export field, arrow and managed mode field
+        assert_eq!(first.len(), 28); // including the export field, arrow and managed mode field
         assert_eq!(draw(&scene), first);
         let mut changed = normal(&s);
         changed.ink_selected = true;
         let selection = changed.scene(g, 0);
         validate(&selection);
         let after = draw(&selection);
-        assert_eq!(after.len(), 29); // Copy and Cut added; Delete replaces Paper
+        assert_eq!(after.len(), 30); // Copy and Cut added; Delete replaces Paper
         for (r, address) in first {
             assert!(after.iter().any(|(rect, _)| *rect == r));
-            if ![402, 638, 954, 1208].iter().any(|&x| r.x == m.px(x)) {
+            if ![378, 662, 978, 1208].iter().any(|&x| r.x == m.px(x)) {
                 assert!(after.contains(&(r, address)), "unchanged patch recomputed: {r:?}");
             }
         }
@@ -218,17 +219,20 @@ fn every_build_15_action_keeps_its_destination_on_both_sides_of_more() {
 }
 
 #[test]
-fn half_screen_ink_replaces_only_the_three_command_cells_when_all_pens_fit() {
+fn half_screen_ink_replaces_only_the_three_command_cells() {
     let mut s = fixture();
     let pens = PenPalette::default();
-    for (count, minimum, six) in [(10, 716, 852), (8, 636, 772)] {
+    for (count, minimum, four, six) in [(10, 720, 760, 840), (8, 640, 680, 760)] {
         s.pens = PenPalette::new(pens.presets()[..count].to_vec(), 3).unwrap();
-        for width in [minimum - 1, minimum, minimum + 3, minimum + 4, six - 1, six] {
-            for dpi in [96, 192] {
-                let m = Metrics::new(dpi);
-                let w = m.px(width);
-                for listed in [true, false] {
-                    let g = Geometry::with_list(m, w, m.px(880), false, listed).unwrap();
+        for (height, extra) in [(880, 0), (232, 24)] {
+            for width in [439, 440, minimum - 4, minimum - 3, minimum - 2, minimum - 1,
+                minimum, minimum + 3, minimum + 4, four - 1, four, six - 1, six] {
+                let slots: usize = if width < 440 { 2 } else if (minimum..four).contains(&width) { 3 }
+                    else if width < six { 4 } else { 6 };
+                for (dpi, listed) in [(96, false), (96, true), (192, false), (192, true)] {
+                    let m = Metrics::new(dpi);
+                    let w = m.px(width + extra);
+                    let g = Geometry::with_list(m, w, m.px(height), false, listed).unwrap();
                     let position = PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
                         index: 0, total: 1, previous: None, next: None };
                     let scene = |selected| {
@@ -243,42 +247,49 @@ fn half_screen_ink_replaces_only_the_three_command_cells_when_all_pens_fit() {
                     };
                     let before = scene(false);
                     let mut after = scene(true);
-                    let swap = (minimum..six).contains(&width);
                     for c in [&before, &after] {
                         let visible = c.cells.iter().filter(|c| c.role == Role::Pen).count();
-                        assert_eq!(visible == count, width >= minimum, "{count} pens at {width} DIP");
+                        let expected = if width >= minimum { count } else { (width as usize - 200) / 40 - slots };
+                        assert_eq!(visible, expected, "{count} pens at {width} + {extra} DIP");
                         assert!(!c.cells.iter().any(|c| matches!(c.art, Some(Art::Slot(_)))));
                     }
-                    let normal = [Act::PasteInk, Act::OpenExport, Act::TogglePanel];
-                    let editing = [Act::CopyInk, Act::CutInk, Act::DeleteInk];
-                    for (scene, commands, selected) in [(&before, &normal, false), (&after, if swap { &editing } else { &normal }, true)] {
-                        for (i, act) in commands.iter().enumerate() {
-                            let x = w - m.px(136 - 44 * i as i32);
-                            let rect = Box2 { x, y: 0, w: m.px(44), h: m.px(68) };
-                            let cell = scene.cells.iter().find(|c| c.rect == rect).unwrap();
-                            let hit = scene.hit((x + m.px(22)).into(), m.px(32).into());
-                            if *act == Act::OpenExport && selected {
-                                assert!(cell.action.is_none() && hit.is_none());
-                            } else {
-                                assert!(cell.action.as_ref() == Some(act) && hit.is_some());
-                            }
-                        }
+                    // Read the actual slots from the right, including the 64-DIP
+                    // Export target on the short band and any wider spacing.
+                    let normal = [Act::TogglePanel, Act::OpenExport, Act::PasteInk, Act::History(History::CyclePaper)];
+                    let mut editing = normal[..slots.min(4)].to_vec();
+                    if slots >= 3 {
+                        editing.truncate(slots - 3);
+                        editing.extend([Act::DeleteInk, Act::CutInk, Act::CopyInk]);
                     }
-                    if width < six {
-                        assert_eq!(before.cells.len(), after.cells.len());
-                        for (old, new) in before.cells.iter().zip(&mut after.cells) {
-                            // Same artwork and slot, but selection makes this a recolour command.
-                            if let Some(Act::Pen(slot)) = old.action {
-                                assert!(new.intent == Some(Intent::Recolour(slot, s.pens.presets()[slot].color)));
-                                new.intent = old.intent;
+                    for (scene, commands, selected) in [(&before, &normal[..slots.min(4)], false), (&after, &editing[..], true)] {
+                        let mut edge = w;
+                        for (i, act) in commands.iter().enumerate() {
+                            let cell = &scene.cells[i];
+                            let r = cell.rect;
+                            assert_eq!((r.y, r.h), (0, g.band.h));
+                            if i == 0 { assert!(w - r.x - r.w <= m.px(4)); }
+                            else { assert_eq!(r.x + r.w, edge); }
+                            edge = r.x;
+                            if i == 1 && extra != 0 { assert_eq!(r.w, m.px(64)); }
+                            let hit = scene.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into());
+                            if *act == Act::OpenExport && selected {
+                                assert!(cell.nav == Some(Nav::Export) && cell.action.is_none() && hit.is_none());
+                            } else {
+                                assert!(cell.action.as_ref() == Some(act) && hit == Some(i));
                             }
-                            assert_eq!(old.rect, new.rect);
-                            assert_eq!(old != new, old.action == Some(Act::OpenExport) || swap && old.rect.x >= w - m.px(136));
                         }
-                    } else {
-                        for act in &editing {
-                            assert!(after.cells.iter().any(|c| c.action.as_ref() == Some(act)));
+                        assert!(scene.cells[commands.len()].action == Some(Act::History(History::Undo)));
+                    }
+                    // Six slots leave Copy and Cut vacant until selection.
+                    assert_eq!(after.cells.len(), before.cells.len() + if slots == 6 { 2 } else { 0 });
+                    for old in &before.cells {
+                        let new = after.cells.iter_mut().find(|c| c.rect == old.rect).unwrap();
+                        if let Some(Act::Pen(slot)) = old.action {
+                            assert!(new.intent == Some(Intent::Recolour(slot, s.pens.presets()[slot].color)));
+                            new.intent = old.intent;
                         }
+                        let changed = matches!(new.action, Some(Act::CopyInk | Act::CutInk | Act::DeleteInk));
+                        assert_eq!(old != new, changed || old.action == Some(Act::OpenExport));
                     }
                 }
             }
@@ -551,5 +562,175 @@ fn width_rgb_and_reorder_repeat_on_the_same_preset_only() {
         let c = scene.cells.iter().find(|c| c.text == label).unwrap();
         assert!(timed_hit(&scene, c, &proof, 999).is_none());
         assert!(timed_hit(&scene, c, &proof, 1000) == c.action);
+    }
+}
+
+#[test]
+fn shape_picker_keeps_the_ink_pen_and_the_paper_top_at_every_size() {
+    let palette = fixture().pens;
+    for dpi in [96, 120, 144, 192, 288] {
+        let m = Metrics::new(dpi);
+        for (width, height) in [(320,180), (320,232), (348,240), (480,300), (480,640), (720,880), (1440,880)] {
+            for strip in [false, true] {
+                let mut b = browser::Browser::default();
+                b.position = Some(PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
+                    index: 0, total: 1, previous: None, next: None });
+                b.strip = strip;
+                let geometry = |b: &browser::Browser| b.geometry(m, m.px(width), m.px(height), false).unwrap();
+                let old = geometry(&b);
+                b.shapes_open = true;
+                let g = geometry(&b);
+                assert_eq!(g.canvas.y, old.canvas.y);
+                assert_eq!(g.panel.w, m.px(240));
+                let scene = |lost| b.scene_with_shape(g, Default::default(), Some(&palette), Default::default(),
+                    Default::default(), Default::default(), Some(Shape::Ellipse), None, lost, None);
+                let open = scene(0);
+                validate(&open);
+                let tiles: Vec<_> = open.cells.iter().filter(|c| matches!(c.action, Some(Act::PickShape(_)))).collect();
+                assert_eq!(tiles.len(), 5);
+                assert!(tiles.iter().all(|c| c.selected == (c.action == Some(Act::PickShape(Shape::Ellipse)))));
+                assert!(open.cells.iter().any(|c| c.action == Some(Act::CloseShapes)));
+                assert!(open.cells.iter().any(|c| c.selected && c.action == Some(Act::Pen(palette.selected()))));
+                assert_eq!(open.cells.iter().any(|c| c.action == Some(Act::Shapes) && c.selected), !g.overflow_shapes());
+                let mut pixels = Drawing { page: g.canvas, patches: vec![] };
+                open.draw(&mut pixels, &mut Cache::default()).unwrap();
+                let warning = scene(1);
+                validate(&warning);
+                assert!(warning.cells.iter().filter(|c| matches!(c.action, Some(Act::PickShape(_)))).all(|c| c.disabled(true)));
+            }
+        }
+    }
+}
+
+#[test]
+fn shape_tool_or_tiny_tools_row_is_reachable_without_hiding_selected_pen() {
+    let s = fixture();
+    let pos = PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
+        index: 0, total: 1, previous: None, next: None };
+    for dpi in [96, 120, 144, 192] {
+        let m = Metrics::new(dpi);
+        let g = Geometry::new(m, m.px(320), m.px(232)).unwrap();
+        let mut found = false;
+        actions(|i| {
+            let mut p = normal(&s);
+            p.position = Some(&pos);
+            let scene = p.scene(g, i);
+            found |= scene.cells.iter().any(|c| c.action == Some(Act::OpenShapes));
+            scene
+        });
+        assert!(found);
+    }
+    for dpi in [96, 101, 109, 120, 144, 168, 192] {
+        let m = Metrics::new(dpi);
+        for width in [320, 347, 348, 360, 480, 720, 839, 840, 960, 1412, 1440] {
+            for height in [232, 880] {
+                let geometry = Geometry::new(m, m.px(width), m.px(height)).unwrap();
+                let mut out = Chrome { targets: Default::default(), section_line: None, geometry, cells: vec![], has_bitmap: true };
+                normal(&s).band(&mut out);
+                validate(&out);
+                assert!(out.cells.iter().any(|c| c.selected && c.role == Role::Pen));
+                assert_eq!(out.cells.iter().any(|c| c.action == Some(Act::Shapes)), !geometry.overflow_shapes());
+            }
+        }
+    }
+}
+
+#[test]
+fn overflow_bank_moves_only_enough_to_reveal_a_hidden_pen_or_fill_space() {
+    let mut b = browser::Browser::default();
+    let mut pens = fixture().pens;
+    let frame = |b: &browser::Browser, pens: &PenPalette, w, selected| {
+        let g = Geometry::layout(Metrics::new(96), w, 880, true).unwrap();
+        b.scene(g, Default::default(), Some(pens), Default::default(), Default::default(), Default::default(), selected, 0, None)
+    };
+    let slots = |scene: &Chrome| scene.cells.iter().filter(|c| c.role == Role::Pen).map(|c| {
+        let i = match c.action { Some(Act::Pen(i)) => i, Some(Act::EditPen) => scene.targets.pen.unwrap(), _ => unreachable!() };
+        (c.rect, i)
+    }).collect::<Vec<_>>();
+    // Start at the end of a 16-pen bank. Every visible tap, including the
+    // first pen shown, must keep every pen in the same position.
+    let first = frame(&b, &pens, 720, None);
+    b.note_band_drawn(&first);
+    let row = slots(&first);
+    let left = row[0].1;
+    assert!(left > 0 && row.len() > 2);
+    for &(_, i) in &row {
+        assert!(pens.select(i));
+        for selection in [None, Some(&[1_i64][..]), None] {
+            let visible = frame(&b, &pens, 720, selection);
+            assert_eq!(slots(&visible), row);
+            b.note_band_drawn(&visible);
+        }
+    }
+    assert!(pens.select(left - 1));
+    let earlier = frame(&b, &pens, 720, None);
+    assert_eq!(slots(&earlier)[0].1, left - 1);
+    b.note_band_drawn(&earlier);
+    assert!(pens.select(15));
+    let narrow = frame(&b, &pens, 480, None);
+    assert_eq!(slots(&narrow).last().unwrap().1, 15);
+    b.note_band_drawn(&narrow);
+    let wide = frame(&b, &pens, 720, None);
+    assert_eq!(slots(&wide), row);
+    b.note_band_drawn(&wide);
+    let shorter = PenPalette::new(pens.presets()[..14].to_vec(), 13).unwrap();
+    let removed = frame(&b, &shorter, 720, None);
+    assert_eq!(slots(&removed).last().unwrap().1, 13);
+    assert_eq!(slots(&removed)[0].1, 14 - slots(&removed).len());
+}
+
+#[test]
+fn tiny_shape_mode_is_visible_and_write_is_a_guarded_pen_hit() {
+    let pens = fixture().pens;
+    for dpi in [96, 120, 144, 192, 240] {
+        let m = Metrics::new(dpi);
+        let mut b = browser::Browser::default();
+        b.position = Some(PagePosition { notebook: (17, "دفتر".into()), section: (23, "نور".into()),
+            index: 0, total: 1, previous: None, next: None });
+        b.last_shape = Some(Shape::Triangle);
+        let scene = |b: &browser::Browser, w, h, active| {
+            let g = b.geometry(m, m.px(w), m.px(h), false).unwrap();
+            b.scene_with_shape(g, Default::default(), Some(&pens), Default::default(), Default::default(),
+                Default::default(), active, None, 0, None)
+        };
+        b.toggle_strip();
+        for (w, h) in [(1440, 880), (348, 232), (347, 232), (320, 232), (320, 180), (720, 880)] {
+            let ink = scene(&b, w, h, None);
+            let active = scene(&b, w, h, b.last_shape);
+            validate(&active);
+            let pen = active.cells.iter().find(|c| c.selected && c.role == Role::Pen).unwrap();
+            assert!(pen.action == Some(Act::Pen(pens.selected())));
+            assert_eq!(pen.rect, ink.cells.iter().find(|c| c.action == Some(Act::EditPen)).unwrap().rect);
+            if active.geometry.overflow_shapes() {
+                assert_eq!(pen.art, Some(Art::Write(Shape::Triangle, pens.active_pen().clone())));
+                assert_eq!(pen.text, "Write");
+                assert!(!active.cells.iter().any(|c| c.action == Some(Act::Shapes)));
+            } else {
+                assert!(active.cells.iter().any(|c| c.selected && c.action == Some(Act::Shapes)));
+                assert!(matches!(pen.art, Some(Art::Tool(Tool::Pen(_)))));
+            }
+            let proof = PanelPaint::default();
+            proof.presented_commands(&ink, || 100);
+            proof.presented_commands(&active, || 500);
+            assert!(timed_hit(&active, pen, &proof, 699).is_none());
+            assert!(timed_hit(&active, pen, &proof, 700) == Some(Act::Pen(pens.selected())));
+            b.note_band_drawn(&active);
+        }
+        b.toggle_strip();
+        for (pick, label) in [(b.last_shape, "Shapes: Triangle (active)"), (None, "Shapes: Triangle (last)")] {
+            let (available, _) = actions(|i| {
+                b.panel_page = i;
+                let shown = scene(&b, 320, 232, pick);
+                if let Some(row) = shown.cells.iter().find(|c| c.action == Some(Act::OpenShapes)) {
+                    assert_eq!(row.selected, pick.is_some());
+                    assert_eq!(row.text, label);
+                }
+                shown
+            });
+            assert!(available.contains(label));
+        }
+        b.toggle_strip();
+        let hidden = scene(&b, 320, 232, b.last_shape);
+        assert!(hidden.cells.iter().any(|c| c.selected && c.text == "Write"));
     }
 }

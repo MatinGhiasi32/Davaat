@@ -2,7 +2,7 @@
 //! All design coordinates below are DIPs. Fractional coverage spans one physical pixel.
 use super::band::{Art, Icon, Tool};
 use super::painter::{Rgb, CHROME, DANGER, OFF, PRESS, RAISED, RIM, SOFT, TEXT};
-use super::Metrics;
+use super::{Metrics, Shape};
 use nightink::defaults::PAGE;
 use nightink::model::PenKind;
 
@@ -136,7 +136,29 @@ const WAVE: &[Point] = &[(-24.,3.),(-22.,-0.5),(-20.,-3.4),(-17.,-6.2),(-14.,-7.
 const BOW: &[Point] = &[(-24.,2.),(-20.,0.4),(-16.,-0.6),(-12.,-0.9),(-8.,-0.8),(-4.,-0.3),(0.,0.4),
     (4.,0.8),(8.,1.2),(12.,1.4),(16.,1.1),(20.,0.),(24.,-2.)];
 
-fn slot_pixel(tool: &Tool, x: f32, y: f32, s: f32, rim: bool) -> Rgb {
+fn rect_edge(x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let (a, b) = (x.abs() - w, y.abs() - h);
+    if a > 0. && b > 0. { a.hypot(b) } else { a.max(b).abs() }
+}
+
+// Distances to the same five marks in the band, pen sample and picker.
+fn shape_mark(shape: Option<Shape>, x: f32, y: f32) -> f32 {
+    let line = || distance((x, y), (-8., 8.), (8., -8.));
+    match shape {
+        None => rect_edge(x + 5., y + 4., 5., 5.).min(((x - 6.).hypot(y - 5.5) - 5.).abs()),
+        Some(Shape::Line) => line(),
+        Some(Shape::Arrow) => line().min(path_distance((x, y), &[(0., -8.), (8., -8.), (8., 0.)])),
+        Some(Shape::Rectangle) => rect_edge(x, y, 10., 7.5),
+        Some(Shape::Ellipse) => {
+            let (a, b) = (x / 10., y / 7.5);
+            let r = a.hypot(b);
+            if r < 0.1 { 7.5 } else { (r - 1.).abs() * r / (a / 10.).hypot(b / 7.5) }
+        }
+        Some(Shape::Triangle) => path_distance((x.abs(), y), &[(0., -8.5), (9.5, 7.5), (0., 7.5)]),
+    }
+}
+
+fn slot_pixel(tool: &Tool, x: f32, y: f32, s: f32, color: Rgb, rim: bool) -> Rgb {
     let d = (x.abs() - 34.).max(0.).hypot(((y - 34.).abs() - 18.).max(0.));
     let bg = mix(CHROME, RAISED, (8. - d) * s + 0.5);
     if x.abs() > 33. || !(16. ..40.).contains(&y) {
@@ -148,10 +170,15 @@ fn slot_pixel(tool: &Tool, x: f32, y: f32, s: f32, rim: bool) -> Rgb {
             mix(bg, if *whole { OFF } else { SOFT }, (1.2 - (y - 28.).abs()).min(end) * s + 0.5)
         }
         Tool::Lasso(rect) => mix(bg, SOFT, (0.8 - lasso(x / 0.85, (y - 27.) / 0.85, *rect)) * 0.85 * s + 0.5),
+        Tool::Shape(shape, p) => {
+            let width = (p.width_mm * 96. / 25.4).clamp(1.2, 4.);
+            let d = width / 2. - shape_mark(*shape, x / 1.3, (y - 28.) / 1.2) * 1.2;
+            let bg = if rim { mix(bg, RIM, (d + 1.) * s + 0.5) } else { bg };
+            mix(bg, color, d * s + 0.5)
+        }
         Tool::Pen(p) => {
             let width = (p.width_mm * 96. / 25.4).min(14.);
             let d = width / 2. - path_distance((x, y - 28.), if width > 5. { BOW } else { WAVE });
-            let color = super::preset::sample_color(p);
             let bg = if rim { mix(bg, RIM, (d + 1.) * s + 0.5) } else { bg };
             mix(bg, color, d * s + 0.5)
         }
@@ -189,7 +216,23 @@ impl Picture {
         let marker = (across(13.), across(6.5), up(11.), up(25.));
         let eraser = (across(12.), across(9.), up(10.), up(24.));
         let shoulder = up(34.);
-        let rim = matches!(&self.art, Art::Slot(Tool::Pen(p)) if dim(p.color));
+        // Cache keys and hit intents keep the original pen. Only this picture uses display RGB.
+        let write = matches!(&self.art, Art::Write(..));
+        let (ink, rim) = match &self.art {
+            Art::Tool(Tool::Pen(p)) => (nightink::ink_display::CURRENT.swatch(p.kind, p.color), false),
+            Art::Slot(Tool::Pen(p) | Tool::Shape(_, p)) => {
+                let (color, rim) = super::preset::sample_ink(p);
+                // A marker can become dim only after blending. Protect the shape cue, not the pen preview.
+                let marker_shape = p.kind == PenKind::Highlighter && matches!(&self.art, Art::Slot(Tool::Shape(..)));
+                (color, rim || (marker_shape && luminance(color) < 2. * luminance(RAISED)))
+            }
+            Art::Write(_, p) => {
+                let (color, rim) = super::preset::sample_ink(p);
+                // The compact mode cue sits on PRESS, not paper. Outline dim blends too.
+                (color, rim || luminance(color) < 2. * luminance(PRESS))
+            }
+            _ => (TEXT, false),
+        };
         let outlined = |d: f32, color| {
             let edge = mix(CHROME, TEXT, d * s + 0.5);
             mix(edge, color, (d - line) * s + 0.5)
@@ -223,7 +266,20 @@ impl Picture {
                 let d = icon(*mark).iter().map(|p| path_distance(pt, p)).fold(f32::INFINITY, f32::min);
                 mix(CHROME, if *mark == Icon::Delete { DANGER } else { TEXT }, (0.8 - d * 22. / 24.) * s + 0.5)
             }
-            Art::Tool(Tool::Lasso(rect)) => {
+            Art::ShapeTile(shape) | Art::Write(shape, _) => {
+                let half = self.h as f32 / (2. * s);
+                let d = corner(self.w as f32 / (2. * s) - x.abs(), half - (y - half).abs(), 8.);
+                let bg = mix(CHROME, if self.selected { PRESS } else { RAISED }, d * s + 0.5);
+                // Leave the caption clear when a warning needs the last line.
+                let (cy, zoom) = if slim && write { (12.5, 0.95) }
+                    else if half < 22. { (half - 9., 0.9) } else if half < 27. { (half - 8., 1.) }
+                    else if half < 30. { (21., 1.2) } else { (25., 1.2) };
+                let icon = shape_mark(Some(*shape), x / zoom, (y - cy) / zoom);
+                let d = if write { 1.1 - icon * zoom } else { (0.8 - icon) * zoom };
+                let bg = if rim { mix(bg, RIM, (d + 1.3) * s + 0.5) } else { bg };
+                mix(bg, ink, d * s + 0.5)
+            }
+            Art::Tool(tool @ (Tool::Lasso(_) | Tool::Shape(..))) => {
                 let cy = if slim { 21. } else { 32. };
                 let d = (x.abs() - self.w as f32 / (2. * s) + 10.)
                     .max(0.)
@@ -232,7 +288,13 @@ impl Picture {
                 if x.abs() > 13. || (y - cy).abs() > 13. {
                     return bg;
                 }
-                mix(bg, TEXT, (0.8 - lasso(x, y - cy, *rect)) * s + 0.5)
+                let d = match tool {
+                    Tool::Lasso(rect) => lasso(x, y - cy, *rect),
+                    Tool::Shape(Some(Shape::Rectangle), _) => rect_edge(x, y - cy, across(10.), up(7.5)),
+                    Tool::Shape(shape, _) => shape_mark(*shape, x / k, (y - cy) / k) * k,
+                    _ => unreachable!(),
+                };
+                mix(bg, TEXT, (0.8 - d) * s + 0.5)
             }
             Art::Tool(Tool::Pen(p)) => {
                 let chisel = p.kind == PenKind::Highlighter;
@@ -246,14 +308,14 @@ impl Picture {
                     if chisel {
                         let slope = 5.2 / (2. * top);
                         let floor = normal_distance(y - (x + top) * slope, slope);
-                        return outlined(corner(top - side, floor, 1.2), p.color);
+                        return outlined(corner(top - side, floor, 1.2), ink);
                     }
                     // Rounded bullet, independent of the width shown in the slot.
                     let u = side / top;
                     let v = u * u;
                     let floor = nib * v * (0.55 + 0.45 * v);
                     let slope = nib / top * u * (1.1 + 1.8 * v);
-                    return outlined(normal_distance(y - floor, slope), p.color);
+                    return outlined(normal_distance(y - floor, slope), ink);
                 }
                 let (width, slope) = if chisel {
                     let span = cut - 1. - nib;
@@ -266,7 +328,7 @@ impl Picture {
                     let gap = half - 4.5 * k;
                     (half - gap * v * v, 2. * gap * v / span)
                 };
-                body(normal_distance(width - side, slope).min(y - nib), y, cut, p.color, CHROME)
+                body(normal_distance(width - side, slope).min(y - nib), y, cut, ink, CHROME)
             }
             Art::Tool(Tool::Eraser(whole)) => {
                 let (half, top, nib, cut) = eraser;
@@ -283,7 +345,7 @@ impl Picture {
                 };
                 body(corner(half - x.abs(), y - nib, 2.), y, cut, [100, 97, 94], neck)
             }
-            Art::Slot(tool) => slot_pixel(tool, x, y, s, rim),
+            Art::Slot(tool) => slot_pixel(tool, x, y, s, ink, rim),
         };
         for y in 0..self.h {
             for x in 0..self.w {

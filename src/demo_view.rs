@@ -91,6 +91,7 @@ impl Viewport {
     }
 
     /// Inverse up to the precision of the supplied f32 page point.
+    #[inline]
     pub fn to_view(self, x: f32, y: f32) -> Result<(f64, f64), Error> {
         let (x, y) = (f64::from(x), f64::from(y));
         if !x.is_finite() || !y.is_finite() {
@@ -109,6 +110,7 @@ impl Viewport {
     }
 }
 
+#[inline]
 fn check_page_point(x: f64, y: f64) -> Result<(), Error> {
     let range = -MAX_PAGE_POINT_PT..=MAX_PAGE_POINT_PT;
     if !(range.contains(&x) && range.contains(&y)) {
@@ -176,8 +178,8 @@ pub struct DemoView {
 
 impl DemoView {
     pub fn new(viewport: Viewport) -> Self {
-        let white = &PENS[0];
-        let pen = Pen { kind: PenKind::Pen, color: white.color, width_mm: white.width_mm };
+        let first = &PENS[0];
+        let pen = Pen { kind: PenKind::Pen, color: first.color, width_mm: first.width_mm };
         Self { viewport, active: None, pen }
     }
 
@@ -481,12 +483,12 @@ mod tests {
     }
 
     #[test]
-    fn tap_is_one_pressure_sample_and_uses_the_dark_pen() {
+    fn tap_is_one_pressure_sample_and_stores_the_raw_black_pen() {
         let mut d = demo();
         d.begin(point(0.0, 0.0, 0.5), TIP, 1.0).unwrap();
         let stroke = finished(d.finish(TIP, 1.0).unwrap());
         assert_eq!(stroke.samples, [Sample { x: 0.0, y: 100.0, p: 0.5 }]);
-        assert_eq!(stroke.color, PENS[0].color);
+        assert_eq!(stroke.color, [0; 3]);
         assert_eq!(stroke.width_pt, mm_to_pt(PENS[0].width_mm));
         assert!(!stroke.highlighter);
     }

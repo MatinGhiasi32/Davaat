@@ -878,6 +878,13 @@ impl DesktopPort for BridgePort {
         if self.scope == Some(scope) { self.bridge.remember_on_close(view); }
     }
     fn library_version(&self) -> Option<&LibraryVersion> { self.bridge.library_version() }
+    fn try_find_names(&mut self, revision: u64, text: &str, window: nightink::library::NameWindow) -> Result<LibraryKey, TryError> {
+        if self.failed || !matches!(self.work, Work::Idle) || self.library_reply.is_some() { return Err(TryError::Busy); }
+        if self.recovery_scene.is_some() || self.scope.is_none() { return Err(TryError::NotReady); }
+        let key = self.bridge.try_find_names(revision, text, window, self.now())?;
+        self.work = Work::Library { key, action: false };
+        Ok(key)
+    }
     fn try_library_query(&mut self, revision: u64, query: LibraryQuery) -> Result<LibraryKey, TryError> {
         if self.failed || !matches!(self.work, Work::Idle) || self.library_reply.is_some() { return Err(TryError::Busy); }
         let key = self.bridge.try_library_query(revision, query, self.now())?;

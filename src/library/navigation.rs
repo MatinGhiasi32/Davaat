@@ -61,7 +61,7 @@ enum State {
 struct Window {
     parent: Option<Id>,
     offset: usize,
-    // PagePosition supplies the page index but only IDs for its two ancestors.
+    // The owner resolves the visible page offset; ancestors are sought window by window.
     seek: Option<Id>,
     state: State,
 }
@@ -103,13 +103,7 @@ impl LibraryLists {
         self.windows = [
             Some(Window::new(None, 0, path.map(|p| p.notebook.0))),
             path.map(|p| Window::new(Some(p.notebook.0), 0, Some(p.section.0))),
-            path.map(|p| {
-                Window::new(
-                    Some(p.section.0),
-                    p.index / MAX_LIBRARY_ROWS * MAX_LIBRARY_ROWS,
-                    None,
-                )
-            }),
+            path.map(|p| Window::new(Some(p.section.0), 0, version.scope.page)),
         ];
         if let (Some(p), Some(page)) = (path, version.scope.page) {
             self.last_pages.insert(p.section.0, page);
@@ -140,6 +134,15 @@ impl LibraryLists {
         if let Some(window) = &mut self.windows[kind as usize] {
             *window = Window::new(window.parent, 0, Some(id));
         }
+    }
+
+    /// Retire even an outstanding wrong window, without changing a different
+    /// browsed section or re-querying an already visible active page.
+    pub fn seek_active(&mut self, section: Id, id: Id) {
+        let Some(window) = &mut self.windows[LibraryKind::Page as usize] else { return };
+        if window.parent != Some(section) { return; }
+        if matches!(&window.state, State::Ready(s) if s.rows.iter().any(|r| r.id == id)) { return; }
+        *window = Window::new(Some(section), 0, Some(id));
     }
 
     pub fn show_part(&mut self, kind: LibraryKind, offset: usize) {
@@ -184,18 +187,17 @@ impl LibraryLists {
         let Some((scope, revision)) = self.version else {
             return Ok(false);
         };
-        let Some(window) = self
-            .windows
-            .iter_mut()
-            .flatten()
-            .find(|w| matches!(w.state, State::Needed))
+        let Some((kind, window)) = self.windows.iter_mut().enumerate()
+            .filter_map(|(i, w)| Some((i, w.as_mut()?)))
+            .find(|(_, w)| matches!(w.state, State::Needed))
         else {
             return Ok(false);
         };
-        let query = LibraryQuery::Children {
-            parent: window.parent,
-            offset: window.offset,
-            limit: MAX_LIBRARY_ROWS,
+        let query = if kind == LibraryKind::Page as usize {
+            LibraryQuery::PageList { section: window.parent.unwrap(), offset: window.offset,
+                limit: MAX_LIBRARY_ROWS, focus: window.seek }
+        } else {
+            LibraryQuery::Children { parent: window.parent, offset: window.offset, limit: MAX_LIBRARY_ROWS }
         };
         let key = send(revision, query)?;
         if key.scope != scope || key.revision != revision {
@@ -226,7 +228,9 @@ impl LibraryLists {
                 return Err(other);
             }
         };
-        if let (Some(id), Some(next)) = (window.seek, rows.next_offset) {
+        if let Some(list) = &rows.page_list {
+            window.offset = list.offset;
+        } else if let (Some(id), Some(next)) = (window.seek, rows.next_offset) {
             if !rows.rows.iter().any(|r| r.id == id) {
                 window.offset = next;
                 window.state = State::Needed;
