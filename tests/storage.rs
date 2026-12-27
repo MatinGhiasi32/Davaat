@@ -343,6 +343,667 @@ fn killed_while_writing_loses_nothing_saved() {
     println!("strokes saved before each kill: {saved:?}");
 }
 
+// A checkpoint writes the most recent committed version of each dirty page, in page-number order.
+// A process can die after page 1 announces a larger database but before that many pages exist.
+fn checkpoint_cut(source: &Path, which: &str) -> Temp {
+    let t = temp("checkpoint");
+    let mut main = std::fs::read(source).unwrap();
+    let wal = std::fs::read(plus(source, "-wal")).unwrap();
+    let word = |bytes: &[u8]| u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let size = word(&wal[8..]);
+    let mut pages = BTreeMap::new();
+    let mut committed = 0;
+    for frame in wal[32..].chunks_exact(size + 24) {
+        if frame[8..16] != wal[16..24] { break; }
+        pages.insert(word(frame), &frame[24..]);
+        committed = word(&frame[4..]);
+    }
+    assert!(committed * size > main.len() && committed == word(&pages[&1][28..]));
+    let old_len = main.len();
+    for (number, page) in pages {
+        let copy = match which {
+            "first" => number == 1,
+            "except first" => number != 1,
+            "except last" => number != committed,
+            "half" => number <= (committed + old_len / size) / 2,
+            _ => panic!(),
+        };
+        if copy {
+            main.resize(main.len().max(number * size), 0);
+            main[(number - 1) * size..number * size].copy_from_slice(page);
+        }
+    }
+    if which == "first" { assert_eq!(main.len(), old_len); }
+    assert_eq!(main.len() < word(&main[28..]) * size, which != "except first");
+    std::fs::write(&t, main).unwrap();
+    std::fs::write(plus(&t, "-wal"), wal).unwrap();
+    std::fs::copy(plus(source, "-shm"), plus(&t, "-shm")).unwrap();
+    t
+}
+
+fn assert_integrity(t: &Path) {
+    let db = Db::open_existing(t).unwrap();
+    let mut check = db.prepare("PRAGMA integrity_check").unwrap();
+    assert!(check.next().unwrap());
+    assert_eq!(check.text(0), "ok");
+    assert!(!check.next().unwrap());
+}
+
+// Quiescent, but the writer has not closed: the next launch must work even if
+// the previous recovery was followed immediately by a second process death.
+fn checkpoint_snapshot(path: &Path) -> Temp {
+    let t = temp("second-kill");
+    for suffix in ["", "-wal", "-shm", "-editor"] {
+        let source = plus(path, suffix);
+        if source.exists() { std::fs::copy(source, plus(&t, suffix)).unwrap(); }
+    }
+    t
+}
+
+fn assert_twice(t: &Temp, page: Id, ids: BTreeSet<Id>) {
+    for _ in 0..2 {
+        let (s, _) = open(t);
+        assert_eq!(s.read_page(page).unwrap().iter().map(|i| i.id).collect::<BTreeSet<_>>(), ids);
+        s.close().unwrap();
+        assert_integrity(t);
+    }
+}
+
+fn second_kill(more: bool) {
+    let source = temp("source");
+    let (s, mut l) = open(&source);
+    let (page, initial) = l.starter();
+    s.save(ops_of(&initial));
+    assert!(s.flush());
+    let mut r = Rng(249);
+    s.save((1..=140).map(|id| put(page, &ink(id, &mut r, id as f32))).collect());
+    assert!(s.flush());
+    let t = checkpoint_cut(&source, "first");
+    s.close().unwrap();
+    let (s, _) = open(&t);
+    if more {
+        s.save((141..=280).map(|id| put(page, &ink(id, &mut r, id as f32))).collect());
+        assert!(s.flush());
+    }
+    let crashed = checkpoint_snapshot(&t);
+    s.close().unwrap();
+    assert_twice(&crashed, page, (1..=if more { 280 } else { 140 }).collect());
+    assert!(checkpoint_pairs(&crashed).is_empty());
+}
+
+#[test]
+fn checkpoint_cut_then_killed_on_open() { second_kill(false); }
+
+#[test]
+fn checkpoint_cut_then_killed_after_more_saves() { second_kill(true); }
+
+#[test]
+fn checkpoint_cut_then_killed_after_upgrade() {
+    let source = temp("old");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    let t = checkpoint_cut(&source, "first");
+    drop(db);
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert!(c.old_copy.is_some());
+    let crashed = checkpoint_snapshot(&t);
+    s.close().unwrap();
+    assert_twice(&crashed, 3, [1, 2, 3, 5].into());
+    assert!(checkpoint_pairs(&crashed).is_empty());
+}
+
+#[test]
+fn checkpoint_cut_then_killed_during_full_checkpoint() {
+    let source = temp("old");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    let first = checkpoint_cut(&source, "first");
+    let half = checkpoint_cut(&source, "half");
+    drop(db);
+    // The pair is durable, then the recovery checkpoint itself gets only halfway.
+    let dir = half.dir.join("backups");
+    std::fs::create_dir(&dir).unwrap();
+    let prior = dir.join("recovered-00000000000001.db");
+    copy_live(&first, &prior);
+    let found = pair_bytes(&half);
+    assert_twice(&half, 3, [1, 2, 3, 5].into());
+    assert!(pair_bytes(&prior) == pair_bytes(&first));
+    assert!(checkpoint_pairs(&half).values().any(|pair| pair == &found));
+}
+
+// A rollback can leave complete but uncommitted frames. A small commit can
+// overwrite only the start of those frames, breaking the checksum chain after it.
+fn rollback_cuts(later_stroke: bool) {
+    let source = temp("rollback");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA cache_size=3;
+        INSERT INTO asset VALUES(2,'image/png',zeroblob(25000));
+        BEGIN; INSERT INTO asset VALUES(3,'image/png',zeroblob(250000)); ROLLBACK").unwrap();
+    if later_stroke {
+        db.exec("INSERT INTO item SELECT 6,page,kind,6,x0,y0,x1,y1,tall,asset,modified,data FROM item WHERE id=1").unwrap();
+    }
+    let (mut main, wal) = pair_bytes(&source);
+    let size = u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize;
+    let tail = wal[32..].chunks_exact(size + 24).rev().take_while(|f| f[4..8] == [0; 4]).count();
+    assert!(tail > 1);
+    db.exec("PRAGMA wal_checkpoint(FULL)").unwrap();
+    let (finished, after) = pair_bytes(&source);
+    assert!(wal == after && main.len() < finished.len());
+    drop(db);
+    let mut ids = BTreeSet::from([1, 2, 3, 5]);
+    if later_stroke { ids.insert(6); }
+    let mut bad = vec![];
+    let mut cuts = 0;
+    for (i, page) in finished.chunks_exact(size).enumerate() {
+        let at = i * size;
+        if main.get(at..at + size) == Some(page) { continue; }
+        main.resize(main.len().max(at + size), 0);
+        main[at..at + size].copy_from_slice(page);
+        cuts += 1;
+        let t = temp("cut");
+        std::fs::write(&t, &main).unwrap();
+        std::fs::write(plus(&t, "-wal"), &wal).unwrap();
+        match Store::open(&t, || {}) {
+            Ok((s, _)) => {
+                assert_eq!(s.read_page(3).unwrap().iter().map(|i| i.id).collect::<BTreeSet<_>>(), ids);
+                s.close().unwrap();
+                assert_integrity(&t);
+            }
+            Err(e) => bad.push((i + 1, e.code)),
+        }
+    }
+    assert!(cuts > 2);
+    assert!(bad.is_empty(), "{tail} tail frames, {cuts} cuts, refused: {bad:?}");
+}
+
+#[test]
+fn checkpoint_cut_after_rollback() { rollback_cuts(false); }
+
+#[test]
+fn checkpoint_cut_after_rollback_and_new_stroke() { rollback_cuts(true); }
+
+#[test]
+fn child_checkpoint_writer() {
+    let Some(dir) = given_folder("child_checkpoint_writer") else { return };
+    let db = Db::open_existing(&dir.join("notes.db")).unwrap();
+    db.exec("BEGIN IMMEDIATE").unwrap();
+    println!("writer locked");
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn checkpoint_cut_reports_recovery_when_upgrade_then_refuses_for_low_space() {
+    use nightink::backup::{DesktopBackup, HEADLESS};
+    use nightink::demo_bridge::{launch_pinned, OpenIssue, OwnerExit, Update};
+
+    let source = temp("old");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    db.exec("DELETE FROM draft; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    for n in 0..40 { db.exec(&format!("INSERT OR REPLACE INTO setting VALUES('cycle',{n})")).unwrap(); }
+    let old = pair_bytes(&source).1;
+    db.exec("PRAGMA wal_checkpoint(RESTART); INSERT INTO asset VALUES(2,'image/png',zeroblob(65808));
+        BEGIN; INSERT INTO item SELECT 6,page,kind,6,x0,y0,x1,y1,tall,asset,modified,data FROM item WHERE id=1;
+        INSERT INTO setting VALUES('late','saved'); COMMIT").unwrap();
+    let t = checkpoint_cut(&source, "first");
+    drop(db);
+    let (main, mut wal) = pair_bytes(&t);
+    // As in the current-format case, a stale sector can hide the newest commit.
+    let at = 82432;
+    assert_eq!(wal[at + 8..at + 16], wal[16..24]);
+    assert_ne!(wal[at + 4..at + 8], [0; 4]);
+    wal[at..at + 512].copy_from_slice(&old[at..at + 512]);
+    std::fs::write(plus(&t, "-wal"), &wal).unwrap();
+    std::fs::create_dir(t.dir.join("backups")).unwrap();
+    let refuse = || {
+        let low = DesktopBackup { available_bytes: |_| Some(55 * 1024 * 1024), ..HEADLESS };
+        let (mut bridge, owner) = launch_pinned(t.to_path_buf(), 0, low).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let error = loop {
+            match bridge.poll() {
+                Update::Idle if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                Update::Open(Err(OpenIssue::File(e))) => break e,
+                other => panic!("expected a refusal: {other:?}"),
+            }
+        };
+        let OwnerExit::OpenFailed(OpenIssue::File(reason)) = owner.join().unwrap() else { panic!("owner did not refuse") };
+        assert_eq!(reason.message, error.message);
+        assert!(reason.message.contains("too little space"), "{reason}");
+        reason.message
+    };
+    let refusal = refuse();
+    let pairs = checkpoint_pairs(&t);
+    assert_eq!(pairs.len(), 1);
+    let (path, pair) = pairs.first_key_value().unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(pair == &(main, wal));
+    // FULL already completed. The next attempt is just an ordinary upgrade.
+    let ordinary = refuse();
+    assert!(ordinary.contains("NightInk has changed nothing in them.") && !ordinary.contains(name), "{ordinary}");
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert!(c.old_copy.is_some() && c.checkpoint_copy.is_none());
+    assert!(!c.settings.contains_key("late") && s.read_page(3).unwrap().iter().all(|i| i.id != 6));
+    s.close().unwrap();
+    assert!(pair_bytes(path) == *pair);
+    assert!(refusal.starts_with("NightInk recovered") && refusal.contains("check the last thing you wrote"), "{refusal}");
+    assert!(refusal.contains(&format!("{name} and {name}-wal")) && !refusal.contains("changed nothing"), "{refusal}");
+    assert!(!refusal.contains(t.dir.to_str().unwrap()));
+    assert_eq!(refusal.split_once("\n\n").unwrap().1, ordinary.replace(". NightInk has changed nothing in them", ""));
+}
+
+#[test]
+fn checkpoint_cut_busy_keeps_the_pair_and_allows_a_retry() {
+    let source = temp("old");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    let t = checkpoint_cut(&source, "first");
+    drop(db);
+    let before = pair_bytes(&t);
+    let started = child("child_checkpoint_writer", &t).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut writer = Running(started);
+    let out = BufReader::new(writer.0.stdout.take().unwrap());
+    assert!(out.lines().map_while(Result::ok).any(|line| line.contains("writer locked")));
+    let e = Store::open(&t, || {}).err().expect("the checkpoint is busy");
+    assert!(e.message.contains("checkpoint could not finish"), "{e}");
+    // Even when reporting busy, FULL may advance the checkpoint. It must not
+    // have appended a setup/upgrade transaction or changed the kept pair.
+    let (main, log) = pair_bytes(&t);
+    assert!(log == before.1 && main[..100] == before.0[..100]);
+    let size = u32::from_be_bytes(log[8..12].try_into().unwrap()) as usize;
+    for (i, page) in main.chunks_exact(size).enumerate() {
+        let saved = log[32..].chunks_exact(size + 24).rev().find(|f| {
+            u32::from_be_bytes(f[..4].try_into().unwrap()) as usize == i + 1
+        });
+        assert!(saved.is_some_and(|f| &f[24..] == page) || before.0.get(i * size..(i + 1) * size) == Some(page));
+    }
+    let first = checkpoint_pairs(&t);
+    assert_eq!(first.len(), 1);
+    let (name, kept) = first.first_key_value().unwrap();
+    assert!(kept == &before);
+    let base = name.file_name().unwrap().to_str().unwrap();
+    assert!(e.message.contains(&format!("{base} and {base}-wal")), "{e}");
+    assert!(e.message.contains("interrupted") && e.message.contains("check the last thing you wrote"), "{e}");
+    assert!(!e.message.contains("NightInk recovered") && !e.message.contains(t.dir.to_str().unwrap()));
+    drop(writer);
+    assert_twice(&t, 3, [1, 2, 3, 5].into());
+    assert!(pair_bytes(name) == before);
+}
+
+fn checkpoint_pairs(t: &Temp) -> BTreeMap<PathBuf, (Vec<u8>, Vec<u8>)> {
+    let dir = t.dir.join("backups");
+    if !dir.exists() { return BTreeMap::new(); }
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| {
+        p.file_name().unwrap().to_string_lossy().starts_with("recovered-") && p.extension().is_some_and(|s| s == "db")
+            && plus(p, "-wal").is_file()
+    }).map(|p| (p.clone(), pair_bytes(&p))).collect()
+}
+
+fn pair_bytes(path: &Path) -> (Vec<u8>, Vec<u8>) {
+    (std::fs::read(path).unwrap(), std::fs::read(plus(path, "-wal")).unwrap())
+}
+
+#[test]
+fn checkpoint_cut_keeps_both_inputs_even_when_a_different_wal_fits() {
+    fn make(y: f32) -> (Temp, Id, Item) {
+        let source = temp("source");
+        let (s, mut l) = open(&source);
+        let (page, initial) = l.starter();
+        s.save(ops_of(&initial));
+        assert!(s.flush());
+        let mut r = Rng(249);
+        let first = ink(1, &mut r, y);
+        let mut ops = vec![put(page, &first)];
+        ops.extend((2..=140).map(|id| put(page, &ink(id, &mut r, id as f32))));
+        s.save(ops);
+        assert!(s.flush());
+        let t = checkpoint_cut(&source, "except last");
+        s.close().unwrap();
+        (t, page, first)
+    }
+    let (a, page, first_a) = make(1.0);
+    let (b, _, first_b) = make(2.0);
+    let (main_a, wal_a) = pair_bytes(&a);
+    let (main_b, wal_b) = pair_bytes(&b);
+    assert_ne!(first_a, first_b);
+    assert!(main_a != main_b && main_a[..4096] == main_b[..4096]);
+    std::fs::remove_file(plus(&a, "-shm")).unwrap();
+    std::fs::write(plus(&a, "-wal"), &wal_b).unwrap();
+    let (store, _) = open(&a);
+    assert!(store.read_page(page).unwrap().contains(&first_b));
+    store.close().unwrap();
+    let first = checkpoint_pairs(&a);
+    assert_eq!(first.len(), 1);
+    let (name, kept) = first.first_key_value().unwrap();
+    assert!(kept.0 == main_a && kept.1 == wal_b);
+    // A second interruption at the same path must not replace the first pair.
+    std::fs::write(&a, &main_a).unwrap();
+    std::fs::write(plus(&a, "-wal"), &wal_a).unwrap();
+    let (store, _) = open(&a);
+    assert!(store.read_page(page).unwrap().contains(&first_a));
+    store.close().unwrap();
+    let mut both = checkpoint_pairs(&a);
+    assert_eq!(both.len(), 2);
+    assert!(both.remove(name).as_ref() == Some(kept));
+    assert!(both.into_values().next().unwrap() == (main_a, wal_a));
+}
+
+#[test]
+fn checkpoint_cut_requires_backup_slots_before_writing() {
+    let source = temp("old");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    let t = checkpoint_cut(&source, "first");
+    let before = pair_bytes(&t);
+    let dir = t.dir.join("backups");
+    std::fs::create_dir(&dir).unwrap();
+    for i in 0..127 { std::fs::File::create_new(dir.join(format!("recovered-{i:014}.db"))).unwrap(); }
+    let names_before = names_in(&dir);
+    let e = Store::open(&t, || {}).err().expect("no space for a safe pair");
+    assert!(e.message.contains("especially the -wal file"));
+    assert!(pair_bytes(&t) == before);
+    assert_eq!(names_in(&dir), names_before);
+    assert!(e.message.contains("backups folder is full") && e.message.contains("still there"));
+    for i in 0..10 { std::fs::remove_file(dir.join(format!("recovered-{i:014}.db"))).unwrap(); }
+    assert_twice(&t, 3, [1, 2, 3, 5].into());
+}
+
+#[test]
+fn checkpoint_cut_keeps_saved_strokes_and_draft() {
+    let source = temp("source");
+    let (s, mut l) = open(&source);
+    let (page, initial) = l.starter();
+    s.save(ops_of(&initial));
+    assert!(s.flush());
+    let mut r = Rng(249);
+    let mut ops: Vec<_> = (1..=140).map(|id| put(page, &ink(id, &mut r, id as f32))).collect();
+    ops.push(Op::Draft { page, item: Arc::new(ink(141, &mut r, 5.0)) });
+    s.save(ops);
+    assert!(s.flush());
+    for which in ["except first", "first", "half", "except last"] {
+        let t = checkpoint_cut(&source, which);
+        let found = pair_bytes(&t);
+        if which == "half" { std::fs::remove_file(plus(&t, "-shm")).unwrap(); }
+        if which != "first" { std::fs::write(plus(&t, "-editor"), []).unwrap(); }
+        for first in [true, false] {
+            let (store, c) = Store::open(&t, || {}).unwrap_or_else(|e| panic!("{which}: {e}"));
+            assert_eq!(c.recovered_stroke, first);
+            assert_eq!(c.checkpoint_copy.is_some(), first && which != "except first");
+            let ids: BTreeSet<_> = store.read_page(page).unwrap().iter().map(|item| item.id).collect();
+            assert_eq!(ids, (1..=141).collect());
+            store.close().unwrap();
+            assert_integrity(&t);
+            let pairs = checkpoint_pairs(&t);
+            if which == "except first" {
+                assert!(pairs.is_empty(), "normal opening makes no copy");
+            } else {
+                assert_eq!(pairs.len(), 1);
+                assert!(pairs.values().next().unwrap() == &found);
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoint_cut_of_version_one_is_backed_up_before_upgrade() {
+    let source = temp("old");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    let t = checkpoint_cut(&source, "first");
+    let found = pair_bytes(&t);
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert!(checkpoint_pairs(&t).values().any(|pair| pair == &found));
+    assert!(pair_bytes(c.checkpoint_copy.as_ref().unwrap()) == found);
+    let copy = c.old_copy.unwrap();
+    assert_eq!(Db::open_unchanged(&copy).unwrap().int("PRAGMA user_version", &[]).unwrap(), Some(1));
+    assert!(c.recovered_stroke);
+    s.close().unwrap();
+    assert_integrity(&t);
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert!(!c.recovered_stroke && c.old_copy.is_none());
+    assert_eq!(s.read_page(3).unwrap().iter().map(|i| i.id).collect::<BTreeSet<_>>(), [1, 2, 3, 5].into());
+}
+
+// Use a fresh copy each time: even an unsuccessful recovery must leave both inputs intact.
+fn refused_checkpoint(main: &[u8], wal: &[u8]) -> bool {
+    let t = temp("erased");
+    std::fs::write(&t, main).unwrap();
+    std::fs::write(plus(&t, "-wal"), wal).unwrap();
+    match Store::open(&t, || {}) {
+        Ok((s, _)) => { s.close().unwrap(); false }
+        Err(e) => {
+            assert!(e.message.contains("-wal"), "{e}");
+            let after = pair_bytes(&t);
+            assert!(after.0 == main && after.1 == wal);
+            true
+        }
+    }
+}
+
+// A lost write can leave a genuine old sector where the newest commit should be.
+// This looks like a recycled tail, even to SQLite. Never report a silent normal open.
+#[test]
+fn checkpoint_cut_reports_the_exact_pair_even_with_a_stale_last_sector() {
+    let source = temp("stale");
+    let (s, mut library) = open(&source);
+    let (page, initial) = library.starter();
+    s.save(ops_of(&initial));
+    assert!(s.flush());
+    let log = plus(&source, "-wal");
+    let stride = 4096 + 24;
+    // Reach Store's 2,000-frame auto-checkpoint, then save into the recycled WAL.
+    for n in 0..2000 {
+        if std::fs::metadata(&log).unwrap().len() as usize >= 32 + 2000 * stride { break; }
+        s.save(vec![Op::PutSetting { key: "cycle".into(), value: n.to_string() }]);
+        assert!(s.flush());
+    }
+    let old = std::fs::read(&log).unwrap();
+    let mut r = Rng(246);
+    s.save((1..=90).map(|id| put(page, &ink(id, &mut r, id as f32))).collect());
+    assert!(s.flush());
+    for id in 91..=94 {
+        s.save(vec![put(page, &ink(id, &mut r, id as f32)), Op::PutSetting { key: "cycle".into(), value: format!("stroke{id}") }]);
+        assert!(s.flush());
+    }
+    let t = checkpoint_cut(&source, "first");
+    let (main, mut wal) = pair_bytes(&t);
+    s.close().unwrap();
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert_eq!(s.read_page(page).unwrap().len(), 94);
+    assert_eq!(c.settings["cycle"], "stroke94");
+    s.close().unwrap();
+
+    let at = 82432;
+    assert_ne!(old[16..24], wal[16..24]);
+    assert_eq!(wal[at + 8..at + 16], wal[16..24]);
+    assert_ne!(wal[at + 4..at + 8], [0; 4]);
+    assert_eq!(wal[at + stride + 8..at + stride + 16], old[16..24]);
+    wal[at..at + 512].copy_from_slice(&old[at..at + 512]);
+    let damaged = temp("lost-write");
+    std::fs::write(&damaged, &main).unwrap();
+    std::fs::write(plus(&damaged, "-wal"), &wal).unwrap();
+    let (s, c) = Store::open(&damaged, || {}).unwrap();
+    assert_eq!(s.read_page(page).unwrap().len(), 93);
+    assert_eq!(c.settings["cycle"], "stroke93");
+    let copy = c.checkpoint_copy.expect("warn even though SQLite accepts the older prefix");
+    s.close().unwrap();
+    assert!(checkpoint_pairs(&damaged).get(&copy) == Some(&(main, wal)));
+    let (s, c) = Store::open(&damaged, || {}).unwrap();
+    assert!(c.checkpoint_copy.is_none());
+    s.close().unwrap();
+}
+
+#[test]
+fn checkpoint_cut_erased_sector_must_not_lose_stroke_144() {
+    let source = temp("strokes");
+    let (s, mut l) = open(&source);
+    let (page, initial) = l.starter();
+    s.save(ops_of(&initial));
+    assert!(s.flush());
+    let mut r = Rng(246);
+    s.save((1..=140).map(|id| put(page, &ink(id, &mut r, id as f32))).collect());
+    assert!(s.flush());
+    for id in 141..=143 {
+        s.save(vec![put(page, &ink(id, &mut r, id as f32))]);
+        assert!(s.flush());
+    }
+    let at = std::fs::metadata(plus(&source, "-wal")).unwrap().len() as usize;
+    assert_eq!(at, 82432);
+    s.save(vec![put(page, &ink(144, &mut r, 144.0)), Op::PutSetting { key: "late".into(), value: "saved".into() }]);
+    assert!(s.flush());
+    let t = checkpoint_cut(&source, "first");
+    let (main, mut wal) = pair_bytes(&t);
+    s.close().unwrap();
+    let (s, c) = Store::open(&t, || {}).unwrap();
+    assert_eq!(s.read_page(page).unwrap().len(), 144);
+    assert_eq!(c.settings["late"], "saved");
+    s.close().unwrap();
+    wal[at..at + 512].fill(0);
+    assert!(refused_checkpoint(&main, &wal));
+}
+
+#[test]
+fn checkpoint_cut_erased_frames_before_recycled_tails() {
+    let stride = 4096 + 24;
+    let mut opened = vec![];
+    for generations in [0, 1, 3] {
+        for position in 0..3 {
+            let source = temp("recycled");
+            let db = Db::open(&source).unwrap();
+            db.exec(&format!("PRAGMA page_size=4096; {VERSION_1} PRAGMA wal_checkpoint(TRUNCATE)")).unwrap();
+            // Successively shorter generations; in the one generation case leave just one stale frame.
+            for k in 0..generations {
+                let count = if generations == 1 { 24 - position } else { 60 - 13 * k };
+                for n in 0..count { db.exec(&format!("INSERT OR REPLACE INTO setting VALUES('cycle',{n})")).unwrap(); }
+                db.exec("PRAGMA wal_checkpoint(RESTART)").unwrap();
+            }
+            // Align each frame of the last, non-growing commit in turn to a sector boundary.
+            let bytes = 74000 - 4096 * position;
+            db.exec(&format!("INSERT INTO asset VALUES(2,'image/png',zeroblob({bytes}));
+                BEGIN; INSERT INTO item SELECT 6,page,kind,6,x0,y0,x1,y1,tall,asset,modified,data FROM item WHERE id=1;
+                INSERT INTO setting VALUES('late','saved'); COMMIT")).unwrap();
+            let t = checkpoint_cut(&source, "first");
+            let (main, wal) = pair_bytes(&t);
+            let frames: Vec<_> = wal[32..].chunks_exact(stride).collect();
+            let end = frames.iter().take_while(|f| f[8..16] == wal[16..24]).count();
+            assert_eq!(end, 23 - position);
+            assert_eq!(frames[end..].iter().map(|f| &f[8..16]).collect::<BTreeSet<_>>().len(), generations);
+            if generations == 1 { assert_eq!(frames.len(), end + 1); }
+            assert_ne!(frames[end - 4][4..8], [0; 4]);
+            assert!(frames[end - 3..end - 1].iter().all(|f| f[4..8] == [0; 4]));
+            let (s, c) = Store::open(&t, || {}).unwrap();
+            assert_eq!(s.read_page(3).unwrap().iter().map(|i| i.id).collect::<BTreeSet<_>>(), [1, 2, 3, 5, 6].into());
+            assert_eq!(c.settings["late"], "saved");
+            s.close().unwrap();
+            let at = 32 + (end - 3 + position) * stride;
+            assert_eq!(at % 512, 0);
+            for range in [at..at + 512, at + 8..at + 24] {
+                let mut damaged = wal.clone();
+                damaged[range.clone()].fill(0);
+                if !refused_checkpoint(&main, &damaged) { opened.push((generations, position, range)); }
+            }
+            if generations == 3 && position == 0 {
+                // Even two linked stale frames cannot explain a current commit beyond them.
+                let mut damaged = wal.clone();
+                let old = 32 + end * stride;
+                damaged.copy_within(old..old + 2 * stride, at);
+                if !refused_checkpoint(&main, &damaged) { opened.push((generations, position, at..at + 2 * stride)); }
+            }
+        }
+    }
+    assert!(opened.is_empty(), "opened with damage: {opened:?}");
+}
+
+#[test]
+fn checkpoint_cut_first_rollback_leaves_random_salts() {
+    for reopen in [false, true] {
+        let mut source = temp("spill");
+        // Last close: start a new WAL.
+        Db::open(&source).unwrap().exec(&format!("PRAGMA page_size=4096; {VERSION_1}")).unwrap();
+        let mut db = Db::open(&source).unwrap();
+        db.exec("PRAGMA cache_size=3; BEGIN; INSERT INTO asset VALUES(2,'image/png',zeroblob(500000)); ROLLBACK").unwrap();
+        let spill = pair_bytes(&source).1;
+        if reopen {
+            let copy = checkpoint_snapshot(&source);
+            drop(db);
+            source = copy;
+            db = Db::open(&source).unwrap();
+        }
+        db.exec("INSERT INTO asset VALUES(2,'image/png',zeroblob(74000)); INSERT INTO setting VALUES('late','first')").unwrap();
+        for (sequence, expected) in [(0u32, "first"), (1, "second")] {
+            if sequence == 1 {
+                db.exec("PRAGMA wal_checkpoint(RESTART); INSERT INTO asset VALUES(3,'image/png',zeroblob(25000));
+                    UPDATE setting SET value='second' WHERE key='late'").unwrap();
+            }
+            let t = checkpoint_cut(&source, "first");
+            let (main, wal) = pair_bytes(&t);
+            assert_eq!(wal[12..16], sequence.to_be_bytes());
+            assert_ne!(wal[16..24], spill[16..24]);
+            let frames: Vec<_> = wal[32..].chunks_exact(4096 + 24).collect();
+            assert_eq!(frames.last().unwrap()[8..16], spill[16..24]);
+            if sequence == 0 {
+                // A lone unrelated frame or a broken link cannot establish a stale chain.
+                let end = frames.iter().take_while(|f| f[8..16] == wal[16..24]).count();
+                let next = 32 + (end + 1) * (4096 + 24);
+                assert!(refused_checkpoint(&main, &wal[..next]));
+                let mut broken = wal.clone();
+                broken[next + 16] ^= 1;
+                assert!(refused_checkpoint(&main, &broken));
+            }
+            let (s, c) = Store::open(&t, || {}).unwrap();
+            assert_eq!(c.settings["late"], expected);
+            assert_eq!(s.read_page(3).unwrap().iter().map(|i| i.id).collect::<BTreeSet<_>>(), [1, 2, 3, 5].into());
+            s.close().unwrap();
+            assert_integrity(&t);
+        }
+    }
+}
+
+#[test]
+fn checkpoint_cut_refuses_mismatched_newer_foreign_and_broken_sets() {
+    let source = temp("source");
+    let db = Db::open(&source).unwrap();
+    db.exec(VERSION_1).unwrap();
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO asset VALUES(2,'image/png',zeroblob(100000))").unwrap();
+    let node = db.int("SELECT rootpage FROM sqlite_master WHERE name='node'", &[]).unwrap().unwrap() as usize;
+    // A later commit without page one: damage to it must not admit an earlier, apparently valid prefix.
+    db.exec("INSERT INTO setting VALUES('later','saved')").unwrap();
+    for bad in ["foreign main", "newer main", "damaged WAL", "damaged middle", "damaged marker", "damaged salt", "damaged tail", "damaged main", "journal", "newer", "foreign"] {
+        match bad {
+            "newer" => db.exec("PRAGMA user_version=99").unwrap(),
+            "foreign" => db.exec("PRAGMA application_id=7").unwrap(),
+            _ => {}
+        }
+        let t = checkpoint_cut(&source, "first");
+        let mut main = std::fs::read(&t).unwrap();
+        let log = plus(&t, "-wal");
+        let mut wal = std::fs::read(&log).unwrap();
+        let size = u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize;
+        match bad {
+            "foreign main" => main[68..72].copy_from_slice(&7u32.to_be_bytes()),
+            "newer main" => main[60..64].copy_from_slice(&99u32.to_be_bytes()),
+            "damaged main" => main[(node - 1) * size] = 0,
+            "damaged WAL" => *wal.last_mut().unwrap() ^= 1,
+            "damaged middle" => wal[32 + (size + 24) * 3 + 50] ^= 1,
+            "damaged marker" => { let at = wal.len() - size - 20; wal[at..at + 4].fill(0); }
+            "damaged salt" => { let at = wal.len() - size - 16; wal[at] ^= 1; }
+            "damaged tail" => { wal.pop(); }
+            "journal" => std::fs::write(plus(&t, "-journal"), b"unknown").unwrap(),
+            _ => {}
+        }
+        std::fs::write(&t, &main).unwrap();
+        std::fs::write(&log, &wal).unwrap();
+        if bad == "damaged main" { std::fs::write(plus(&t, "-editor"), []).unwrap(); }
+        let before = contents_of(&t.dir);
+        let e = Store::open(&t, || {}).err().unwrap_or_else(|| panic!("opened {bad}"));
+        assert_eq!(std::fs::read(&t).unwrap(), main, "{bad}");
+        assert_eq!(std::fs::read(&log).unwrap(), wal, "{bad}");
+        if bad != "damaged main" { assert!(before == contents_of(&t.dir), "changed {bad}"); }
+        if bad.starts_with("damaged") { assert!(e.message.contains("-wal"), "{bad}: {e}"); }
+    }
+}
+
 #[test]
 fn a_write_cut_off_by_power_loss_keeps_all_earlier_edits() {
     let path = temp("power");
@@ -2000,6 +2661,7 @@ fn upgrade_from(old: i64) {
     assert_eq!(version(&t), [old.clone()], "a backup does not upgrade anything");
 
     let (s, c) = Store::open(&t, || {}).unwrap();
+    assert!(c.checkpoint_copy.is_none(), "an ordinary upgrade is not recovery");
     let copy = c.old_copy.clone().expect("a copy of the old library");
     assert!(c.recovered_stroke && !c.created);
     let l = Library::new(c);
@@ -3266,10 +3928,11 @@ fn desktop_launch_keeps_daily_copies_inside_verified_library_custody() {
     let source = include_str!("../desktop-demo/src/launcher.rs");
     let mut launch = source.split_once("fn run_checked(").unwrap().1.split_once("fn collect_quit(").unwrap().0;
     for required in [
-        "local_library::validate(request)", "demo_bridge::launch_pinned(", "BridgePort::opened(bridge)",
+        "local_library::validate(request)", "demo_bridge::launch_pinned(",
+        "RecoveryNotice::start(mode, &opened, show_dialog, console_notice)", "BridgePort::opened(bridge)",
         "let daily = daily::Daily::start(library.path(), Arc::clone(&library));", "demo_desktop::run(",
         "let collected = supervisor.join().ok();", "if recovery.clean()",
-        "daily.finish_after_save(|| notice(", "return ExitCode::SUCCESS;", "drop(daily);", "retain(",
+        "daily.finish_after_save(|| notice(", "recovery_notice.finish_after_save(show_dialog)", "return ExitCode::SUCCESS;", "drop(daily);", "retain(",
     ] {
         launch = launch.split_once(required).unwrap_or_else(|| panic!("missing or misplaced: {required}")).1;
     }

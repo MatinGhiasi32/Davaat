@@ -49,6 +49,73 @@ extern "C" {
     fn sqlite3_threadsafe() -> c_int;
 }
 
+// Unlike the other SQLite functions, sqlite3_db_config is variadic (C calling convention).
+type Configure = unsafe extern "C" fn(*mut RawDb, c_int, ...) -> c_int;
+
+#[cfg(not(windows))]
+fn configure() -> Option<Configure> {
+    extern "C" {
+        fn sqlite3_db_config(db: *mut RawDb, op: c_int, ...) -> c_int;
+    }
+    Some(sqlite3_db_config)
+}
+
+// A missing optional export must not stop NightInk from starting. winsqlite3 is already
+// imported by this program, so it stays loaded. Do not search for or load any DLL.
+#[cfg(windows)]
+fn configure() -> Option<Configure> {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
+    }
+    let name: Vec<_> = "winsqlite3.dll\0".encode_utf16().collect();
+    // SAFETY: both names are terminated; the function type is SQLite's public C API.
+    unsafe {
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() { return None; }
+        let address = GetProcAddress(module, c"sqlite3_db_config".as_ptr());
+        if address.is_null() { return None; }
+        Some(std::mem::transmute::<*const c_void, Configure>(address))
+    }
+}
+
+// On Unix a separate File::open/close could release another SQLite handle's process-wide
+// locks. Read via SQLite's own handle instead. Only the public prefixes are needed here.
+#[cfg(unix)]
+pub(crate) fn starts_with(path: &Path, page: &[u8]) -> Result<bool> {
+    #[repr(C)]
+    struct File { methods: *const Methods }
+    #[repr(C)]
+    struct Methods {
+        version: c_int,
+        close: unsafe extern "C" fn(*mut File) -> c_int,
+        read: unsafe extern "C" fn(*mut File, *mut c_void, c_int, i64) -> c_int,
+    }
+    extern "C" {
+        fn sqlite3_file_control(db: *mut RawDb, name: *const c_char, op: c_int, arg: *mut c_void) -> c_int;
+    }
+    let Ok(len) = c_int::try_from(page.len()) else { return Ok(false) };
+    let db = Db::open_unchanged(path)?;
+    let mut file: *mut File = std::ptr::null_mut();
+    let mut bytes = vec![0u8; page.len()];
+    // SAFETY: SQLITE_FCNTL_FILE_POINTER (7) gives the live sqlite3_file of main. While db
+    // is alive and exclusively ours, xRead can fill the page-sized buffer at offset zero.
+    unsafe {
+        let rc = sqlite3_file_control(db.0, c"main".as_ptr(), 7, (&raw mut file).cast());
+        if rc != 0 || file.is_null() || (*file).methods.is_null() { return Ok(false); }
+        let read = (*(*file).methods).read;
+        Ok(read(file, bytes.as_mut_ptr().cast(), len, 0) == 0 && bytes == page)
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn starts_with(path: &Path, page: &[u8]) -> Result<bool> {
+    use std::io::Read;
+    let mut bytes = vec![0; page.len()];
+    Ok(std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut bytes)).is_ok() && bytes == page)
+}
+
 const ROW: c_int = 100;
 const DONE: c_int = 101;
 const TRANSIENT: isize = -1;
@@ -238,6 +305,43 @@ impl Db {
         let mut header = [0; 100];
         std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
         Some(header)
+    }
+
+    fn no_checkpoint_on_close(&self, disable: bool) -> Result<()> {
+        let unsupported = || Error { code: -7, message: "SQLite cannot configure checkpointing on close".into() };
+        let config = configure().ok_or_else(unsupported)?;
+        let mut enabled: c_int = -1;
+        // SAFETY: SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE takes an int followed by an int*.
+        let rc = unsafe { config(self.0, 1006, disable as c_int, &raw mut enabled) };
+        if rc != 0 || enabled != disable as c_int { return Err(unsupported()); }
+        Ok(())
+    }
+
+    /// A crash inspection may rebuild the disposable SHM index, but must never checkpoint
+    /// on last close, even if a later read or integrity check fails. Configure before any SQL.
+    pub(crate) fn checkpoint_reader(path: &Path) -> Result<Db> {
+        let db = Self::open_reader(path)?;
+        db.no_checkpoint_on_close(true)?;
+        db.exec("PRAGMA query_only=ON; BEGIN")?;
+        Ok(db)
+    }
+
+    /// Only after keeping both inputs. Before any new transaction changes page one, finish
+    /// copying its generation to the main file. A second crash must not strand a short file
+    /// with a different committed page one. Never retry a failed checkpoint implicitly on close.
+    pub(crate) fn finish_checkpoint(path: &Path, bytes: u64) -> Result<Db> {
+        let db = Self::open_existing(path)?;
+        db.no_checkpoint_on_close(true)?;
+        db.exec("PRAGMA synchronous=FULL; SELECT count(*) FROM sqlite_master")?;
+        let mut st = db.prepare("PRAGMA main.wal_checkpoint(FULL)")?;
+        if !st.next()? || st.opt_int(0) != Some(0) || st.int(1) <= 0 || st.int(2) != st.int(1) || st.next()?
+            || !path.metadata().is_ok_and(|m| m.len() == bytes)
+        {
+            return Err(Error { code: -7, message: "the checkpoint could not finish; close other readers and retry".into() });
+        }
+        drop(st);
+        db.no_checkpoint_on_close(false)?;
+        Ok(db)
     }
 
     /// Opens a file only to read it. Nothing on disk changes: no lock, no "-wal" or "-shm" file next to it. In

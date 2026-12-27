@@ -216,6 +216,9 @@ pub struct Contents {
     /// The library had an older format and was upgraded. This is a complete copy from before that, which older
     /// programs can open. Nothing ever deletes it.
     pub old_copy: Option<PathBuf>,
+    /// Only on recovery from an interrupted checkpoint. The original main file
+    /// is kept here with its `-wal` alongside. Ask the user to check recent edits.
+    pub checkpoint_copy: Option<PathBuf>,
 }
 
 pub struct Store {
@@ -309,9 +312,88 @@ fn check_owner(app: i64, version: i64) -> Result<()> {
     Ok(())
 }
 
+enum Inspected { Empty, Library, Interrupted(u64, PathBuf) }
+
+enum Inspection<'a> {
+    Unchanged,
+    BeforeLock,
+    Locked { used: &'a Path, _editor: &'a Lock },
+}
+
+// A checkpoint can have written page one (including the new page count) but not the
+// new last page. Immutable SQLite then sees a truncated database, without its WAL.
+// This is not a general retry for corrupt files. Require the exact committed page
+// in BOTH places to exclude a different owner or version. Two libraries can still
+// have identical first pages, so keep both inputs before the first writable open.
+fn interrupted_checkpoint(path: &Path, len: u64, wal: &Path, journal: &Path, phase: Inspection<'_>, error: Error) -> Result<Inspected> {
+    let Some(page) = wal::checkpoint_page(wal).map_err(|_| error.clone())? else { return Err(error) };
+    let size = page.len() as u64;
+    let stored = u16::from_be_bytes([page[16], page[17]]);
+    let word = |at: usize| u32::from_be_bytes(page[at..at + 4].try_into().unwrap());
+    if !page.starts_with(wal::MAGIC) || page[18..20] != [2, 2] || word(24) != word(92)
+        || size != (if stored == 1 { 65536 } else { stored as u64 })
+        || len % size != 0 || len >= size * u64::from(word(28))
+        || !matches!(wal::plain(journal), Ok(None)) || !crate::sqlite::starts_with(path, &page)?
+    {
+        return Err(error);
+    }
+    let expected = (word(68) as i32 as i64, word(60) as i32 as i64);
+    check_owner(expected.0, expected.1)?;
+    // Before creating an editor lock we can only identify a candidate. Repeat every
+    // check under the lock before allowing even a rebuild of the shared memory index.
+    let used = match phase {
+        Inspection::BeforeLock => return Ok(Inspected::Library),
+        Inspection::Locked { used, .. } => used,
+        Inspection::Unchanged => return Err(error),
+    };
+    let db = Db::checkpoint_reader(used)?;
+    if owner(&db)? != expected || db.int("PRAGMA page_count", &[])? != Some(i64::from(word(28))) {
+        return Err(error);
+    }
+    let mut st = db.prepare("PRAGMA integrity_check")?;
+    if !st.next()? || st.text(0) != "ok" || st.next()? { return Err(error); }
+    check_reads(&db)?;
+    // No inspection connection may be open when raw file handles close on Unix.
+    drop(st);
+    drop(db);
+    let copy = backup::keep_checkpoint(path, wal)?;
+    Ok(Inspected::Interrupted(size * u64::from(word(28)), copy))
+}
+
+fn checkpoint_refusal(mut e: Error) -> Error {
+    e.message = format!("Your notes may still be intact, but NightInk could not verify them after an interrupted save. \
+        Keep all the files together. Do not delete, move or replace any file, especially the -wal file. ({})", e.message);
+    e
+}
+
+// These assurances apply to one failed step, not to an open that already recovered a WAL.
+const UNCHANGED: &str = ". NightInk has changed nothing in them";
+const UNCHANGED_BY_THIS: &str = ", but they are unchanged by this";
+
+fn checkpoint_open_error(mut e: Error, library: &Path, copy: &Path, finished: bool) -> Error {
+    let name = copy.file_name().unwrap_or_default().to_string_lossy();
+    let what = if finished {
+        "NightInk recovered these notes after an interrupted save, but could not open them yet."
+    } else {
+        "A save was interrupted. NightInk could not confirm recovery. Keep all the files together."
+    };
+    // File errors quote paths with Debug. Keep the backup names, not the user's folder.
+    let mut folder = format!("{:?}", library.with_file_name(""));
+    folder.pop(); // Closing quote, leaving the opening quote and directory prefix.
+    let reason = e.message.replace(&format!("{library:?}"), "the library").replace(&folder, "\"")
+        .replace(UNCHANGED, "").replace(UNCHANGED_BY_THIS, "");
+    e.message = format!("{what} When your notes open again, please check the last thing you wrote. \
+        The original files are kept in the backups folder: {name} and {name}-wal.\n\n{reason}");
+    e
+}
+
 /// Whether there is a library at `path`: false if there is no file or an empty one, and an error if it is not a
 /// library that this version can use. Changes nothing, whatever is there.
 pub(crate) fn inspect(path: &Path) -> Result<bool> {
+    inspect_for(path, Inspection::Unchanged).map(|state| matches!(state, Inspected::Library))
+}
+
+fn inspect_for(path: &Path, phase: Inspection<'_>) -> Result<Inspected> {
     file_name(path)?;
     let failed = |p: &Path, e: std::io::Error| Error { code: -7, message: format!("cannot look at {p:?}: {e}") };
     let main = wal::plain(path).map_err(|e| Error { code: -7, message: format!("cannot look at {path:?}: {e}. {}", preserve_set(path)) })?;
@@ -334,11 +416,11 @@ pub(crate) fn inspect(path: &Path) -> Result<bool> {
     if wal::plain(&shm).map_err(|e| failed(&shm, e))?.is_some() && wal_meta.is_none() {
         return Err(Error { code: -7, message: format!("cannot safely use {shm:?} without its WAL. {}", preserve_set(path)) });
     }
-    if main.is_none_or(|m| m.len() == 0) {
+    if main.as_ref().is_none_or(|m| m.len() == 0) {
         if wal_size > 0 || wal::plain(&journal).map_err(|e| failed(&journal, e))?.is_some() {
             return Err(Error { code: -7, message: format!("{path:?} is missing or empty, but {wal:?} or {journal:?} may still hold notes from it. {}", preserve_set(path)) });
         }
-        return Ok(false);
+        return Ok(Inspected::Empty);
     }
     // Both the file and its -wal must be ours. If one was replaced, SQLite would mix the two.
     let owner = |db: Db| {
@@ -346,6 +428,10 @@ pub(crate) fn inspect(path: &Path) -> Result<bool> {
         Ok((app, version, (app, version) == (0, 0) && db.int("SELECT count(*) FROM sqlite_master", &[])? == Some(0)))
     };
     let (app, version, blank) = match Db::open_unchanged(path).and_then(owner) {
+        Err(e) if e.code == 11 && wal_size > 0 => {
+            if matches!(phase, Inspection::Unchanged) { return Err(checkpoint_refusal(e)); }
+            return interrupted_checkpoint(path, main.unwrap().len(), &wal, &journal, phase, e).map_err(checkpoint_refusal);
+        }
         // Not a database at all.
         Err(e) if e.code & 0xff == 26 => (0, 0, false),
         r => r?,
@@ -364,10 +450,10 @@ pub(crate) fn inspect(path: &Path) -> Result<bool> {
         }
         if blank {
             // A new library of which everything is still in the -wal. Nothing in the file can be lost.
-            return Ok(true);
+            return Ok(Inspected::Library);
         }
     }
-    check_owner(app, version).map(|_| true)
+    check_owner(app, version).map(|_| Inspected::Library)
 }
 
 pub(crate) fn owner(db: &Db) -> Result<(i64, i64)> {
@@ -394,11 +480,11 @@ pub(crate) fn upgrade<L>(db: &Db, steps: &[&str], copy: impl FnOnce(i64) -> Resu
         message: format!("these notes are in the format of an older NightInk, and {what} ({})", e.message),
     };
     let (copy, _lock) = copy(version).map_err(|e| {
-        let what = "they were not upgraded, because no copy of them could be made first. NightInk has changed nothing in \
-                    them. Make sure that the disk has room for another copy, and that the folder \"backups\" next to them can \
+        let what = format!("they were not upgraded, because no copy of them could be made first{UNCHANGED}. \
+                    Make sure that the disk has room for another copy, and that the folder \"backups\" next to them can \
                     be written. If you move or copy them to another place or a shorter path, take the file with the same \
-                    name and \"-wal\" at the end along, if there is one";
-        failed(what.into(), e)
+                    name and \"-wal\" at the end along, if there is one");
+        failed(what, e)
     })?;
     let upgraded = db.transaction(|db| {
         backup::step("upgrade")?;
@@ -419,7 +505,7 @@ pub(crate) fn upgrade<L>(db: &Db, steps: &[&str], copy: impl FnOnce(i64) -> Resu
     };
     if !matches!(e.code & 0xff, 10 | 11 | 26) && db.transaction(all_there).unwrap_or(false) {
         let _ = std::fs::remove_file(copy);
-        return Err(failed("upgrading them failed. NightInk has changed nothing in them. Try again".into(), e));
+        return Err(failed(format!("upgrading them failed{UNCHANGED}. Try again"), e));
     }
     Err(failed(format!("upgrading them failed. A complete copy from before that is in {copy:?}; keep it. Try again"), e))
 }
@@ -464,7 +550,7 @@ fn free_numbers(db: &Db) -> Result<Id> {
     }
     longest_gap(from, LAST_NUMBER, used).filter(|(_, many)| *many >= NUMBERS_PER_OPENING).map(|g| g.0).ok_or_else(|| Error {
         code: -8,
-        message: "too many of the numbers in these notes are damaged, so that nothing new can be added safely. NightInk has changed nothing in them".into(),
+        message: format!("too many of the numbers in these notes are damaged, so that nothing new can be added safely{UNCHANGED}"),
     })
 }
 
@@ -533,7 +619,7 @@ fn setup(db: &Db) -> Result<(bool, Id)> {
 fn not_opened(mut e: Error, old_copy: &Option<PathBuf>) -> Error {
     // FULL, IOERR, READONLY and CANTOPEN.
     if matches!(e.code & 0xff, 13 | 10 | 8 | 14) && e.code > 0 {
-        e.message = format!("the notes cannot be opened now, but they are unchanged by this. If the disk is full, free some space. Then try again ({})", e.message);
+        e.message = format!("the notes cannot be opened now{UNCHANGED_BY_THIS}. If the disk is full, free some space. Then try again ({})", e.message);
     }
     if let Some(copy) = old_copy {
         e.message += &format!(". They were upgraded from an older format just before. A complete copy from before that is in {copy:?}; keep it");
@@ -602,7 +688,7 @@ pub(crate) fn read_contents(db: &Db) -> Result<Contents> {
     while st.next()? {
         settings.insert(st.text(0), st.text(1));
     }
-    Ok(Contents { nodes, settings, next_id: 0, recovered_stroke: false, kept_draft: None, created: false, old_copy: None })
+    Ok(Contents { nodes, settings, next_id: 0, recovered_stroke: false, kept_draft: None, created: false, old_copy: None, checkpoint_copy: None })
 }
 
 /// Turns the stroke that was in progress when the app died into a normal one. One that cannot be put back is moved
@@ -1184,35 +1270,50 @@ impl Store {
         if !editor.exists() {
             // First, so that nothing is made next to a file that is not ours. If the lock file is there, somebody may
             // be writing, and then only the lock can tell.
-            inspect(&file)?;
+            inspect_for(&file, Inspection::BeforeLock)?;
         }
         let editor = lock_editor(&file, &editor)?;
-        let db = if inspect(&file)? { Db::open_existing(used)? } else { Db::open(used)? };
-        // FULL makes every commit wait until the data is really on the disk.
-        db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
-        let old_copy = upgrade(&db, &STEPS, |version| backup::before_upgrade(&db, used, version, desktop))?;
-        let read = || {
-            let (created, next_id) = setup(&db)?;
-            drop(backup);
-            let (recovered_stroke, kept_draft) = recover_draft(&db)?;
-            Ok(Contents { recovered_stroke, kept_draft, created, next_id, ..read_contents(&db)? })
+        let inspected = inspect_for(&file, Inspection::Locked { used, _editor: &editor })?;
+        let open = |db: Db| {
+            // FULL makes every commit wait until the data is really on the disk.
+            db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
+            let old_copy = upgrade(&db, &STEPS, |version| backup::before_upgrade(&db, used, version, desktop))?;
+            let read = || {
+                let (created, next_id) = setup(&db)?;
+                drop(backup);
+                let (recovered_stroke, kept_draft) = recover_draft(&db)?;
+                Ok(Contents { recovered_stroke, kept_draft, created, next_id, ..read_contents(&db)? })
+            };
+            let contents = read().map_err(|e| not_opened(e, &old_copy))?;
+            let contents = Contents { old_copy, ..contents };
+            let (tx, rx) = channel();
+            let (etx, events) = channel();
+            let waiting = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+            let count = waiting.clone();
+            let thread = std::thread::Builder::new()
+                .name("notes-saver".into())
+                .spawn(move || {
+                    let left = worker(db, rx, etx, wake, &count);
+                    // Not before the worker has closed the database.
+                    drop(editor);
+                    left
+                })
+                .map_err(|e| Error { code: -4, message: e.to_string() })?;
+            Ok((Store { desktop_backup: desktop, tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: used.into() }, contents))
         };
-        let contents = read().map_err(|e| not_opened(e, &old_copy))?;
-        let contents = Contents { old_copy, ..contents };
-        let (tx, rx) = channel();
-        let (etx, events) = channel();
-        let waiting = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
-        let count = waiting.clone();
-        let thread = std::thread::Builder::new()
-            .name("notes-saver".into())
-            .spawn(move || {
-                let left = worker(db, rx, etx, wake, &count);
-                // Not before the worker has closed the database.
-                drop(editor);
-                left
-            })
-            .map_err(|e| Error { code: -4, message: e.to_string() })?;
-        Ok((Store { desktop_backup: desktop, tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: used.into() }, contents))
+        match inspected {
+            Inspected::Empty => open(Db::open(used)?),
+            Inspected::Library => open(Db::open_existing(used)?),
+            Inspected::Interrupted(bytes, copy) => {
+                // FULL can consume the WAL even when opening fails. A retry may see no recovery at all.
+                let db = Db::finish_checkpoint(used, bytes);
+                let finished = db.is_ok();
+                let (store, mut contents) = db.and_then(open)
+                    .map_err(|e| checkpoint_open_error(e, used, &copy, finished))?;
+                contents.checkpoint_copy = Some(copy);
+                Ok((store, contents))
+            }
+        }
     }
 
     fn send(&self, r: Request) {

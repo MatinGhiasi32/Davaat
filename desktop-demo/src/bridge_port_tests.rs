@@ -3,6 +3,8 @@ mod browser;
 #[cfg(target_os = "linux")]
 mod daily;
 mod half_ink;
+#[cfg(target_os = "linux")]
+mod recovery;
 mod straighten;
 use crate::bridge_port::{BridgePort, FrontCustody};
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};

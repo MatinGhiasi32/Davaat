@@ -14,6 +14,16 @@ pub type Header = [u8; 100];
 /// The database header according to this "-wal" file. None if there is no such file, or if it holds no complete
 /// change to the header, so that the one in the database itself counts. An error if SQLite would not open it.
 pub fn header(wal: &Path) -> Result<Option<Header>> {
+    scan(wal, false, |page| page[..100].try_into().unwrap())
+}
+
+/// Stronger evidence for a checkpoint interrupted after writing page one: the entire
+/// committed page, not just its owner. Do not recover across a broken commit.
+pub(crate) fn checkpoint_page(wal: &Path) -> Result<Option<Vec<u8>>> {
+    scan(wal, true, <[u8]>::to_vec)
+}
+
+fn scan<T>(wal: &Path, strict: bool, page_one: impl Fn(&[u8]) -> T) -> Result<Option<T>> {
     let Some(f) = open(wal)? else { return Ok(None) };
     let mut f = BufReader::new(f);
     let mut head = [0; 32];
@@ -37,18 +47,64 @@ pub fn header(wal: &Path) -> Result<Option<Header>> {
     // the first frame that does not fit the ones before it is where the file really ends.
     let mut frame = vec![0; 24 + page_size];
     let (mut committed, mut pending) = (None, None);
+    // A checkpoint interrupted in the main file is not an interrupted WAL write.
+    // Reject torn frames. Complete uncommitted frames after a rollback do not count.
+    if strict && (f.get_ref().metadata()?.len().saturating_sub(32)) % frame.len() as u64 != 0 { return Ok(None); }
+    let mut last_size = 0;
     while fill(&mut f, &mut frame)? {
         sum = checksum(big_endian, sum, &frame[..8]);
         sum = checksum(big_endian, sum, &frame[24..]);
-        if frame[8..16] != head[16..24] || word(&frame, 0) == 0 || sum != (word(&frame, 16), word(&frame, 20)) {
+        let salt_ok = frame[8..16] == head[16..24];
+        let sum_ok = sum == (word(&frame, 16), word(&frame, 20));
+        if !salt_ok || word(&frame, 0) == 0 || !sum_ok {
+            if !strict { break; }
+            if sum_ok { return Ok(None); } // A bad salt alone is not proof of recycling.
+            if !salt_ok {
+                // An erased salt and checksum can mimic an old generation if
+                // salt-1 has wrapped through zero.
+                if frame[8..24] == [0; 16] { return Ok(None); }
+                // On restart SQLite increments both salt-1 and the checkpoint
+                // sequence. A fresh WAL's first rollback can instead leave a
+                // random salt: require a second frame on that checksum chain.
+                let age = word(&head, 16).wrapping_sub(word(&frame, 8));
+                if !(1..=word(&head, 12)).contains(&age) {
+                    let salt = (word(&frame, 8), word(&frame, 12));
+                    let prev = (word(&frame, 16), word(&frame, 20));
+                    if !fill(&mut f, &mut frame)? || (word(&frame, 8), word(&frame, 12)) != salt { return Ok(None); }
+                    let next = checksum(big_endian, checksum(big_endian, prev, &frame[..8]), &frame[24..]);
+                    if next != (word(&frame, 16), word(&frame, 20)) { return Ok(None); }
+                }
+                // A recycled suffix may span many generations but cannot resume
+                // the current one. A hole could hide the newest commit.
+                while fill(&mut f, &mut frame)? {
+                    if frame[8..16] == head[16..24] { return Ok(None); }
+                }
+            } else {
+                if last_size == 0 { return Ok(None); }
+                // A rollback can spill new pages, then a short transaction overwrites
+                // only the start of that spill. Allow a broken link immediately after
+                // a commit ONLY for a chain of uncommitted pages beyond the database.
+                // Such a suffix cannot grow it: there is no page one or commit in it.
+                let mut linked = false;
+                loop {
+                    if frame[8..16] != head[16..24] || word(&frame, 0) <= last_size || word(&frame, 4) != 0 {
+                        return Ok(None);
+                    }
+                    let prev = (word(&frame, 16), word(&frame, 20));
+                    if !fill(&mut f, &mut frame)? { break; }
+                    let next = checksum(big_endian, checksum(big_endian, prev, &frame[..8]), &frame[24..]);
+                    if next != (word(&frame, 16), word(&frame, 20)) { return Ok(None); }
+                    linked = true;
+                }
+                if !linked { return Ok(None); }
+            }
             break;
         }
         if word(&frame, 0) == 1 {
-            pending = Some(frame[24..124].try_into().unwrap());
+            pending = Some(page_one(&frame[24..]));
         }
-        if word(&frame, 4) != 0 {
-            committed = pending;
-        }
+        last_size = word(&frame, 4);
+        if last_size != 0 && pending.is_some() { committed = pending.take(); }
     }
     Ok(committed)
 }

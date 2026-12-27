@@ -1006,7 +1006,7 @@ mod tests {
     mod paper;
 
     fn lib() -> Library {
-        let c = Contents { nodes: vec![], settings: HashMap::new(), next_id: 1, recovered_stroke: false, kept_draft: None, created: true, old_copy: None };
+        let c = Contents { nodes: vec![], settings: HashMap::new(), next_id: 1, recovered_stroke: false, kept_draft: None, created: true, old_copy: None, checkpoint_copy: None };
         Library::new(c)
     }
     fn names(l: &Library, p: Id) -> String {

@@ -183,6 +183,19 @@ pub(crate) fn marker(volume: &str, serial: u32, file_hi: u32, file_lo: u32) -> S
 mod tests {
     use super::*;
     #[test]
+    fn interrupted_checkpoint_pair_fits_existing_startup_policy() {
+        let mut set = LibrarySet::default();
+        set.record(NAME, 4096).unwrap();
+        for stamp in [0_i64, 1_798_340_064_434, 99_999_999_999_999] {
+            let main = format!("recovered-{stamp:014}.db");
+            assert!(backup_name(&main) && backup_name(&format!("{main}-wal")));
+        }
+        set.has_backup_entries = true;
+        assert_eq!(startup(false, &set), Ok(Startup::OpenExisting));
+        assert!(startup(true, &set).is_err());
+    }
+
+    #[test]
     fn exact_private_library_lexical_gate() {
         let known = r"C:\Users\Demo User\AppData\Local";
         let ok = format!(r"{known}\{HOME}\{NAME}");

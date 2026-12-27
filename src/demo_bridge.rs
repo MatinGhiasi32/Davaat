@@ -358,18 +358,20 @@ pub struct Status {
     pub can_undo: bool,
     pub can_redo: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opened {
     pub scope: Scope,
     pub created: bool,
     pub recovered_stroke: bool,
     pub kept_draft: bool,
+    pub checkpoint_copy: Option<PathBuf>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryOpened {
     pub scope: LibraryScope,
     pub recovered_stroke: bool,
     pub kept_draft: bool,
+    pub checkpoint_copy: Option<PathBuf>,
 }
 #[derive(Debug)]
 pub enum OpenIssue {
@@ -1567,14 +1569,15 @@ fn run_owner(
     let created = opened.created;
     let recovered_stroke = opened.recovered_stroke;
     let kept_draft = opened.kept_draft.is_some();
+    let checkpoint_copy = opened.checkpoint_copy.clone();
     let mut live = Live {
         editor, scope, recovery_grant: None, current_frame: None, prepared_frame: None, lease: None, history: None,
         revision: 1, palette: snapshot.pens, library_uncertain: false,
     };
     let version = live.library_version();
     let response = match scope.page_scope() {
-        Some(scope) => Reply::Open(Ok(Opened { scope, created, recovered_stroke, kept_draft }), Some(version)),
-        None => Reply::RecoveryOpen(RecoveryOpened { scope, recovered_stroke, kept_draft }, version),
+        Some(scope) => Reply::Open(Ok(Opened { scope, created, recovered_stroke, kept_draft, checkpoint_copy }), Some(version)),
+        None => Reply::RecoveryOpen(RecoveryOpened { scope, recovered_stroke, kept_draft, checkpoint_copy }, version),
     };
     let stop = match tx.try_send(response) {
         Ok(()) => catch_unwind(AssertUnwindSafe(|| {

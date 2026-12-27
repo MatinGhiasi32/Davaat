@@ -713,6 +713,71 @@ fn reserve(dir: &Path, db: &Db, private: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
+// A valid SQLite view does not prove that the two files came from the same library.
+// Save both before SQLite can replace either. A WAL beside a recovered name excludes
+// it from standalone verification, rescue deduplication and retention pruning.
+pub(crate) fn keep_checkpoint(library: &Path, wal: &Path) -> Result<PathBuf> {
+    let dir = make_folder(library)?;
+    if !dir.symlink_metadata().map_err(failed("inspect", &dir))?.is_dir() {
+        return Err(error("the backup directory is not a plain folder".into()));
+    }
+    // Older launchers admit at most 128 entries. Reserve the pair and leave room for
+    // a normal backup/upgrade stage and sidecars, including rescue of existing stages.
+    let room = || {
+        let mut needed = 2 + 4;
+        let mut has_lock = false;
+        for entry in fs::read_dir(&dir).map_err(failed("list", &dir))? {
+            let entry = entry.map_err(failed("inspect", &dir))?;
+            has_lock |= entry.file_name() == LOCK_FILE;
+            needed += if is_unfinished(&entry.path()) { 5 } else { 1 };
+            if needed > 128 { break; }
+        }
+        if needed + usize::from(!has_lock) > 128 {
+            return Err(error("Your notes are still there. The backups folder is full; there is no room for a safe copy.".into()));
+        }
+        Ok(())
+    };
+    room()?;
+    let _lock = lock(&dir)?;
+    room()?;
+    let first = now().clamp(0, 99_999_999_999_000);
+    for stamp in first..first + 1000 {
+        let main = dir.join(format!("{RECOVERED}-{stamp:014}.db"));
+        if !no_sidecars(&main) { continue; }
+        let log = with_end(&main, "-wal");
+        let mut out = match File::create_new(&main) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            r => r.map_err(failed("create", &main))?,
+        };
+        let mut made_log = false;
+        let saved = (|| {
+            let mut side = File::create_new(&log).map_err(failed("create", &log))?;
+            made_log = true;
+            let copy = |from: &Path, to: &mut File| -> io::Result<()> {
+                let mut input = File::open(from)?;
+                let length = input.metadata()?.len();
+                if length == 0 || io::copy(&mut input, to)? != length {
+                    return Err(io::Error::other("the file changed during the copy"));
+                }
+                to.sync_all()
+            };
+            copy(library, &mut out).map_err(failed("preserve", library))?;
+            step("copy recovery WAL")?;
+            copy(wal, &mut side).map_err(failed("preserve", wal))?;
+            step("sync recovery pair")?;
+            sync_folder(&dir)
+        })();
+        drop(out);
+        if saved.is_err() {
+            // Only our exclusive creations, never a pair from a previous attempt.
+            let _ = fs::remove_file(&main);
+            if made_log { let _ = fs::remove_file(&log); }
+        }
+        return saved.map(|()| main);
+    }
+    Err(error("no free name for the interrupted save".into()))
+}
+
 /// While this lasts, nobody else makes a backup in this folder or opens one that is in it.
 fn lock(dir: &Path) -> Result<Lock> {
     let busy = || error(format!("a backup is being made or opened in {dir:?}, try again in a moment"));
@@ -896,6 +961,67 @@ mod tests {
         let old = names(&t);
         assert_eq!(old.len(), 7);
         (t, path, old)
+    }
+
+    #[test]
+    fn checkpoint_copy_failure_removes_only_its_own_partial_pair() {
+        let t = temp("copy-failure");
+        let path = t.0.join("notes.db");
+        let log = with_end(&path, "-wal");
+        Db::open(&path).unwrap().exec(include_str!("../tests/version1.sql")).unwrap();
+        let mut main = fs::read(&path).unwrap();
+        let db = Db::open(&path).unwrap();
+        db.exec("INSERT INTO asset VALUES(2,'image/png',zeroblob(100000))").unwrap();
+        let bytes = fs::read(&log).unwrap();
+        let page = wal::checkpoint_page(&log).unwrap().unwrap();
+        drop(db);
+        main[..page.len()].copy_from_slice(&page);
+        fs::write(&path, &main).unwrap();
+        fs::write(&log, &bytes).unwrap();
+        let dir = make_folder(&path).unwrap();
+        let previous = dir.join("recovered-00000000001000.db");
+        let orphan = dir.join("recovered-00000000001001.db-wal");
+        fs::write(&previous, b"other rescue").unwrap();
+        fs::write(&orphan, b"other WAL").unwrap();
+        NOW.set(Some(1000));
+        for step in ["copy recovery WAL", "sync recovery pair"] {
+            STOP.set(Some((step, false)));
+            let e = Store::open(&path, || {}).err().expect("failed to preserve both files");
+            STOP.set(None);
+            assert!(e.message.contains(step) && e.message.contains("especially the -wal file"), "{e}");
+            assert!(fs::read(&path).unwrap() == main && fs::read(&log).unwrap() == bytes);
+            assert_eq!(names(&t).len(), 2);
+        }
+        Store::open(&path, || {}).unwrap().0.close().unwrap();
+        let kept = dir.join("recovered-00000000001002.db");
+        assert!(fs::read(&kept).unwrap() == main && fs::read(with_end(&kept, "-wal")).unwrap() == bytes);
+        assert_eq!(fs::read(previous).unwrap(), b"other rescue");
+        assert_eq!(fs::read(orphan).unwrap(), b"other WAL");
+    }
+
+    #[test]
+    fn checkpoint_pair_is_not_a_standalone_backup_or_a_rescue_duplicate() {
+        let (t, path, _) = library("paired");
+        let dir = t.0.join("backups");
+        let daily = files_in(&dir).unwrap().into_iter().find(|p| has_stamp(p, DAILY)).unwrap();
+        let original = fs::read(&daily).unwrap();
+        // Even a perfectly good, attributable main with an otherwise prunable name is protected.
+        let pair = dir.join("recovered-00000000000001.db");
+        let side = with_end(&pair, "-wal");
+        fs::write(&pair, &original).unwrap();
+        fs::write(&side, b"preserve this sidecar").unwrap();
+        for i in 2..12 { fs::copy(&daily, dir.join(format!("recovered-{i:014}.db"))).unwrap(); }
+        let stage = dir.join("nightink-unfinished-abcdef0123456789abcdef0123456789.part");
+        fs::copy(&daily, &stage).unwrap();
+        assert!(standalone(&pair).is_none() && check_whole(&pair).is_err());
+        assert!(!same_bytes(&pair, &stage).unwrap());
+        let new = daily_backup(&path).unwrap().expect("new daily backup");
+        check_whole(&new).unwrap();
+        assert!(!stage.exists());
+        assert!(fs::read(&pair).unwrap() == original);
+        assert_eq!(fs::read(&side).unwrap(), b"preserve this sidecar");
+        assert!(!with_end(&pair, "-shm").exists());
+        assert_eq!(files_in(&dir).unwrap().iter().filter(|p| has_stamp(p, RECOVERED)).count(), KEEP + 1);
     }
 
     fn make_old(dir: &Path) {

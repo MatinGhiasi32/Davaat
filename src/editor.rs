@@ -135,6 +135,7 @@ pub struct OpenInfo {
     pub recovered_stroke: bool,
     pub kept_draft: Option<String>,
     pub old_copy: Option<PathBuf>,
+    pub checkpoint_copy: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,6 +298,7 @@ impl Editor {
             recovered_stroke: contents.recovered_stroke,
             kept_draft: contents.kept_draft.clone(),
             old_copy: contents.old_copy.clone(),
+            checkpoint_copy: contents.checkpoint_copy.clone(),
         };
         let mut library = Library::new(contents);
         let mut starter = vec![];
