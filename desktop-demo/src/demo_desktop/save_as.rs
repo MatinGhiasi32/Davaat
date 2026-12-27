@@ -112,13 +112,15 @@ pub(super) fn open(
     send: std::sync::mpsc::Sender<Result<Option<Destination>, String>>,
     cancel: Arc<AtomicBool>,
 ) {
+    // Never format shell errors: the receipt is fixed and needs no COM diagnostics.
+    const FAILED: &str = "Save As could not open. Try again.";
     let failure = send.clone();
-    if let Err(e) = std::thread::Builder::new().name("nightink-save-as".into()).spawn(move || {
+    if std::thread::Builder::new().name("nightink-save-as".into()).spawn(move || {
         let result = choose(setup, &title, cancel)
-            .map_err(|e| format!("Save As failed: {e}"))
+            .map_err(|_| FAILED.to_owned())
             .and_then(|path| path.map(|p| Destination::outside_pinned(p, &library, excluded)).transpose());
         let _ = send.send(result);
-    }) {
-        let _ = failure.send(Err(format!("Save As failed: {e}")));
+    }).is_err() {
+        let _ = failure.send(Err(FAILED.to_owned()));
     }
 }
