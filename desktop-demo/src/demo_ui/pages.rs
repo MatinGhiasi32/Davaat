@@ -1,14 +1,15 @@
 //! The normal focus path. Each cell binds to a row of the accepted snapshot, never
-//! to a row number in a future reply. The older browser remains available via Books.
+//! to a row number in a future reply. The shelf shares these exact rows.
 use super::painter::{Rgb, EDGE};
 use super::*;
 use nightink::library::{LibraryLists, ListRows, MAX_LIBRARY_ROWS};
 
 #[derive(PartialEq, Debug)]
 pub(super) enum Nav {
+    Shelf(shelf::Tile),
     Menu,
     Book(Rgb),
-    Tab { color: Rgb, left: Rgb, right: Rgb },
+    Tab { color: Rgb, left: Rgb, right: Rgb, destination: bool },
     Plus,
     Overflow,
     Up,
@@ -30,17 +31,59 @@ pub(super) enum Nav {
 /// The three list windows are independently absent while being fetched.
 /// A missing page window must not look or act like an empty section.
 pub(crate) struct Lists<'a> {
+    pub owner: Option<&'a LibraryLists>,
     pub books: Option<ListRows<'a>>,
     pub sections: Option<ListRows<'a>>,
     pub pages: Option<ListRows<'a>>,
 }
 impl<'a> Lists<'a> {
+    // A tab can open the remembered page or choose a destination. Bind
+    // both meanings to the displayed owner snapshot, not to the next click.
+    pub(super) fn section(&self, id: Id, moving: bool) -> Act {
+        let preferred = if moving {
+            None
+        } else {
+            self.owner.and_then(|owner| match owner.section_action(id) {
+                LibraryAction::SelectSection { preferred, .. } => preferred,
+                _ => unreachable!(),
+            })
+        };
+        Act::Section(id, preferred)
+    }
     pub(crate) fn from_owner(lists: &'a LibraryLists) -> Self {
         Self {
+            owner: Some(lists),
             books: lists.rows(LibraryKind::Notebook),
             sections: lists.rows(LibraryKind::Section),
             pages: lists.rows(LibraryKind::Page),
         }
+    }
+}
+
+/// Absolute sibling positions keep equal names distinguishable even if a
+/// destination tab is outside the visible strip. Never show database IDs.
+#[derive(Clone, Copy)]
+pub(super) struct Destination<'a> {
+    pub row: &'a LibraryRow,
+    pub section_number: usize,
+}
+impl<'a> Lists<'a> {
+    fn destination(&self, book: Id) -> Option<Destination<'a>> {
+        let pages = self.pages.as_ref()?;
+        let sections = self.sections.as_ref()?;
+        if sections.parent != Some(book) {
+            return None;
+        }
+        self.books
+            .as_ref()?
+            .snapshot
+            .rows
+            .iter()
+            .find(|r| r.id == book && r.parent.is_none() && r.deleted.is_none())?;
+        let (s, row) = sections
+            .indexed()
+            .find(|(_, r)| Some(r.id) == pages.parent && r.parent == Some(book) && r.deleted.is_none())?;
+        Some(Destination { row, section_number: s + 1 })
     }
 }
 
@@ -52,21 +95,21 @@ pub(crate) struct Widths {
     pub path: [i32; 2], // 14 DIP regular, notebook and section separately
 }
 impl Widths {
-    pub(crate) fn measure(lists: &Lists<'_>, mut advance: impl FnMut(&str) -> i32) -> Self {
+    pub(crate) fn measure(lists: &Lists<'_>, mut advance: impl FnMut(&str) -> Result<i32, ()>) -> Result<Self, ()> {
         let mut widths = Vec::new();
         for window in [&lists.books, &lists.sections].into_iter().flatten() {
             for row in &window.snapshot.rows {
-                widths.push((row.id, advance(&name(row))));
+                widths.push((row.id, advance(&name(row))?));
             }
         }
-        Self { tabs: widths, ..Self::default() }
+        Ok(Self { tabs: widths, ..Self::default() })
     }
     fn get(&self, id: Id) -> i32 {
         self.tabs.iter().find(|r| r.0 == id).map_or(0, |r| r.1)
     }
 }
 
-fn name(row: &LibraryRow) -> String {
+pub(super) fn name(row: &LibraryRow) -> String {
     if row.name_truncated {
         format!("{}…", row.name)
     } else if row.name.is_empty() {
@@ -81,12 +124,15 @@ impl Chrome {
         let role = if nav == Nav::New && action.is_none() { Role::Disabled } else { Role::Info };
         let cell = self.add(rect, text, role, action);
         cell.selected = selected;
-        if matches!(nav, Nav::Up | Nav::Down) { cell.intent = Some(Intent::PageStep(nav == Nav::Down)); }
+        if matches!(nav, Nav::Up | Nav::Down) {
+            cell.intent = Some(Intent::PageStep(nav == Nav::Down));
+        }
         cell.nav = Some(nav);
     }
 }
 
 impl Panel<'_> {
+    #[cfg(test)]
     pub(crate) fn notebook(
         self,
         g: Geometry,
@@ -95,12 +141,43 @@ impl Panel<'_> {
         first: Option<usize>,
         warning: bool,
     ) -> Chrome {
-        let mut out = Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
-        let position = self.position.expect("normal page scene needs its accepted position");
+        self.workspace(g, lists, widths, first, warning, &shelf::Shelf::default())
+    }
+
+    pub(super) fn workspace(
+        self,
+        g: Geometry,
+        lists: &Lists<'_>,
+        widths: &Widths,
+        first: Option<usize>,
+        warning: bool,
+        shelf: &shelf::Shelf,
+    ) -> Chrome {
+        let mut out =
+            Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
+        let paper = self.position.expect("normal page scene needs its accepted position");
+        let mut shown = paper.clone();
+        if let Some(book) = shelf.book.filter(|id| *id != paper.notebook.0) {
+            let title = lists.books.as_ref().and_then(|b| b.snapshot.rows.iter().find(|r| r.id == book));
+            shown.notebook = (book, title.map_or_else(|| "Notebooks".into(), name));
+        }
+        let book_known = lists
+            .books
+            .as_ref()
+            .is_some_and(|b| b.snapshot.rows.iter().any(|r| r.id == shown.notebook.0 && r.deleted.is_none()));
+        let position = &shown;
+        out.targets.book = Some(position.notebook.0);
+        out.targets.section = Some(paper.section.0);
+        out.targets.selected = shelf.picked.as_ref().map(|row| row.id);
+        out.targets.moving = shelf.moving.as_ref().map(|row| row.id);
+        out.targets.form = self.form.map(Form::target);
+        if shelf.bin {
+            out.targets.bin(self.snapshot, false);
+        }
         let sections = lists.sections.as_ref().filter(|s| s.parent == Some(position.notebook.0));
         let active = sections.and_then(|rows| rows.snapshot.rows.iter().find(|r| r.id == position.section.0));
-        let color = active.map_or(EDGE, |row| row.color);
-        out.section_line = active.map(|r| super::page_paint::colors(r.color).0);
+        let color = active.map(|row| row.color).or(shelf.active_color).unwrap_or(EDGE);
+        out.section_line = Some(super::page_paint::colors(color).0);
         if self.lost > 0 {
             self.context(&mut out, warning, 0, widths);
         }
@@ -111,12 +188,96 @@ impl Panel<'_> {
             }
             return out;
         }
+        let moving_page = shelf.moving.as_ref().filter(|r| r.kind == LibraryKind::Page);
+        let destination = moving_page.and_then(|_| lists.destination(position.notebook.0));
         if self.lost == 0 {
-            self.tabs(&mut out, position, lists.books.as_ref(), sections, widths, warning);
+            self.tabs(
+                &mut out,
+                position,
+                lists,
+                moving_page.is_some(),
+                sections,
+                widths,
+                warning,
+                destination.map(|d| d.row.id),
+            );
+        }
+        if g.canvas.x > 0 {
+            let section = lists.pages.as_ref().and_then(|p| p.parent);
+            self.shelf(&mut out, lists, shelf, position.notebook.0, section, color);
         }
         if g.panel.w > 0 {
             if let Some(rows) = lists.pages.as_ref() {
-                Self::column(&mut out, position, rows, sections, color, first);
+                let listed = sections.and_then(|s| {
+                    s.snapshot
+                        .rows
+                        .iter()
+                        .find(|r| Some(r.id) == rows.parent && r.parent == s.parent && r.deleted.is_none())
+                });
+                if shelf.creating == Some(LibraryKind::Page) {
+                    if let Some((form, section)) = self.form.zip(listed) {
+                        self.new_page_field(&mut out, form, section);
+                    }
+                } else if let Some(source) = moving_page {
+                    if let Some(to) = destination {
+                        self.page_mode(&mut out, rows, shelf, color, first, Some(to));
+                    } else {
+                        out.note(g.panel, source);
+                    }
+                } else if shelf
+                    .picked
+                    .as_ref()
+                    .is_some_and(|r| r.kind == LibraryKind::Page && rows.snapshot.rows.contains(r))
+                {
+                    self.page_mode(&mut out, rows, shelf, color, first, None);
+                } else {
+                    Self::column(&mut out, position, rows, sections, color, first);
+                }
+            } else if let Some(source) = shelf.moving.as_ref().filter(|r| r.kind == LibraryKind::Page) {
+                out.note(g.panel, source);
+            } else if let Some(rows) = sections.filter(|s| s.snapshot.rows.is_empty()) {
+                if rows.offset == 0 {
+                    let m = g.metrics;
+                    out.nav(
+                        Box2 { x: g.panel.x + m.px(18), y: g.panel.y + m.px(12), w: g.panel.w - m.px(36), h: m.px(44) },
+                        "No sections yet",
+                        Nav::Empty,
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+        // A form has exactly two live choices. A Move keeps navigation, not
+        // unrelated edits or a second menu, available.
+        for c in &mut out.cells {
+            let Some(a) = &c.action else { continue };
+            if matches!(a, Act::Acknowledge(_)) {
+                continue;
+            }
+            if !book_known && matches!(a, Act::NewSection(_) | Act::Page(LibraryAction::NewPageIn { .. }))
+                || self.form.is_some() && !matches!(a, Act::Confirm | Act::Cancel)
+                || shelf.moving.as_ref().is_some_and(|source| !match a {
+                    Act::Put(..) | Act::Cancel | Act::PagePart(Part::Shelf(_) | Part::Window(..)) => true,
+                    Act::ShelfBook(_) => source.kind != LibraryKind::Notebook,
+                    Act::Section(..) | Act::PagePart(Part::Pages { .. }) | Act::Shelf | Act::Sections(_) => {
+                        source.kind == LibraryKind::Page
+                    }
+                    _ => false,
+                })
+            {
+                c.action = None;
+                c.role = Role::Disabled;
+            }
+        }
+        // An unavailable or retired window never strands a modal editor or
+        // exposes its confirmation. Only an explicit dismissal survives.
+        if self.form.is_some() && !out.cells.iter().any(|c| matches!(c.action, Some(Act::Cancel))) {
+            let m = g.metrics;
+            let area = if g.canvas.x > 0 { Box2 { x: 0, w: g.canvas.x, ..g.canvas } } else { g.panel };
+            if area.w > 0 {
+                out.cells.retain(|c| !area.contains(c.rect.x.into(), c.rect.y.into()));
+                out.nav(Box2 { h: m.px(44), ..area }, "Cancel", Nav::Menu, Some(Act::Cancel), false);
             }
         }
         out
@@ -146,10 +307,12 @@ impl Panel<'_> {
         &self,
         out: &mut Chrome,
         p: &PagePosition,
-        books: Option<&ListRows<'_>>,
+        lists: &Lists<'_>,
+        moving: bool,
         sections: Option<&ListRows<'_>>,
         widths: &Widths,
         warning: bool,
+        destination: Option<Id>,
     ) {
         let g = out.geometry;
         let m = g.metrics;
@@ -183,14 +346,14 @@ impl Panel<'_> {
             }
         }
         let limit = steps - reserve;
-        let book = books.and_then(|r| r.snapshot.rows.iter().find(|r| r.id == p.notebook.0));
+        let book = lists.books.as_ref().and_then(|r| r.snapshot.rows.iter().find(|r| r.id == p.notebook.0));
         let book_width = (widths.get(p.notebook.0) + m.px(76)).clamp(m.px(90), m.px(220)).min(limit - m.px(148));
         out.nav(
             Box2 { w: book_width, ..row },
             &p.notebook.1,
             Nav::Book(book.map_or(EDGE, |r| r.color)),
-            Some(Act::Books),
-            false,
+            Some(Act::Shelf),
+            g.canvas.x > 0,
         );
         let Some(list) = sections else {
             return;
@@ -237,8 +400,13 @@ impl Panel<'_> {
                 }
                 let quiet =
                     |i: usize| places.get(i).map_or(painter::CHROME, |(_, _, r)| super::page_paint::colors(r.color).1);
-                let nav = Nav::Tab { color: r.color, left: quiet(i.wrapping_sub(1)), right: quiet(i + 1) };
-                out.nav(Box2 { x, w, ..row }, name(r), nav, Some(Act::Section(r.id)), selected);
+                let nav = Nav::Tab {
+                    color: r.color,
+                    left: quiet(i.wrapping_sub(1)),
+                    right: quiet(i + 1),
+                    destination: destination == Some(r.id),
+                };
+                out.nav(Box2 { x, w, ..row }, name(r), nav, Some(lists.section(r.id, moving)), selected);
             }
         }
     }
@@ -260,11 +428,16 @@ impl Panel<'_> {
         let current = parent == p.section.0;
         // The active position proves its own section. For any other destination
         // require an accepted section row under the notebook shown in the tabs.
-        let section = sections.and_then(|rows| rows.snapshot.rows.iter().find(|r| {
-            r.id == parent && r.kind == LibraryKind::Section && r.parent == Some(p.notebook.0) && r.deleted.is_none()
-        }));
+        let section = sections.and_then(|rows| {
+            rows.snapshot.rows.iter().find(|r| {
+                r.id == parent
+                    && r.kind == LibraryKind::Section
+                    && r.parent == Some(p.notebook.0)
+                    && r.deleted.is_none()
+            })
+        });
         let new = if current {
-            Some(Act::Page(LibraryAction::NewPage))
+            list.snapshot.page.map(|_| Act::Page(LibraryAction::NewPage))
         } else {
             section.map(|_| Act::Page(LibraryAction::NewPageIn { section: parent }))
         };
@@ -311,7 +484,13 @@ impl Panel<'_> {
         if start > 0 {
             let offset = if start > base { base } else { base.saturating_sub(MAX_LIBRARY_ROWS) };
             let first = start.saturating_sub(stride).max(offset);
-            out.nav(row, format!("{start} earlier pages"), Nav::Earlier, Some(Act::PagePart { offset, first }), false);
+            out.nav(
+                row,
+                format!("{start} earlier pages"),
+                Nav::Earlier,
+                Some(Act::PagePart(Part::Pages { offset, first })),
+                false,
+            );
             row.y += row.h;
         }
         let room = capacity - usize::from(start > 0);
@@ -342,7 +521,7 @@ impl Panel<'_> {
             } else {
                 "More pages".into()
             };
-            out.nav(row, text, Nav::Later, next.map(|offset| Act::PagePart { offset, first: end }), false);
+            out.nav(row, text, Nav::Later, next.map(|offset| Act::PagePart(Part::Pages { offset, first: end })), false);
         }
     }
 }

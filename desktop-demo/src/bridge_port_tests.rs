@@ -1212,6 +1212,8 @@ fn first_page_with_empty_recycle_bin_requires_the_exact_painted_section() {
     quit(reopened, owner);
 }
 
+mod read_overlap;
+
 fn owner_list_reply(life: &mut Life<BridgePort>) -> bridge::LibraryUpdate {
     await_result(|| { life.drive(); life.transport().take_library_reply() })
 }
@@ -2865,8 +2867,8 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             let v = life.transport().library_version().unwrap();
             Panel { eraser, lasso, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
                 snapshot: list.snapshot(), title: String::new(), pdf_mode: Default::default(), status: "",
-                unavailable: None, form: None, trash: false, can_create: true, prior_items: false,
-                moving: false, moving_here: false, selected: None }.scene(g, 0)
+                unavailable: None, form: None, trash: false, create: v.position.as_ref().map(|p| (nightink::library::LibraryKind::Page, Some(p.section.0))), prior_items: false,
+                moving: None, moving_here: false, selected: None }.scene(g, 0)
         };
         let first = frame_for(&mut life, c.w as u32, c.h as u32).0;
         let panel = PanelPaint::default();

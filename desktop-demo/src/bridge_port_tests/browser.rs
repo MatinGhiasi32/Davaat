@@ -53,8 +53,7 @@ impl<'a> Desk<'a> {
         self.browser.normal() && Geometry::fits_lists(Metrics::new(96), self.width, 880)
     }
     fn current_scene(&mut self) -> Chrome {
-        let listed = !self.notebook() || self.browser.listed.unwrap_or(self.width >= 1000);
-        let g = Geometry::with_list(Metrics::new(96), self.width, 880, self.browser.strip, listed).unwrap();
+        let g = self.browser.geometry(Metrics::new(96), self.width, 880, false).unwrap();
         let palette = self.life.transport().library_version().unwrap().palette.clone();
         self.browser.scene(
             g,
@@ -71,9 +70,9 @@ impl<'a> Desk<'a> {
     fn scene(&mut self) -> Chrome {
         let notebook = self.notebook();
         let b = &mut self.browser;
-        if notebook {
+        if notebook && !b.shelf.bin {
             while b.lists.send_next(|rev, query| self.life.transport().try_library_query(rev, query)).unwrap() {
-                assert!(b.lists.receive(owner_list_reply(self.life)).unwrap());
+                b.lists.receive(owner_list_reply(self.life)).unwrap();
             }
         } else if b.list.needs_query() && b.form.is_none() {
             let query = b.query();
@@ -88,11 +87,15 @@ impl<'a> Desk<'a> {
         let r = scene.cells[index].rect;
         assert_eq!(scene.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()), Some(index));
         let action = scene.cells[index].action.clone().unwrap();
+        if !self.browser.can_change(self.life) {
+            return None;
+        }
         match action {
             Act::TogglePanel => self.browser.toggle_strip(),
+            Act::ToggleList => self.browser.toggle_list(scene.geometry),
             Act::PanelPage(page) => self.browser.panel_page = page,
             Act::Eraser | Act::Lasso => action.select_tool(self.life),
-            other => return self.browser.route(other, false, None),
+            other => return self.browser.route_at(scene.geometry, other, false, None),
         }
         None
     }
@@ -109,13 +112,14 @@ fn overflow_empty_section_new_page_reopens_in_that_section_only() {
     let (mut life, owner, opened) = open(&t.path());
     let mut desk = Desk::new(&mut life, 584);
     let p = desk.browser.position.clone().unwrap();
-    assert!(!desk.scene().cells.iter().any(|c| c.action == Some(Act::Section(target))));
+    assert!(!desk.scene().cells.iter().any(|c| c.action == Some(Act::Section(target, None))));
     desk.choose(Act::Sections(p.notebook.0));
-    desk.tap(|c| matches!(&c.action, Some(Act::Open(r)) if r.id == target));
+    let section = desk.tap(|c| c.action == Some(Act::Section(target, None))).unwrap();
+    desk.commit(section);
     let pending = desk.current_scene();
     let scene = desk.scene();
     assert!(scene.cells.iter().any(|c| c.text == "Empty"));
-    assert!(desk.browser.list.snapshot().unwrap().rows.is_empty());
+    assert!(desk.browser.lists.rows(Page).unwrap().snapshot.rows.is_empty());
     let action = desk.tap(|c| c.text == "New page").unwrap();
     let tag = frame(&mut life).0;
     paint(&mut life, tag, false);
@@ -137,20 +141,16 @@ fn overflow_empty_section_new_page_reopens_in_that_section_only() {
 }
 
 #[test]
-fn page_dots_wait_for_the_matching_utility_list_before_showing_delete() {
+fn page_dots_bind_to_the_accepted_row_not_another_utility_query() {
     let t = Temp::new();
     let (mut life, owner, opened) = open(&t.path());
     let mut desk = Desk::new(&mut life, 1440);
     desk.tap(|c| c.text.is_empty() && c.rect.x >= 1200 && c.rect.y > 108 && c.action.is_some());
-    let pending = desk.current_scene();
-    assert!(pending.cells.iter().all(|c| !matches!(c.action, Some(Act::Rename | Act::Move | Act::Delete))));
     let ready = desk.scene();
-    assert!(ready
-        .cells
-        .iter()
-        .any(|c| c.selected && matches!(&c.action,Some(Act::Pick(r)) if r.id == opened.scope.page)));
+    assert!(ready.cells.iter().any(|c| c.action == Some(Act::Delete)));
+    assert_eq!(desk.browser.shelf.picked.as_ref().unwrap().id, opened.scope.page);
     desk.choose(Act::Delete);
-    assert_eq!(desk.tap(|c| c.action == Some(Act::Confirm)), Some(A::SoftDelete { id: opened.scope.page }));
+    assert_eq!(desk.tap(|c| matches!(c.action, Some(Act::Confirm))), Some(A::SoftDelete { id: opened.scope.page }));
     quit(life, owner);
 }
 
@@ -159,7 +159,7 @@ fn manage_section(next: bool) {
     let ids = seed(&t.path());
     let id = ids[if next { 5 } else { 0 }];
     let (mut life, owner, _) = open(&t.path());
-    let mut desk = Desk::new(&mut life, 480);
+    let mut desk = Desk::new(&mut life, 420);
     desk.choose(Act::TogglePanel);
     desk.tap(|c| c.text == "More");
     desk.choose(Act::Up);
@@ -172,16 +172,18 @@ fn manage_section(next: bool) {
     assert_eq!(desk.browser.query(), query, "Manage changed the shown parent or offset");
     assert!(scene.cells.iter().any(|c| c.selected && matches!(&c.action,Some(Act::Pick(r)) if r.id == id)));
     desk.choose(Act::Delete);
-    assert_eq!(desk.tap(|c| c.action == Some(Act::Confirm)), Some(A::SoftDelete { id }));
-    desk.choose(Act::Cancel);
+    assert_eq!(desk.tap(|c| matches!(c.action, Some(Act::Confirm))), Some(A::SoftDelete { id }));
+    desk.choose(desk.browser.dismissal().unwrap());
     desk.choose(Act::Rename);
-    assert!(matches!(desk.tap(|c| c.action == Some(Act::Confirm)), Some(A::Rename { id: target, .. }) if target == id));
-    desk.choose(Act::Cancel);
+    assert!(
+        matches!(desk.tap(|c| matches!(c.action, Some(Act::Confirm))), Some(A::Rename { id: target, .. }) if target == id)
+    );
+    desk.choose(desk.browser.dismissal().unwrap());
     desk.choose(Act::Move);
     assert!(
-        matches!(desk.tap(|c| c.action == Some(Act::Place(Placement::End))), Some(A::Move { id: target, .. }) if target == id)
+        matches!(desk.tap(|c| matches!(c.action, Some(Act::Place(Placement::End)))), Some(A::Move { id: target, .. }) if target == id)
     );
-    desk.choose(Act::Cancel);
+    desk.choose(desk.browser.dismissal().unwrap());
     desk.choose(Act::Trash);
     assert_eq!(desk.tap(|c| c.action == Some(Act::Restore(ids[6]))), Some(A::RestoreGroup { id: ids[6] }));
     quit(life, owner);
@@ -245,7 +247,7 @@ impl Desk<'_> {
 
     fn create_section(&mut self, name: &str) -> Id {
         self.browser.form.as_mut().unwrap().text = name.encode_utf16().collect();
-        let action = self.tap(|c| c.action == Some(Act::Confirm)).unwrap();
+        let action = self.tap(|c| matches!(c.action, Some(Act::Confirm))).unwrap();
         let from_plus = self.browser.from_tab_plus(&action);
         let tag = frame(self.life).0;
         paint(self.life, tag, false);
@@ -287,7 +289,7 @@ fn cross_notebook(next: bool, create: bool) {
     let section = add(Section, Some(other), "Other section");
     assert!(matches!(editor.close(2),CloseOutcome::Closed(r) if r.clean()));
     let (mut life, owner, _) = open(&t.path());
-    let mut d = Desk::new(&mut life, 480);
+    let mut d = Desk::new(&mut life, 420);
     let active = d.browser.position.as_ref().unwrap().notebook.clone();
     assert_ne!(active.0, other);
     d.choose(Act::TogglePanel);
@@ -308,7 +310,7 @@ fn cross_notebook(next: bool, create: bool) {
     d.width = 1440;
     d.browser.retire_list();
     d.life.resize_or_presentation_lost();
-    assert!(d.scene().cells.iter().any(|c| c.action == Some(Act::Books) && c.text == active.1));
+    assert!(d.scene().cells.iter().any(|c| c.action == Some(Act::Shelf) && c.text == active.1));
     let action = d.tap(|c| c.text == "New page").unwrap();
     let tag = frame_for(d.life, 1200, 772).0;
     paint(d.life, tag, false);
@@ -349,3 +351,42 @@ fn tab_plus_still_shows_its_own_new_section() {
     assert_eq!(d.tap(|c| c.text == "New page"), Some(A::NewPageIn { section }));
     quit(life, owner);
 }
+
+impl Desk<'_> {
+    fn commit(&mut self, action: A) -> nightink::library::LibraryReceipt {
+        let g = self.browser.geometry(Metrics::new(96), self.width, 880, false).unwrap();
+        let tag = frame_for(self.life, g.canvas.w as u32, g.canvas.h as u32).0;
+        paint(self.life, tag, false);
+        let b = &mut self.browser;
+        b.creating_section = b.from_tab_plus(&action);
+        b.new_page_pending = matches!(action, A::NewPage | A::NewPageIn { .. });
+        b.section_pending = b.destination(&action);
+        self.life.transport().try_library_action(b.revision, tag.generation, action).unwrap();
+        b.retire_list();
+        let update = owner_list_reply(self.life);
+        let version = self.life.transport().library_version().unwrap().clone();
+        let scope = self.life.transport().scope().unwrap();
+        let changed = Some(scope) != self.life.scope();
+        if changed {
+            assert!(self.life.change_scope(scope, self.life.viewport()));
+        }
+        if changed || version.revision != b.revision {
+            b.follow(version, changed);
+        }
+        b.new_page_pending = false;
+        let crate::demo_lifecycle::control_list::ListReply::Action(result) =
+            b.list.receive(b.query(), b.revision, update)
+        else {
+            panic!("expected action")
+        };
+        b.finish_form_action(&result);
+        let bridge::LibraryResult::Action(r) = result else { panic!("missing owner receipt") };
+        r.unwrap()
+    }
+}
+
+#[path = "shelf.rs"]
+mod shelf;
+
+#[path = "interaction.rs"]
+mod interaction;

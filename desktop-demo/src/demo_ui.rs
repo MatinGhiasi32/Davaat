@@ -11,7 +11,12 @@ use nightink::library::{LibraryAction, LibraryError, LibraryKind, LibraryRow, Li
 use nightink::model::{ Id, Lines, Look, PenKind};
 
 pub(crate) mod browser;
+pub(crate) mod interaction;
 pub(crate) mod paint;
+pub(crate) mod shelf;
+mod shelf_paint;
+mod shelf_rows;
+mod row_actions;
 mod preset;
 mod band;
 pub(crate) mod pages;
@@ -82,7 +87,7 @@ impl Geometry {
         Self::with_list(metrics, width, height, strip, true)
     }
     pub(crate) fn fits_lists(metrics: Metrics, width: i32, height: i32) -> bool {
-        width >= metrics.px(584) && height >= metrics.px(320)
+        width >= metrics.px(480) && height >= metrics.px(530)
     }
     pub(crate) fn with_list(metrics: Metrics, width: i32, height: i32, strip: bool, listed: bool) -> Option<Self> {
         if width < metrics.min_client().0 || height < metrics.px(180) { return None; }
@@ -126,13 +131,19 @@ impl Geometry {
     }
 }
 
+// These only change the visible slice of a list, never the active item.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Part { Pages { offset: usize, first: usize }, Shelf(usize), Window(LibraryKind, usize), BinPrev, BinNext }
+
 #[derive(Clone, PartialEq)]
 pub(crate) enum Act {
     History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
-    ToggleList, ReturnToPages, Sections(Id), Section(Id), NewSection(Id),
-    PagePart { offset: usize, first: usize },
+    ToggleList, ReturnToPages, Sections(Id), Section(Id, Option<Id>), NewSection(Id),
+    Shelf, ShelfBook(LibraryRow), ShelfDots(LibraryRow), ShelfBin, NewBook, NamedPage(Id), Utilities,
+    PagePart(Part), Put(Option<Id>, Placement),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow), OpenPageMenu(LibraryRow), Page(LibraryAction),
-    New, Rename, Delete, Restore(Id), Move, Place(Placement), Indent, Outdent, Cancel, Confirm,
+    New, Rename, Delete, Restore(Id), Move, Place(Placement),
+    Indent, Outdent, Cancel, Confirm,
     Eraser, Lasso, CopyInk, CutInk, PasteInk, DeleteInk,
     Pen(usize), EditPen, Preset(preset::Edit), SetPdfMode(ExportMode), ExportPdf(Option<Id>), PanelPage(usize),
 }
@@ -218,21 +229,35 @@ impl Act {
         if matches!(self, Self::Jump(_) | Self::ExportPdf(_)) { current } else { Status::default() }
     }
 }
-pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), Pen(PenPalette), Delete(Id) }
+pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id) }
 pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, preset_id: u64 }
 
 impl Form {
+    fn target(&self) -> paint::Target {
+        use paint::Target;
+        match self.kind {
+            FormKind::New(kind, parent) => Target::Create(kind, parent),
+            FormKind::TabSection(book) => Target::TabSection(book),
+            FormKind::Rename(id) | FormKind::ReplaceClipped(id) => Target::Rename(id),
+            FormKind::Delete(id) => Target::Delete(id),
+            FormKind::Pen(_) => Target::Palette,
+        }
+    }
+    pub(super) fn ready(&self) -> bool {
+        !matches!(self.kind, FormKind::ReplaceClipped(_)) || !self.text.is_empty()
+    }
     pub(crate) fn new(kind: FormKind, text: &str) -> Self {
         Self { kind, text: text.encode_utf16().take(nightink::library::MAX_LIBRARY_NAME_BYTES).collect(), preset_id: 0 }
     }
     pub(crate) fn confirm(&self) -> Result<LibraryAction, &'static str> {
+        if !self.ready() {return Err("Type a replacement name first");}
         let name = || String::from_utf16(&self.text).map_err(|_| "Text is not valid Unicode");
         Ok(match self.kind {
             FormKind::New(kind, parent) => LibraryAction::Create { kind, parent, name: name()?, placement: Placement::End },
             FormKind::TabSection(book) => LibraryAction::Create {
                 kind: LibraryKind::Section, parent: Some(book), name: name()?, placement: Placement::End,
             },
-            FormKind::Rename(id) => LibraryAction::Rename { id, name: name()? },
+            FormKind::Rename(id) | FormKind::ReplaceClipped(id) => LibraryAction::Rename { id, name: name()? },
             FormKind::Delete(id) => LibraryAction::SoftDelete { id },
             FormKind::Pen(ref pens) => LibraryAction::SetPens { pens: pens.clone() },
         })
@@ -253,7 +278,7 @@ impl Role {
 #[derive(Clone, Copy, PartialEq)]
 enum Intent {
     PageStep(bool), ListStep(bool), Width(bool), Channel(usize, i8), MovePreset(bool),
-    Recolour(usize, [u8; 3]), New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), Delete(Id),
+    Recolour(usize, [u8; 3]),
 }
 
 #[derive(PartialEq)]
@@ -264,6 +289,14 @@ pub(crate) struct CellPaint {
     pub role: Role, pub selected: bool, pub divider_after: bool,
 }
 impl CellPaint {
+    // Dispatch IDs, preset steps and other command targets are not paint.
+    // The painter only inspects the action variant (or its absence).
+    fn same_picture(&self, other: &Self) -> bool {
+        self.rect == other.rect && self.role == other.role && self.nav == other.nav && self.art == other.art
+            && self.selected == other.selected && self.divider_after == other.divider_after
+            && self.swatch == other.swatch && self.text == other.text
+            && self.action.as_ref().map(std::mem::discriminant) == other.action.as_ref().map(std::mem::discriminant)
+    }
     pub(crate) fn swatch_rim(&self) -> bool {
         let color = match self.swatch {
             Some(Swatch::Tile(c)) if self.action.is_some() && !self.selected => c,
@@ -274,7 +307,7 @@ impl CellPaint {
     // The existing loss gate remains authoritative. Never dim for ordinary save barriers.
     pub(crate) fn disabled(&self, loss: bool) -> bool {
         matches!(self.role, Role::Disabled | Role::DisabledName)
-            || (loss && self.action.is_some() && self.role != Role::Loss)
+            || (loss && self.role != Role::Loss && (self.action.is_some() || matches!(self.nav,Some(Nav::Shelf(_)))))
     }
 }
 #[derive(PartialEq)]
@@ -324,7 +357,7 @@ impl Row {
             Some(Act::Pen(_)) => Role::Pen,
             Some(Act::History(History::Undo | History::Redo) | Act::Eraser | Act::Lasso | Act::TogglePanel
                 | Act::CopyInk | Act::CutInk | Act::PasteInk | Act::DeleteInk | Act::Confirm | Act::Restore(_)
-                | Act::Place(_) | Act::Preset(_)) => Role::Button,
+                | Act::Place(..) | Act::Preset(_)) => Role::Button,
             _ => Role::Quiet,
         };
         let cell = self.label(left, right, text, role);
@@ -377,9 +410,9 @@ pub(crate) struct Panel<'a> {
     pub status: &'a str,
     pub form: Option<&'a Form>,
     pub trash: bool,
-    pub can_create: bool,
+    pub create: Option<(LibraryKind, Option<Id>)>,
     pub prior_items: bool,
-    pub moving: bool,
+    pub moving: Option<(Id, Option<Id>)>,
     pub moving_here: bool,
     pub selected: Option<&'a LibraryRow>,
 }
@@ -395,6 +428,10 @@ impl Panel<'_> {
     }
 
     pub(crate) fn browser_scene(self, geometry: Geometry, panel_page: usize, warning: bool, widths:&pages::Widths, listed_section: Option<Id>) -> Chrome {
+        self.utility_scene(geometry,panel_page,warning,widths,listed_section,false)
+    }
+
+    fn utility_scene(self,geometry:Geometry,panel_page:usize,warning:bool,widths:&pages::Widths,listed_section:Option<Id>,tools:bool)->Chrome {
         let m = geometry.metrics;
         let mut out = Chrome { targets: Default::default(), section_line: None, geometry, cells: Vec::new(), has_bitmap: self.palette.is_some() };
         // The loss acknowledgement must be the first cell, including on a hidden band.
@@ -410,7 +447,7 @@ impl Panel<'_> {
         } else {
             let compact = self.band(&mut out);
             if geometry.strip { return out; }
-            let rows = self.browser_rows(compact, listed_section);
+            let rows = if tools {self.tools_rows(compact,listed_section)} else {self.browser_rows(compact, listed_section)};
             if menu { menu_rows(rows) } else { rows }
         };
         let panel = geometry.panel;
@@ -452,6 +489,11 @@ impl Panel<'_> {
             out.push(panel.x, pager_y, pager);
         }
         out.targets.preset = self.form.map_or(0, |f| f.preset_id);
+        out.targets.form = self.form.map(Form::target);
+        out.targets.selected = self.selected.map(|row| row.id);
+        out.targets.moving = self.moving.map(|(id, _)| id);
+        out.targets.parent = self.moving.and_then(|(_, parent)| parent).or_else(|| self.create.and_then(|(_, p)| p));
+        if self.trash { out.targets.bin(self.snapshot, self.palette.is_none()); }
         out
     }
 
@@ -460,12 +502,12 @@ impl Panel<'_> {
         let pageless = controls_only && self.unavailable.is_none();
         let collection = self.selected.filter(|row| row.kind != LibraryKind::Page);
         let mut rows = Vec::new();
-        if self.position.is_some() && !controls_only && !self.moving {
+        if self.position.is_some() && !controls_only && self.moving.is_none() {
             let mut back = Row::new(BUTTON_H);
             back.put(8, 232, "Back to pages", Some(Act::ReturnToPages));
             rows.push(back);
         }
-        if let Some(p) = self.position.filter(|_| !controls_only && !self.moving) {
+        if let Some(p) = self.position.filter(|_| !controls_only && self.moving.is_none()) {
             let mut quick = Row::new(44);
             // Bind the destination into the painted action. Never fall back to the
             // open paper while a different section is waiting for its own list.
@@ -487,7 +529,7 @@ impl Panel<'_> {
         if let Some(snapshot) = self.snapshot {
             if snapshot.rows.is_empty() {
                 rows.push(Row::info(if self.trash { "Recycle bin is empty" }
-                    else if self.can_create { "Empty — choose New" } else { "Empty" }));
+                    else if self.create.is_some() { "Empty" } else { "Empty" }));
             }
             for row in snapshot.rows.iter().take(ROWS) {
                 let mut line = Row::new(44);
@@ -497,14 +539,14 @@ impl Panel<'_> {
                     line.label(left, 152, format!("{:?}: {title}", row.kind), Role::Name);
                     line.put(156, 232, "Recover", (self.unavailable.is_none() && row.deleted.is_some()).then_some(Act::Restore(row.id)));
                 } else {
-                    let can_open = row.kind != LibraryKind::Page || (!pageless && !self.moving
+                    let can_open = row.kind != LibraryKind::Page || (!pageless && self.moving.is_none()
                         && (!controls_only || snapshot.page != Some(row.id)));
                     let name = line.put(left, if controls_only { 232 } else { 152 }, title, can_open.then(|| Act::Open(row.clone())));
                     if !can_open { name.role = Role::DisabledName; }
                     name.selected = can_open && snapshot.page == Some(row.id);
                     if !controls_only {
                         if self.moving_here {
-                            line.put(156, 232, "Before", Some(Act::Place(Placement::Before(row.id))));
+                            line.put(156, 232, "Before", self.moving.map(|_| Act::Place(Placement::Before(row.id))));
                         } else {
                             let picked = self.selected.is_some_and(|s| s.id == row.id);
                             line.put(156, 232, if picked { "Selected" } else { "Manage" }, Some(Act::Pick(row.clone()))).selected = picked;
@@ -524,10 +566,10 @@ impl Panel<'_> {
         // Keep the old utilities behind More while viewing the open page list.
         // Pick keeps its actions visible with the managed item.
         browse.break_before = self.title.is_empty() && self.position.is_some()
-            && self.palette.is_some() && !self.moving && !self.trash;
+            && self.palette.is_some() && self.moving.is_none() && !self.trash;
         browse.put(8, 122, "Notebooks", Some(Act::Books));
         browse.put(126, 174, "Up", Some(Act::Up));
-        browse.put(178, 232, "New", self.can_create.then_some(Act::New));
+        browse.put(178, 232, "New", self.create.map(|_| Act::New));
         rows.push(browse);
         let mut bin = Row::new(BUTTON_H);
         bin.put(8, 118, "Recycle bin", Some(Act::Trash));
@@ -536,7 +578,7 @@ impl Panel<'_> {
         let Some(palette) = self.palette else {
             if let Some(why) = self.unavailable {
                 rows.push(Row::message(why, Role::Warning));
-                rows.push(Row::info(if self.can_create { "Choose New for a blank page" } else { "Scroll or open another page" }));
+                rows.push(Row::info(if self.create.is_some() { "Choose New for a blank page" } else { "Scroll or open another page" }));
                 rows.push(Row::info("Ink and Undo need a visible page"));
             } else {
                 rows.push(Row::info("Recover a page from Recycle bin"));
@@ -544,6 +586,37 @@ impl Panel<'_> {
             }
             return rows;
         };
+        self.append_tools(&mut rows,compact,palette,collection);
+        rows
+    }
+
+    // Until the paper and pen columns land, More keeps the existing tools,
+    // including the clipboard on a narrow client. No duplicate library menu.
+    fn tools_rows(&self,compact:bool,listed_section:Option<Id>)->Vec<Row> {
+        let mut back=Row::new(BUTTON_H);
+        back.put(8,232,"Back to pages",Some(Act::ReturnToPages));
+        let mut edit=Row::new(BUTTON_H);
+        edit.put(8,232,"Edit preset",Some(Act::EditPen));
+        let mut rows=vec![back,edit];
+        if let Some(id)=listed_section {
+            let mut add=Row::new(BUTTON_H);
+            let section=&self.position.unwrap().section.1;
+            add.put(8,232,format!("New page in {section}"),Some(Act::NamedPage(id)));
+            rows.push(add);
+        }
+        self.append_tools(&mut rows,compact,self.palette.unwrap(),None);
+        if let Some(p)=self.position {
+            for (name,item) in [("Export section",&p.section),("Export notebook",&p.notebook)] {
+                if item.1.is_empty() {continue;}
+                let mut row=Row::new(BUTTON_H);
+                row.put(8,232,format!("{name}: {}",item.1),(!self.ink_selected).then_some(Act::ExportPdf(Some(item.0))));
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    fn append_tools(&self,rows:&mut Vec<Row>,compact:bool,palette:&PenPalette,collection:Option<&LibraryRow>){
         let mut jumps = Row::new(BUTTON_H);
         jumps.divider = true;
         jumps.put(8, 58, "Top", Some(Act::Jump(Jump::Top)));
@@ -598,11 +671,10 @@ impl Panel<'_> {
                 rows.push(row);
             }
         }
-        rows
     }
 
     fn management_rows(&self, rows: &mut Vec<Row>) {
-        if self.moving {
+        if self.moving.is_some() {
             let mut row = Row::new(BUTTON_H);
             row.put(8, 130, "Move here at end", self.moving_here.then_some(Act::Place(Placement::End)));
             row.put(134, 232, "Cancel move", Some(Act::Cancel));
@@ -626,21 +698,13 @@ impl Panel<'_> {
     }
 
     fn form_rows(form: &Form) -> Vec<Row> {
-        let hint = if matches!(form.kind, FormKind::Delete(_)) {
-            "Recycle item and contents?"
-        } else { "Type a name on the keyboard" };
-        let mut rows = vec![Row::info(hint)];
-        if !matches!(form.kind, FormKind::Delete(_)) { rows.push(Row::info(String::from_utf16_lossy(&form.text))); }
+        let delete = matches!(form.kind, FormKind::Delete(_));
+        let mut rows = vec![];
+        if !delete { rows.push(Row::info("Type a name on the keyboard")); }
+        rows.push(Row::message(String::from_utf16_lossy(&form.text), Role::Name));
         let mut buttons = Row::new(BUTTON_H);
-        let confirm = buttons.put(8, 110, "Confirm", Some(Act::Confirm));
-        confirm.intent = Some(match form.kind {
-            FormKind::Delete(id) => Intent::Delete(id),
-            FormKind::New(kind, parent) => Intent::New(kind, parent),
-            FormKind::TabSection(book) => Intent::TabSection(book),
-            FormKind::Rename(id) => Intent::Rename(id),
-            FormKind::Pen(_) => unreachable!("separate preset editor"),
-        });
-        buttons.put(116, 218, "Cancel", Some(Act::Cancel));
+        buttons.put(8, 110, if delete { "Delete" } else { "Confirm" }, form.ready().then_some(Act::Confirm));
+        buttons.put(116, 218, if delete { "Keep" } else { "Cancel" }, Some(Act::Cancel));
         rows.push(buttons);
         rows
     }
@@ -687,7 +751,7 @@ mod tests {
             pdf_mode: ExportMode::default(),
             position: None, title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
-            can_create: true, prior_items: true, moving: false, moving_here: false, selected: Some(&s.rows[1]),
+            create: Some((LibraryKind::Page, Some(23))), prior_items: true, moving: None, moving_here: false, selected: s.rows.get(1),
         }
     }
 
@@ -1204,7 +1268,7 @@ mod tests {
             }
             let (moving, _) = actions(|i| {
                 let mut panel = normal(&snap);
-                panel.moving = true;
+                panel.moving = Some((2, Some(23)));
                 panel.moving_here = true;
                 panel.scene(geometry, i)
             });
@@ -1501,6 +1565,8 @@ mod tests {
                 if matches!(form.kind, FormKind::Pen(_)) {
                     assert!(controls.contains("Done") && controls.contains("Cancel"));
                     assert!(!controls.contains("Add") && !controls.contains("Right"));
+                } else if matches!(form.kind, FormKind::Delete(_)) {
+                    assert_eq!(controls, ["Delete".to_owned(), "Keep".to_owned()].into());
                 } else {
                     assert_eq!(controls, ["Cancel".to_owned(), "Confirm".to_owned()].into());
                 }
@@ -1509,7 +1575,7 @@ mod tests {
                 let mut panel = normal(&snap);
                 panel.palette = None;
                 panel.trash = true;
-                panel.can_create = false;
+                panel.create = None;
                 panel.scene(geometry, i)
             });
             assert!(!recovery.contains("Export PDF"));

@@ -20,7 +20,8 @@ pub(crate) struct Browser {
     pub(crate) querying_lists: bool, // One outstanding route until its exact keyed reply is drained.
     pub(crate) widths: Widths,
     pub(crate) measured: Option<Metrics>,
-    first: Option<usize>,
+    pub(crate) shelf: shelf::Shelf,
+    pub(super) first: Option<usize>,
     pub(crate) listed: Option<bool>,
     pub(crate) browsing: bool,
     pub(crate) section_pending: Option<Id>,
@@ -36,10 +37,21 @@ pub(crate) struct Browser {
     pub(crate) query_status: Status,
 }
 impl Browser {
+    pub(crate) fn destination(&self, action: &LibraryAction) -> Option<Id> {
+        match *action {
+            LibraryAction::SelectSection { id, .. } | LibraryAction::NewPageIn { section: id } => Some(id),
+            LibraryAction::Create { kind: LibraryKind::Page, parent, .. }
+                if self.shelf.creating == Some(LibraryKind::Page) =>
+            {
+                parent
+            }
+            _ => None,
+        }
+    }
     pub(crate) fn from_tab_plus(&self, action: &LibraryAction) -> bool {
         // The narrow utility browser is not a tab, even when browsing is false.
         let Some(Form { kind: FormKind::TabSection(book), .. }) = &self.form else { return false };
-        self.position.as_ref().is_some_and(|p| p.notebook.0 == *book)
+        self.book() == Some(*book)
             && matches!(action, LibraryAction::Create { kind: LibraryKind::Section, parent: Some(id), .. } if id == book)
     }
 
@@ -48,15 +60,35 @@ impl Browser {
         let new_section = std::mem::take(&mut self.creating_section);
         if let LibraryResult::Action(Ok(receipt)) = result {
             self.leave_form();
+            if self.shelf.creating.take() == Some(LibraryKind::Notebook) {
+                if let Some(book) = receipt.created {
+                    self.shelf.book = Some(book);
+                    self.lists.reveal(LibraryKind::Notebook, book);
+                    self.lists.show_notebook(book);
+                }
+            }
+            self.shelf.picked = None;
+            self.shelf.moving = None;
+            if self.shelf.close_after_edit {
+                self.close_shelf();
+            }
+            self.shelf.close_after_edit = false;
             // Selecting an empty section leaves the old page, line and tab active.
             if let Some(id) = if new_section { receipt.created } else { section } {
+                if new_section || self.lists.rows(LibraryKind::Section).is_none() {
+                    self.lists.reveal(LibraryKind::Section, id);
+                }
                 self.show_section(id);
             }
         }
     }
 
     pub(crate) fn normal(&self) -> bool {
-        !self.browsing && self.position.is_some() && self.form.is_none() && self.moving.is_none() && !self.trash
+        !self.browsing
+            && self.position.is_some()
+            && (self.form.is_none() || self.shelf.editing())
+            && self.moving.is_none()
+            && (!self.trash || self.shelf.bin)
     }
     pub(crate) fn show_section(&mut self, id: Id) {
         self.first = None;
@@ -93,7 +125,10 @@ impl Browser {
     }
     pub(crate) fn query(&self) -> LibraryQuery {
         if self.trash {
-            LibraryQuery::Trash { offset: self.offset, limit: ROWS }
+            LibraryQuery::Trash {
+                offset: self.offset,
+                limit: if self.shelf.bin { nightink::library::MAX_LIBRARY_ROWS } else { ROWS },
+            }
         } else {
             LibraryQuery::Children { parent: self.parent(), offset: self.offset, limit: ROWS }
         }
@@ -110,6 +145,13 @@ impl Browser {
     }
     fn moving_here(&self) -> bool {
         !self.trash && self.moving.as_ref().is_some_and(|r| r.kind == self.kind())
+    }
+    pub(super) fn rename(&mut self, row: &LibraryRow) {
+        if row.name_truncated {
+            self.form(FormKind::ReplaceClipped(row.id), "");
+        } else {
+            self.form(FormKind::Rename(row.id), &row.name);
+        }
     }
     pub(crate) fn form(&mut self, kind: FormKind, text: &str) {
         self.panel_page = 0;
@@ -139,7 +181,11 @@ impl Browser {
         } else {
             None
         };
-        let can_create = if controls_only { controls_create.is_some() } else { !self.trash && self.moving.is_none() };
+        let create = if controls_only {
+            controls_create.map(|(kind, parent)| (kind, Some(parent)))
+        } else {
+            (!self.trash && self.moving.is_none()).then(|| (self.kind(), self.parent()))
+        };
         let title = if self.trash {
             "Recycle bin".into()
         } else {
@@ -160,7 +206,7 @@ impl Browser {
             self.status
         };
         let (text, warning) = status.panel();
-        let panel = Panel {
+        let mut panel = Panel {
             position: self.position.as_ref(),
             eraser,
             lasso,
@@ -175,20 +221,67 @@ impl Browser {
             status: text,
             form,
             trash: self.trash,
-            can_create,
+            create,
             prior_items: self.offset != 0,
-            moving: self.moving.is_some(),
+            moving: self.moving.as_ref().map(|r| (r.id, self.parent())),
             moving_here: self.moving_here(),
             selected: self.selected.as_ref().filter(|row| self.list.snapshot().is_some_and(|s| s.rows.contains(row))),
         };
+        if let Some(row) = panel.selected {
+            panel.title = pages::name(row);
+        }
         let mut scene = if !controls_only
             && self.normal()
             && Geometry::fits_lists(geometry.metrics, geometry.client().w, geometry.client().h)
         {
-            panel.notebook(geometry, &Lists::from_owner(&self.lists), &self.widths, self.first, warning)
+            if self.shelf.tools {
+                let section = self.listed_section();
+                let mut shown = self.position.clone().unwrap();
+                if let Some(book) = self
+                    .lists
+                    .rows(LibraryKind::Notebook)
+                    .and_then(|b| b.snapshot.rows.iter().find(|r| Some(r.id) == self.book()))
+                {
+                    shown.notebook = (book.id, pages::name(book));
+                }
+                if let Some(row) = section {
+                    shown.section = (row.id, pages::name(row));
+                } else {
+                    shown.section.1.clear();
+                }
+                panel.position = Some(&shown);
+                panel.utility_scene(geometry, self.panel_page, warning, &self.widths, section.map(|r| r.id), true)
+            } else {
+                panel.workspace(
+                    geometry,
+                    &Lists::from_owner(&self.lists),
+                    &self.widths,
+                    self.first,
+                    warning,
+                    &self.shelf,
+                )
+            }
         } else {
-            let section = if !self.trash && self.kind() == LibraryKind::Page { self.parent() } else { None };
-            panel.browser_scene(geometry, self.panel_page, warning, &self.widths, section)
+            // Preserve a shelf move through compact fallback. The destination
+            // lists no longer fit, so expose only the source and dismissal.
+            if let Some(source) = self.shelf.moving.as_ref().filter(|_| !controls_only) {
+                let mut out = Chrome {
+                    targets: Default::default(),
+                    section_line: None,
+                    geometry,
+                    cells: vec![],
+                    has_bitmap: true,
+                };
+                panel.context(&mut out, warning, 0, &self.widths);
+                let row = Box2 { h: geometry.metrics.px(44), ..geometry.panel };
+                out.nav(row, format!("Moving “{}”", pages::name(source)), Nav::Menu, None, false);
+                out.nav(Box2 { y: row.y + row.h, ..row }, "Cancel move", Nav::Menu, self.dismissal(), false);
+                out.targets.moving = Some(source.id);
+                out
+            } else {
+                let section = if !self.trash && self.kind() == LibraryKind::Page { self.parent() } else { None };
+                panel.browser_scene(geometry, self.panel_page, warning, &self.widths, section)
+            }
         };
         // Freeze the operation context with this scene. The paint callback must
         // never consult a later selection, activation or browser window.
@@ -199,10 +292,8 @@ impl Browser {
             ids
         });
         scene.targets.section = self.position.as_ref().map(|p| p.section.0);
-        scene.targets.parent = self.parent();
+        scene.targets.parent = controls_create.map(|(_, parent)| parent).or_else(|| self.parent());
         scene.targets.trash = self.trash;
-        scene.targets.selected = self.selected.as_ref().map(|r| r.id);
-        scene.targets.moving = self.moving.as_ref().map(|r| r.id);
         scene.targets.pen = palette.map(|p| p.selected());
         scene
     }
@@ -211,9 +302,25 @@ impl Browser {
         let follow = changed_scope || self.revision == 0 || self.new_page_pending;
         self.scope = Some(version.scope);
         self.lists.follow(&version);
+        self.shelf.first = None;
+        if self.position.as_ref().map(|p| p.section.0) != version.position.as_ref().map(|p| p.section.0) {
+            self.shelf.active_color = None;
+        }
+        self.shelf.picked = None;
+        self.shelf.moving = None;
+        if follow || self.shelf.creating.is_none() && self.section_pending.is_none() {
+            self.shelf.book = None;
+        }
+        if let Some(book) = self.shelf.book {
+            self.lists.reveal(LibraryKind::Notebook, book);
+            self.lists.show_notebook(book);
+        }
         self.first = None;
         self.measured = None;
         if follow {
+            if self.shelf.bin {
+                self.close_shelf();
+            }
             self.browsing = false;
         }
         self.revision = version.revision;
@@ -231,6 +338,9 @@ impl Browser {
     }
 
     pub(crate) fn toggle_strip(&mut self) {
+        self.close_shelf();
+        self.shelf.close_row();
+        self.shelf.tools = false;
         self.strip = !self.strip;
         self.prefer_strip = self.strip;
         if !self.strip && self.normal() {
@@ -241,7 +351,12 @@ impl Browser {
     fn pick(&mut self, row: LibraryRow) {
         self.browsing = true;
         self.selected = Some(row);
-        self.status = Status::Info("Choose an action for this item");
+        self.status = Status::default();
+    }
+
+    pub(crate) fn dismissal(&self) -> Option<Act> {
+        (self.form.is_some() || self.shelf.editing() || self.shelf.moving.is_some() || self.moving.is_some())
+            .then_some(Act::Cancel)
     }
 
     // Only the shell submits the resulting action, under its current paint and owner guards.
@@ -251,9 +366,40 @@ impl Browser {
         controls_only: bool,
         controls_create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
+        if matches!(action, Act::Rename | Act::Move | Act::Delete | Act::Indent | Act::Outdent) {
+            if self.form.is_some() {
+                return None;
+            }
+            if !self.shelf.editing() {
+                self.selected.as_ref().filter(|r| self.list.snapshot().is_some_and(|s| s.rows.contains(r)))?;
+            }
+        }
+        if matches!(
+            action,
+            Act::Shelf
+                | Act::ShelfBook(_)
+                | Act::ShelfDots(_)
+                | Act::ShelfBin
+                | Act::PagePart(Part::Shelf(_) | Part::Window(..))
+                | Act::NewSection(_)
+                | Act::NamedPage(_)
+                | Act::NewBook
+                | Act::Utilities
+                | Act::OpenPageMenu(_)
+                | Act::Sections(_)
+                | Act::Put(..)
+        ) || (self.shelf.editing() || self.shelf.moving.is_some())
+            && matches!(
+                action,
+                Act::Rename | Act::Move | Act::Delete | Act::Indent | Act::Outdent | Act::Cancel | Act::Confirm
+            )
+        {
+            return self.inline_action(action);
+        }
         let mut mutation = None;
         match action {
             Act::ReturnToPages => {
+                self.shelf.tools = false;
                 self.browsing = false;
                 self.trash = false;
                 self.follow_page_part();
@@ -264,16 +410,33 @@ impl Browser {
                     self.panel_page = crate::demo_ui::FOLLOW_PAGE;
                 }
             }
-            Act::Sections(id) => {
-                let Some(p) = self.position.as_ref().filter(|p| p.notebook.0 == id) else { return None };
-                self.chain = vec![p.notebook.clone()];
-                self.browsing = true;
-                self.clear_list(0);
-                self.panel_page = 0;
+            Act::Section(id, preferred) => {
+                if Lists::from_owner(&self.lists).section(id, self.shelf.moving.is_some()) != action {
+                    return None;
+                }
+                if !self
+                    .lists
+                    .rows(LibraryKind::Section)?
+                    .snapshot
+                    .rows
+                    .iter()
+                    .any(|r| r.id == id && r.parent == self.book() && r.deleted.is_none())
+                {
+                    return None;
+                }
+                if self.shelf.bin {
+                    self.close_shelf();
+                }
+                self.shelf.picked = None;
+                self.shelf.first = None;
+                if self.shelf.moving.is_some() {
+                    self.show_section(id);
+                } else {
+                    mutation = Some(LibraryAction::SelectSection { id, preferred });
+                }
             }
-            Act::Section(id) => mutation = Some(self.lists.section_action(id)),
-            Act::NewSection(id) => self.form(FormKind::TabSection(id), ""),
-            Act::PagePart { offset, first } => {
+            Act::PagePart(Part::Pages { offset, first }) => {
+                self.shelf.picked = None;
                 if self.lists.rows(LibraryKind::Page).is_none_or(|rows| rows.offset != offset) {
                     self.lists.show_part(LibraryKind::Page, offset);
                 }
@@ -297,8 +460,16 @@ impl Browser {
                 self.clear_list(0);
                 self.panel_page = 0;
             }
-            Act::Prev => self.clear_list(self.offset.saturating_sub(ROWS)),
-            Act::Next => {
+            Act::Prev | Act::PagePart(Part::BinPrev) => {
+                self.shelf.first = None;
+                self.clear_list(self.offset.saturating_sub(if self.shelf.bin {
+                    nightink::library::MAX_LIBRARY_ROWS
+                } else {
+                    ROWS
+                }));
+            }
+            Act::Next | Act::PagePart(Part::BinNext) => {
+                self.shelf.first = None;
                 if let Some(offset) = self.list.snapshot().and_then(|s| s.next_offset) {
                     self.clear_list(offset);
                 }
@@ -313,14 +484,6 @@ impl Browser {
                 self.panel_page = 0;
             }
             Act::Open(_) => return None,
-            Act::OpenPageMenu(row) => {
-                // Only the dots on the open notebook page enter its utility window.
-                let (chain, offset) = page_list(self.position.as_ref()?);
-                self.chain = chain;
-                self.clear_list(offset);
-                self.panel_page = 0;
-                self.pick(row);
-            }
             Act::Pick(row) => {
                 // Manage belongs to the displayed utility window, even on a narrow
                 // client where we entered that window automatically, without Books.
@@ -334,19 +497,24 @@ impl Browser {
                 } else {
                     (self.kind(), self.parent())
                 };
-                self.form(FormKind::New(kind, parent), "");
+                if !self.trash && self.moving.is_none() {
+                    self.form(FormKind::New(kind, parent), "");
+                }
             }
             Act::Rename => {
                 if let Some(row) = self.selected.clone() {
-                    self.form(FormKind::Rename(row.id), if row.name_truncated { "" } else { &row.name });
+                    self.rename(&row);
                 }
             }
             Act::Delete => {
                 if let Some(row) = self.selected.as_ref() {
-                    self.form(FormKind::Delete(row.id), "");
+                    self.form(FormKind::Delete(row.id), &pages::name(row));
                 }
             }
             Act::Restore(id) => {
+                if !self.trash || !self.list.snapshot()?.rows.iter().any(|r| r.id == id && r.deleted.is_some()) {
+                    return None;
+                }
                 mutation =
                     Some(if controls_only { LibraryAction::Restore { id } } else { LibraryAction::RestoreGroup { id } })
             }
@@ -365,8 +533,9 @@ impl Browser {
                 self.status = Status::Info("Browse to a destination, then choose Before or End");
             }
             Act::Place(placement) => {
-                if let Some(row) = self.moving.as_ref() {
-                    mutation = Some(LibraryAction::Move { id: row.id, parent: self.parent(), placement });
+                if self.moving_here() {
+                    mutation =
+                        Some(LibraryAction::Move { id: self.moving.as_ref()?.id, parent: self.parent(), placement });
                 }
             }
             Act::Cancel => {

@@ -91,7 +91,7 @@ impl<P: DesktopPort> Shell<P> {
             || self.life.shown() != Some(frame.tag.generation) || self.controls_only()
         { return None; }
         let canvas = frame.canvas;
-        Some((canvas, Limits::new(canvas.w, canvas.h, self.normal_scale)))
+        Some((canvas, Limits::new(canvas.w, canvas.h, self.normal_scale).with_shelf(canvas.x)))
     }
 
     pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe) {
@@ -237,12 +237,13 @@ impl<P: DesktopPort> Shell<P> {
         let key = GuideKey { view: visible, tag };
         CB.with(|cb| {
             cb.bitmap.borrow_mut().publish_prepared();
-            if let Some((r, _)) = self.life.selection_box(self.pt_per_dip()) {
+            let outline = self.life.selection_box(self.pt_per_dip()).map(|(r, _)| r);
+            if let Some(r) = outline {
                 cb.bitmap.borrow_mut().selection_box(target, r, self.px_per_dip());
             }
             cb.guides.stage(key, rows, awaiting);
             cb.front.set(Some(Frame { tag, preview: false, authoritative: true, canvas,
-                controls_only: false, guide_key: Some(key) }));
+                controls_only: false, guide_key: Some(key), outline }));
         });
         self.copy_sharp(hwnd, tag, canvas, Some((wait, raster_time)));
     }

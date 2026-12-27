@@ -28,7 +28,9 @@ enum Lease {
 #[derive(Clone, Copy)]
 enum Work {
     Idle,
-    InkWaiting { token: Token, frame: FrameTag }, // only behind the one speculative snapshot
+    // A Down may keep the exact displayed frame behind one speculative view
+    // or a pure list read. The keyed read still owns the mailbox until drained.
+    InkWaiting { token: Token, frame: FrameTag, read: Option<LibraryKey> },
     Library { key: LibraryKey, action: bool },
     PageEdit { key: HistoryKey, adopted: bool },
     Ink {
@@ -134,22 +136,32 @@ impl BridgePort {
             .ok_or(Error::Allocation)?
     }
     fn available(&self, generation: u64) -> Option<FrameTag> {
+        if !matches!(self.work, Work::Idle) { return None; }
+        self.presented_frame(generation)
+    }
+    fn presented_frame(&self, generation: u64) -> Option<FrameTag> {
         let (visible, actual, FrameState::Ready) = self.frame? else {
             return None;
         };
         (!self.failed
             && visible.generation == generation
-            && self.presented == Some(actual)
-            && matches!(self.work, Work::Idle))
+            && self.presented == Some(actual))
         .then_some(actual)
+    }
+    fn reading_frame(&self, generation: u64) -> Option<(LibraryKey, FrameTag)> {
+        let Work::Library { key, action: false } = self.work else { return None };
+        let frame = self.presented_frame(generation)?;
+        (self.recovery_scene.is_none() && self.library_reply.is_none()
+            && self.bridge.frame()?.tag == frame && key.scope == frame.scope.into())
+            .then_some((key, frame))
     }
     fn ready_page_frame(&self, wanted: Visible) -> Option<&nightink::demo_bridge::Frame> {
         let (actual, tag, FrameState::Ready) = self.frame? else { return None };
         if self.failed || actual != wanted || self.scope != Some(wanted.scope) { return None; }
         self.bridge.frame().filter(|frame| frame.tag == tag)
     }
-    fn retry_navigation_reservation(&mut self) {
-        let Work::InkWaiting { token, frame } = self.work else { return };
+    fn retry_reservation(&mut self) {
+        let Work::InkWaiting { token, frame, read: None } = self.work else { return };
         match self.bridge.try_reserve(frame, token.serial, self.now()) {
             Ok(key) => {
                 self.work = Work::Ink { token, key, lease: Lease::Asked(false) };
@@ -173,6 +185,11 @@ impl BridgePort {
         };
         if next != self.scope { self.scope = next; self.save_warning = None; self.forget_frame(); }
         true
+    }
+    fn keep_library_reply(&mut self, reply: LibraryUpdate) {
+        self.failed |= matches!(&reply.result, LibraryResult::Uncertain);
+        if !self.sync_library_scope() || self.library_reply.is_some() { self.failed = true; }
+        self.library_reply = Some(reply);
     }
     fn settle_reply(&mut self, reply: Update) -> Option<Ack> {
         match (self.work, reply) {
@@ -215,17 +232,25 @@ impl BridgePort {
                 }
             }
             (Work::Library { key, action }, Update::Library(reply)) if key == reply.key => {
-                self.failed |= matches!(&reply.result, LibraryResult::Uncertain);
-                if !self.sync_library_scope() || self.library_reply.is_some() { self.failed = true; }
-                self.library_reply = Some(reply);
+                self.keep_library_reply(reply);
                 if !self.failed { self.work = Work::Idle; }
                 if action { self.forget_frame(); Some(Ack::FrameRetired) } else { None }
+            }
+            (Work::InkWaiting { token, frame, read: Some(key) }, Update::Library(reply)) if key == reply.key => {
+                // A failed/retired read is not a failed save. Keep its exact
+                // reply for the list controller. Never substitute a newer frame.
+                self.keep_library_reply(reply);
+                if !self.failed && self.scope == Some(token.scope) {
+                    self.work = Work::InkWaiting { token, frame, read: None };
+                    self.retry_reservation();
+                } else { self.failed = true; }
+                None
             }
             (_, Update::PreparedView(key, result)) => {
                 if let Some((_, tag, state)) = &mut self.navigation {
                     if *tag == key { *state = if result.is_ok() { FrameState::Ready } else { FrameState::Rejected }; }
                 }
-                self.retry_navigation_reservation();
+                self.retry_reservation();
                 None
             }
             (_, Update::FrameReady(key)) => {
@@ -487,6 +512,10 @@ impl Port for BridgePort {
         if Some(token.scope) != self.scope {
             return false;
         }
+        if let Some((key, frame)) = self.reading_frame(generation) {
+            self.work = Work::InkWaiting { token, frame, read: Some(key) };
+            return true;
+        }
         let Some(frame) = self.available(generation) else {
             return false;
         };
@@ -502,7 +531,7 @@ impl Port for BridgePort {
             Err(TryError::Full) if self.bridge.preparing_view() => {
                 // The old exact view is still authorized. Keep native samples immediately;
                 // reserve as soon as the speculative reply drains, even if Up arrived first.
-                self.work = Work::InkWaiting { token, frame };
+                self.work = Work::InkWaiting { token, frame, read: None };
                 true
             }
             Err(TryError::Full | TryError::Busy | TryError::ContactActive | TryError::Stale) => {
@@ -515,8 +544,10 @@ impl Port for BridgePort {
         }
     }
     fn retire_contact(&mut self, target: Token) {
-        if matches!(self.work, Work::InkWaiting { token, .. } if token == target) {
-            self.work = Work::Idle;
+        if let Work::InkWaiting { token, read, .. } = self.work {
+            if token != target { return; }
+            // Cancellation releases only the contact, not the intervening read.
+            self.work = read.map_or(Work::Idle, |key| Work::Library { key, action: false });
             if self.presented.is_none() { self.bridge.revoke_presentation(); }
         }
         if let Work::Ink { token, key, lease } = self.work {
@@ -577,7 +608,7 @@ impl Port for BridgePort {
         self.recovery_presented = None;
         self.presented = None;
         self.history_offer = None;
-        // Preview/Up may revoke the front before an outstanding view reply drains. The
+        // Preview/Up may revoke the front before an outstanding view or list reply drains. The
         // already-admitted Down alone owns this bridge proof until it reserves or cancels.
         if !matches!(self.work, Work::InkWaiting { .. }) { self.bridge.revoke_presentation(); }
     }
@@ -703,7 +734,7 @@ impl Port for BridgePort {
             return;
         }
         match self.work {
-            Work::InkWaiting { .. } => self.retry_navigation_reservation(),
+            Work::InkWaiting { .. } => self.retry_reservation(),
             Work::Ink {
                 token,
                 key,

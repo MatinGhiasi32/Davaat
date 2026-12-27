@@ -103,7 +103,7 @@ impl Panel<'_> {
         }
         if !message.is_empty() {
             out.add(
-                Box2 { x: row.w - reserve, w: reserve, ..row },
+                Box2 { x: row.w - reserve, w: reserve - m.px(16), ..row },
                 message,
                 if warning { Role::Warning } else { Role::Info },
                 None,

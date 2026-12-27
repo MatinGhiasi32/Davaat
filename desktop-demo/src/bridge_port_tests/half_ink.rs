@@ -9,7 +9,7 @@ use crate::view_navigation::{Limits, Navigation, Point, Touch, TouchPhase};
 
 fn toolbar(browser: &Browser, life: &mut Life<BridgePort>, selected: bool) -> Chrome {
     let palette = life.transport().library_version().unwrap().palette.clone();
-    let g = Geometry::with_list(Metrics::new(96), 720, 880, false, !browser.normal()).unwrap();
+    let g = browser.geometry(Metrics::new(96), 720, 880, false).unwrap();
     let ids = selected.then(|| life.selection.as_ref().map_or(&[][..], |s| s.ids.as_slice()));
     browser.scene(g, Default::default(), Some(&palette), Default::default(), life.eraser, life.lasso, ids, 0, None)
 }
@@ -424,11 +424,7 @@ fn cut_then_paste(menu: bool) {
         life.pump_after(After::default());
         match action {
             Act::CutInk => action.edit_ink(life, || SEQUENCE),
-            Act::Books => {
-                assert!(b.route(action, false, None).is_none());
-                let query = b.query();
-                read_list(life, &mut b.list, query);
-            }
+            Act::Shelf | Act::Utilities => {assert!(b.route_at(g,action,false,None).is_none());}
             Act::PanelPage(page) => b.panel_page = page,
             Act::PasteInk => (),
             _ => unreachable!(),
@@ -438,8 +434,8 @@ fn cut_then_paste(menu: bool) {
     assert_eq!(present(&mut life).1, original);
     assert!(life.selection.is_some());
     if menu {
-        tap(&mut life, &mut b, Act::Books);
-        tap(&mut life, &mut b, Act::PanelPage(1));
+        tap(&mut life, &mut b, Act::Shelf);
+        tap(&mut life, &mut b, Act::Utilities);
     } else {
         rectangle(&mut life, 450, 180.);
         assert!(life.selection.is_none());
@@ -494,9 +490,9 @@ fn queued_second_pen_form_cancel_must_not_delete_selected_ink() {
         scene.cells[index].action.clone().unwrap()
     };
     let page = show(&mut life, &b, 100);
-    b.route(visible(&page, Act::Books), false, None);
-    let query = b.query();
-    read_list(&mut life, &mut b.list, query);
+    b.route(visible(&page, Act::Shelf), false, None);
+    let shelf = show(&mut life, &b, 300);
+    b.route(visible(&shelf, Act::Utilities), false, None);
     let menu = show(&mut life, &b, 500);
     assert!(visible(&menu, Act::EditPen) == Act::EditPen);
     b.form(FormKind::Pen(life.transport().library_version().unwrap().palette.clone()), "");
@@ -643,53 +639,55 @@ fn queued_cancel_left_edge_over_second_pen() {
 #[test]
 fn first_stroke_in_a_just_closed_column_is_not_a_control() {
     use crate::demo_lifecycle::{PenMessage, PenRead};
-    let t = Temp::new();
-    let (mut life, owner, _) = open(&t.path());
-    let mut b = Browser::default();
-    b.follow(life.transport().library_version().unwrap().clone(), true);
-    b.route(Act::Books, false, None);
-    let query = b.query();
-    read_list(&mut life, &mut b.list, query);
-    let menu = toolbar(&b, &mut life, false);
-    let target = menu.cells.iter().find(|c| c.action == Some(Act::ReturnToPages)).unwrap().rect;
-    let x = f64::from(target.x + 20);
-    let y = f64::from(target.y + 20);
-    assert!(menu.hit(x, y).is_some());
-    let proof = PanelPaint::default();
-    proof.presented_commands(&menu, || 100);
-    b.route(Act::ReturnToPages, false, None);
-    let plain = toolbar(&b, &mut life, false);
-    let (tag, _) = present(&mut life);
-    let damage = Damage::new(PaintRect { left: 0, top: 0, right: 720, bottom: 880 }, plain.geometry, true);
-    assert_eq!(proof.painted(damage, Some(tag)), Some(tag));
-    proof.presented_commands(&plain, || 500);
-    for (i, (kind, dx)) in
-        [(Kind::Down, 0.), (Kind::Move, 12.), (Kind::Move, 24.), (Kind::Up, 24.)].into_iter().enumerate()
-    {
-        let tick = 500 + i as u32;
-        assert!(plain.geometry.canvas_input(x + dx, y, i != 0));
-        assert!(proof.command_hit(&plain, x + dx, y, Some(tick), || 500).is_none());
-        let mut p = mouse(kind, tick, x + dx);
-        p.device = Device::Pen { id: 7, native_device: 9 };
-        p.frame = tick;
-        p.counter = tick.into();
-        p.captured_mouse = false;
-        p.point.as_mut().unwrap().y = y;
-        plain.geometry.to_canvas(p.point.as_mut().unwrap());
-        if kind == Kind::Up {
-            p.point = None;
+    for shelf in [true, false] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let mut b = Browser::default();
+        b.follow(life.transport().library_version().unwrap().clone(), true);
+        b.route(Act::Shelf, false, None);
+        if !shelf { b.route(Act::Utilities, false, None); }
+        let menu = toolbar(&b, &mut life, false);
+        let previous = if shelf { Act::ShelfBin } else { Act::ReturnToPages };
+        let target = menu.cells.iter().find(|c| c.action.as_ref() == Some(&previous)).unwrap().rect;
+        let x = f64::from(target.x + 20);
+        let y = f64::from(target.y + 20);
+        assert!(menu.hit(x, y).is_some());
+        let proof = PanelPaint::default();
+        proof.presented_commands(&menu, || 100);
+        b.route(if shelf {Act::Shelf} else {Act::ReturnToPages}, false, None);
+        let plain = toolbar(&b, &mut life, false);
+        let (tag, _) = present(&mut life);
+        let damage = Damage::new(PaintRect { left: 0, top: 0, right: 720, bottom: 880 }, plain.geometry, true);
+        assert_eq!(proof.painted(damage, Some(tag)), Some(tag));
+        proof.presented_commands(&plain, || 500);
+        for (i, (kind, dx)) in
+            [(Kind::Down, 0.), (Kind::Move, 12.), (Kind::Move, 24.), (Kind::Up, 24.)].into_iter().enumerate()
+        {
+            let tick = 500 + i as u32;
+            assert!(plain.geometry.canvas_input(x + dx, y, i != 0));
+            assert!(proof.command_hit(&plain, x + dx, y, Some(tick), || 500).is_none());
+            let mut p = mouse(kind, tick, x + dx);
+            p.device = Device::Pen { id: 7, native_device: 9 };
+            p.frame = tick;
+            p.counter = tick.into();
+            p.captured_mouse = false;
+            p.point.as_mut().unwrap().y = y;
+            plain.geometry.to_canvas(p.point.as_mut().unwrap());
+            if kind == Kind::Up {
+                p.point = None;
+            }
+            life.pump_before(Before::default());
+            life.pen_retrieved(PenMessage { id: 7, kind, queued_ms: tick }, PenRead::Decoded(p));
+            life.pump_after(After::default());
+            let same = toolbar(&b, &mut life, false);
+            proof.presented_commands(&same, || panic!("live ink restarted controls"));
+            assert_eq!(proof.set(Some((&plain, &same))), Some(plain.geometry.canvas));
         }
-        life.pump_before(Before::default());
-        life.pen_retrieved(PenMessage { id: 7, kind, queued_ms: tick }, PenRead::Decoded(p));
-        life.pump_after(After::default());
-        let same = toolbar(&b, &mut life, false);
-        proof.presented_commands(&same, || panic!("live ink restarted controls"));
-        assert_eq!(proof.set(Some((&plain, &same))), Some(plain.geometry.canvas));
+        let (_, ink) = present(&mut life);
+        assert_eq!(ink.len(), 1);
+        assert_eq!(ink[0].samples.iter().map(|s| s.x).collect::<Vec<_>>(), [x as f32, x as f32 + 12., x as f32 + 24.]);
+        quit(life, owner);
     }
-    let (_, ink) = present(&mut life);
-    assert_eq!(ink.len(), 1);
-    assert_eq!(ink[0].samples.iter().map(|s| s.x).collect::<Vec<_>>(), [x as f32, x as f32 + 12., x as f32 + 24.]);
-    quit(life, owner);
 }
 
 fn accepted(proof: &PanelPaint, scene: &Chrome, tag: PaintTag, when: u64) {

@@ -1,0 +1,427 @@
+use super::*;
+use crate::demo_ui::painter::{Align, Cache, Rgb, Surface, EDGE, OFF, TEXT};
+use crate::demo_ui::shelf::{Shelf, Tile};
+use LibraryKind::Page;
+
+struct Probe {
+    geometry: Geometry,
+    fills: Vec<(Box2, Rgb)>,
+    patches: Vec<(Box2, Rgb)>,
+    labels: Vec<(Box2, String, Align)>,
+}
+impl Probe {
+    fn bounds(&self, b: Box2) {
+        let c = self.geometry.canvas;
+        let client = self.geometry.client();
+        assert!(
+            b.x >= 0 && b.y >= 0 && b.w > 0 && b.h > 0 && b.x + b.w <= client.w && b.y + b.h <= client.h,
+            "{b:?} outside {client:?}"
+        );
+        assert!(b.y + b.h <= c.y || b.x + b.w <= c.x || b.x >= c.x + c.w, "{b:?} covers {c:?}");
+    }
+}
+impl Surface for Probe {
+    fn fill(&mut self, b: Box2, c: Rgb) -> Result<(), ()> {
+        self.bounds(b);
+        self.fills.push((b, c));
+        Ok(())
+    }
+    fn patch(&mut self, b: Box2, pixels: &[u8]) -> Result<(), ()> {
+        self.bounds(b);
+        assert_eq!(pixels.len(), (4 * b.w * b.h) as usize);
+        let i = 4 * ((b.h / 2) * b.w + b.w / 2) as usize;
+        self.patches.push((b, [pixels[i + 2], pixels[i + 1], pixels[i]]));
+        Ok(())
+    }
+    fn label(&mut self, b: Box2, s: &str, _: Rgb, size: i32, weight: i32, a: Align) -> Result<(), ()> {
+        self.bounds(b);
+        assert!(matches!(size, 12 | 14 | 15 | 16 | 18));
+        assert!(matches!(weight, 400 | 600));
+        self.labels.push((b, s.into(), a));
+        Ok(())
+    }
+}
+fn inspect(scene: &Chrome, cache: &mut Cache, draw: bool) -> Probe {
+    let mut surface = Probe { geometry: scene.geometry, fills: vec![], patches: vec![], labels: vec![] };
+    let m = scene.geometry.metrics;
+    for (i, c) in scene.cells.iter().enumerate() {
+        let b = c.rect;
+        surface.bounds(b);
+        if c.action.is_none() {
+            continue;
+        }
+        let band_slack = i32::from(b.y < scene.geometry.canvas.y); // fractional-DPI band uses differences of rounded edges.
+        assert!(b.w + band_slack >= m.px(40) && b.h + band_slack >= m.px(40), "small hit {b:?}");
+        let expected = (!c.disabled(scene.cells[0].role == Role::Loss)).then_some(i);
+        for (x, y) in [(0, 0), (b.w / 2, b.h / 2), (b.w - 1, b.h - 1)] {
+            assert_eq!(scene.hit(f64::from(b.x + x), f64::from(b.y + y)), expected, "{} {b:?}", c.text);
+        }
+        for other in scene.cells[i + 1..].iter().filter(|o| o.action.is_some()) {
+            let a = other.rect;
+            assert!(
+                a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y,
+                "overlapping hits {b:?} {a:?}"
+            );
+        }
+    }
+    if draw {
+        scene.draw(&mut surface, cache).unwrap();
+    }
+    surface
+}
+
+#[test]
+fn every_row_mode_fits_at_scale_and_keeps_its_live_choices_inside_the_columns() {
+    let mut cache = Cache::default();
+    let mut sample = Sample::new(64, 39, 64);
+    sample.pages.next_offset = Some(128);
+    let mut lists = sample.lists();
+    lists.pages.as_mut().unwrap().offset = 64;
+    for dpi in [96, 110, 120, 144, 192, 240, 288] {
+        let m = Metrics::new(dpi);
+        for (w, h) in [(480, 530), (720, 880), (999, 530), (1000, 530), (1440, 880)] {
+            let g = Geometry::new(m, m.px(w), m.px(h)).unwrap();
+            for row in [&sample.books.rows[0], &sample.sections.rows[63], &sample.pages.rows[39]] {
+                let mut shelf = Shelf::default();
+                shelf.open = row.kind != Page || w >= 1000;
+                let g = shelf.geometry(g);
+                for mode in ["actions", "rename", "delete", "move", "new"] {
+                    let mut panel = sample.panel();
+                    shelf.close_row();
+                    let form = match mode {
+                        "move" => {
+                            shelf.moving = Some(row.clone());
+                            None
+                        }
+                        "new" => {
+                            shelf.creating = Some(row.kind);
+                            Some(Form::new(FormKind::New(row.kind, row.parent), ""))
+                        }
+                        _ => {
+                            shelf.picked = Some(row.clone());
+                            match mode {
+                                "rename" => Some(Form::new(FormKind::Rename(row.id), "طرح ۲ Studio")),
+                                "delete" => Some(Form::new(FormKind::Delete(row.id), "")),
+                                _ => None,
+                            }
+                        }
+                    };
+                    panel.form = form.as_ref();
+                    let scene = panel.workspace(g, &lists, &Widths::default(), None, false, &shelf);
+                    inspect(&scene, &mut cache, dpi == 96 && w == 480 || dpi == 192 && w == 1440);
+                    let has = |a| scene.cells.iter().any(|c| c.action.as_ref() == Some(&a));
+                    match mode {
+                        "actions" => assert!(
+                            has(Act::Rename) && has(Act::Move) && has(Act::Delete),
+                            "{:?} at {dpi}, {w}x{h}",
+                            row.kind
+                        ),
+                        "move" => assert!(has(Act::Cancel)),
+                        _ => assert!(has(Act::Confirm) && has(Act::Cancel)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn name_fields_measure_the_logical_end_and_rtl_caret_without_overflow() {
+    let sample = Sample::new(3, 1, 1);
+    let mut shelf = Shelf::default();
+    shelf.picked = Some(sample.pages.rows[1].clone());
+    let mut cache = Cache::default();
+    for dpi in [96, 192] {
+        let m = Metrics::new(dpi);
+        let g = Geometry::new(m, m.px(1440), m.px(880)).unwrap();
+        for name in
+            ["برنامه‌ریزی", "طرح ۲ Studio", "نور و سایه", "English", "نام بسیار طولانی برای یک دفتر تازه با نام تازه"]
+        {
+            let form = Form::new(FormKind::Rename(1001), name);
+            let mut p = sample.panel();
+            p.form = Some(&form);
+            let scene = p.workspace(g, &sample.lists(), &Widths::default(), None, false, &shelf);
+            let f = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Field(_))))).unwrap().rect;
+            assert_eq!((f.w, f.h), (m.px(206), m.px(40)));
+            let s = inspect(&scene, &mut cache, true);
+            let (b, label, align) = s.labels.iter().find(|(b, _, _)| b.y == f.y && b.h == f.h).unwrap();
+            assert!(name.ends_with(label));
+            let caret = s.fills.iter().find(|(r, c)| r.y == f.y + m.px(9) && r.h == m.px(22) && *c == TEXT).unwrap().0;
+            let width = m.px(8 * label.chars().count() as i32);
+            if name_is_rtl(name) {
+                assert_eq!(*align, Align::Field { rtl: true });
+                assert!(caret.x + caret.w < b.x + b.w - width);
+            } else {
+                assert_eq!(*align, Align::Field { rtl: false });
+                assert!(caret.x > b.x + width);
+            }
+        }
+    }
+}
+
+#[test]
+fn loss_dims_both_flags_and_subpage_branch_and_only_acknowledgement_hits() {
+    let a = Sample::new(3, 1, 1);
+    let m = Metrics::new(96);
+    let shelf = Shelf { open: true, ..Shelf::default() };
+    let g = shelf.geometry(Geometry::new(m, 1440, 880).unwrap());
+    let mut p = a.panel();
+    p.lost = 2;
+    let scene = p.workspace(g, &a.lists(), &Widths::default(), None, false, &shelf);
+    let s = inspect(&scene, &mut Cache::default(), true);
+    for x in [0, 1436] {
+        assert!(s.fills.iter().any(|(b, c)| b.x == x && b.w == 4 && b.h == 44 && *c == OFF));
+    }
+    assert!(s.fills.iter().any(|(b, c)| b.x == 1226 && b.h == 10 && *c == EDGE));
+}
+
+#[test]
+fn quiet_tabs_and_plus_follow_the_exact_live_actions() {
+    let mut sample = Sample::new(4, 2, 2);
+    sample.sections.rows[0].color = [216, 155, 43];
+    let mut cache = Cache::default();
+    let m = Metrics::new(96);
+    let g = Geometry::new(m, 1440, 880).unwrap();
+    let row = sample.pages.rows[2].clone();
+    let section = sample.sections.rows[1].clone();
+    let book = sample.books.rows[0].clone();
+    for (moving, form, live_tabs) in [
+        (None, None, true),
+        (Some(row.clone()), None, true),
+        (Some(book.clone()), None, false),
+        (Some(section.clone()), None, false),
+        (None, Some(FormKind::Rename(book.id)), false),
+        (None, Some(FormKind::Delete(book.id)), false),
+        (None, Some(FormKind::New(LibraryKind::Notebook, None)), false),
+    ] {
+        let plus = moving.is_none() && form.is_none();
+        let mut shelf = Shelf { open: true, moving, ..Shelf::default() };
+        let mut p = sample.panel();
+        let f = form.map(|kind| Form::new(kind, ""));
+        if let Some(editor) = &f {
+            p.form = Some(editor);
+            if matches!(editor.kind, FormKind::New(..)) {
+                shelf.creating = Some(LibraryKind::Notebook);
+            } else {
+                shelf.picked = Some(book.clone());
+            }
+        }
+        let scene = p.workspace(shelf.geometry(g), &sample.lists(), &Widths::default(), None, false, &shelf);
+        let rendered = inspect(&scene, &mut cache, true);
+        for c in &scene.cells {
+            let live = match c.nav {
+                Some(Nav::Tab { .. } | Nav::Book(_) | Nav::Overflow) => live_tabs,
+                Some(Nav::Plus) => plus,
+                _ => continue,
+            };
+            assert_eq!(c.action.is_some(), live);
+            assert_ne!(c.disabled(false), live);
+            assert_eq!(scene.hit((c.rect.x + 10).into(), (c.rect.y + 10).into()).is_some(), live);
+        }
+        let amber = if live_tabs { [85, 62, 22] } else { [44, 34, 18] };
+        assert!(rendered.fills.iter().any(|(b, c)| b.y == 75 && *c == amber));
+        assert!(rendered.fills.iter().any(|(b, c)| b.y == 71 && *c == [34, 122, 132]));
+        let ink = if plus { painter::SOFT } else { OFF };
+        // The 1.6 DIP stroke straddles the two middle pixels at 1x.
+        let center = shapes::mix(painter::CHROME, ink, 0.8);
+        assert!(rendered.patches.iter().any(|(b, c)| b.y == 80 && b.w == 18 && *c == center));
+    }
+}
+
+#[test]
+fn only_the_open_menu_has_white_dots_and_move_reuses_the_normal_row_art() {
+    let mut a = Sample::new(4, 2, 2);
+    a.books.rows.push(LibraryRow { id: 11, name: "Other".into(), ..a.books.rows[0].clone() });
+    let m = Metrics::new(96);
+    let mut cache = Cache::default();
+    for row in [&a.books.rows[0], &a.sections.rows[1], &a.pages.rows[2]] {
+        let mut shelf = Shelf { open: true, picked: Some(row.clone()), ..Shelf::default() };
+        let g = shelf.geometry(Geometry::new(m, 1440, 880).unwrap());
+        let scene = a.panel().workspace(g, &a.lists(), &Widths::default(), None, false, &shelf);
+        let render = inspect(&scene, &mut cache, true);
+        let mut dots = 0;
+        for c in &scene.cells {
+            let Some(Act::OpenPageMenu(target) | Act::ShelfDots(target)) = &c.action else { continue };
+            let expected = if target == row { TEXT } else { painter::SOFT };
+            let b = c.rect;
+            assert!(render.patches.iter().any(|(r, ink)| r.w == 20
+                && r.x + 10 == b.x + b.w / 2
+                && r.y + 10 == b.y + b.h / 2
+                && *ink == expected));
+            dots += 1;
+        }
+        assert_eq!(dots, 3);
+        shelf.moving = shelf.picked.take();
+        let moving = a.panel().workspace(g, &a.lists(), &Widths::default(), None, false, &shelf);
+        let render = inspect(&moving, &mut cache, true);
+        assert_eq!(render.labels.iter().filter(|(_, name, _)| name.contains("above")).count(), 1);
+        let indent = match row.kind {
+            LibraryKind::Notebook => 48,
+            LibraryKind::Section => 80,
+            Page => 18,
+        };
+        let x = if row.kind == Page { g.panel.x } else { 0 };
+        assert!(render.labels.iter().any(|(b, name, _)| b.x == x + indent && name == "Here, at the end"));
+        assert!(moving.cells.iter().any(|c| matches!(c.action, Some(Act::Put(_, Placement::Before(_))))
+            && match row.kind {
+                LibraryKind::Notebook => matches!(c.nav, Some(Nav::Shelf(Tile::Book(..)))),
+                LibraryKind::Section => matches!(c.nav, Some(Nav::Shelf(Tile::Section(_)))),
+                Page => matches!(c.nav, Some(Nav::Page { indent: 1, .. })),
+            }));
+    }
+}
+
+#[test]
+fn review_2_empty_move_destinations_differ_even_with_duplicate_names_and_hidden_tabs() {
+    for w in [1440, 720] {
+        let g = Geometry::new(Metrics::new(96), w, 880).unwrap();
+        let mut sample = Sample::new(1, 0, 9);
+        let mut shelf = Shelf::default();
+        shelf.moving = sample.pages.rows.pop();
+        for (i, name) in [(0, "Clay"), (1, "Drawing"), (6, "Studio"), (7, "Studio")] {
+            sample.sections.rows[i].name = name.into();
+        }
+        let mut cache = Cache::default();
+        let mut pictures = Vec::new();
+        for i in [0, 1, 6, 7] {
+            let dest = &sample.sections.rows[i];
+            let mut lists = sample.lists();
+            let make = |lists: &Lists<'_>| sample.panel().workspace(g, lists, &Widths::default(), None, false, &shelf);
+            let mut pages = lists.pages.take().unwrap();
+            assert!(!make(&lists).cells.iter().any(|c| matches!(c.action, Some(Act::Put(..)))));
+            pages.parent = Some(dest.id);
+            lists.pages = Some(pages);
+            let scene = make(&lists);
+            let has = |a| scene.cells.iter().any(|c| c.action.as_ref() == Some(&a));
+            assert!(has(Act::Put(Some(dest.id), Placement::End)));
+            assert!(scene
+                .cells
+                .iter()
+                .any(|c| c.selected && matches!(c.nav, Some(Nav::Tab { destination: false, .. }))));
+            if has(Act::Section(dest.id, None)) {
+                assert!(scene.cells.iter().any(|c| !c.selected
+                    && c.action == Some(Act::Section(dest.id, None))
+                    && matches!(c.nav, Some(Nav::Tab { destination: true, .. }))));
+            } else {
+                assert!(w == 720 && i >= 6);
+            }
+            let probe = inspect(&scene, &mut cache, true);
+            let words: Vec<_> = probe
+                .labels
+                .into_iter()
+                .filter(|(b, _, _)| b.x >= g.panel.x && b.y >= g.panel.y)
+                .map(|(_, word, _)| word)
+                .collect();
+            assert!(words.contains(&dest.name) && words.contains(&format!("Tab {}", i + 1)), "{words:?}");
+            assert!(!pictures.contains(&words));
+            pictures.push(words);
+        }
+    }
+}
+
+fn editing_scene(name: &str) -> Chrome {
+    let sample = Sample::new(3, 1, 1);
+    let mut shelf = Shelf::default();
+    shelf.picked = Some(sample.pages.rows[1].clone());
+    let form = Form::new(FormKind::Rename(1001), name);
+    let mut panel = sample.panel();
+    panel.form = Some(&form);
+    panel.workspace(
+        Geometry::new(Metrics::new(96), 1440, 880).unwrap(),
+        &sample.lists(),
+        &Widths::default(),
+        None,
+        false,
+        &shelf,
+    )
+}
+
+#[test]
+fn review_7_cropped_latin_tail_keeps_persian_direction_without_stranded_marks() {
+    // The test surface fits 22 scalars. A naive crop starts at the accent.
+    for (base, mark) in [("ب", '\u{0650}'), ("a", '\u{0301}')] {
+        let tail = "abcdefghijklmnopqrstu";
+        let s = editing_scene(&format!("طرح بسیار طولانی {base}{mark}{tail}"));
+        let probe = inspect(&s, &mut Cache::default(), true);
+        let (_, word, align) = probe.labels.iter().find(|(_, s, _)| s.ends_with(tail)).unwrap();
+        assert_eq!(word, tail);
+        assert!(!name_is_rtl(word) && align.rtl(word));
+    }
+}
+
+#[test]
+fn review_8_failed_measurement_cannot_finish_a_paint() {
+    use crate::demo_ui::painter::{fit_name, measured};
+    struct Failed;
+    impl Surface for Failed {
+        fn advance(&mut self, _: &str, _: Metrics) -> Result<i32, ()> {
+            measured(false, 0)
+        }
+        fn fill(&mut self, _: Box2, _: Rgb) -> Result<(), ()> {
+            Ok(())
+        }
+        fn patch(&mut self, _: Box2, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn label(&mut self, _: Box2, _: &str, _: Rgb, _: i32, _: i32, _: Align) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+    assert_eq!(measured(true, 0), Ok(0));
+    assert!(measured(false, 180).is_err() && measured(true, -1).is_err());
+    let sample = Sample::new(1, 0, 2);
+    assert!(Widths::measure(&sample.lists(), |_| measured(false, 0)).is_err());
+    assert!(fit_name("Long title", 20, |s| measured(s == "Long title", 100)).is_err());
+    assert!(editing_scene("طرح").draw(&mut Failed, &mut Cache::default()).is_err());
+}
+
+#[test]
+fn review_9_reused_rectangles_bind_the_item_operation_and_destination_not_the_typing() {
+    let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
+    let mut pictures = vec![];
+    for id in [1001, 2020] {
+        let mut sample = Sample::new(2, 1, 2);
+        sample.pages.rows[0].level = 1;
+        sample.pages.page = Some(id);
+        sample.pages.rows[1].id = id;
+        let mut shelf = Shelf::default();
+        shelf.picked = Some(sample.pages.rows[1].clone());
+        let make = |shelf: &Shelf, form: Option<&Form>| {
+            let mut panel = sample.panel();
+            panel.form = form;
+            let mut scene = panel.workspace(g, &sample.lists(), &Widths::default(), None, false, shelf);
+            scene.targets.scope =
+                Some(nightink::demo_bridge::LibraryScope { opening: 1, activation: 1, page: Some(id) });
+            scene
+        };
+        let mut cells = Vec::new();
+        let mut record = |scene: &Chrome, act: Act| {
+            let c = scene.cells.iter().find(|c| c.action.as_ref() == Some(&act)).unwrap();
+            cells.push((c.rect, scene.targets.of(c)));
+        };
+        let menu = make(&shelf, None);
+        for a in [Act::Rename, Act::Move, Act::Delete, Act::Indent, Act::Outdent, Act::Page(LibraryAction::NewPage)] {
+            record(&menu, a);
+        }
+        let mut form = Form::new(FormKind::Rename(id), "");
+        for text in ["1", "Different text"] {
+            form.text = text.encode_utf16().collect();
+            record(&make(&shelf, Some(&form)), Act::Confirm);
+        }
+        form.kind = FormKind::Delete(id);
+        let del = make(&shelf, Some(&form));
+        record(&del, Act::Confirm);
+        record(&del, Act::Cancel);
+        shelf.moving = shelf.picked.take();
+        let movement = make(&shelf, None);
+        record(&movement, Act::Put(Some(101), Placement::End));
+        record(&movement, Act::Put(Some(101), Placement::Before(1000)));
+        assert!(cells[6] == cells[7]);
+        pictures.push(cells);
+    }
+    for ((r, a), (s, b)) in pictures[0].iter().zip(&pictures[1]) {
+        assert!(r == s && a != b);
+    }
+    let key = |section| Form::new(FormKind::New(Page, Some(section)), "").target();
+    assert_ne!(key(10), key(11));
+}

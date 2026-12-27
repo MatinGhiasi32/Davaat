@@ -19,17 +19,29 @@ pub(super) struct Targets {
     pub moving: Option<Id>,
     pub pen: Option<usize>,
     pub preset: u64,
+    pub book: Option<Id>,
+    pub form: Option<Target>,
+    deleted: Vec<(Id, i64)>,
+    recovery: bool,
 }
 
-#[derive(PartialEq)]
-enum Target {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Target {
     Bound, // already explicit in Act/Intent, or no context needed
     Page(Option<LibraryScope>, Option<Rc<[Id]>>),
     Item(Option<Id>), List(Option<Id>, bool), Placement(Option<Id>, Option<Id>),
     Pen(Option<usize>), Draft(u64),
+    Shelf(Option<Id>, bool), Recover(Option<i64>, bool),
+    Create(super::LibraryKind, Option<Id>), TabSection(Id), Rename(Id), Delete(Id), Palette,
 }
 impl Targets {
-    fn of(&self, c: &CellPaint) -> Target {
+    pub(super) fn bin(&mut self, snapshot: Option<&super::LibrarySnapshot>, recovery: bool) {
+        self.recovery = recovery;
+        self.deleted = snapshot.into_iter().flat_map(|s| &s.rows)
+            .filter_map(|row| row.deleted.map(|stamp| (row.id, stamp))).collect();
+    }
+
+    pub(super) fn of(&self, c: &CellPaint) -> Target {
         match (&c.action, c.intent) {
             (_, Some(Intent::PageStep(_))) => Target::Item(self.section),
             (_, Some(Intent::ListStep(_))) | (Some(Act::New | Act::Up), _) => Target::List(self.parent, self.trash),
@@ -39,6 +51,11 @@ impl Targets {
             (Some(Act::History(_) | Act::Jump(_) | Act::PasteInk | Act::ExportPdf(None)
                 | Act::Page(LibraryAction::NewPage)), _) => Target::Page(self.scope, None),
             (Some(Act::Rename | Act::Delete | Act::Move | Act::Indent | Act::Outdent), _) => Target::Item(self.selected),
+            (Some(Act::Shelf), _) => Target::Shelf(self.book, c.selected),
+            (Some(Act::ShelfBook(_) | Act::Section(..) | Act::Put(..)), _) => Target::Item(self.moving),
+            (Some(Act::Confirm | Act::Cancel), _) => self.form.clone().unwrap_or(Target::Item(self.moving)),
+            (Some(Act::Restore(id)), _) => Target::Recover(
+                self.deleted.iter().find(|(row, _)| row == id).map(|(_, stamp)| *stamp), self.recovery),
             (Some(Act::Place(_)), _) => Target::Placement(self.moving, self.parent),
             (Some(Act::EditPen), _) => Target::Pen(self.pen),
             (Some(Act::Preset(_)), _) | (_, Some(Intent::Width(_) | Intent::Channel(..) | Intent::MovePreset(_))) => Target::Draft(self.preset),
@@ -131,7 +148,8 @@ impl PanelPaint {
         // A changed target with identical artwork only needs a new canvas receipt.
         // presented_commands will still compare the new targets after that paint.
         if old.geometry != new.geometry || old.section_line != new.section_line
-            || old.has_bitmap != new.has_bitmap || old.cells != new.cells { self.clear(); }
+            || old.has_bitmap != new.has_bitmap || old.cells.len() != new.cells.len()
+            || !old.cells.iter().zip(&new.cells).all(|(a, b)| a.same_picture(b)) { self.clear(); }
         self.navigation(new.geometry.canvas)
     }
 

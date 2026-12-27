@@ -50,11 +50,29 @@ pub(crate) struct Limits {
     pub height: f64,
     pub normal: f64,
     pub slop: f64,
+    shelf: f64,
 }
 impl Limits {
     pub(crate) fn new(width: i32, height: i32, normal: f64) -> Self {
         Self { width: f64::from(width), height: f64::from(height), normal,
-            slop: (normal * 4.0).clamp(4.0, 20.0) }
+            shelf: 0.0, slop: (normal * 4.0).clamp(4.0, 20.0) }
+    }
+
+    pub(crate) fn with_shelf(mut self, width: i32) -> Self {
+        self.shelf = f64::from(width);
+        self
+    }
+
+    // Shelf pixels crop the left edge of the page, not its logical origin.
+    // Never persist that crop in a page bookmark or apply it a second time.
+    pub(crate) fn uncovered(view: Viewport, left: i32) -> Viewport {
+        let x = (view.scroll_x_pt() - f64::from(left) / view.scale()).max(0.0);
+        Viewport::with_offset(view.scale(), x, view.scroll_y_pt()).expect("smaller scroll")
+    }
+
+    pub(crate) fn reframe(self, view: Viewport, left: i32) -> Viewport {
+        let x = Self::uncovered(view, left).scroll_x_pt() + self.shelf / view.scale();
+        Viewport::with_offset(view.scale(), x, view.scroll_y_pt()).expect("bounded page width")
     }
 
     pub(crate) fn center(self) -> Point { Point { x: self.width * 0.5, y: self.height * 0.5 } }
@@ -65,14 +83,16 @@ impl Limits {
 
     pub(crate) fn bound(self, scale: f64, x: f64, y: f64) -> Viewport {
         let scale = self.scale(scale);
-        let page_width = PAGE_WIDTH_PT.max(self.width / self.normal);
-        let max_x = (page_width - self.width / scale).max(0.0);
+        let page_width = PAGE_WIDTH_PT.max((self.width + self.shelf) / self.normal);
+        let min_x = self.shelf / scale;
+        let max_x = (page_width - self.width / scale).max(min_x);
         let max_y = (f64::from(DEMO_COORD_PT) - self.height / scale).max(0.0);
-        Viewport::with_offset(scale, x.clamp(0.0, max_x), y.clamp(0.0, max_y)).expect("bounded view")
+        Viewport::with_offset(scale, x.clamp(min_x, max_x), y.clamp(0.0, max_y)).expect("bounded view")
     }
 
     pub(crate) fn restore(self, saved: Viewport) -> Viewport {
-        self.bound(saved.scale() * self.normal, saved.scroll_x_pt(), saved.scroll_y_pt())
+        let scale = self.scale(saved.scale() * self.normal);
+        self.bound(scale, saved.scroll_x_pt() + self.shelf / scale, saved.scroll_y_pt())
     }
 
     pub(crate) fn jump(self, view: Viewport, jump: Jump, last: Option<(f32, f32)>) -> Viewport {
@@ -738,6 +758,27 @@ mod tests {
             assert_eq!(l.wheel(v, i16::MIN, Some(at)).scale(), normal * 0.25);
             assert_eq!(l.reset(zoom).scale(), normal);
             assert_eq!(l.wheel(v, 120, None).scroll_y_pt(), 128.0);
+        }
+    }
+}
+
+#[test]
+fn shelf_crops_without_panning_zooming_or_changing_a_bookmark() {
+    for normal in [4. / 3., 2., 8. / 3., 4.] {
+        let left = (280. * normal * 0.75) as i32;
+        for zoom in [0.25, 1., 1.8, 4.] {
+            let start = Limits::new(1200, 772, normal).bound(normal * zoom, 800., 400.);
+            let limits = Limits::new(1200 - left, 772, normal).with_shelf(left);
+            let cropped = limits.reframe(start, 0);
+            assert_eq!(cropped.scale(), start.scale());
+            assert_eq!(cropped.scroll_y_pt(), start.scroll_y_pt());
+            let point = |v: Viewport, x| v.scroll_x_pt() + x / v.scale();
+            assert!((point(start, 923.) - point(cropped, 923. - f64::from(left))).abs() < 1e-9);
+            let back = Limits::uncovered(cropped, left);
+            assert!((back.scroll_x_pt() - start.scroll_x_pt()).abs() < 1e-9);
+            let restored = limits.restore(bookmark(back, normal));
+            assert!((restored.scroll_x_pt() - cropped.scroll_x_pt()).abs() < 1e-9);
+            assert!((limits.wheel(cropped, 120, None).scroll_x_pt() - cropped.scroll_x_pt()).abs() < 1e-9);
         }
     }
 }

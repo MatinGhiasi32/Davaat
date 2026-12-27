@@ -12,6 +12,7 @@ use crate::demo_lifecycle::{pen_callback_loss, After, Before, Close, Device, Exi
 use crate::demo_view::{ViewSample, Viewport};
 use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
 use crate::demo_ui::paint::{Damage, PanelPaint};
+use crate::demo_ui::interaction;
 use crate::view_navigation::{bookmark, Limits, Navigation, Point, TouchPhase};
 use crate::demo_lifecycle::{CopyDowns, PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{action_status, ListReply};
@@ -47,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod navigation;
 mod panel;
+mod repair;
 
 const WAKE_ID: usize = 1;
 const FRAME_MS: u32 = 34;
@@ -83,7 +85,10 @@ pub enum RunExit<P: DesktopPort> {
 struct Frame {
     tag: PaintTag, preview: bool, authoritative: bool, canvas: Box2, controls_only: bool,
     guide_key: Option<GuideKey>,
+    outline: Option<nightink::model::Rect>,
 }
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Repair { #[default] Idle, Awaiting(Box2), Copied }
 #[derive(Default)]
 struct Callbacks {
     used: Cell<bool>,
@@ -99,6 +104,7 @@ struct Callbacks {
     controls_full_paint: Cell<Option<PaintTag>>,
     painted: Cell<Option<PaintTag>>,
     painting: Cell<bool>,
+    repair: Cell<Repair>,
     paint_failed: Cell<bool>,
     close: Cell<bool>,
     loss: Cell<bool>,
@@ -144,6 +150,7 @@ struct Shell<P: DesktopPort> {
     geometry: Option<Geometry>,
     client_size: (i32, i32),
     page_dpi: Metrics,
+    view_left: i32,
     canvas_refusal: Option<&'static str>,
     capture_fault: bool,
     raster: u64,
@@ -166,7 +173,7 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
     };
     let mut shell = Shell {
         life, dirty: true, scroll: 0.0, last_frame: None,
-        last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
+        last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), view_left: 0, canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
         navigation: Navigation::default(), copy_downs: CopyDowns::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
     };
     shell.navigation.timings = timings.take();
@@ -313,7 +320,7 @@ impl<P: DesktopPort> Shell<P> {
             match self.life.close() {
                 Close::Clean => {
                     if let Some(scope) = self.life.scope() {
-                        let view = self.navigation.restore.unwrap_or_else(|| bookmark(self.life.viewport(), self.page_dpi.page_scale()));
+                        let view = self.navigation.restore.unwrap_or_else(|| bookmark(Limits::uncovered(self.life.viewport(), self.view_left), self.page_dpi.page_scale()));
                         self.life.transport().remember_on_close(scope, view);
                     }
                     if unsafe { DestroyWindow(hwnd) }.is_ok() { return End::Clean; }
@@ -327,6 +334,8 @@ impl<P: DesktopPort> Shell<P> {
     }
 
     fn sync_library(&mut self, hwnd: HWND) -> bool {
+        // Never retire an active or waiting ink run for a list refresh.
+        if interaction::busy(&mut self.life) { return true; }
         let next = self.life.transport().scope();
         let Some(version) = self.life.transport().library_version().cloned() else { return false };
         let changed_scope = next != self.life.scope();
@@ -342,7 +351,8 @@ impl<P: DesktopPort> Shell<P> {
                 self.hide(hwnd);
                 return false;
             };
-            self.navigation.switched(previous.0, previous.1, self.page_dpi.page_scale(), scope);
+            self.navigation.switched(previous.0, Limits::uncovered(previous.1, self.view_left), self.page_dpi.page_scale(), scope);
+            self.view_left = 0;
             if let Some(geometry) = self.geometry { self.page_dpi = geometry.metrics; }
             self.canvas_refusal = None;
             if was_recovery {
@@ -361,8 +371,7 @@ impl<P: DesktopPort> Shell<P> {
         }
         // Painting a newly arrived list must not interrupt a bound gesture or
         // withdraw a waiting lift. The port retains the reply until it is safe.
-        if !self.browser.action_pending && (self.life.bound().is_some() || self.life.pending().is_some()
-            || self.life.accepted().next().is_some() || self.navigation.active() || self.navigation.target.is_some()
+        if !self.browser.action_pending && (self.navigation.active() || self.navigation.target.is_some()
             || navigation::preview_visible()) { return true; }
         if let Some(reply) = self.life.transport().take_library_reply() {
             if std::mem::take(&mut self.browser.querying_lists) {
@@ -403,7 +412,10 @@ impl<P: DesktopPort> Shell<P> {
 
     fn redraw_chrome(&mut self, hwnd: HWND) {
         self.stop_navigation();
-        self.life.invalidate();
+        if self.repair_controls(hwnd) { return; }
+        // Retiring a paint receipt is not a geometry loss. The actual
+        // geometry comparison in refresh owns any required resize.
+        self.life.retire_frame();
         self.withdraw_content(hwnd);
         self.dirty = true;
     }
@@ -418,6 +430,7 @@ impl<P: DesktopPort> Shell<P> {
             if count == hit.lost { self.life.acknowledge_loss(count); }
             return None;
         }
+        if !self.browser.can_change(&mut self.life) { return None; }
         // Like Ctrl+Z/Y, stage before pump_after for a prompt offer, without a panel redraw.
         if let Act::History(direction) = action {
             if !controls_only { let _ = self.life.history(direction); }
@@ -431,11 +444,11 @@ impl<P: DesktopPort> Shell<P> {
     }
 
     fn choose(&mut self, hwnd: HWND, hit: PaintHit, action: Act, controls_only: bool) {
+        if !self.browser.can_change(&mut self.life) { return; }
         if matches!(action, Act::TogglePanel | Act::ToggleList) {
             if !controls_only && self.life.can_toggle_panel(hit.tag) {
                 if matches!(action, Act::ToggleList) {
-                    self.browser.listed = self.geometry.map(|g| g.panel.w == 0);
-                    if self.browser.listed == Some(true) { self.browser.follow_page_part(); }
+                    if let Some(g)=self.geometry { self.browser.toggle_list(g); }
                 } else {
                     self.browser.toggle_strip();
                 }
@@ -498,18 +511,17 @@ impl<P: DesktopPort> Shell<P> {
                 self.life.eraser.selected = false;
                 mutation = Some(LibraryAction::SelectPen { slot });
             }
-            Act::EditPen => self.browser.form(FormKind::Pen(palette), ""),
+            Act::EditPen => {
+                self.browser.shelf.close_row();
+                self.browser.form(FormKind::Pen(palette), "");
+            }
             Act::Preset(edit) => if let Some(form) = self.browser.form.as_mut() { edit.apply(form); },
-            other => mutation = self.browser.route(other, controls_only, controls_create),
+            other => if let Some(g)=self.geometry { mutation = self.browser.route_at(g,other,controls_only,controls_create); },
         }
         if let Some(action) = mutation {
             let new_page = matches!(action, LibraryAction::NewPage | LibraryAction::NewPageIn { .. });
             let new_section = self.browser.from_tab_plus(&action);
-            let section = match action {
-                LibraryAction::SelectSection { id, .. } => Some(id),
-                LibraryAction::NewPageIn { section } => Some(section),
-                _ => None,
-            };
+            let section = self.browser.destination(&action);
             let result = if controls_only {
                 let Some(proof) = self.browser.list.proof() else { return };
                 let drawn = match &action {
@@ -727,9 +739,9 @@ impl<P: DesktopPort> Shell<P> {
                 }
                 true
             }
-            WM_CHAR if self.browser.form.is_some() && self.life.close() == Close::Open && !self.browser.action_pending => {
+            WM_CHAR if self.browser.form.is_some() && self.life.close() == Close::Open && self.browser.can_change(&mut self.life) => {
                 let unit = msg.wParam.0 as u16;
-                if let Some(form) = self.browser.form.as_mut().filter(|f| matches!(f.kind, FormKind::New(..) | FormKind::TabSection(_) | FormKind::Rename(_))) {
+                if let Some(form) = self.browser.form.as_mut().filter(|f| matches!(f.kind, FormKind::New(..) | FormKind::TabSection(_) | FormKind::Rename(_) | FormKind::ReplaceClipped(_))) {
                     if unit == 8 {
                         if form.text.pop().is_some_and(|u| (0xdc00..=0xdfff).contains(&u))
                             && form.text.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) { form.text.pop(); }
@@ -755,23 +767,18 @@ impl<P: DesktopPort> Shell<P> {
             if !repeat { let _ = self.life.request_handoff(); }
             return true;
         }
+        if key == usize::from(VK_ESCAPE.0) {
+            if !repeat && self.browser.escape(&mut self.life) { self.redraw_chrome(hwnd); }
+            return true;
+        }
         if self.browser.form.is_some() {
-            if key == usize::from(VK_ESCAPE.0) && !repeat { self.browser.leave_form(); self.browser.status = Status::default(); self.redraw_chrome(hwnd); return true; }
-            if key == usize::from(b'A') && ctrl {
-                if let Some(form) = &mut self.browser.form { form.text.clear(); }
+            if key == usize::from(b'A') && ctrl && self.browser.can_change(&mut self.life) {
+                if let Some(form) = self.browser.form.as_mut().filter(|f|!matches!(f.kind,FormKind::Delete(_))) { form.text.clear(); }
                 self.browser.status = Status::default();
                 self.redraw_chrome(hwnd); return true;
             }
             // Ordinary keyboard text only; no clipboard, modal dialog, or nested pump.
             return false;
-        }
-        if key == usize::from(VK_ESCAPE.0) {
-            if !repeat {
-                let selected = self.life.selection.is_some() || self.life.lasso.selected;
-                self.life.acknowledge_cancel();
-                if selected { self.redraw_chrome(hwnd); }
-            }
-            return true;
         }
         if !ctrl { return false; }
         if key == usize::from(b'0') {
@@ -785,7 +792,7 @@ impl<P: DesktopPort> Shell<P> {
         }
         if self.controls_only() {
             if key == usize::from(VK_S.0) {
-                if !repeat && self.life.close() == Close::Open && !self.browser.action_pending && !self.browser.list.awaiting_reply() {
+                if !repeat && self.life.close() == Close::Open && self.browser.can_change(&mut self.life) && !self.browser.list.awaiting_reply() {
                     self.browser.clear_list(self.browser.offset);
                     self.browser.status = Status::default();
                     self.canvas_refusal = None;
@@ -879,7 +886,7 @@ impl<P: DesktopPort> Shell<P> {
     fn finish_wheel_and_list(&mut self, hwnd: HWND) {
         let normal = !self.controls_only() && self.browser.normal() && self.geometry.is_some_and(|g|
             Geometry::fits_lists(g.metrics, g.client().w, g.client().h));
-        if normal || self.browser.querying_lists {
+        if normal && (!self.browser.shelf.bin || self.browser.list.snapshot().is_some()) || self.browser.querying_lists {
             let delta = std::mem::take(&mut self.scroll);
             if !self.browser.action_pending && self.browser.form.is_none() && self.life.scroll_page(delta) {
                 self.browser.retire_list();
@@ -985,17 +992,10 @@ impl<P: DesktopPort> Shell<P> {
         let dpi = window_metrics(hwnd);
         self.normal_scale = dpi.page_scale();
         let width = client.right - client.left;
-        if self.geometry.is_none_or(|old| old.metrics != dpi || self.client_size.0 != width) {
-            // Leave an open form or recovery controls visible. Otherwise Show can borrow
-            // canvas space until the next width or DPI change, even on a narrow client.
-            self.browser.strip = self.life.scope().is_some() && self.browser.form.is_none()
-                && dpi.strip_for(width, self.browser.prefer_strip);
-        }
         let height = client.bottom - client.top;
-        let normal = !self.controls_only() && self.browser.normal() && Geometry::fits_lists(dpi,width,height);
-        if self.controls_only() || self.browser.form.is_some() { self.browser.strip = false; }
-        let listed = !normal || self.browser.listed.unwrap_or(width >= dpi.px(1000));
-        let Some(geometry) = Geometry::with_list(dpi, width, height, self.browser.strip, listed) else {
+        let auto = self.geometry.is_none_or(|old| old.metrics != dpi || self.client_size.0 != width);
+        self.browser.fit_client(dpi, width, height, auto, self.controls_only());
+        let Some(geometry) = self.browser.geometry(dpi,width,height,self.controls_only()) else {
             self.geometry = None;
             self.frame_failure(hwnd, "Make the window larger.");
             return;
@@ -1009,15 +1009,24 @@ impl<P: DesktopPort> Shell<P> {
         }
         // Refresh runs after geometry loss has cancelled a live contact. For recovery (no active
         // page) or closing, retry applying the base DPI when the lifecycle next allows a view.
-        if (resized || self.page_dpi != dpi || self.navigation.restore.is_some()) && self.life.scope().is_some() {
+        if (resized || self.page_dpi != dpi || self.view_left != geometry.canvas.x || self.navigation.restore.is_some()) && self.life.scope().is_some() {
             let old = self.life.viewport();
             let scale = dpi.rescale_page(self.page_dpi, old.scale());
-            let limits = Limits::new(geometry.canvas.w, geometry.canvas.h, self.normal_scale);
+            let limits = Limits::new(geometry.canvas.w, geometry.canvas.h, self.normal_scale).with_shelf(geometry.canvas.x);
             let viewport = match self.navigation.restore {
                 Some(saved) => limits.restore(saved),
-                None => limits.bound(scale, old.scroll_x_pt(), old.scroll_y_pt()),
+                None if self.view_left != geometry.canvas.x && dpi == self.page_dpi => limits.reframe(old, self.view_left),
+                None => limits.bound(scale, Limits::uncovered(old, self.view_left).scroll_x_pt()
+                    + f64::from(geometry.canvas.x) / scale, old.scroll_y_pt()),
             };
-            if self.life.set_viewport(viewport) { self.page_dpi = dpi; self.navigation.restore = None; }
+            if self.life.set_viewport(viewport) {
+                self.page_dpi = dpi;
+                self.view_left = geometry.canvas.x;
+                self.navigation.restore = None;
+            } else if self.view_left != geometry.canvas.x {
+                self.dirty = true;
+                return;
+            }
         }
         let (width, height) = (geometry.canvas.w as u32, geometry.canvas.h as u32);
         if width > MAX_DIMENSION || height > MAX_DIMENSION
@@ -1121,7 +1130,8 @@ impl<P: DesktopPort> Shell<P> {
                     let guide_key = authoritative.then_some(GuideKey { view: query, tag });
                     if let Some(key) = guide_key { cb.guides.stage(key, rows, awaiting); }
                     else { cb.guides.withdraw(); }
-                    cb.front.set(Some(Frame { tag, preview, authoritative, canvas, controls_only: false, guide_key }));
+                    cb.front.set(Some(Frame { tag, preview, authoritative, canvas, controls_only: false, guide_key,
+                        outline: outline.map(|(r, _)| r) }));
                     cb.chrome_painted.set(previous.as_ref().zip(cb.chrome.borrow().as_ref()))
                 });
                 if !invalidate_frame(hwnd, damage) {
@@ -1182,15 +1192,13 @@ impl<P: DesktopPort> Shell<P> {
     fn refuse_canvas(&mut self, hwnd: HWND, geometry: Geometry, why: &'static str) {
         // The extra exposed area may exceed the page budget. Give it back
         // before trying any fallback that would move or rescale the page.
-        if geometry.panel.w == 0 && self.life.can_scroll_page() && !self.life.transport().has_unverified_ink() {
-            self.browser.strip = false;
-            self.browser.listed = Some(true);
+        if self.life.can_scroll_page() && !self.life.transport().has_unverified_ink() && self.browser.shrink_canvas(geometry) {
             self.redraw_chrome(hwnd);
             return;
         }
         // A wider client or different monitor may expose more strokes than the last
         // zoomed slice. Try the normal opening view before declaring a page unavailable.
-        let normal = Viewport::new(self.normal_scale, 0.0).expect("valid DPI scale");
+        let normal = interaction::normal_view(geometry, self.normal_scale);
         if self.life.viewport() != normal && self.life.can_scroll_page() && self.life.set_viewport(normal) {
             self.hide(hwnd);
             self.dirty = true;
@@ -1231,7 +1239,7 @@ impl<P: DesktopPort> Shell<P> {
             *cb.chrome.borrow_mut() = Some(self.browser.scene(geometry, self.pdf.mode, None, Look::default(), self.life.eraser, self.life.lasso, None, self.life.lost_strokes(), unavailable));
             cb.controls_full_paint.set(authoritative.then_some(tag));
             cb.guides.withdraw();
-            cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas: geometry.canvas, controls_only: true, guide_key: None }));
+            cb.front.set(Some(Frame { tag, preview: false, authoritative, canvas: geometry.canvas, controls_only: true, guide_key: None, outline: None }));
         });
         if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() { self.frame_failure(hwnd, "Cannot invalidate library controls"); }
     }
@@ -1411,12 +1419,20 @@ fn paint(hwnd: HWND) {
         let painted = if hdc.0.is_null() { Err(()) } else {
             catch_unwind(AssertUnwindSafe(|| paint_pixels(cb, hdc, ps.rcPaint))).unwrap_or(Err(()))
         };
+        let repair = matches!(cb.repair.get(), Repair::Awaiting(b) if !hdc.0.is_null()
+            && ps.rcPaint == rect(b) && canvas_clip_covered(hdc,b));
         let ended = unsafe { EndPaint(hwnd, &ps) }.as_bool();
         cb.painting.set(false);
         let (Ok(damage), true) = (painted, ended) else {
             cb.painted.set(None); cb.chrome_painted.clear(); cb.paint_failed.set(true);
             return;
         };
+        if cb.repair.get() != Repair::Idle {
+            // Do not admit a second callback as a full paint mid-batch.
+            if repair && damage.panel && !damage.canvas { cb.repair.set(Repair::Copied); }
+            else { cb.chrome_painted.clear(); }
+            return;
+        }
         if controls.is_some_and(|frame| armed != Some(frame.tag)) { cb.rebuild.set(true); return; }
         let authoritative = cb.front.get().filter(|f| f.authoritative && cb.motion.get().is_none());
         if let Some(tag) = cb.chrome_painted.painted(damage, authoritative.map(|f| f.tag)) {

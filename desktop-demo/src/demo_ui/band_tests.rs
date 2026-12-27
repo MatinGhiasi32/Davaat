@@ -194,7 +194,7 @@ fn every_build_15_action_keeps_its_destination_on_both_sides_of_more() {
                         p.pdf_mode = ExportMode::Continuous;
                     }
                     "move" => {
-                        p.moving = true;
+                        p.moving = Some((2, Some(23)));
                         p.moving_here = true;
                     }
                     "trash" => p.trash = true,
@@ -482,7 +482,7 @@ fn next_previous_repeat_at_the_live_destination_and_pagers_need_no_wait() {
             panel.selected = None;
             panel.prior_items = i != 0;
             let frame = if notebook {
-                let lists = pages::Lists { books: None, sections: None, pages: None };
+                let lists = pages::Lists { owner: None, books: None, sections: None, pages: None };
                 panel.notebook(g, &lists, &pages::Widths::default(), None, false)
             } else {
                 panel.scene(g, 0)
@@ -507,7 +507,7 @@ fn next_previous_repeat_at_the_live_destination_and_pagers_need_no_wait() {
     let mut frame = normal(&s).scene(g, 0);
     let proof = PanelPaint::default();
     for n in 1..4 {
-        for act in [Act::PanelPage(n), Act::PagePart { offset: 64 * n, first: 64 * n }] {
+        for act in [Act::PanelPage(n), Act::PagePart(Part::Pages { offset: 64 * n, first: 64 * n })] {
             frame.cells[0].action = Some(act.clone());
             proof.presented_commands(&frame, || 1000);
             assert!(timed_hit(&frame, &frame.cells[0], &proof, 999) == Some(act));

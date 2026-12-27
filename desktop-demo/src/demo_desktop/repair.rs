@@ -1,0 +1,97 @@
+//! Synchronous replacement of only the changed, non-canvas rectangles.
+use super::*;
+
+impl<P: DesktopPort> Shell<P> {
+    // Same exact bitmap, generation, viewport and owner revision. Reuse is
+    // disallowed for navigation, pending owner actions, recovery or damage.
+    // The caller already cancelled a possible touch tap; a held mouse/pen
+    // control also rules this out. No dispatch or input pump inside this path.
+    pub(super) fn repair_controls(&mut self, hwnd: HWND) -> bool {
+        if self.dirty
+            || self.browser.action_pending
+            || self.controls_only()
+            || self.life.bound().is_some()
+            || navigation::preview_visible()
+            || unsafe { GetUpdateRect(hwnd, None, false) }.as_bool()
+        {
+            return false;
+        }
+        let Some(g) = self.geometry else { return false };
+        if self.browser.geometry(g.metrics, g.client().w, g.client().h, false) != Some(g) {
+            return false;
+        }
+        let Some(frame) = CB.with(|cb| cb.front.get()) else { return false };
+        if frame.preview || frame.controls_only || !frame.authoritative || !self.life.can_toggle_panel(frame.tag) {
+            return false;
+        }
+        let Some(version) = self.life.transport().library_version() else { return false };
+        if version.revision != self.browser.revision {
+            return false;
+        }
+        if self.browser.measured != Some(g.metrics) {
+            let Ok(widths) = panel::measure(
+                hwnd,
+                g.metrics,
+                &Lists::from_owner(&self.browser.lists),
+                self.browser.position.as_ref(),
+            ) else {
+                return false;
+            };
+            self.browser.widths = widths;
+            self.browser.measured = Some(g.metrics);
+        }
+        let palette = version.palette.clone();
+        let next = self.browser.scene(
+            g,
+            self.pdf.mode,
+            Some(&palette),
+            self.life.transport().paper(),
+            self.life.eraser,
+            self.life.lasso,
+            self.life.selection.as_ref().map(|s| s.ids.as_slice()),
+            0,
+            None,
+        );
+        let outline = self.life.selection_box(self.pt_per_dip()).map(|(r, _)| r);
+        CB.with(|cb| {
+            let current = || {
+                cb.front.get().map(|f| f.tag) == Some(frame.tag)
+                    && cb.chrome_painted.get() == Some(frame.tag)
+                    && !cb.destroyed.get()
+                    && !cb.rebuild.get()
+                    && !cb.loss.get()
+                    && !cb.paint_failed.get()
+                    && !cb.close.get()
+            };
+            if !current() {
+                return false;
+            }
+            let Some(regions) = cb.chrome.borrow().as_ref().and_then(|old| old.repairs(&next, frame.outline, outline))
+            else {
+                return false;
+            };
+            if regions.is_empty() {
+                return true;
+            }
+            cb.chrome.replace(Some(next));
+            let chrome = cb.chrome.borrow();
+            let Some(scene) = chrome.as_ref() else { return false };
+            cb.chrome_painted.present_repairs(
+                scene,
+                &regions,
+                |region| {
+                    cb.repair.set(Repair::Awaiting(region));
+                    let painted = invalidate_frame(hwnd, Some(region))
+                        && unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(hwnd) }.as_bool();
+                    // Only a matching simple clip and successful EndPaint
+                    // record Copied. Any pending or extra damage fails closed.
+                    cb.repair.take() == Repair::Copied
+                        && painted
+                        && current()
+                        && !unsafe { GetUpdateRect(hwnd, None, false) }.as_bool()
+                },
+                || unsafe { GetTickCount64() },
+            )
+        })
+    }
+}

@@ -48,6 +48,7 @@ impl Sample {
     }
     fn lists(&self) -> Lists<'_> {
         Lists {
+            owner: None,
             books: Some(ListRows { snapshot: &self.books, parent: None, offset: 0 }),
             sections: Some(ListRows { snapshot: &self.sections, parent: Some(10), offset: 0 }),
             pages: Some(ListRows { snapshot: &self.pages, parent: Some(self.position.section.0), offset: 0 }),
@@ -62,7 +63,7 @@ impl Sample {
     }
     fn scene(&self, g: Geometry, first: Option<usize>) -> Chrome {
         let lists = self.lists();
-        self.panel().notebook(g, &lists, &Widths::measure(&lists, |_| g.metrics.px(70)), first, false)
+        self.panel().notebook(g, &lists, &Widths::measure(&lists, |_| Ok(g.metrics.px(70))).unwrap(), first, false)
     }
 }
 
@@ -70,16 +71,18 @@ impl Sample {
 fn accepted_sections_pages_status_and_action_ids_share_one_physical_layout() {
     for dpi in [96, 120, 144, 192, 240, 288] {
         let m = Metrics::new(dpi);
-        for (w, h) in [(1440, 880), (720, 880), (584, 320)] {
+        for (w, h) in [(1440, 880), (720, 880), (584, 320), (480, 530)] {
             let g = Geometry::new(m, m.px(w), m.px(h)).unwrap();
-            assert!(Geometry::fits_lists(m, g.client().w, g.client().h));
+            // Very short clients still use the compact fallback, but the
+            // page-only layout must continue to fit its previous minimum.
+            assert_eq!(Geometry::fits_lists(m,g.client().w,g.client().h), h>=530);
             for (count, index) in [(1, 0), (12, 4), (12, 10)] {
                 let a = Sample::new(11, index, count);
                 let scene = a.scene(g, None);
                 validate(&scene);
                 assert_eq!(scene.section_line, Some([34, 122, 132]));
                 let has = |act| scene.cells.iter().any(|c| c.action.as_ref() == Some(&act));
-                assert!(has(Act::Section(a.position.section.0)) && has(Act::Books) && has(Act::ToggleList));
+                assert!(has(Act::Section(a.position.section.0, None)) && has(Act::Shelf) && has(Act::ToggleList));
                 assert!(has(if count == 1 { Act::NewSection(10) } else { Act::Sections(10) }));
                 assert_eq!(scene.cells.iter().filter(|c| matches!(c.action, Some(Act::OpenPageMenu(_)))).count(), 1);
                 assert!(has(Act::OpenPageMenu(a.pages.rows[index].clone())));
@@ -114,7 +117,7 @@ fn page_parts_follow_open_row_and_reach_every_sibling_in_both_directions() {
                 Some(Act::Page(LibraryAction::SelectPage { id })) if matches!(c.nav, Some(Nav::Page { .. })) => {
                     seen.insert(id);
                 }
-                Some(Act::PagePart { offset: 0, first: i }) if i > first => next = Some(i),
+                Some(Act::PagePart(Part::Pages { offset: 0, first: i })) if i > first => next = Some(i),
                 _ => (),
             }
         }
@@ -125,7 +128,7 @@ fn page_parts_follow_open_row_and_reach_every_sibling_in_both_directions() {
     for _ in 0..5 {
         let scene = a.scene(g, Some(first));
         let prev = scene.cells.iter().find_map(|c| match c.action {
-            Some(Act::PagePart { offset: 0, first: i }) if i < first => Some(i),
+            Some(Act::PagePart(Part::Pages { offset: 0, first: i })) if i < first => Some(i),
             _ => None,
         });
         let Some(n) = prev else { break };
@@ -214,26 +217,42 @@ fn only_the_loss_row_reacts_and_identical_controls_survive_canvas_replacement() 
     assert_eq!(panel.get(), None);
     panel.painted(repaint(g, None), Some(tag));
     a.pages.rows[1].id += 500;
-    assert_eq!(panel.set(Some((&before, &a.scene(g, None)))), None);
+    // Only the ID changed. The identical chrome may remain, but the new
+    // row must not become live until its fresh canvas receipt is accepted.
+    let next=a.scene(g,None);
+    panel.presented_commands(&before,|| 500);
+    assert_eq!(panel.set(Some((&before, &next))), Some(g.canvas));
+    let i=next.cells.iter().position(|c|matches!(c.action,Some(Act::Page(LibraryAction::SelectPage{id:1501})))).unwrap();
+    let r=next.cells[i].rect;
+    let hit=|down|panel.command_hit(&next,r.x.into(),r.y.into(),Some(down),||1900);
+    assert_eq!(hit(1700),None);
+    assert_eq!(panel.get(), None);
+    assert_eq!(panel.painted(repaint(g,Some(g.canvas)),Some(tag)),Some(tag));
+    panel.presented_commands(&next,||1500);
+    assert_eq!(hit(1499),None);
+    assert_eq!(hit(1699),None);
+    assert_eq!(hit(1700),Some(i));
+    a.pages.rows[1].name.push('!');
+    assert_eq!(panel.set(Some((&next, &a.scene(g,None)))),None);
     assert_eq!(panel.get(), None);
 }
 
 #[test]
 fn persian_names_preserve_direction_half_spaces_and_logical_ellipsis() {
-    let measure = |s: &str| s.chars().count() as i32;
+    let measure = |s: &str| Ok(s.chars().count() as i32);
     for text in ["طرح ۲ Studio", "برنامه‌ریزی", "نام بسیار طولانی برای یک دفتر تازه"]
     {
         assert!(name_is_rtl(text));
-        assert_eq!(painter::fit_name(text, 100, measure), text);
-        let fitted = painter::fit_name(text, 7, measure);
+        assert_eq!(painter::fit_name(text, 100, measure).unwrap(), text);
+        let fitted = painter::fit_name(text, 7, measure).unwrap();
         assert!(name_is_rtl(&fitted) && fitted.ends_with('…'));
-        assert!(measure(&fitted) <= 7);
+        assert!(measure(&fitted).unwrap() <= 7);
     }
     assert!(!name_is_rtl("Studio ۲ طرح"));
     let a = Sample::new(3, 0, 1);
     let g = Geometry::layout(Metrics::new(96), 1440, 880, true).unwrap();
     let lists = a.lists();
-    let mut widths = Widths::measure(&lists, |_| 70);
+    let mut widths = Widths::measure(&lists, |_| Ok(70)).unwrap();
     widths.path = [80, 42];
     let scene = a.panel().notebook(g, &lists, &widths, None, false);
     let arrow = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Separator))).unwrap();
@@ -270,13 +289,18 @@ fn page_parts_cross_owner_windows_without_reusing_an_old_screen_offset() {
     let rest = a.pages.rows.split_off(64);
     a.pages.next_offset = Some(64);
     let end = a.scene(g, Some(56));
-    assert!(end.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart { offset: 64, first: 64 }))));
+    assert!(end.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart(Part::Pages { offset: 64, first: 64 })))));
     a.pages.rows = rest;
     a.pages.next_offset = None;
     let mut lists = a.lists();
     lists.pages.as_mut().unwrap().offset = 64;
     let next = a.panel().notebook(g, &lists, &Widths::default(), Some(64), false);
     validate(&next);
-    assert!(next.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart { offset: 0, first: 50 }))));
+    assert!(next.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart(Part::Pages { offset: 0, first: 50 })))));
     assert!(next.cells.iter().any(|c| matches!(c.action, Some(Act::Page(LibraryAction::SelectPage { id: 1069 })))));
 }
+
+#[path="shelf_tests.rs"]
+mod shelf_tests;
+#[path="overlap_tests.rs"]
+mod overlap_tests;

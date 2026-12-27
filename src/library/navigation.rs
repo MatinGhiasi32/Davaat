@@ -134,6 +134,14 @@ impl LibraryLists {
         self.windows[LibraryKind::Page as usize] = Some(Window::new(Some(id), 0, None));
     }
 
+    /// Locate a just-created notebook/section even when it is on another
+    /// bounded window. Reuse follow's keyed ancestor seek and reply checks.
+    pub fn reveal(&mut self, kind: LibraryKind, id: Id) {
+        if let Some(window) = &mut self.windows[kind as usize] {
+            *window = Window::new(window.parent, 0, Some(id));
+        }
+    }
+
     pub fn show_part(&mut self, kind: LibraryKind, offset: usize) {
         if let Some(window) = &mut self.windows[kind as usize] {
             if offset <= MAX_LIBRARY_OFFSET {

@@ -39,13 +39,28 @@ pub(crate) enum Align {
     Left,
     Center,
     Right,
+    Field { rtl: bool },
+}
+impl Align {
+    pub(crate) fn rtl(self, text: &str) -> bool {
+        match self {
+            Self::Field { rtl } => rtl,
+            _ => nightink::library::name_is_rtl(text),
+        }
+    }
+}
+
+/// A failed native measurement is not a long string. Abort this paint;
+/// ellipsizing it or shrinking a field would prove a fabricated layout.
+pub(crate) fn measured(ok: bool, width: i32) -> Result<i32, ()> {
+    (ok && width >= 0).then_some(width).ok_or(())
 }
 
 /// The ellipsis belongs to the logical end. DT_RTLREADING places that end
 /// on the left of a Persian label without changing the list alignment.
-pub(crate) fn fit_name(text: &str, room: i32, mut width: impl FnMut(&str) -> i32) -> String {
-    if width(text) <= room {
-        return text.into();
+pub(crate) fn fit_name(text: &str, room: i32, mut width: impl FnMut(&str) -> Result<i32, ()>) -> Result<String, ()> {
+    if width(text)? <= room {
+        return Ok(text.into());
     }
     let mut bounds: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
     let mut prefix = text.to_owned();
@@ -53,7 +68,7 @@ pub(crate) fn fit_name(text: &str, room: i32, mut width: impl FnMut(&str) -> i32
         let i = bounds.len() / 2;
         let mut candidate = text[..bounds[i]].to_owned();
         candidate.push('…');
-        if width(&candidate) <= room {
+        if width(&candidate)? <= room {
             bounds.drain(..i);
         } else {
             bounds.truncate(i);
@@ -61,10 +76,15 @@ pub(crate) fn fit_name(text: &str, room: i32, mut width: impl FnMut(&str) -> i32
     }
     prefix.truncate(bounds.first().copied().unwrap_or(0));
     prefix.push('…');
-    prefix
+    Ok(prefix)
 }
 
 pub(crate) trait Surface {
+    /// 15 regular, the append-only name field. CPU test surfaces can supply
+    /// stand-in advances; the shell uses the actual selected font.
+    fn advance(&mut self, text: &str, m: Metrics) -> Result<i32, ()> {
+        Ok(m.px(text.chars().count() as i32 * 8))
+    }
     fn fill(&mut self, bounds: Box2, color: Rgb) -> Result<(), ()>;
     fn patch(&mut self, bounds: Box2, pixels: &[u8]) -> Result<(), ()>;
     fn label(&mut self, bounds: Box2, text: &str, color: Rgb, size: i32, weight: i32, align: Align) -> Result<(), ()>;
@@ -81,6 +101,9 @@ impl Chrome {
         let g = self.geometry;
         let m = g.metrics;
         out.fill(Box2 { h: g.canvas.y, ..g.band }, CHROME)?;
+        if g.canvas.x > 0 {
+            out.fill(Box2 { x: 0, w: g.canvas.x, ..g.canvas }, CHROME)?;
+        }
         if g.panel.w > 0 {
             out.fill(g.panel, CHROME)?;
         }
@@ -270,5 +293,70 @@ mod tests {
             assert_eq!(cache.get(pic).unwrap().as_ptr(), address);
         }
         assert_eq!(cache.0.len(), 2);
+    }
+}
+
+impl Chrome {
+    /// A local choice on an unchanged, already proved page can replace just
+    /// the differing arms of the chrome. A complex bounding rectangle could
+    /// include the whole sheet, so each arm needs its own simple clip proof.
+    pub(crate) fn repairs(
+        &self,
+        next: &Chrome,
+        painted: Option<nightink::model::Rect>,
+        current: Option<nightink::model::Rect>,
+    ) -> Option<Vec<Box2>> {
+        let g = self.geometry;
+        // Selection is baked into the paper bitmap, not the controls.
+        if painted != current || g != next.geometry || !self.has_bitmap || !next.has_bitmap {
+            return None;
+        }
+        let header = Box2 { h: g.canvas.y, ..g.band };
+        let shelf = Box2 { x: 0, w: g.canvas.x, ..g.canvas };
+        let loss = |scene: &Chrome| scene.cells.first().is_some_and(|c| c.role == Role::Loss);
+        let mut damage = vec![];
+        for area in [header, shelf, g.panel] {
+            if area.w == 0 {
+                continue;
+            }
+            let inside = |c: &&CellPaint| area.contains(c.rect.x.into(), c.rect.y.into());
+            let mut previous = self.cells.iter().filter(inside);
+            let changed =
+                next.cells.iter().filter(inside).any(|cell| previous.next().is_none_or(|old| !old.same_picture(cell)))
+                    || previous.next().is_some();
+            if loss(self) != loss(next) || area == header && self.section_line != next.section_line || changed {
+                damage.push(area);
+            }
+        }
+        // Even when every control pixel matches, changed commands need a
+        // fresh receipt. PanelPaint::set retains the unchanged control arms.
+        if damage.is_empty() && self != next {
+            return None;
+        }
+        Some(damage)
+    }
+}
+
+// A local batch leaves the same paper receipt in place. Every clip must
+// finish before its commands enter the same history as a full repaint.
+impl super::paint::PanelPaint {
+    pub(crate) fn present_repairs(
+        &self,
+        scene: &Chrome,
+        regions: &[Box2],
+        mut copy: impl FnMut(Box2) -> bool,
+        clock: impl FnOnce() -> u64,
+    ) -> bool {
+        let Some(tag) = self.get() else { return false };
+        for &region in regions {
+            if !copy(region) || self.get() != Some(tag) {
+                self.clear();
+                return false;
+            }
+        }
+        if !regions.is_empty() {
+            self.presented_commands(scene, clock);
+        }
+        true
     }
 }
