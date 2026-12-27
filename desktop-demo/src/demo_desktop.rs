@@ -14,7 +14,7 @@ use crate::demo_view::{ViewSample, Viewport};
 use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
 use crate::demo_ui::paint::{Damage, PanelPaint};
 use crate::demo_ui::interaction;
-use crate::view_navigation::{Limits, Navigation, Point, TouchPhase};
+use crate::view_navigation::{Limits, Navigation, Point, TouchPhase, Wheel, WHEEL_UNIT_PT};
 use crate::demo_lifecycle::{CopyDowns, PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{action_status, ListReply};
 use nightink::demo_bridge::{LibraryResult, TryError};
@@ -263,7 +263,7 @@ impl<P: DesktopPort> Shell<P> {
             }
             self.touch_control_id = None;
             // Capture message-local promotion metadata before other user32 operations.
-            let promoted = matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL)
+            let promoted = matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
                 && demo_input::promoted_mouse();
             let lost = self.life.lost_strokes();
             let probe = self.probe_presentation(hwnd);
@@ -763,7 +763,7 @@ impl<P: DesktopPort> Shell<P> {
         // No queued owner input from the modal interval can become a fresh
         // command, a touch tap, or an ink Down. A later real Down has no delay.
         if matches!(msg.message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_LBUTTONDOWN | WM_LBUTTONUP
-            | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR)
+            | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_CHAR)
             && CB.with(|cb| cb.modal_gate.get().blocks(msg.time, unsafe { GetTickCount64() }))
         { return true; }
         match msg.message {
@@ -826,30 +826,27 @@ impl<P: DesktopPort> Shell<P> {
                     || !matches!(surface, Surface::Controls(_)) && matches!(outcome, PenRead::Decoded(_)) && envelope.kind == Kind::Down;
                 true
             }
-            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL => {
-                let crossed = msg.message == WM_LBUTTONDOWN && self.copy_downs.take_mouse(msg.time);
-                if promoted { return true; }
-                if msg.message == WM_MOUSEWHEEL {
-                    if self.life.can_scroll_page() && !self.browser.action_pending && self.browser.form.is_none() {
-                        let delta = (msg.wParam.0 >> 16) as u16 as i16;
-                        let ctrl = msg.wParam.0 & 0x0008 != 0; // MK_CONTROL is message-local.
-                        if let Some((canvas, limits)) = self.navigation_canvas() {
-                            let anchor = if ctrl {
-                                demo_input::screen_point(hwnd, msg.lParam.0).filter(|p| canvas.contains(p.x, p.y))
-                                    .map(|p| Point { x: p.x - f64::from(canvas.x), y: p.y - f64::from(canvas.y) })
-                            } else { None };
-                            if !ctrl || anchor.is_some() {
-                                let exact = self.life.viewport();
-                                let wanted = self.navigation.target.unwrap_or(exact);
-                                self.navigation.set_motion(limits.wheel(wanted, delta, anchor), exact);
-                            }
-                        } else if !ctrl {
-                            let limit = f64::from(DEMO_COORD_PT);
-                            self.scroll = (self.scroll - f64::from(delta) * 0.6).clamp(-limit, limit);
-                        }
-                    }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if promoted || !self.life.can_scroll_page() || self.browser.action_pending || self.browser.form.is_some() {
                     return true;
                 }
+                let horizontal = msg.message == WM_MOUSEHWHEEL;
+                let Some(wheel) = Wheel::decode(horizontal, msg.wParam.0) else { return true; };
+                if let Some((canvas, limits)) = self.navigation_canvas() {
+                    let at = if matches!(wheel, Wheel::Zoom(_)) {
+                        demo_input::screen_point(hwnd, msg.lParam.0).filter(|p| canvas.contains(p.x, p.y))
+                            .map(|p| Point { x: p.x - f64::from(canvas.x), y: p.y - f64::from(canvas.y) })
+                    } else { None };
+                    self.navigation.wheel(self.life.viewport(), limits, wheel, at);
+                } else if let Wheel::Vertical(delta) = wheel {
+                    let limit = f64::from(DEMO_COORD_PT);
+                    self.scroll = (self.scroll - f64::from(delta) * WHEEL_UNIT_PT).clamp(-limit, limit);
+                }
+                true
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
+                let crossed = msg.message == WM_LBUTTONDOWN && self.copy_downs.take_mouse(msg.time);
+                if promoted { return true; }
                 let down = msg.message == WM_LBUTTONDOWN;
                 if down { self.stop_navigation(); }
                 let focused_down = down && unsafe { GetFocus() } == hwnd;

@@ -27,6 +27,23 @@ use crate::demo_view::{Viewport, MAX_SCALE, MIN_SCALE, PAGE_WIDTH_PT};
 
 const WHEEL_STEP: f64 = 120.0;
 const WHEEL_ZOOM: f64 = 1.15;
+pub(crate) const WHEEL_UNIT_PT: f64 = 0.6;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Wheel { Vertical(i16), Horizontal(i16), Zoom(i16) }
+impl Wheel {
+    pub(crate) fn decode(horizontal: bool, wparam: usize) -> Option<Self> {
+        let delta = (wparam >> 16) as i16;
+        let ctrl = wparam & 0x0008 != 0; // MK_CONTROL is message-local.
+        match (horizontal, ctrl) {
+            (false, false) => Some(Self::Vertical(delta)),
+            (false, true) => Some(Self::Zoom(delta)),
+            (true, false) => Some(Self::Horizontal(delta)),
+            (true, true) => None, // A diagonal Ctrl gesture zooms only once.
+        }
+    }
+}
+
 // A reclassified or resting palm never becomes a finger without a fresh Down.
 const AFTER_PEN_MS: u32 = 250;
 const MIN_SPAN_PX: f64 = 4.0;
@@ -123,7 +140,7 @@ impl Limits {
         if let Some(at) = at {
             self.anchor(view, at, at, view.scale() * WHEEL_ZOOM.powf(f64::from(delta) / WHEEL_STEP))
         } else {
-            self.bound(view.scale(), view.scroll_x_pt(), view.scroll_y_pt() - f64::from(delta) * 0.6)
+            self.bound(view.scale(), view.scroll_x_pt(), view.scroll_y_pt() - f64::from(delta) * WHEEL_UNIT_PT)
         }
     }
 
@@ -294,6 +311,19 @@ impl Navigation {
         if self.target == Some(view) { return; }
         self.set_target(view, exact);
         self.motion = self.target.map(|_| Instant::now());
+    }
+
+    pub(crate) fn wheel(&mut self, exact: Viewport, limits: Limits, wheel: Wheel, at: Option<Point>) {
+        let view = self.target.unwrap_or(exact);
+        let next = match (wheel, at) {
+            (Wheel::Vertical(delta), _) => limits.wheel(view, delta, None),
+            (Wheel::Zoom(delta), Some(at)) => limits.wheel(view, delta, Some(at)),
+            // Positive WM_MOUSEHWHEEL means right. Keep sub-notch deltas in page points.
+            (Wheel::Horizontal(delta), _) => limits.bound(view.scale(),
+                view.scroll_x_pt() + f64::from(delta) * WHEEL_UNIT_PT, view.scroll_y_pt()),
+            _ => return,
+        };
+        self.set_motion(next, exact);
     }
 
     pub(crate) fn motion_frame(&mut self, now: Instant, old: Viewport, w: i32, h: i32, shown: Option<Preview>) -> MotionFrame {
@@ -757,6 +787,49 @@ mod tests {
         assert_eq!(end.scroll_y_pt(), f64::from(DEMO_COORD_PT) - 200.);
         let larger = Limits::new(1800, 1200, 1.5);
         assert_eq!(larger.restore(bookmark(end, 1.5)), larger.bound(3., 3000., 1_000_000.));
+    }
+
+    #[test]
+    fn horizontal_wheel_keeps_sub_notches_and_both_axes_of_a_diagonal() {
+        let limits = Limits::new(1200, 800, 2.).with_shelf(280);
+        let exact = limits.bound(limits.normal, 0., 0.);
+        assert_eq!(exact.scroll_x_pt(), 140.);
+        let mut nav = Navigation::default();
+        let mut step = |horizontal, delta: i16| {
+            let packed = usize::from(delta as u16) << 16;
+            if let Some(wheel) = Wheel::decode(horizontal, packed) {
+                nav.wheel(exact, limits, wheel, None);
+            }
+            nav.target.unwrap_or(exact)
+        };
+        assert_eq!(step(true, -120), exact); // Left edge is the shelf crop.
+        assert_eq!(step(true, 1), limits.bound(2., 140.6, 0.));
+        assert_eq!(step(false, -120), limits.bound(2., 140.6, 72.));
+        assert_eq!(step(true, -1), limits.bound(2., 140., 72.));
+        let right = PAGE_WIDTH_PT - limits.width / limits.normal;
+        assert_eq!(step(true, i16::MAX), limits.bound(2., right, 72.));
+        assert_eq!(step(true, 1).scroll_x_pt(), right);
+        assert_eq!(step(true, -120), limits.bound(2., right - 72., 72.));
+        assert_eq!(step(true, i16::MIN), limits.bound(2., 140., 72.));
+        assert_eq!(step(false, 120), exact);
+    }
+
+    #[test]
+    fn horizontal_wheel_needs_no_anchor_and_ctrl_zoom_stays_vertical() {
+        let limits = Limits::new(1200, 800, 2.);
+        let exact = limits.bound(2., 200., 300.);
+        let mut nav = Navigation::default();
+        let ctrl = (120 << 16) | 0x0008;
+        assert_eq!(Wheel::decode(true, ctrl), None);
+        let zoom = Wheel::decode(false, ctrl).unwrap();
+        nav.wheel(exact, limits, zoom, None);
+        assert_eq!(nav.target, None);
+        nav.wheel(exact, limits, Wheel::decode(true, 120 << 16).unwrap(), None);
+        assert_eq!(nav.target, Some(limits.bound(2., 272., 300.)));
+        nav.cancel();
+        let at = Some(limits.center());
+        nav.wheel(exact, limits, zoom, at);
+        assert_eq!(nav.target, Some(limits.wheel(exact, 120, at)));
     }
 
     #[test]
