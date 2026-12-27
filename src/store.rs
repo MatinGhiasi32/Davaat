@@ -219,6 +219,7 @@ pub struct Contents {
 }
 
 pub struct Store {
+    pub(crate) desktop_backup: Option<backup::DesktopBackup>,
     tx: Option<Sender<Request>>,
     pub events: Receiver<Event>,
     thread: Option<std::thread::JoinHandle<StoppedWrites>>,
@@ -547,13 +548,20 @@ pub(crate) fn identity(db: &Db) -> Result<String> {
         let (app, version) = owner(db)?;
         check_owner(app, version)?;
         db.exec(ADDED)?;
-        let mut st = db.prepare("SELECT id FROM identity")?;
-        let id = if st.next()? { st.text(0) } else { String::new() };
-        if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) || st.next()? {
-            return Err(Error { code: -8, message: "the library's identity is damaged".into() });
-        }
-        Ok(id)
+        read_identity(db)
     })
+}
+
+/// Store setup has provisioned this already. A live backup reader must never take a write lock.
+pub(crate) fn read_identity(db: &Db) -> Result<String> {
+    let (app, version) = owner(db)?;
+    check_owner(app, version)?;
+    let mut st = db.prepare("SELECT id FROM identity")?;
+    let id = if st.next()? { st.text(0) } else { String::new() };
+    if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) || st.next()? {
+        return Err(Error { code: -8, message: "the library's identity is damaged".into() });
+    }
+    Ok(id)
 }
 
 /// Whether everything that opening a library reads can be read. Together with SQLite's own check, which looks at
@@ -1155,6 +1163,10 @@ impl Store {
     /// A library of an older format is copied and upgraded first, which takes as long as making and checking a backup.
     /// See `Contents::old_copy`.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Result<(Store, Contents)> {
+        Self::open_with_backup(path, wake, None)
+    }
+
+    pub(crate) fn open_with_backup(path: &Path, wake: impl Fn() + Send + 'static, desktop: Option<backup::DesktopBackup>) -> Result<(Store, Contents)> {
         exact_name(path)?;
         make_folder_of(path)?;
         file_name(path)?;
@@ -1178,7 +1190,7 @@ impl Store {
         let db = if inspect(&file)? { Db::open_existing(used)? } else { Db::open(used)? };
         // FULL makes every commit wait until the data is really on the disk.
         db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF; PRAGMA cache_size=-16000; PRAGMA wal_autocheckpoint=2000;")?;
-        let old_copy = upgrade(&db, &STEPS, |version| backup::before_upgrade(&db, used, version))?;
+        let old_copy = upgrade(&db, &STEPS, |version| backup::before_upgrade(&db, used, version, desktop))?;
         let read = || {
             let (created, next_id) = setup(&db)?;
             drop(backup);
@@ -1200,7 +1212,7 @@ impl Store {
                 left
             })
             .map_err(|e| Error { code: -4, message: e.to_string() })?;
-        Ok((Store { tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: used.into() }, contents))
+        Ok((Store { desktop_backup: desktop, tx: Some(tx), events, thread: Some(thread), waiting, ticket: 0, path: used.into() }, contents))
     }
 
     fn send(&self, r: Request) {

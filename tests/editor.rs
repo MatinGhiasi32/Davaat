@@ -1956,3 +1956,63 @@ fn selection_edits_preserve_ids_and_duplicate_in_original_stacking_order() {
     assert_eq!(e.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [a, b]);
     assert!(close(e, 8).clean());
 }
+
+#[test]
+fn equal_stack_tops_exhaust_until_the_last_is_removed_even_after_replay() {
+    use nightink::page_edit::PageEdit;
+    let t = Temp::new();
+    let path = t.path();
+    let mut e = Editor::open(&path, 1).unwrap();
+    let a = stroke(&mut e, 10., 2);
+    let b = stroke(&mut e, 20., 3);
+    let c = stroke(&mut e, 30., 4);
+    assert!(close(e, 5).clean());
+    exec(&path, &format!("UPDATE item SET z=CASE WHEN id={a} THEN -7 ELSE {} END", i64::MAX));
+    let mut e = Editor::open(&path, 6).unwrap();
+    assert_eq!(e.reserve_contact(1, 7), Err(EditError::ZOrderExhausted));
+    e.page_edit(PageEdit::Delete { ids: vec![c] }, 8, |_| true).unwrap();
+    assert_eq!(e.reserve_contact(2, 9), Err(EditError::ZOrderExhausted));
+    e.page_edit(PageEdit::Delete { ids: vec![b] }, 10, |_| true).unwrap();
+    let token = e.reserve_contact(3, 11).unwrap();
+    assert_eq!(token.z(), 1);
+    e.discard_contact(token).unwrap();
+    assert!(e.undo(12).unwrap());
+    assert_eq!(e.flush(13).waiting_ops, 0);
+    assert_eq!(e.reserve_contact(4, 14), Err(EditError::ZOrderExhausted));
+    assert!(e.redo(15).unwrap());
+    assert_eq!(e.flush(16).waiting_ops, 0);
+    let token = accepted(&mut e, 40., 17);
+    assert_eq!(token.z(), 1);
+    assert_eq!(e.flush(18).waiting_ops, 0);
+    assert!(close(e, 19).clean());
+    assert_eq!(val(&path, &format!("SELECT z FROM item WHERE id={}", token.id())), 1);
+}
+
+#[test]
+fn rejected_selection_preview_keeps_the_cut_and_does_not_consume_ids_or_z() {
+    use nightink::page_edit::PageEdit::*;
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 1).unwrap();
+    let a = stroke(&mut e, 10., 2);
+    let b = stroke(&mut e, 20., 3);
+    assert!(!e.page_edit(Cut { ids: vec![a] }, 4, |_| unreachable!()).unwrap().0);
+    assert_eq!(e.page_edit(Remember { ids: vec![b, b] }, 5, |_| unreachable!()), Err(EditError::InvalidInk));
+    let mut proposed = None;
+    let refused = e.page_edit(Duplicate { ids: vec![b], dx: 4., dy: 400. }, 6, |preview| {
+        assert_eq!(preview.items.len(), 3);
+        assert!(preview.items.contains_key(&a) && preview.items.contains_key(&b));
+        let copy = preview.items.values().find(|i| i.z == 3).unwrap();
+        assert_eq!(preview.near(copy.bounds).map(|i| i.id).collect::<Vec<_>>(), [copy.id]);
+        proposed = Some(copy.id);
+        false
+    });
+    assert_eq!(refused, Err(EditError::InvalidInk));
+    assert_eq!(e.ink().iter().map(|i| (i.id, i.z)).collect::<Vec<_>>(), [(a, 1), (b, 2)]);
+    let (_, pasted) = e.page_edit(Paste { dx: 1., dy: 400. }, 7, |preview| {
+        // Admission precedes the second, guarded transaction removing the cut source.
+        preview.items.len() == 3 && preview.items.contains_key(&a)
+    }).unwrap();
+    assert_eq!(pasted, [proposed.unwrap()]);
+    assert_eq!(e.ink().iter().map(|i| (i.id, i.z)).collect::<Vec<_>>(), [(b, 2), (pasted[0], 3)]);
+    assert!(close(e, 8).clean());
+}

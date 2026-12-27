@@ -12,7 +12,38 @@ use crate::wal::{self, MAGIC};
 use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Recheck against the verified file's own modification time, not the last app launch.
+pub const DAILY_INTERVAL: Duration = Duration::from_secs(20 * 3600);
+
+/// The desktop supplies its existing platform bindings. Both paths passed to `publish_new`
+/// are in the same pinned directory; the operation must be atomic and must never overwrite.
+#[derive(Clone, Copy)]
+pub struct DesktopBackup {
+    pub publish_new: fn(&Path, &Path) -> io::Result<()>,
+    pub available_bytes: fn(&Path) -> Option<u64>,
+}
+
+/// The Linux headless fixtures use the kernel's atomic no-replace operation, not a
+/// check-then-rename approximation. No fallback on unsupported filesystems.
+#[cfg(target_os = "linux")]
+pub const HEADLESS: DesktopBackup = DesktopBackup {
+    publish_new: |from, to| {
+        use std::{ffi::{c_char, c_int, CString}, os::unix::ffi::OsStrExt};
+        extern "C" {
+            fn renameat2(oldfd: c_int, old: *const c_char, newfd: c_int, new: *const c_char, flags: u32) -> c_int;
+        }
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        // Both NUL-terminated buffers live through the call.
+        let rc = unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    },
+    available_bytes: |_| None,
+};
 
 const KEEP: usize = 7;
 /// SQLite's code for a database that is not in order.
@@ -23,7 +54,7 @@ pub const LOCK_FILE: &str = "nightink-backup.lock";
 const DAILY: &str = "notes";
 /// The same for a copy that a run made before it died, and that a later one has finished. It can have notes that are
 /// nowhere else, for instance if the library was replaced by an older backup since. It never counts as today's backup,
-/// and takes no place of one: the newest seven of these stay too.
+/// and takes no place of one. The desktop preserves all rescues; the general API rotates seven.
 const RECOVERED: &str = "recovered";
 
 fn error(message: String) -> Error {
@@ -38,48 +69,161 @@ fn failed<'a>(what: &'a str, path: &'a Path) -> impl FnOnce(io::Error) -> Error 
 /// already. After any error the older backups are all still there.
 ///
 /// Only a copy that has been read from start to end and found whole counts, so this takes a while for a large
-/// library: once a day it reads about eight times the library's size, and any other time once. Call it on a
-/// thread of its own.
+/// library. Call it on a thread of its own.
 pub fn daily_backup(library: &Path) -> std::result::Result<Option<PathBuf>, String> {
-    backup(library).map_err(|e| e.to_string())
+    daily_backup_with(library, None)
 }
 
-fn backup(requested: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn daily_backup_with(library: &Path, mode: Option<DesktopBackup>) -> std::result::Result<Option<PathBuf>, String> {
+    backup(library, mode).map(|(path, made)| made.then_some(path)).map_err(|e| e.to_string())
+}
+
+/// For a desktop library already opened by Store, while its private directories remain pinned.
+/// Read committed data with a separate WAL reader. No schema writes or writer lock on the source.
+/// Returns the timestamp of the checked copy (existing or new), never a synthetic success time.
+pub fn daily_backup_pinned(library: &Path, desktop: DesktopBackup) -> std::result::Result<SystemTime, String> {
+    let (path, _) = backup(library, Some(desktop)).map_err(|e| e.to_string())?;
+    path.metadata().and_then(|m| m.modified()).map_err(|e| e.to_string())
+}
+
+// Reserve a lock if needed, a new stage and its possible SQLite sidecars. Account for
+// old lower-case recovery stages even if retiring them fails. Never assume a deletion.
+fn require_room(dir: &Path, before_lock: bool) -> Result<()> {
+    let mut entries = 0;
+    let mut needed = 4;
+    let mut lock_seen = false;
+    for entry in fs::read_dir(dir).map_err(failed("list", dir))? {
+        let entry = entry.map_err(failed("inspect", dir))?;
+        entries += 1;
+        lock_seen |= entry.file_name() == LOCK_FILE;
+        let path = entry.path();
+        // A crash at the last available slot must not prevent cleaning our own stage.
+        // Count it toward the lock limit; recount all actual survivors after cleanup.
+        if before_lock && desktop_stage(&path) && standalone(&path).is_some() { continue; }
+        needed += if is_unfinished(&path) { 5 } else { 1 };
+        if needed > 128 { break; }
+    }
+    if needed.max(entries) + usize::from(!lock_seen) > 128 {
+        return Err(error("not enough backup directory slots for a safe copy".into()));
+    }
+    Ok(())
+}
+
+fn destination(library: &Path, desktop: Option<DesktopBackup>) -> Result<(PathBuf, Lock)> {
+    if desktop.is_none() {
+        let dir = make_folder(library)?;
+        let held = lock(&dir)?;
+        return Ok((dir, held));
+    }
+    let dir = library.with_file_name("backups");
+    require_room(&dir, true)?; // Even creating the lock must not push the folder over 128 entries.
+    let held = lock(&dir)?;
+    // A verified stage may hold newer notes than a restored source. Rescue it before
+    // considering free space or recent copies. This pass never needs an extra slot.
+    for stage in files_in(&dir)?.iter().filter(|p| desktop_stage(p)) {
+        recover_stage(&dir, stage, desktop);
+    }
+    require_room(&dir, false)?;
+    Ok((dir, held))
+}
+
+const EDITOR_RESERVE: u64 = 64 * 1024 * 1024;
+
+fn require_space(library: &Path, dir: &Path, desktop: Option<DesktopBackup>) -> Result<()> {
+    let Some(free) = desktop.and_then(|d| (d.available_bytes)(dir)) else { return Ok(()) };
+    let len = |path: &Path| fs::metadata(path).map(|m| m.len());
+    let main = len(library).map_err(failed("measure", library))?;
+    let wal = match len(&with_end(library, "-wal")) {
+        Ok(size) => size,
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(failed("measure WAL of", library)(e)),
+    };
+    if free < main.saturating_add(wal).saturating_add(EDITOR_RESERVE) {
+        return Err(error("too little space to back up while preserving room for notes".into()));
+    }
+    Ok(())
+}
+
+fn backup(requested: &Path, mode: Option<DesktopBackup>) -> Result<(PathBuf, bool)> {
+    let pinned = mode.is_some();
     // Validate the spelling before canonicalizing; use the resolved path for the source, its sidecars and both locks.
     exact_name(requested)?;
     let library = &real_path(requested).map_err(failed("look up", requested))?;
     check_name(library)?;
+    // Like Store, use the admitted DOS spelling with Windows SQLite, never a verbatim
+    // path URI. Only strip the canonical prefix when it yields exactly that spelling.
+    #[cfg(windows)]
+    let library: &Path = if pinned {
+        if library.to_str().and_then(|s| s.strip_prefix(r"\\?\")) != requested.to_str() {
+            return Err(error("the pinned library path changed".into()));
+        }
+        requested
+    } else { library };
     if is_reserved_stage(library) {
         return Err(unfinished_error(library));
     }
     // Match Store's order: the owning folder first, then the nested destination. Both locks are nonblocking.
     // Backing up a published name must not race a sweep or an upgrade using that name.
     let _owning = lock_named_source(library)?;
-    if !inspect(library)? {
+    // Store already admitted the pinned library. Only a normal SQLite reader can
+    // observe its live WAL coherently. Offline callers still need the full preflight.
+    if !pinned && !inspect(library)? {
         return Err(error(format!("there is no library at {library:?}")));
     }
-    let dir = make_folder(library)?;
-    let _lock = lock(&dir)?;
-    let db = Db::open_existing(library)?;
-    let source = Source { id: identity(&db)?, name: name_of(library)? };
-    source.write_name(&db)?;
+    let (dir, _lock) = destination(library, mode)?;
+    let db = if pinned { Db::open_reader(library)? } else { Db::open_existing(library)? };
+    let id = if pinned { crate::store::read_identity(&db)? } else { identity(&db)? };
+    let source = Source { id, name: name_of(library)? };
+    if !pinned { source.write_name(&db)?; }
     let old = source.all_made(&dir, DAILY)?;
-    let age = |p: &PathBuf| p.metadata().ok()?.modified().ok()?.elapsed().ok();
-    let recent = |p: &PathBuf| age(p).is_some_and(|a| a < Duration::from_secs(20 * 3600));
-    if old.iter().any(|p| recent(p) && source.check(p).is_ok()) {
-        return Ok(None);
+    let mut uncertain = false;
+    for path in old.iter().rev() {
+        let Ok(modified) = path.metadata().and_then(|m| m.modified()) else { uncertain = true; continue };
+        if modified.elapsed().is_ok_and(|age| age < DAILY_INTERVAL) {
+            if source.check(path).is_ok() { return Ok((path.clone(), false)); }
+            // Make a fresh backup, but a failed read must not itself trigger deletion
+            // of a possibly good recent copy (its name may predate a clock change).
+            uncertain = true;
+        }
     }
 
-    // Not before it is needed, because it reads those files from start to end. But before the new copy: it makes room,
-    // and whatever happens to the new one, these are safe.
-    finish_others(&dir)?;
-    source.tidy(&source.all_made(&dir, RECOVERED)?, 0);
-    let new = make(&db, &dir, DAILY, Some(&source))?;
+    // The general sweep can wait until due. Pruning waits for a verified, synced publication.
+    require_space(library, &dir, mode)?;
+    finish_others(&dir, mode)?;
+    // Only the general-purpose API rotates recovered copies. A desktop rescue can
+    // contain the sole surviving version of notes, regardless of its age or identity.
+    let recovered = if pinned { Vec::new() } else { source.all_made(&dir, RECOVERED)? };
+    // Keep names increasing across a clock rollback so a later sweep cannot prefer
+    // seven older, future-dated snapshots over the copy just made. Age still uses mtime.
+    let mut stamp = now();
+    if pinned {
+        if let Some(newest) = old.last().and_then(|p| p.file_stem()?.to_str()?.strip_prefix("notes-")?.parse::<i64>().ok()) {
+            if newest > stamp { stamp = newest + 1; }
+        }
+    }
+    let new = make(&db, &dir, DAILY, Some(&source), stamp, mode)?;
     step("sync folder")?;
     sync_folder(&dir)?;
     // Only now is the new one certain to stay.
-    source.tidy(&old, 1);
-    Ok(Some(new))
+    // A complete WAL can supply a good snapshot even when the last checkpoint
+    // stopped after page one. Keep that copy, but don't prune the older ones.
+    if pinned && old.len() >= KEEP && !main_size_matches(&db, library) { uncertain = true; }
+    if !pinned || !uncertain {
+        source.tidy(&recovered, 0);
+        source.tidy(&old, 1);
+    }
+    Ok((new, true))
+}
+
+// PRAGMA page_count on the live reader includes the WAL. Only the physical
+// header describes the main file. A racing checkpoint can safely defer rotation.
+fn main_size_matches(db: &Db, path: &Path) -> bool {
+    let Some(header) = db.main_header(path) else { return false };
+    let word = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap()) as u64;
+    let size = if header[16..18] == [0, 1] { 65536 } else { word(16) >> 16 };
+    header.starts_with(MAGIC) && size >= 512 && size.is_power_of_two()
+        && word(24) == word(92) && word(28) != 0
+        && matches!(wal::plain(path), Ok(Some(m)) if m.len() == size * word(28))
 }
 
 /// A complete and checked copy of a library that is about to be upgraded from `version`. Its name is not that of a
@@ -87,11 +231,11 @@ fn backup(requested: &Path) -> Result<Option<PathBuf>> {
 ///
 /// While the lock is held, nobody else opens the copy. The folder is the one next to the library, so if that is a
 /// backup itself, this is another lock than the one from `lock_to_open`. Nothing ever waits for either.
-pub(crate) fn before_upgrade(db: &Db, library: &Path, version: i64) -> Result<(PathBuf, Lock)> {
-    let dir = make_folder(library)?;
-    let lock = lock(&dir)?;
-    finish_others(&dir)?;
-    let new = make(db, &dir, &before_upgrade_from(version), None)?;
+pub(crate) fn before_upgrade(db: &Db, library: &Path, version: i64, mode: Option<DesktopBackup>) -> Result<(PathBuf, Lock)> {
+    let (dir, lock) = destination(library, mode)?;
+    require_space(library, &dir, mode)?;
+    finish_others(&dir, mode)?;
+    let new = make(db, &dir, &before_upgrade_from(version), None, now(), mode)?;
     if let Err(e) = step("sync folder").and_then(|_| sync_folder(&dir)) {
         // There will be no upgrade, and the next try makes another one.
         let _ = fs::remove_file(&new);
@@ -215,23 +359,49 @@ impl Source {
 /// certain to stay until the folder is synced. Only while `dir` is locked.
 ///
 /// `of` is the library if it is a daily backup. A copy from before an upgrade never counts as one, so it is not marked.
-fn make(db: &Db, dir: &Path, prefix: &str, of: Option<&Source>) -> Result<PathBuf> {
+fn make(db: &Db, dir: &Path, prefix: &str, of: Option<&Source>, stamp: i64, mode: Option<DesktopBackup>) -> Result<PathBuf> {
     let check = |file: &Path| of.map_or_else(|| check_whole(file), |s| s.check(file));
-    let unfinished = reserve(dir, db)?;
+    // A live writer can commit a different version during this attempt. Compare on
+    // this same connection, just as Store does when verifying the pre-upgrade copy.
+    let version = || db.int("PRAGMA data_version", &[]);
+    let before = if mode.is_some() { version()? } else { None };
+    let unfinished = reserve(dir, db, mode.is_some())?;
     let made = step("copy").and_then(|_| {
         require_standalone(&unfinished)?;
         db.copy_to(&unfinished)?;
-        if of.is_some() {
+        if let Some(source) = of {
+            // Live desktop backups add attribution only to the disposable snapshot. A crash
+            // before attribution leaves an unmarked stage, never guessed at or pruned by name.
+            if mode.is_some() {
+                step("attribute")?;
+                require_standalone(&unfinished)?;
+                source.write_name(&Db::open_existing(&unfinished)?)?;
+            }
+            step("mark")?;
             mark(&unfinished)?;
         }
-        step("check")?;
-        check(&unfinished)?;
+        // The sealed SQLite snapshot, not the live notes (which can change immediately),
+        // is the reference for the sync/readback. Integrity_check misses lost payload bytes.
+        let sealed = mode.map(|_| fingerprint(&unfinished)).transpose()?;
         step("sync")?;
         sync(&unfinished)?;
-        publish(dir, &unfinished, prefix, now(), &check)
+        step("check")?;
+        check(&unfinished)?;
+        step("before move")?;
+        let readback = |path: &Path| match sealed {
+            Some(expected) if fingerprint(path)? != expected => Err(error("backup changed during verification".into())),
+            Some(_) => Ok(()),
+            None => check(path), // General callers can still use the secondary-copy fallback.
+        };
+        publish(dir, &unfinished, prefix, stamp, &readback, mode)
     });
     if made.is_err() {
-        remove_unfinished(&unfinished);
+        // If a committed edit intervened (or we cannot tell), the stage may be the
+        // only remaining snapshot. The next locked sweep can examine it safely.
+        let unchanged = before.is_some() && version().is_ok_and(|after| after == before);
+        if mode.is_none() || unchanged || never_complete(&unfinished, false).unwrap_or(false) {
+            remove_unfinished(&unfinished);
+        }
     }
     made
 }
@@ -253,10 +423,26 @@ fn check_whole(file: &Path) -> Result<()> {
     }
     let db = Db::open_unchanged(file)?;
     let found = text(&db, "PRAGMA integrity_check")?;
+    #[cfg(test)]
+    let found = tests::INTEGRITY_ONCE.take().map_or(found, str::to_owned);
     if found != "ok" {
         return Err(Error { code: DAMAGED, message: format!("the new backup is damaged: {found}") });
     }
     check_reads(&db)
+}
+
+// A transient same-process corruption check, not a stored digest or a security boundary.
+fn fingerprint(path: &Path) -> Result<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    require_standalone(path)?;
+    let mut file = File::open(path).map_err(failed("read", path))?;
+    let mut hash = DefaultHasher::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(failed("read", path))?;
+        if n == 0 { return Ok(hash.finish()); }
+        hash.write(&buf[..n]);
+    }
 }
 
 fn sync(file: &Path) -> Result<()> {
@@ -267,20 +453,35 @@ fn sync(file: &Path) -> Result<()> {
 
 /// Gives the finished file its final name, which is one that nothing has yet, and never replaces a file. `first` is the
 /// number that is tried first.
-fn publish(dir: &Path, unfinished: &Path, prefix: &str, first: i64, check: &dyn Fn(&Path) -> Result<()>) -> Result<PathBuf> {
+fn publish(dir: &Path, unfinished: &Path, prefix: &str, first: i64, check: &dyn Fn(&Path) -> Result<()>, mode: Option<DesktopBackup>) -> Result<PathBuf> {
     step("publish")?;
     require_standalone(unfinished)?;
+    if let Some(desktop) = mode {
+        if !(0..100_000_000_000_000).contains(&first) {
+            return Err(error("clock outside the backup filename range".into()));
+        }
+        let to = dir.join(format!("{prefix}-{first:014}.db"));
+        if !no_sidecars(&to) { return Err(error("backup destination has sidecars".into())); }
+        // No existence check, replacement, second copy, link or retry under another name.
+        check(unfinished)?;
+        (desktop.publish_new)(unfinished, &to).map_err(failed("publish", &to))?;
+        step("published")?;
+        sync_folder(dir)?;
+        return Ok(to);
+    }
+    // Even an implausible system clock must not generate an inadmissible 15-digit name.
+    let first = first.clamp(0, 99_999_999_999_000);
     for stamp in first..first + 1000 {
         let to = dir.join(format!("{prefix}-{stamp:014}.db"));
         // SQLite would take one of these for a part of the new file.
         if !no_sidecars(&to) {
             continue;
         }
-        // A plain rename could replace a file, so this gives it a second name and then takes the first away.
+        // Only general callers retain the original link/copy protocol.
         match link(unfinished, &to) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            // Some disks have no such links (exFAT, or Android's). There it is copied once more.
+            // Filesystems without links: exclusive create, sync and recheck.
             Err(_) => match File::create_new(&to) {
                 Ok(f) => {
                     if let Err(e) = copy_again(unfinished, f, &to, check) {
@@ -292,8 +493,7 @@ fn publish(dir: &Path, unfinished: &Path, prefix: &str, first: i64, check: &dyn 
                 Err(e) => return Err(failed("make", &to)(e)),
             },
         }
-        // The destination must survive before we retire the staging name. A crash between these operations can
-        // leave two hard-linked names; no sweep will open that inode through either name.
+        step("published")?;
         sync_folder(dir)?;
         if no_sidecars(unfinished) {
             let _ = fs::remove_file(unfinished);
@@ -309,6 +509,7 @@ fn copy_again(from: &Path, mut f: File, to: &Path, check: &dyn Fn(&Path) -> Resu
     require_standalone(from)?;
     require_standalone(to)?;
     File::open(from).and_then(|mut from| io::copy(&mut from, &mut f)).map_err(failed("fill", to))?;
+    step("sync copy")?;
     f.sync_all().map_err(failed("sync", to))?;
     drop(f);
     step("check again")?;
@@ -341,24 +542,28 @@ fn remove_unfinished(file: &Path) {
 
 /// Only touch independent, unambiguous snapshots, under the folder lock. Keep every unexpected sidecar set intact,
 /// including a VACUUM journal: its existence prevents us from deciding from just the main file what is committed.
-fn finish_others(dir: &Path) -> Result<()> {
+fn finish_others(dir: &Path, mode: Option<DesktopBackup>) -> Result<()> {
     for p in files_in(dir)?.iter().filter(|p| is_unfinished(p) && p.extension().is_some_and(|e| e == "part")) {
-        let Some(m) = standalone(p) else { continue };
-        if m.len() == 0 {
-            remove_unfinished(p);
-        } else {
-            match check_whole(p) {
-                Ok(()) => drop(finish(dir, p)),
-                Err(e) if never_complete(p, e.code & 0xff == DAMAGED).unwrap_or(false) => remove_unfinished(p),
-                Err(_) => {}
-            }
-        }
+        recover_stage(dir, p, mode);
     }
     Ok(())
 }
 
+fn recover_stage(dir: &Path, p: &Path, mode: Option<DesktopBackup>) {
+    let Some(m) = standalone(p) else { return };
+    if m.len() == 0 {
+        remove_unfinished(p);
+        return;
+    }
+    match check_whole(p) {
+        Ok(()) => drop(finish(dir, p, mode)), // Never discard the survivor on a failed move.
+        Err(e) if never_complete(p, mode.is_none() && e.code & 0xff == DAMAGED).unwrap_or(false) => remove_unfinished(p),
+        Err(_) => {}
+    }
+}
+
 /// Publish a complete snapshot before retiring its original. Mark only a disposable copy, never the sole survivor.
-fn finish(dir: &Path, unfinished: &Path) -> Result<()> {
+fn finish(dir: &Path, unfinished: &Path, mode: Option<DesktopBackup>) -> Result<()> {
     require_standalone(unfinished)?;
     let time = unfinished.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     let first = time.map_or(now(), |t| now().min(t.as_millis() as i64));
@@ -368,8 +573,10 @@ fn finish(dir: &Path, unfinished: &Path) -> Result<()> {
         && db.int("SELECT 1 FROM identity WHERE origin IS NOT NULL", &[])?.is_some();
     let can_be_marked = db.int("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_name'", &[])?.is_some();
     let prefix = if marked || version == VERSION { RECOVERED.into() } else { before_upgrade_from(version) };
-    let rewrite = !marked && can_be_marked && version == VERSION;
-    let copy = if rewrite { Some(reserve(dir, &db)?) } else { None };
+    // Private stages move byte-for-byte, even if killed just before marking. Never
+    // reserve a rewrite slot during the private preflight sweep.
+    let rewrite = !desktop_stage(unfinished) && !marked && can_be_marked && version == VERSION;
+    let copy = if rewrite { Some(reserve(dir, &db, false)?) } else { None };
     drop(db);
     let result = (|| {
         let ready = copy.as_deref().unwrap_or(unfinished);
@@ -381,7 +588,8 @@ fn finish(dir: &Path, unfinished: &Path) -> Result<()> {
             check_whole(ready)?;
         }
         // A peer can replace the stage only if it is independently valid, has no sidecars and is durable.
-        for p in files_in(dir)?.iter().filter(|p| is_published(p)) {
+        // A daily file can be rotated away later in this very desktop run.
+        for p in files_in(dir)?.iter().filter(|p| is_published(p) && !(mode.is_some() && has_stamp(p, DAILY))) {
             if same_bytes(p, ready).unwrap_or(false) && check_whole(p).is_ok() {
                 sync(p)?;
                 sync_folder(dir)?;
@@ -390,7 +598,7 @@ fn finish(dir: &Path, unfinished: &Path) -> Result<()> {
             }
         }
         sync(ready)?;
-        publish(dir, ready, &prefix, first, &check_whole)?;
+        publish(dir, ready, &prefix, first, &check_whole, mode)?;
         Ok(())
     })();
     if let Some(copy) = copy {
@@ -415,30 +623,34 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-/// Whether a copy was certainly never finished: SQLite writes its first page only at the end, and that says how many
-/// pages there are. After a power cut there can also be holes. They count only if SQLite has found it `damaged`, since
-/// a page of zeros can be a part of an image. For unfinished files only, which nobody can have open.
+/// A short read is inconclusive. Use a complete zero header or a length contradicted
+/// by a valid, self-consistent header. An interior zero page can be valid payload;
+/// even a good database can produce a non-ok integrity result after an I/O failure.
 fn never_complete(file: &Path, damaged: bool) -> io::Result<bool> {
     let Some(m) = standalone(file) else { return Ok(false) };
     let len = m.len();
+    if len == 0 { return Ok(true); }
     let mut f = BufReader::new(File::open(file)?);
-    let mut page = vec![];
-    f.by_ref().take(100).read_to_end(&mut page)?;
-    page.resize(100, 0);
-    if page.iter().all(|b| *b == 0) {
-        return Ok(true);
-    }
+    let mut page = vec![0; 100];
+    f.read_exact(&mut page)?;
+    if page.iter().all(|b| *b == 0) { return Ok(true); }
     let number = |at: usize| u32::from_be_bytes(page[at..at + 4].try_into().unwrap()) as u64;
     let size = if page[16..18] == [0, 1] { 65536 } else { number(16) >> 16 };
-    if !page.starts_with(MAGIC) || size < 512 {
+    if !page.starts_with(MAGIC) || size < 512 || !size.is_power_of_two()
+        || !matches!(page[18], 1 | 2) || !matches!(page[19], 1 | 2)
+        || size - u64::from(page[20]) < 480 || page[21..24] != [64, 32, 32]
+    {
         return Ok(false);
     }
     // The number of pages is only right if both of these are from the same change.
     if number(24) == number(92) && len < size * number(28) {
         return Ok(true);
     }
+    // Preserve all interior pages for desktop runs and for pre-upgrade versions,
+    // including the generic Store sweep of interrupted older-format snapshots.
+    if !damaged || number(60) != VERSION as u64 { return Ok(false); }
     f.read_exact(&mut vec![0; size as usize - 100])?;
-    for at in (size..len).step_by(size as usize).filter(|_| damaged) {
+    for at in (size..len).step_by(size as usize) {
         page.clear();
         f.by_ref().take(size).read_to_end(&mut page)?;
         // SQLite never uses the page at 1 GiB.
@@ -471,6 +683,13 @@ fn is_unfinished(p: &Path) -> bool {
     id.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+// Generic recovery stages use lower-case hex only. Reserve an uppercase tag within
+// the existing admitted 32-hex grammar for private stages, including upgrades.
+fn desktop_stage(path: &Path) -> bool {
+    path.file_name().and_then(|s| s.to_str()?.strip_prefix("nightink-unfinished-D19A")?.strip_suffix(".part"))
+        .is_some_and(|id| id.len() == 28 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 /// A case alias on Windows must not bypass refusal. The sweep still considers only the exact generated spelling.
 fn is_reserved_stage(file: &Path) -> bool {
     if cfg!(windows) {
@@ -478,13 +697,15 @@ fn is_reserved_stage(file: &Path) -> bool {
             is_unfinished(Path::new(&n.trim_end_matches(['.', ' ']).to_ascii_lowercase()))
         });
     }
-    is_unfinished(file)
+    is_unfinished(file) || desktop_stage(file)
 }
 
 /// Makes a new empty file for this run.
-fn reserve(dir: &Path, db: &Db) -> Result<PathBuf> {
+fn reserve(dir: &Path, db: &Db, private: bool) -> Result<PathBuf> {
     step("reserve")?;
-    let path = dir.join(format!("nightink-unfinished-{}.part", text(db, "SELECT lower(hex(randomblob(16)))")?));
+    let mut id = text(db, "SELECT lower(hex(randomblob(16)))")?;
+    if private { id.replace_range(..4, "D19A"); }
+    let path = dir.join(format!("nightink-unfinished-{id}.part"));
     if !no_sidecars(&path) {
         return Err(error(format!("a sidecar is in the way of the new backup {path:?}")));
     }
@@ -593,6 +814,11 @@ fn now() -> i64 {
     unix_ms()
 }
 
+// Exercise the real portable launcher predicates on the files left by each crash hook.
+#[cfg(all(test, unix))]
+#[path = "../desktop-demo/src/local_policy.rs"]
+mod policy;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,6 +833,8 @@ mod tests {
         [("reserve", false), ("copy", false), ("check", false), ("sync", false), ("publish", false), ("copy again", true), ("check again", true), ("sync folder", false)];
 
     thread_local! {
+        /// Inject a single inconclusive integrity result, without altering the valid fixture.
+        pub static INTEGRITY_ONCE: Cell<Option<&'static str>> = const { Cell::new(None) };
         /// The step to stop at, and whether to crash there or to fail.
         static STOP: Cell<Option<(&'static str, bool)>> = const { Cell::new(None) };
         /// The code of the error it fails with.
@@ -739,6 +967,673 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn admit_and_reopen(path: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let mut set = policy::LibrarySet::default();
+        let root = path.parent().unwrap();
+        assert!(root.join(policy::MARKER).is_file());
+        for entry in fs::read_dir(root).unwrap().map(|entry| entry.unwrap()) {
+            let name = entry.file_name();
+            if name == policy::BACKUPS || name == policy::MARKER { continue; }
+            let meta = entry.path().symlink_metadata().unwrap();
+            assert!(meta.is_file() && meta.nlink() == 1);
+            set.record(name.to_str().unwrap(), meta.len()).unwrap();
+        }
+        // Mirror the native file/count checks with Unix metadata; NTFS ACLs and handles
+        // are Windows-only. Use the same name and startup predicates, then real Store.
+        for (i, entry) in fs::read_dir(root.join(policy::BACKUPS)).unwrap().enumerate() {
+            let entry = entry.unwrap();
+            let meta = entry.path().symlink_metadata().unwrap();
+            assert!(i < 128 && policy::backup_name(entry.file_name().to_str().unwrap()));
+            assert!(meta.is_file() && meta.nlink() == 1, "{:?}", entry.path());
+            set.has_backup_entries = true;
+        }
+        assert_eq!(policy::startup(false, &set).unwrap(), policy::Startup::OpenExisting);
+        let (store, contents) = Store::open(path, || {}).unwrap();
+        assert_eq!(contents.settings["mine"], "saved");
+        store.close().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_crashes_leave_an_admissible_folder_and_all_earlier_copies() {
+        for stage in ["reserve", "copy", "attribute", "mark", "sync", "check", "before move", "publish", "published", "sync folder"] {
+            let (t, path, old) = library("pinned-crash");
+            fs::write(t.0.join(policy::MARKER), b"test marker").unwrap();
+            write(&path, "saved");
+            crash(stage, || daily_backup_pinned(&path, HEADLESS));
+            assert!(names(&t).is_superset(&old), "{stage}");
+            let moved = matches!(stage, "published" | "sync folder");
+            assert_eq!(names(&t).iter().filter(|n| has_stamp(Path::new(n), DAILY)).count(), old.len() + moved as usize, "{stage}");
+            assert_eq!(copies_with(&path, "saved").len(), moved as usize, "{stage}");
+            admit_and_reopen(&path);
+            let (_, made) = backup(&path, Some(HEADLESS)).unwrap();
+            assert_eq!(made, !moved, "{stage}");
+            assert!(names(&t).iter().all(|n| !desktop_stage(Path::new(n))));
+            admit_and_reopen(&path);
+            assert!(copies_with(&path, "saved").iter().any(|p| has_stamp(p, DAILY)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_rotation_keeps_every_old_copy_after_an_interrupted_checkpoint() {
+        let (t, path, old) = library("checkpoint-cut");
+        let dir = t.0.join("backups");
+        let wal = with_end(&path, "-wal");
+        let mut main = fs::read(&path).unwrap();
+        let (store, _) = Store::open_with_backup(&path, || {}, Some(HEADLESS)).unwrap();
+        let value = "x".repeat(50_000);
+        store.save(vec![crate::store::Op::PutSetting { key: "mine".into(), value: value.clone() }]);
+        assert!(store.flush());
+        let committed = fs::read(&wal).unwrap();
+        store.close().unwrap();
+
+        // Recreate the failed close: only page one reached the main file, with
+        // the complete committed WAL still present. No live SQLite handles here.
+        let word = |p: &[u8]| u32::from_be_bytes(p[..4].try_into().unwrap()) as usize;
+        let size = word(&committed[8..]);
+        let frames = committed[32..].chunks_exact(size + 24);
+        let pages = word(&frames.clone().last().unwrap()[4..]);
+        let first = &frames.rev().find(|f| word(f) == 1).unwrap()[24..];
+        assert_eq!(word(&first[28..]), pages);
+        assert!(pages * size > main.len());
+        main[..size].copy_from_slice(first);
+        fs::write(&path, &main).unwrap();
+        fs::write(&wal, &committed).unwrap();
+        assert_eq!(inspect(&path).unwrap_err().code, DAMAGED);
+
+        let when = daily_backup_pinned(&path, HEADLESS).unwrap();
+        let copies = copies_with(&path, &value);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].metadata().unwrap().modified().unwrap(), when);
+        check_whole(&copies[0]).unwrap();
+        assert!(fs::read(&path).unwrap() == main && fs::read(&wal).unwrap() == committed);
+        let mut expected = old;
+        expected.insert(copies[0].file_name().unwrap().to_owned());
+        assert_eq!(names(&t), expected);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), KEEP + 2); // plus new copy and lock
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_rotation_still_keeps_seven_after_a_complete_checkpoint() {
+        let (t, path, old) = library("checkpoint-ok");
+        write(&path, "new");
+        daily_backup_pinned(&path, HEADLESS).unwrap();
+        let after = names(&t);
+        assert_eq!(after.len(), KEEP);
+        assert_eq!(old.difference(&after).collect::<Vec<_>>(), [old.first().unwrap()]);
+        assert_eq!(copies_with(&path, "new").len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_full_folder_stays_openable() {
+        let (t, path, _) = library("pinned-full");
+        fs::write(t.0.join(policy::MARKER), b"test marker").unwrap();
+        write(&path, "saved");
+        let dir = t.0.join("backups");
+        fs::remove_file(dir.join(LOCK_FILE)).unwrap();
+        for i in fs::read_dir(&dir).unwrap().count()..128 {
+            File::create_new(dir.join(format!("recovered-{i:014}.db"))).unwrap();
+        }
+        make_old(&dir);
+        assert!(daily_backup_pinned(&path, HEADLESS).unwrap_err().contains("directory slots"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 128);
+        admit_and_reopen(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_write_failure_does_not_prune_or_change_the_library_and_retries() {
+        let (t, path, old) = library("pinned-write-failure");
+        write(&path, "saved");
+        let before = fs::read(&path).unwrap();
+        // Force a real filesystem write error without changing permissions: a read-only
+        // destination descriptor. The caller must not reach verification after a failed fill.
+        let destination = t.0.join("discard.db");
+        File::create_new(&destination).unwrap();
+        let known_copy = t.0.join("backups").join(old.first().unwrap());
+        let failed = copy_again(&known_copy, File::open(&destination).unwrap(), &destination, &|_| panic!("checked a failed write"));
+        assert!(failed.unwrap_err().message.contains("could not fill"));
+        CODE.set(13); // SQLITE_FULL injected at the destination, after the stage was verified.
+        STOP.set(Some(("before move", false)));
+        let result = daily_backup_pinned(&path, HEADLESS);
+        STOP.set(None);
+        CODE.set(-9);
+        assert!(result.unwrap_err().contains("failed on purpose"));
+        assert_eq!(names(&t), old);
+        assert!(fs::read(&path).unwrap() == before);
+        daily_backup_pinned(&path, HEADLESS).unwrap();
+        assert_eq!(names(&t).len(), KEEP);
+        assert_eq!(copies_with(&path, "saved").len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn save_and_close_while_a_snapshot_is_still_being_published() {
+        use std::sync::mpsc;
+        let t = temp("pinned-live");
+        let path = t.0.join("notes.db");
+        fs::create_dir(t.0.join("backups")).unwrap();
+        write(&path, "before");
+        let (store, _) = Store::open(&path, || {}).unwrap();
+        let source = path.clone();
+        let (ready, copying) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            MEANWHILE.set(Some(("before move", Box::new(move || {
+                ready.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(8)).unwrap();
+            }))));
+            daily_backup_pinned(&source, HEADLESS)
+        });
+        copying.recv_timeout(Duration::from_secs(8)).unwrap();
+        store.save(vec![crate::store::Op::PutSetting { key: "mine".into(), value: "after".into() }]);
+        assert!(store.flush());
+        store.close().unwrap();
+        resume.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(copies_with(&path, "before").len(), 1);
+        assert_eq!(Store::open(&path, || {}).unwrap().1.settings["mine"], "after");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn damaged_overflow_page_before_sync_must_not_publish() {
+        let t = temp("stage-overflow");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        write(&path, &"x".repeat(14_000));
+        let at_sync = dir.clone();
+        MEANWHILE.set(Some(("sync", Box::new(move || {
+            let stage = files_in(&at_sync).unwrap().into_iter().find(|p| p.extension().is_some_and(|s| s == "part")).unwrap();
+            // Identify the final overflow page of the setting by its payload, not a build-dependent page number.
+            let mut bytes = fs::read(&stage).unwrap();
+            let size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+            let page = bytes.chunks_exact_mut(size).find(|page| page[..4] == [0; 4] && page[4..104] == [b'x'; 100]).unwrap();
+            page.fill(0);
+            fs::write(&stage, bytes).unwrap();
+            assert!(check_whole(&stage).is_ok(), "SQLite alone misses the lost content");
+        }))));
+        let result = daily_backup_pinned(&path, HEADLESS);
+        assert!(result.is_err(), "damaged overflow page was published");
+        assert!(files_in(&dir).unwrap().iter().all(|p| !has_stamp(p, DAILY)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn upgrade_with_126_entries_preserves_headroom() { crowded_upgrade(126); }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn upgrade_with_127_entries_preserves_headroom() { crowded_upgrade(127); }
+
+    #[cfg(target_os = "linux")]
+    fn crowded_upgrade(count: usize) {
+        let t = temp("crowded-upgrade");
+        let (root, path) = first_format(&t);
+        let dir = root.join("backups");
+        fs::create_dir(&dir).unwrap();
+        for i in 0..count { File::create_new(dir.join(format!("recovered-{i:014}.db"))).unwrap(); }
+        let original = fs::read(&path).unwrap();
+        let result = Store::open_with_backup(&path, || {}, Some(HEADLESS));
+        assert!(result.is_err(), "upgrade with {count} entries left {} names", files_in(&dir).unwrap().len());
+        assert_eq!(files_in(&dir).unwrap().len(), count);
+        assert!(fs::read(&path).unwrap() == original);
+        // General Store users are not subject to the desktop admission limit.
+        let (store, opened) = Store::open(&path, || {}).unwrap();
+        assert!(opened.old_copy.is_some());
+        store.close().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_collision_fails_without_replacing_or_retrying() {
+        let t = temp("no-replace");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        write(&path, "saved");
+        let taken = dir.join("notes-00000000000123.db");
+        fs::write(&taken, b"pre-existing").unwrap();
+        NOW.set(Some(123));
+        let result = daily_backup_pinned(&path, HEADLESS);
+        NOW.set(None);
+        assert!(result.unwrap_err().contains("publish"));
+        assert_eq!(fs::read(taken).unwrap(), b"pre-existing");
+        assert_eq!(names(&t).len(), 1);
+        let (root, old) = first_format(&t);
+        let backup = root.join("backups");
+        fs::create_dir(&backup).unwrap();
+        let taken = backup.join("before-upgrade-from-1-00000000000123.db");
+        fs::write(&taken, b"kept").unwrap();
+        NOW.set(Some(123));
+        let result = Store::open_with_backup(&old, || {}, Some(HEADLESS));
+        NOW.set(None);
+        assert!(result.is_err());
+        assert_eq!(version(&old), 1);
+        assert_eq!(fs::read(taken).unwrap(), b"kept");
+        let (store, opened) = Store::open_with_backup(&old, || {}, Some(HEADLESS)).unwrap();
+        let prior = opened.old_copy.unwrap();
+        assert_eq!(version(&prior), 1);
+        assert_eq!(mine(&prior), "kept");
+        store.close().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_space_check_uses_main_and_wal_and_fails_before_staging() {
+        let t = temp("space");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        let (store, _) = Store::open(&path, || {}).unwrap();
+        store.save(vec![crate::store::Op::PutSetting { key: "mine".into(), value: "saved".into() }]);
+        assert!(store.flush());
+        assert!(with_end(&path, "-wal").metadata().unwrap().len() > 0);
+        let low = DesktopBackup { available_bytes: |dir| {
+            assert!(dir.ends_with("backups"));
+            Some(EDITOR_RESERVE + dir.with_file_name("notes.db").metadata().unwrap().len())
+        }, ..HEADLESS };
+        STOP.set(Some(("reserve", true)));
+        let result = daily_backup_pinned(&path, low);
+        STOP.set(None);
+        assert!(result.unwrap_err().contains("too little space"));
+        assert!(names(&t).is_empty());
+        let plenty = DesktopBackup { available_bytes: |_| Some(u64::MAX), ..HEADLESS };
+        daily_backup_pinned(&path, plenty).unwrap();
+        make_old(&dir);
+        NOW.set(Some(unix_ms() + 1000));
+        daily_backup_pinned(&path, HEADLESS).unwrap(); // Query failed: still try the checked copy.
+        NOW.set(None);
+        assert_eq!(names(&t).len(), 2);
+        store.close().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clock_rollback_keeps_the_seven_most_recent_snapshots() {
+        let t = temp("rollback");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        for n in 0..10 {
+            write(&path, &n.to_string());
+            make_old(&dir);
+            NOW.set(Some(if n < 7 { 1000 + n } else { n }));
+            daily_backup_pinned(&path, HEADLESS).unwrap();
+        }
+        NOW.set(None);
+        assert_eq!(names(&t).len(), KEEP);
+        for n in 3..10 { assert_eq!(copies_with(&path, &n.to_string()).len(), 1); }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_stage_cleanup_is_exact_and_locked_even_when_not_due() {
+        let t = temp("stage-cleanup");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        write(&path, "saved");
+        daily_backup_pinned(&path, HEADLESS).unwrap();
+        let ours = dir.join(format!("nightink-unfinished-D19A{:028x}.part", 5));
+        let other = dir.join(format!("nightink-unfinished-d19a{:028x}.part", 5));
+        let ambiguous = dir.join(format!("nightink-unfinished-D19A{:028x}.part", 6));
+        let journal = with_end(&ambiguous, "-journal");
+        File::create_new(&ours).unwrap(); // Empty is proof of an incomplete copy.
+        for p in [&other, &ambiguous, &journal] { fs::write(p, b"preserve").unwrap(); }
+        // 121 names including one generic stage (four more budgeted slots). Without
+        // private cleanup the next safe staging operation would need a 129th slot.
+        for i in files_in(&dir).unwrap().len()..121 {
+            File::create_new(dir.join(format!("recovered-{i:014}.db"))).unwrap();
+        }
+        let held = lock(&dir).unwrap();
+        assert!(daily_backup_pinned(&path, HEADLESS).is_err());
+        assert!(ours.exists());
+        drop(held);
+        assert!(!backup(&path, Some(HEADLESS)).unwrap().1);
+        assert!(!ours.exists());
+        for p in [&other, &ambiguous, &journal] { assert_eq!(fs::read(p).unwrap(), b"preserve"); }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_snapshot_allows_saves_and_releases_wal_readers() {
+        use std::sync::{Arc, mpsc};
+        let t = temp("live-wal");
+        let path = t.0.join("notes.db");
+        fs::create_dir(t.0.join("backups")).unwrap();
+        let (store, _) = Store::open(&path, || {}).unwrap();
+        store.save(vec![crate::store::Op::PutAsset { id: 700, mime: String::new(), data: Arc::new(vec![42; 32 << 20]) }]);
+        assert!(store.flush());
+        let source = path.clone();
+        let (started, copying) = mpsc::channel();
+        let (finished, copied) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            MEANWHILE.set(Some(("copy", Box::new(move || {
+                started.send(()).unwrap();
+                MEANWHILE.set(Some(("attribute", Box::new(move || finished.send(()).unwrap()))));
+            }))));
+            daily_backup_pinned(&source, HEADLESS)
+        });
+        copying.recv_timeout(Duration::from_secs(8)).unwrap();
+        let mut saves = 0;
+        while copied.try_recv() == Err(mpsc::TryRecvError::Empty) && saves < 1000 {
+            saves += 1;
+            store.save(vec![crate::store::Op::PutSetting { key: "round".into(), value: saves.to_string() }]);
+            assert!(store.flush());
+        }
+        worker.join().unwrap().unwrap();
+        assert!(saves > 1, "no concurrent commits");
+        let wal = with_end(&path, "-wal");
+        let size = wal.metadata().unwrap().len();
+        assert!(size > 0);
+        // Test-only checkpoint while the editor is still open. No retained read transaction
+        // may pin even one frame once the maintenance worker has finished.
+        let db = Db::open_existing(&path).unwrap();
+        assert_eq!(db.int("PRAGMA wal_checkpoint(TRUNCATE)", &[]).unwrap(), Some(0));
+        assert_eq!(wal.metadata().unwrap().len(), 0);
+        println!("32 MiB snapshot: {saves} concurrent saves; checkpoint {size} -> 0 bytes");
+        drop(db);
+        store.close().unwrap();
+        assert_eq!(Store::open(&path, || {}).unwrap().1.settings["round"], saves.to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stop_before_move(path: &Path) -> PathBuf {
+        let stop = DesktopBackup {
+            publish_new: |_, _| panic!("interrupted after stage verification"), ..HEADLESS
+        };
+        assert!(std::panic::catch_unwind(|| daily_backup_pinned(path, stop)).is_err());
+        let stages: Vec<_> = files_in(&path.with_file_name("backups")).unwrap().into_iter().filter(|p| desktop_stage(p)).collect();
+        assert_eq!(stages.len(), 1);
+        check_whole(&stages[0]).unwrap();
+        stages[0].clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restored_older_source(recent: bool, low: bool) {
+        let t = temp("private-restored");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        write(&path, "older");
+        let older = t.0.join("older.db");
+        fs::copy(&path, &older).unwrap();
+        let (prior, _) = backup(&path, Some(HEADLESS)).unwrap();
+        make_old(&dir);
+        write(&path, "only in the interrupted copy");
+        let stage = stop_before_move(&path);
+        let bytes = fs::read(&stage).unwrap();
+        replace(&path, &older);
+        if recent { File::options().write(true).open(prior).unwrap().set_modified(SystemTime::now()).unwrap(); }
+        let desktop = if low { DesktopBackup { available_bytes: |_| Some(0), ..HEADLESS } } else { HEADLESS };
+        NOW.set(Some(unix_ms() + 1000));
+        let result = backup(&path, Some(desktop));
+        NOW.set(None);
+        if low { assert!(result.unwrap_err().message.contains("too little space")); }
+        else { assert_eq!(result.unwrap().1, !recent); }
+        let found = copies_with(&path, "only in the interrupted copy");
+        assert_eq!(found.len(), 1, "lost the sole newer snapshot");
+        assert!(has_stamp(&found[0], RECOVERED));
+        assert!(fs::read(&found[0]).unwrap() == bytes);
+        assert!(!stage.exists());
+        assert_eq!(mine(&path), "older");
+        // A second interruption with byte-identical content needs no second rescue file.
+        fs::write(&stage, &bytes).unwrap();
+        let _ = backup(&path, Some(desktop));
+        assert!(!stage.exists());
+        assert_eq!(copies_with(&path, "only in the interrupted copy"), found);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_rescue_survives_low_space() { restored_older_source(false, true); }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_rescue_survives_a_recent_older_backup() { restored_older_source(true, false); }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_rescue_survives_another_daily_backup() { restored_older_source(false, false); }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_rescue_keeps_uncertain_stages_and_occupied_names() {
+        let t = temp("private-occupied");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        write(&path, "newer");
+        let stage = stop_before_move(&path);
+        let bytes = fs::read(&stage).unwrap();
+        File::options().write(true).open(&stage).unwrap().set_modified(UNIX_EPOCH + Duration::from_millis(1000)).unwrap();
+        let occupied = dir.join("recovered-00000000001000.db");
+        fs::write(&occupied, b"do not replace").unwrap();
+        let uncertain = dir.join(format!("nightink-unfinished-D19A{:028x}.part", 333));
+        fs::write(&uncertain, b"ambiguous bytes").unwrap();
+        write(&path, "now different");
+        daily_backup_pinned(&path, HEADLESS).unwrap();
+        assert_eq!(fs::read(&occupied).unwrap(), b"do not replace");
+        assert!(stage.exists() && fs::read(&stage).unwrap() == bytes, "collision lost a complete copy");
+        assert_eq!(fs::read(&uncertain).unwrap(), b"ambiguous bytes");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_rescues_are_not_rotated_with_daily_or_generic_copies() {
+        let t = temp("private-retention");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        let mut rescued = Vec::new();
+        for n in 1..=KEEP + 2 {
+            write(&path, &format!("saved {n}"));
+            let stage = stop_before_move(&path);
+            let stamp = n as u64 * 1000;
+            File::options().write(true).open(&stage).unwrap().set_modified(UNIX_EPOCH + Duration::from_millis(stamp)).unwrap();
+            rescued.push((dir.join(format!("recovered-{stamp:014}.db")), fs::read(&stage).unwrap()));
+            let low = DesktopBackup { available_bytes: |_| Some(0), ..HEADLESS };
+            assert!(daily_backup_pinned(&path, low).unwrap_err().contains("too little space"));
+        }
+        write(&path, "restored");
+        for i in 1..=KEEP + 2 {
+            make_old(&dir);
+            NOW.set(Some(50000 + i as i64));
+            assert!(backup(&path, Some(HEADLESS)).unwrap().1);
+        }
+        NOW.set(None);
+        assert_eq!(names(&t).len(), KEEP + rescued.len());
+        for (path, original) in rescued { assert!(fs::read(path).unwrap() == original); }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_rescue_unmarked_and_before_upgrade_need_no_rewrite_or_extra_slot() {
+        for upgrade in [false, true] {
+            let t = temp("private-exact");
+            let (root, path) = if upgrade { first_format(&t) } else { (t.0.clone(), t.0.join("notes.db")) };
+            let dir = root.join("backups");
+            fs::create_dir(&dir).unwrap();
+            if upgrade {
+                crash("publish", || Store::open_with_backup(&path, || {}, Some(HEADLESS)));
+            } else {
+                write(&path, "saved");
+                crash("mark", || daily_backup_pinned(&path, HEADLESS));
+            }
+            let stage = files_in(&dir).unwrap().into_iter().find(|p| desktop_stage(p)).unwrap();
+            let original = fs::read(&stage).unwrap();
+            STOP.set(Some(("reserve", true)));
+            let (_dir, held) = destination(&path, Some(HEADLESS)).unwrap();
+            STOP.set(None);
+            drop(held);
+            assert!(!stage.exists());
+            let rescued = files_in(&dir).unwrap().into_iter().find(|p| if upgrade { is_from_before_upgrade(p) } else { has_stamp(p, RECOVERED) }).unwrap();
+            assert!(fs::read(rescued).unwrap() == original);
+            assert_eq!(files_in(&dir).unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_rescue_reclaims_proven_incomplete_copy_before_room_check() {
+        let t = temp("private-room");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        write(&path, "saved");
+        File::create_new(dir.join(LOCK_FILE)).unwrap();
+        for i in 1..124 { File::create_new(dir.join(format!("recovered-{i:014}.db"))).unwrap(); }
+        let stage = dir.join(format!("nightink-unfinished-D19A{:028x}.part", 333));
+        File::create_new(&stage).unwrap().set_len(32 << 20).unwrap(); // Header never written.
+        assert_eq!(files_in(&dir).unwrap().len(), 125);
+        assert!(backup(&path, Some(HEADLESS)).unwrap().1);
+        assert!(!stage.exists());
+        assert_eq!(files_in(&dir).unwrap().len(), 125);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_recovery_never_depends_on_a_daily_about_to_rotate() {
+        for tag in ["D19A", "d19a"] {
+            let t = temp("peer-rotation");
+            let path = t.0.join("notes.db");
+            let dir = t.0.join("backups");
+            fs::create_dir(&dir).unwrap();
+            let (store, _) = Store::open_with_backup(&path, || {}, Some(HEADLESS)).unwrap();
+            let save = |n: usize| {
+                store.save(vec![crate::store::Op::PutSetting { key: "mine".into(), value: n.to_string() }]);
+                assert!(store.flush());
+            };
+            for i in 0..KEEP {
+                save(i);
+                NOW.set(Some(1000 + i as i64));
+                assert!(backup(&path, Some(HEADLESS)).unwrap().1);
+                make_old(&dir);
+            }
+            NOW.set(None);
+            let oldest = copies_with(&path, "0").pop().unwrap();
+            let stage = dir.join(format!("nightink-unfinished-{tag}{:028x}.part", 5));
+            let bytes = fs::read(&oldest).unwrap();
+            fs::write(&stage, &bytes).unwrap();
+            save(KEEP);
+            assert!(backup(&path, Some(HEADLESS)).unwrap().1);
+            assert!(!oldest.exists());
+            let rescued = copies_with(&path, "0");
+            assert_eq!(rescued.len(), 1, "the only duplicate rotated away for {tag}");
+            assert!(has_stamp(&rescued[0], RECOVERED));
+            assert!(fs::read(&rescued[0]).unwrap() == bytes);
+            store.close().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_recovery_keeps_valid_zero_payload_on_uncertain_integrity() {
+        for tag in ["D19A", "d19a"] {
+            let t = temp("valid-zero-page");
+            let path = t.0.join("notes.db");
+            let dir = t.0.join("backups");
+            fs::create_dir(&dir).unwrap();
+            write(&path, "only in this snapshot");
+            Db::open_existing(&path).unwrap().exec("INSERT INTO asset(id,mime,data) VALUES(70,'image',zeroblob(14000))").unwrap();
+            let stage = dir.join(format!("nightink-unfinished-{tag}{:028x}.part", 8));
+            Db::open_reader(&path).unwrap().copy_to(&stage).unwrap();
+            check_whole(&stage).unwrap();
+            let bytes = fs::read(&stage).unwrap();
+            let size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+            assert!(bytes.chunks_exact(size).skip(1).any(|p| p.iter().all(|b| *b == 0)));
+            write(&path, "now different");
+            let _held = lock(&dir).unwrap();
+            INTEGRITY_ONCE.set(Some("synthetic non-ok result (266)"));
+            recover_stage(&dir, &stage, Some(HEADLESS));
+            assert!(INTEGRITY_ONCE.take().is_none());
+            assert!(stage.exists(), "lost a valid snapshot after an inconclusive check for {tag}");
+            assert!(fs::read(&stage).unwrap() == bytes);
+            check_whole(&stage).unwrap();
+            recover_stage(&dir, &stage, Some(HEADLESS));
+            let rescued = copies_with(&path, "only in this snapshot");
+            assert_eq!(rescued.len(), 1);
+            assert!(fs::read(&rescued[0]).unwrap() == bytes);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_uncertain_recent_copy_is_not_rotated_in_the_same_attempt() {
+        let t = temp("recent-retry");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        for n in 0..KEEP {
+            write(&path, &n.to_string());
+            NOW.set(Some(1000 + n as i64));
+            assert!(backup(&path, Some(HEADLESS)).unwrap().1);
+            make_old(&dir);
+        }
+        NOW.set(None);
+        // After a clock change, the recent mtime can be on the oldest stamped file.
+        let only = copies_with(&path, "0").pop().unwrap();
+        File::options().write(true).open(&only).unwrap().set_modified(SystemTime::now()).unwrap();
+        let bytes = fs::read(&only).unwrap();
+        write(&path, "changed");
+        INTEGRITY_ONCE.set(Some("synthetic non-ok result (266)"));
+        assert!(backup(&path, Some(HEADLESS)).unwrap().1);
+        assert!(!copies_with(&path, "changed").is_empty());
+        assert!(only.exists() && fs::read(only).unwrap() == bytes, "uncertain recent copy rotated after a failed check");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_uncertain_new_stage_is_kept_if_the_source_changed() {
+        let t = temp("changed-during-check");
+        let path = t.0.join("notes.db");
+        let dir = t.0.join("backups");
+        fs::create_dir(&dir).unwrap();
+        write(&path, "snapshot");
+        let source = path.clone();
+        MEANWHILE.set(Some(("check", Box::new(move || {
+            Db::open_existing(&source).unwrap().exec("UPDATE setting SET value='changed' WHERE key='mine'").unwrap();
+            INTEGRITY_ONCE.set(Some("synthetic non-ok result (266)"));
+        }))));
+        assert!(daily_backup_pinned(&path, HEADLESS).is_err());
+        assert_eq!(mine(&path), "changed");
+        let stages: Vec<_> = files_in(&dir).unwrap().into_iter().filter(|p| desktop_stage(p)).collect();
+        assert_eq!(stages.len(), 1, "uncertain check discarded the only copy of the snapshot");
+        check_whole(&stages[0]).unwrap();
+        assert_eq!(mine(&stages[0]), "snapshot");
+        assert!(backup(&path, Some(HEADLESS)).unwrap().1);
+        assert!(copies_with(&path, "snapshot").iter().any(|p| has_stamp(p, RECOVERED)));
+    }
+
+    #[test]
+    fn original_upgrade_keeps_the_only_newer_stage_after_restoring_an_older_source() {
+        let t = temp("upgrade-previous-loss");
+        let (root, path) = first_format(&t);
+        let old = root.join("older.db");
+        fs::copy(&path, &old).unwrap();
+        Db::open_existing(&path).unwrap().exec("UPDATE setting SET value='unique' WHERE key='mine'; INSERT INTO asset(id,mime,data) VALUES(70,'image',zeroblob(14000))").unwrap();
+        crash("publish", || Store::open(&path, || {}));
+        let stage = unfinished(&path).pop().unwrap();
+        check_whole(&stage).unwrap();
+        let bytes = fs::read(&stage).unwrap();
+        let size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+        assert!(bytes.chunks_exact(size).skip(1).any(|p| p.iter().all(|b| *b == 0)));
+        assert_eq!(text(&Db::open_unchanged(&stage).unwrap(), "SELECT value FROM setting WHERE key='mine'").unwrap(), "unique");
+        assert_eq!(mine(&path), "unique", "with an unchanged source this is still recoverable");
+        replace(&path, &old);
+        assert_eq!(mine(&path), "kept", "the older source is present");
+        INTEGRITY_ONCE.set(Some("synthetic non-ok result (266)"));
+        let (store, _) = Store::open(&path, || {}).unwrap();
+        store.close().unwrap();
+        assert!(INTEGRITY_ONCE.take().is_none());
+        assert_eq!(mine(&path), "kept");
+        assert!(stage.exists() || !copies_with(&path, "unique").is_empty(), "the older library exists but the only newer snapshot was erased");
+    }
+
     /// Runs `f`, which crashes at this step.
     fn crash<T>(step: &'static str, f: impl FnOnce() -> T) {
         STOP.set(Some((step, true)));
@@ -852,7 +1747,7 @@ mod tests {
         fs::copy(&peer, &stage).unwrap();
         let sidecars = ["-wal", "-shm", "-journal"].map(|s| with_end(&peer, s));
         for p in &sidecars { fs::write(p, b"independent or ambiguous").unwrap(); }
-        finish_others(dir).unwrap();
+        finish_others(dir, None).unwrap();
         assert!(!stage.exists());
         let found: Vec<_> = files_in(dir).unwrap().into_iter().filter(|p| has_stamp(p, RECOVERED)).collect();
         assert_eq!(found.len(), 1);
@@ -882,7 +1777,7 @@ mod tests {
                 Db::open(left).unwrap().exec("UPDATE identity SET origin=NULL").unwrap();
                 let bytes = fs::read(left).unwrap();
                 STOP.set(Some(("publish", false)));
-                assert!(finish(&dir, left).is_err());
+                assert!(finish(&dir, left, None).is_err());
                 STOP.set(None);
                 assert_eq!(fs::read(left).unwrap(), bytes);
             }
@@ -1149,7 +2044,7 @@ mod tests {
         for no_links in [false, true] {
             let dir = t.0.join(format!("taken-{no_links}"));
             fs::create_dir(&dir).unwrap();
-            let unfinished = reserve(&dir, &db).unwrap();
+            let unfinished = reserve(&dir, &db, false).unwrap();
             db.copy_to(&unfinished).unwrap();
             mark(&unfinished).unwrap();
             // Every name for the next moments is taken.
@@ -1157,7 +2052,7 @@ mod tests {
             let taken: Vec<_> = (now..now + 500).map(|k| dir.join(format!("notes-{k:014}.db"))).collect();
             taken.iter().for_each(|p| fs::write(p, "theirs").unwrap());
             NO_LINKS.set(no_links);
-            let new = publish(&dir, &unfinished, DAILY, unix_ms(), &|p| source.check(p));
+            let new = publish(&dir, &unfinished, DAILY, unix_ms(), &|p| source.check(p), None);
             NO_LINKS.set(false);
             let new = new.unwrap();
             source.check(&new).unwrap();

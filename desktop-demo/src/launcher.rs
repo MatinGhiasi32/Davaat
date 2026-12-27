@@ -1,4 +1,5 @@
 //! Off-event startup and owner collection. Nonclean exits stay in this process, without replay.
+mod daily;
 use crate::bridge_port::{is_clean_quit, now_ms, BridgePort, FrontCustody};
 use crate::demo_desktop::{self, RunExit};
 use crate::launch_args::{startup_path, StartupMode};
@@ -8,6 +9,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -40,10 +42,10 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
     };
     let mut timings = request.timings.then(crate::view_navigation::NavTimings::default);
     let library = match local_library::validate(request) {
-        Ok(library) => library,
+        Ok(library) => Arc::new(library),
         Err(reason) => return refused(mode, reason),
     };
-    let (mut bridge, supervisor) = match demo_bridge::launch(library.path().to_path_buf(), now_ms())
+    let (mut bridge, supervisor) = match demo_bridge::launch_pinned(library.path().to_path_buf(), now_ms(), daily::DESKTOP)
     {
         Ok(opened) => opened,
         Err(_) => return refused(mode, "Cannot start SQLite owner lane"),
@@ -93,6 +95,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
             recovery_notice,
         );
     }
+    let daily = daily::Daily::start(library.path(), Arc::clone(&library));
     // The launcher retains both path locks and Supervisor. No SQLite open, wait, drain barrier,
     // close or thread join can run inside the separate event lane.
     let exited = thread::scope(|scope| {
@@ -148,6 +151,13 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
         && matches!(collected,
         Some(OwnerExit::Closed { cause: ExitCause::RequestedClose, ref recovery, contact: None }) if recovery.clean())
     {
+        let notice = |text| match mode {
+            StartupMode::Direct => show_dialog(text),
+            StartupMode::Explicit => console_notice(text),
+        };
+        if !daily.finish_after_save(|| notice("Notes saved. NightInk is still checking the local backup. Please leave it running until the check finishes.")) {
+            notice("Notes saved. NightInk could not verify a recent local backup. If space is low it skips the copy to leave room for notes. Check free disk space and keep the library and backups together. NightInk will retry next time.");
+        }
         if let Some(pdf) = pdf { pdf.finish_after_save(); }
         recovery_notice.finish_after_save();
         // Never put an extra file in the strictly checked library directory.
@@ -155,6 +165,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
         if let Some(log) = timings { let _ = log.write(io::stdout().lock()); }
         return ExitCode::SUCCESS;
     }
+    drop(daily);
     retain(library, collected, front, detail, mode, recovery_notice);
 }
 
@@ -187,7 +198,7 @@ fn collect_quit(bridge: &mut Bridge, close: bool) -> bool {
 }
 
 fn retain(
-    library: LocalLibrary,
+    library: Arc<LocalLibrary>,
     owner: Option<OwnerExit>,
     front: FrontCustody,
     detail: &'static str,

@@ -9,7 +9,7 @@
 //! at contact start and submit only the entire Stroke returned by a successful ink lift. Retracted,
 //! invalid and blocked contacts must be explicitly discarded; no contact path writes Op::Draft.
 
-use crate::backup::daily_backup;
+use crate::backup::daily_backup_with;
 use crate::ink::{Sample, Stroke};
 use crate::library::{Library, LibraryAction, LibraryError, LibraryPlan, LibraryQuery, LibraryReceipt, LibrarySnapshot};
 use crate::model::{Body, Change, Edit, Id, Item, Kind, Lines, Node, PageStyle};
@@ -284,9 +284,13 @@ impl Editor {
     }
 
     fn open_with_wake(path: &Path, now: i64, wake: impl Fn() + Send + 'static) -> Result<Self, Error> {
+        Self::open_with_backup(path, now, wake, None)
+    }
+
+    pub(crate) fn open_with_backup(path: &Path, now: i64, wake: impl Fn() + Send + 'static, desktop: Option<crate::backup::DesktopBackup>) -> Result<Self, Error> {
         let session = reserve_session_generation()?;
         let now = logical_time(now);
-        let (store, contents) = Store::open(path, wake)?;
+        let (store, contents) = Store::open_with_backup(path, wake, desktop)?;
         let mut opened = OpenInfo {
             created: contents.created,
             starter_created: false,
@@ -539,7 +543,7 @@ impl Editor {
         self.advance(now);
         self.allow_edit()?;
         let page = self.page.as_ref().ok_or(EditError::NoPage)?;
-        let z = page.items.values().map(|i| i.z).max().unwrap_or(0).max(0).checked_add(1).ok_or(EditError::ZOrderExhausted)?;
+        let z = page.stacking_base().checked_add(1).ok_or(EditError::ZOrderExhausted)?;
         self.remaining_ids = self.remaining_ids.checked_sub(1).ok_or(EditError::IdsExhausted)?;
         let token = ContactToken { session: self.session, contact, page: page.id, id: self.library.item_id(), z };
         self.contact = Some(ContactSlot { status: ContactStatus { token, phase: ContactPhase::Preview }, whole: None });
@@ -620,21 +624,27 @@ impl Editor {
         if !self.submitted.is_empty() { self.flush(now); }
         self.allow_edit()?;
         if !self.submitted.is_empty() { return Err(EditError::SaveBlocked); }
-        let mut preview = self.loaded_current_page().ok_or(EditError::NoPage)?.clone();
+        let page = self.loaded_current_page().ok_or(EditError::NoPage)?;
         let first = self.library.next_item_id();
         let mut used = 0u32;
         let pasting = matches!(action, crate::page_edit::PageEdit::Paste { .. });
         let cutting = matches!(action, crate::page_edit::PageEdit::Cut { .. });
-        let (mut edit, copies, remembered) = action.plan(&mut preview, &self.clipboard, || {
+        let allocate = || {
             let id = first.saturating_add(i64::from(used));
             used += 1;
             id
-        })?;
+        };
+        let mut scratch = None;
+        let (mut edit, copies, remembered) = if matches!(action, crate::page_edit::PageEdit::Erase { .. }) {
+            action.plan(scratch.insert(page.clone()), &self.clipboard, allocate)?
+        } else {
+            action.plan_items(page, &self.clipboard, allocate)?
+        };
         if used > self.remaining_ids { return Err(EditError::IdsExhausted); }
         if edit.is_empty() {
             if !remembered.is_empty() {
+                self.cut_source = cutting.then_some(page.id);
                 self.clipboard = remembered;
-                self.cut_source = cutting.then_some(preview.id);
             }
             return Ok((false, copies));
         }
@@ -666,6 +676,13 @@ impl Editor {
         check_atomic_ink(&ops)?;
         let removal = edit.split_off(inserted);
         let deletes = ops.split_off(inserted);
+        // Remember/Cut and no-op selections never need a second copy of the page.
+        // Admission always sees the full post-edit page, before any cut-source removal.
+        let mut preview = scratch.unwrap_or_else(|| {
+            let mut preview = page.clone();
+            preview.apply(&edit);
+            preview
+        });
         let pictures = images::touches_picture(&edit);
         if pictures {
             if images::count(&preview) > crate::image_asset::PAGE_IMAGES { return Err(EditError::PictureLimit); }
@@ -868,7 +885,7 @@ impl Editor {
         if status.repair_required || status.blocked.is_some() || status.waiting_ops != 0 || status.read_error.is_some() {
             return BackupOutcome::Deferred;
         }
-        let result = daily_backup(&self.store.path);
+        let result = daily_backup_with(&self.store.path, self.store.desktop_backup);
         self.next_backup = self.now.saturating_add(if result.is_ok() { BACKUP_MS } else { BACKUP_ERROR_MS });
         match result { Ok(path) => BackupOutcome::Checked(path), Err(e) => BackupOutcome::Failed(e) }
     }
@@ -1349,6 +1366,80 @@ mod tests {
             CloseOutcome::Closed(r) => r,
             CloseOutcome::StillOpen { why, .. } => panic!("close unexpectedly retained the Store: {why}"),
         }
+    }
+
+    #[test]
+    fn randomized_stacking_matches_the_old_live_scan_and_stored_rows() {
+        use crate::model::{encode_body, Xform};
+        use crate::page_edit::PageEdit::*;
+
+        let t = Dir::new();
+        let mut editor = Editor::open(&t.file(), 0).unwrap();
+        let mut seed = 0x9e37_79b9_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        let mut dib = [0u8; 44]; // 1x1 synthetic RGB picture
+        for (index, byte) in [(0, 40), (4, 1), (8, 1), (12, 1), (14, 32)] { dib[index] = byte; }
+        let picture = Arc::new(crate::image_asset::parse_dib(&dib).unwrap());
+        let view = Rect::new((0., 0.), (100., 100.));
+        for now in 1..=160 {
+            if now % 40 == 0 {
+                assert!(closed(editor).clean());
+                editor = Editor::open(&t.file(), now).unwrap();
+            }
+            // Old allocation rule, including images and all equal-z fragments.
+            let page = editor.loaded_current_page().unwrap();
+            let z = page.items.values().map(|i| i.z).max().unwrap_or(0).max(0) + 1;
+            let mut ids: Vec<_> = page.items.keys().copied().collect();
+            ids.sort_unstable_by_key(|id| (page.items[id].z, *id));
+            let token = editor.reserve_contact(1, now).unwrap();
+            assert_eq!(token.z(), z);
+            let op = random() % 10;
+            if ids.is_empty() || op < 3 {
+                let mut ink = test_ink(token.id()).stroke().unwrap().clone();
+                for p in &mut ink.samples { p.y += (now % 7) as f32 * 750.; }
+                editor.accept_stroke(token, ink, now).unwrap();
+            } else {
+                editor.discard_contact(token).unwrap();
+                let id = ids[random() % ids.len()];
+                match op {
+                    3 => {
+                        editor.paste(picture.clone(), view, now).unwrap();
+                        assert_eq!(editor.loaded_current_page().unwrap().items.values().map(|i| i.z).max(), Some(z));
+                    }
+                    4 => { editor.page_edit(Delete { ids: vec![ids.pop().unwrap()] }, now, |_| true).unwrap(); }
+                    5 => { editor.page_edit(Transform { ids: vec![id], by: Xform::shift(4., 810.) }, now, |_| true).unwrap(); }
+                    6 | 7 => {
+                        let action = if op == 6 {
+                            editor.page_edit(Cut { ids: vec![id] }, now, |_| unreachable!()).unwrap();
+                            Paste { dx: 3., dy: 20. }
+                        } else { Duplicate { ids: vec![id], dx: 4., dy: 32. } };
+                        let (_, copies) = editor.page_edit(action, now, |_| true).unwrap();
+                        assert_eq!(editor.loaded_current_page().unwrap().items[&copies[0]].z, z);
+                    }
+                    8 => { editor.undo(now).unwrap(); }
+                    _ => { editor.redo(now).unwrap(); }
+                }
+            }
+            assert_eq!(editor.flush(now).waiting_ops, 0);
+            let page = editor.loaded_current_page().unwrap();
+            let db = Db::open_existing(&t.file()).unwrap();
+            let mut rows = db.prepare("SELECT id,z,kind,data FROM item ORDER BY z,id").unwrap();
+            let mut expected: Vec<_> = page.items.values().collect();
+            expected.sort_unstable_by_key(|i| (i.z, i.id));
+            for i in expected {
+                assert!(rows.next().unwrap());
+                let (kind, bytes) = encode_body(&i.body);
+                assert_eq!((rows.int(0), rows.int(1), rows.int(2)), (i.id, i.z, kind));
+                assert_eq!(rows.blob(3), bytes);
+            }
+            assert!(!rows.next().unwrap());
+        }
+        assert!(closed(editor).clean());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use crate::ink::{erase_part, lasso_selects};
 use crate::model::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 mod paper;
 pub use paper::{PaperChoice, Spacing};
@@ -35,11 +35,14 @@ pub struct Page {
     pub(crate) pictures: HashMap<Id, Arc<crate::image_asset::Picture>>,
     /// A disposable, in-memory identity of this page instance and its current items.
     pub(crate) guide_stamp: Arc<()>,
-    bands: BTreeMap<i32, BTreeSet<(i64, Id)>>,
+    // Full-page admission previews share untouched bands, never a partial index.
+    bands: BTreeMap<i32, Arc<BTreeSet<(i64, Id)>>>,
+    // One entry per nonempty band; unlike max_z this shrinks on deletion and replay.
+    band_tops: OnceLock<BTreeSet<(i64, i32)>>,
     unlocatable: usize,
     /// Every item met since the page was opened, so that background loading never brings back
     /// something edited or deleted meanwhile.
-    seen: HashSet<Id>,
+    seen: Arc<HashSet<Id>>,
     max_z: i64,
     pub extent: Option<Rect>,
     // Unlike extent, this must shrink on erase/move. Never scan the whole page on a pan.
@@ -63,12 +66,14 @@ impl Page {
     pub fn load(&mut self, items: Vec<Item>) -> bool {
         let mut any = false;
         for i in items {
-            if self.seen.insert(i.id) {
+            if Arc::make_mut(&mut self.seen).insert(i.id) {
                 any = true;
                 self.insert(Arc::new(i));
             }
         }
         if any { self.guide_stamp = Arc::new(()); }
+        // Build once at load (even on empty pages), never on the first reservation.
+        self.stack_index();
         any
     }
 
@@ -83,12 +88,37 @@ impl Page {
 
     pub(crate) fn lowest_item(&self) -> Option<&Arc<Item>> { self.items.get(&self.lowest?.1) }
 
+    // Frame-only scratch pages used for lasso/erase neither load nor allocate z.
+    // Avoid maintaining a second index while constructing them from visible items.
+    fn stack_index(&self) -> &BTreeSet<(i64, i32)> {
+        self.band_tops.get_or_init(|| self.bands.iter().filter_map(|(&b, band)| {
+            band.last().map(|&(z, _)| (z, b))
+        }).collect())
+    }
+
+    /// The original allocation rule: above all live items, with a floor of zero.
+    pub(crate) fn stacking_base(&self) -> i64 {
+        self.stack_index().last().map_or(0, |&(z, _)| z.max(0))
+    }
+
+    fn update_band(&mut self, b: i32, update: impl FnOnce(&mut BTreeSet<(i64, Id)>)) {
+        let band = Arc::make_mut(self.bands.entry(b).or_default());
+        let Some(tops) = self.band_tops.get_mut() else { return update(band) };
+        let before = band.last().map(|p| p.0);
+        update(band);
+        let after = band.last().map(|p| p.0);
+        if before != after {
+            if let Some(z) = before { tops.remove(&(z, b)); }
+            if let Some(z) = after { tops.insert((z, b)); }
+        }
+    }
+
     fn insert(&mut self, i: Arc<Item>) {
         let bottom = Self::bottom(&i);
         if bottom > self.lowest { self.lowest = bottom; }
         if !locatable(i.bounds) { self.unlocatable += 1; }
         let b = band_of(&i.bounds);
-        self.bands.entry(b).or_default().insert((i.z, i.id));
+        self.update_band(b, |band| { band.insert((i.z, i.id)); });
         self.log.push((b, i.z, i.id, true));
         self.max_z = self.max_z.max(i.z);
         self.extent = Some(self.extent.map_or(i.bounds, |e| e.union(&i.bounds)));
@@ -99,9 +129,7 @@ impl Page {
         if let Some(i) = self.items.remove(&id) {
             if !locatable(i.bounds) { self.unlocatable -= 1; }
             let b = band_of(&i.bounds);
-            if let Some(s) = self.bands.get_mut(&b) {
-                s.remove(&(i.z, id));
-            }
+            self.update_band(b, |band| { band.remove(&(i.z, id)); });
             self.log.push((b, i.z, id, false));
         }
     }
@@ -113,7 +141,7 @@ impl Page {
             if let Change::Item { page, id, after, .. } = c {
                 if *page == self.id {
                     changed = true;
-                    self.seen.insert(*id);
+                    if !self.seen.contains(id) { Arc::make_mut(&mut self.seen).insert(*id); }
                     removed_lowest |= self.lowest.is_some_and(|(_, last)| last == *id);
                     self.remove(*id);
                     if let Some(i) = after {
@@ -130,7 +158,7 @@ impl Page {
 
     /// (z, id) of everything in a band, in stacking order.
     pub fn band(&self, b: i32) -> impl Iterator<Item = &Arc<Item>> {
-        self.bands.get(&b).into_iter().flatten().map(|(_, id)| &self.items[id])
+        self.bands.get(&b).into_iter().flat_map(|band| band.iter()).map(|(_, id)| &self.items[id])
     }
 
     /// Index candidates without the intersection filter so a caller can bound work even
@@ -260,6 +288,40 @@ mod tests {
         let p = page(vec![line(1, 0.0, 10.0, 50.0), line(2, 0.0, 4000.0, 50.0), Item::ink(3, 3, tall_ink)]);
         let at = |y: f32| { let mut v: Vec<Id> = p.near(Rect { x0: 0.0, x1: 99.0, y0: y - 5.0, y1: y + 5.0 }).map(|i| i.id).collect(); v.sort(); v };
         assert_eq!((at(10.0), at(4000.0), at(2000.0), at(9000.0)), (vec![1], vec![2, 3], vec![3], vec![]));
+    }
+
+    #[test]
+    fn stacking_includes_unknown_and_tall_items_and_ignores_late_duplicates() {
+        let mut future = line(7, 0., 2800., 1.);
+        future.body = Body::Unknown { kind: 123, asset: None, data: vec![4] };
+        let tall = Item::image(9, 7, 42, Rect::new((0., 0.), (20., 1000.)));
+        let mut page = page(vec![line(1, 0., 10., 4.), future, tall]);
+        assert_eq!(page.stacking_base(), 7);
+        page.apply(&[page.change(9, None)]);
+        assert_eq!(page.stacking_base(), 7);
+        page.apply(&[page.change(7, None)]);
+        assert!(!page.load(vec![line(9, 0., 20., 4.)]));
+        assert_eq!(page.stacking_base(), 1);
+        assert!(page.load(vec![line(4, 0., 500., 5.)]));
+        assert_eq!(page.stacking_base(), 4);
+    }
+
+    #[test]
+    fn scratch_erase_shares_only_unchanged_indexes_and_never_mutates_the_source() {
+        let mut original = page(vec![line(1, 0., 50., 8.), line(2, 0., 850., 8.)]);
+        assert!(original.band_tops.get().is_some());
+        let mut preview = original.clone();
+        let edit = preview.erase((1., 850.), (2., 850.), 2., true, || unreachable!());
+        preview.apply(&edit);
+        assert_eq!((original.stacking_base(), preview.stacking_base()), (2, 1));
+        assert_eq!((original.band(2).count(), preview.band(2).count()), (1, 0));
+        assert!(Arc::ptr_eq(&original.bands[&0], &preview.bands[&0]));
+        assert!(Arc::ptr_eq(&original.seen, &preview.seen));
+        let item = line(3, 0., 850., 6.);
+        preview.apply(&[preview.change(3, Some(Arc::new(item.clone())))]);
+        assert!(original.load(vec![item]));
+        assert!(!preview.load(vec![line(2, 0., 850., 8.)]));
+        assert_eq!((original.band(2).count(), preview.band(2).count()), (2, 1));
     }
 
     #[test]

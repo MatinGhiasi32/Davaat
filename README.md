@@ -20,9 +20,11 @@ it does not have the lock above, and could go on writing in the old format.
 
 Do not let a NightInk built from commit e4d8b65 or earlier share a `backups` folder with this one. Those builds delete
 unfinished backups, including complete ones. This one can publish a complete independent copy as `recovered-<number>.db`
-and keeps the newest seven attributable recovered copies besides its seven daily backups. An unmarked copy in an
+and, for the desktop app, keeps those rescues outside daily retention. The general-purpose backup API separately
+keeps the newest seven attributable rescues. An unmarked copy in an
 older format can look like a pre-upgrade copy, so it gets a `before-upgrade-from-<version>-…` name and is not pruned.
-A recent good daily backup can delay the sweep. If an unfinished copy has sidecars or ambiguous metadata, all its
+A recent good daily backup can delay the general sweep. The desktop examines private stages first, even if a recent
+backup exists or space is low. If an unfinished copy has sidecars or ambiguous metadata, all its
 files are left alone rather than guessing what SQLite would recover.
 
 Use a local folder set aside for NightInk. Do not mix unrelated files with a library's SQLite sidecars; in particular,
@@ -36,6 +38,18 @@ Keep the originals intact. Do not open a lone main file, replay an uncertain jou
 discard any sidecar because of its name. Once the set is confirmed, use a separate working copy under a fresh library
 name with matching sidecar names; never restore over the old file. A library that has exhausted its ID space can still
 be backed up, but this build refuses to reserve another block instead of reusing IDs. Do not edit it in an older build.
+
+## Automatic local backups
+
+NightInk checks after the first minute or on a clean close, whichever comes first. While open, it checks again
+when the last verified copy reaches 20 hours. The seven daily `backups/notes-….db` copies contain committed
+notes as of each snapshot, not later edits or work still in memory. A verified file gets its final name in one
+move without replacing anything. These local copies do not protect against loss of the device or drive.
+
+When space is known to be low, NightInk leaves room for notes rather than starting a copy. Allow the size of the
+library plus its `-wal` and 64 MiB free. A failed check is retried in about an hour and on clean close. Saving and
+the window do not wait. If exit takes more than 10 seconds for a check, NightInk tells you it is still running.
+A backup warning after a clean save means the notes saved but the backup was not confirmed.
 
 ## Build and test
 

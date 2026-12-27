@@ -934,7 +934,7 @@ mod pen_history {
                 let mut t = begin(down);
                 t.life.pump_before(Before::default());
                 t.life.pen_batch_on(envelope(Kind::Move, h[0].queued_ms), PenRead::Decoded(h[0]),
-                    PenDownVeto::default(), Surface::Canvas, &h, crossed);
+                    PenDownVeto::default(), Surface::Canvas, h.len() as u32, &h, crossed);
                 t.life.pump_after(After::default());
                 if cancel && !invalid {
                     assert_eq!(t.life.loss_reason(), Some(Loss::Contact));

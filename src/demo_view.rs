@@ -10,6 +10,7 @@ use crate::ink::{mm_to_pt, Sample, Stroke};
 use crate::model::{Pen, PenKind};
 use crate::tool::{Contact, PenButtons, Step, Tool};
 
+mod straighten;
 mod selection;
 pub use selection::Selection;
 
@@ -157,7 +158,7 @@ pub struct Draft<'a> {
 }
 
 enum Phase {
-    Ink { stroke: Stroke, error: Option<Error>, history: Vec<usize> },
+    Ink { stroke: Stroke, error: Option<Error>, history: Vec<usize>, hold: Option<straighten::Hold> },
     Lasso { stroke: Stroke, error: Option<Error>, closed: bool },
     Unsupported(Unsupported),
 }
@@ -248,7 +249,8 @@ impl DemoView {
                     width_pt: mm_to_pt(pen.width_mm),
                     highlighter: pen.kind == PenKind::Highlighter,
                 };
-                (Phase::Ink { stroke, error: None, history: Vec::new() }, Progress::Draft)
+                let hold = Some(straighten::Hold::down(now_ms, self.viewport.scale()));
+                (Phase::Ink { stroke, error: None, history: Vec::new(), hold }, Progress::Draft)
             }
             Tool::Draw | Tool::Lasso => {
                 let (x, y) = self.viewport.to_page(point.x, point.y)?;
@@ -270,10 +272,13 @@ impl DemoView {
     pub fn update_with_history(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64, earlier: &[Sample]) -> Result<Progress, Error> {
         let viewport = self.viewport;
         match self.advance(buttons, now_ms)? {
-            Phase::Ink { stroke, error, history } => {
+            Phase::Ink { stroke, error, history, hold } => {
                 let accepted = viewport.sample(point).and_then(|sample| {
                     let samples = &mut stroke.samples;
-                    if samples.len() == MAX_DRAFT_SAMPLES { remove_history(samples, history); }
+                    if samples.len() == MAX_DRAFT_SAMPLES {
+                        *hold = None; // Never classify from an incomplete path or use a stale anchor.
+                        remove_history(samples, history);
+                    }
                     let first = samples.len();
                     if !earlier.is_empty() && buttons == PenButtons::default()
                         && earlier.len() < (MAX_DRAFT_SAMPLES / 2).saturating_sub(first)
@@ -283,8 +288,12 @@ impl DemoView {
                     {
                         history.extend(first..first + earlier.len());
                         samples.extend_from_slice(earlier);
+                    } else if !earlier.is_empty() {
+                        *hold = None;
                     }
-                    push_sample(samples, sample)
+                    push_sample(samples, sample)?;
+                    if let Some(h) = hold { h.update(samples, first, now_ms); }
+                    Ok(())
                 });
                 if let Err(cause) = accepted {
                     *error = Some(cause);
@@ -304,13 +313,24 @@ impl DemoView {
         }
     }
 
+    /// Suppress recognition for this contact only (e.g. mouse or untrusted history).
+    pub fn keep_freehand(&mut self) {
+        if let Some(Active { phase: Phase::Ink { hold, .. }, .. }) = &mut self.active {
+            *hold = None;
+        }
+    }
+
     /// Applies final tool state but does not append coordinates or lift pressure. Feed any last
     /// valid in-contact geometry through `update` first. A down followed by lift is a one-point tap.
+    /// Only here may an eligible pen hold straighten a line, before the one ordinary ink edit.
     /// On a blocked draft the error is sticky and nothing moves out; the caller must cancel.
     pub fn finish(&mut self, buttons: PenButtons, now_ms: f64) -> Result<Lift, Error> {
         self.advance(buttons, now_ms)?;
         match self.active.take().ok_or(Error::NoContact)?.phase {
-            Phase::Ink { stroke, .. } => Ok(Lift::Finished(stroke)),
+            Phase::Ink { mut stroke, hold, .. } => {
+                if let Some(h) = hold { h.finish(&mut stroke.samples, now_ms, self.viewport.scale()); }
+                Ok(Lift::Finished(stroke))
+            }
             Phase::Lasso { stroke, .. } => Ok(Lift::Lasso(stroke.samples.into_iter().map(|p| (p.x, p.y)).collect())),
             Phase::Unsupported(kind) => Ok(Lift::Unsupported(kind)),
         }
@@ -344,6 +364,8 @@ impl DemoView {
                 remove_history(&mut stroke.samples, history);
                 active.phase = lasso_phase(std::mem::take(&mut stroke.samples), self.viewport);
             }
+            // A late barrel press can leave ink active, but never authorizes straightening.
+            Phase::Ink { hold, .. } if buttons.barrel => *hold = None,
             Phase::Lasso { closed, .. } if step == Step::FinishLasso => *closed = true,
             _ => {}
         }

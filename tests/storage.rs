@@ -3258,3 +3258,148 @@ fn library_action_keeps_the_v4_schema_original_ids_and_opaque_bytes() {
     assert_eq!(schema(), original_schema);
     assert!(matches!(reopened.close(8), CloseOutcome::Closed(r) if r.clean()));
 }
+
+#[test]
+fn desktop_launch_keeps_daily_copies_inside_verified_library_custody() {
+    // The Windows shell is not executed by the offline suite. Pin the calls in the actual
+    // launch path as well as running the production worker against SQLite in the desktop suite.
+    let source = include_str!("../desktop-demo/src/launcher.rs");
+    let mut launch = source.split_once("fn run_checked(").unwrap().1.split_once("fn collect_quit(").unwrap().0;
+    for required in [
+        "local_library::validate(request)", "demo_bridge::launch_pinned(", "BridgePort::opened(bridge)",
+        "let daily = daily::Daily::start(library.path(), Arc::clone(&library));", "demo_desktop::run(",
+        "let collected = supervisor.join().ok();", "if recovery.clean()",
+        "daily.finish_after_save(|| notice(", "return ExitCode::SUCCESS;", "drop(daily);", "retain(",
+    ] {
+        launch = launch.split_once(required).unwrap_or_else(|| panic!("missing or misplaced: {required}")).1;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_daily_reads_committed_wal_even_with_a_writer_and_never_edits_the_library() {
+    use nightink::backup::{daily_backup_pinned, DAILY_INTERVAL};
+    let t = temp("pinned-daily");
+    std::fs::create_dir(t.dir.join("backups")).unwrap();
+    let (store, mut library) = open(&t);
+    let (page, initial) = library.starter();
+    let items = [ink(11, &mut Rng(712), 1.0), ink(12, &mut Rng(92), 2.0)];
+    store.save(ops_of(&initial));
+    store.save(items.iter().map(|i| put(page, i)).collect());
+    assert!(store.flush());
+    let writer = Db::open(&t).unwrap();
+    writer.exec("BEGIN IMMEDIATE; DELETE FROM item").unwrap();
+    let first = daily_backup_pinned(&t, nightink::backup::HEADLESS).unwrap();
+    writer.exec("ROLLBACK").unwrap();
+    assert_eq!(writer.int("SELECT count(*) FROM sqlite_master WHERE name='file_name'", &[]).unwrap(), Some(0));
+    let dir = t.dir.join("backups");
+    let only = || {
+        std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "db")).collect::<Vec<_>>()
+    };
+    assert_eq!(only().len(), 1);
+    assert_eq!(daily_backup_pinned(&t, nightink::backup::HEADLESS).unwrap(), first);
+    assert_eq!(only().len(), 1);
+    drop(writer);
+    store.close().unwrap();
+    let before = std::fs::read(&t).unwrap();
+    // A wall-clock rollback leaves the old file in the future. It cannot suppress the check.
+    let old = only().pop().unwrap();
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() + DAILY_INTERVAL).unwrap();
+    daily_backup_pinned(&t, nightink::backup::HEADLESS).unwrap();
+    assert_eq!(only().len(), 2);
+    for path in only() { make_old(&path); }
+    daily_backup_pinned(&t, nightink::backup::HEADLESS).unwrap();
+    assert_eq!(only().len(), 3);
+    assert!(std::fs::read(&t).unwrap() == before);
+    for path in only() {
+        let copy = t.dir.join("restored.db");
+        std::fs::copy(path, &copy).unwrap();
+        assert_eq!(read_all(&copy), items);
+        std::fs::remove_file(copy).unwrap();
+    }
+    assert_eq!(read_all(&t), items);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn child_private_snapshot() {
+    use nightink::backup::{daily_backup_pinned, DesktopBackup, HEADLESS};
+    let Some(dir) = given_folder("child_private_snapshot") else { return };
+    // Real kernel rename, with a deterministic parent kill immediately before or after it.
+    let platform = DesktopBackup {
+        publish_new: |from, to| {
+            if std::env::var("NIGHTINK_PRIVATE_CUT").unwrap() == "after" {
+                (HEADLESS.publish_new)(from, to)?;
+            }
+            println!("\ncut");
+            std::thread::park_timeout(Duration::from_secs(15));
+            panic!("expected the fixture parent to kill this process");
+        },
+        ..HEADLESS
+    };
+    println!("\nstarted");
+    daily_backup_pinned(&dir.join("notes.db"), platform).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_process_kills_never_expose_partial_or_linked_final_names() {
+    use nightink::backup::{daily_backup_pinned, HEADLESS};
+    use std::os::unix::fs::MetadataExt;
+    for cut in ["writing", "before", "after"] {
+        let t = temp("private-kill");
+        let dir = t.dir.join("backups");
+        std::fs::create_dir(&dir).unwrap();
+        let first = write_one(&t, 1);
+        let payload = vec![63; 16 << 20];
+        let (store, library) = open(&t);
+        let image = Item::image(700, 700, 700, Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 });
+        store.save(vec![Op::PutAsset { id: 700, mime: String::new(), data: Arc::new(payload.clone()) },
+                        put(library.page_in(1).unwrap(), &image)]);
+        store.close().unwrap();
+        let mut run = Running(child("child_private_snapshot", &t).env("NIGHTINK_PRIVATE_CUT", cut)
+            .stdout(std::process::Stdio::piped()).spawn().unwrap());
+        let mut lines = BufReader::new(run.0.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap() == "started"));
+        if cut == "writing" {
+            let start = Instant::now();
+            loop {
+                let mut entries = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap());
+                if entries.any(|e| e.path().extension().is_some_and(|x| x == "part")
+                    && (1..payload.len() as u64).contains(&e.metadata().unwrap().len())) { break; }
+                assert!(start.elapsed() < Duration::from_secs(8), "missed in-progress SQLite output");
+                std::thread::yield_now();
+            }
+        } else {
+            assert!(lines.any(|l| l.unwrap() == "cut"));
+        }
+        drop(run);
+        let names = backups_in(&t.dir);
+        let finals = names.iter().filter(|n| Path::new(n).extension().is_some_and(|x| x == "db")).count();
+        assert_eq!(finals, usize::from(cut == "after"), "{cut}: {names:?}");
+        for name in &names { assert_eq!(dir.join(name).symlink_metadata().unwrap().nlink(), 1); }
+        assert_eq!(read_all(&t), [first.clone(), image.clone()]);
+        daily_backup_pinned(&t, HEADLESS).unwrap();
+        let after = backups_in(&t.dir);
+        let daily: Vec<_> = after.iter().filter(|n| n.as_encoded_bytes().starts_with(b"notes-")).collect();
+        assert_eq!(daily.len(), 1);
+        if cut == "after" { assert_eq!(names, after); }
+        if cut == "before" {
+            let rescued: Vec<_> = after.iter().filter(|n| n.as_encoded_bytes().starts_with(b"recovered-")).collect();
+            assert_eq!(rescued.len(), 1, "the interrupted snapshot is not the new daily copy");
+            let path = t.dir.join("rescued.db");
+            std::fs::copy(dir.join(rescued[0]), &path).unwrap();
+            assert_eq!(read_all(&path), [first.clone(), image.clone()]);
+            let (store, _) = open(&path);
+            assert!(store.read_asset(700).unwrap() == payload);
+        }
+        for part in after.iter().map(|n| dir.join(n)).filter(|p| p.extension().is_some_and(|x| x == "part")) {
+            assert!(plus(&part, "-journal").exists(), "standalone private stage was not examined");
+        }
+        let restored = t.dir.join("restore.db");
+        std::fs::copy(dir.join(daily[0]), &restored).unwrap();
+        assert_eq!(read_all(&restored), [first, image]);
+        let (copy, _) = open(&restored);
+        assert!(copy.read_asset(700).unwrap() == payload);
+    }
+}

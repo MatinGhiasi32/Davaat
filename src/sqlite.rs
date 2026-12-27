@@ -204,6 +204,42 @@ impl Db {
         Db::open_with(path, &file_name(path)?, 0x1)
     }
 
+    /// On Unix closing a separate file descriptor could release the editor's
+    /// SQLite locks. Read the main header through this reader's own VFS handle.
+    #[cfg(unix)]
+    pub(crate) fn main_header(&self, _path: &Path) -> Option<[u8; 100]> {
+        #[repr(C)]
+        struct File { methods: *const Methods }
+        #[repr(C)]
+        struct Methods {
+            version: c_int,
+            close: unsafe extern "C" fn(*mut File) -> c_int,
+            read: unsafe extern "C" fn(*mut File, *mut c_void, c_int, i64) -> c_int,
+        }
+        extern "C" {
+            fn sqlite3_file_control(db: *mut RawDb, name: *const c_char, op: c_int, arg: *mut c_void) -> c_int;
+        }
+        let mut file: *mut File = std::ptr::null_mut();
+        let mut header = [0; 100];
+        // SAFETY: SQLITE_FCNTL_FILE_POINTER (7) returns the live sqlite3_file.
+        // Only the public prefixes are used. The connection is ours throughout
+        // xRead and the buffer covers exactly the requested bytes at offset 0.
+        unsafe {
+            let rc = sqlite3_file_control(self.0, c"main".as_ptr(), 7, (&raw mut file).cast());
+            if rc != 0 || file.is_null() || (*file).methods.is_null() { return None; }
+            let read = (*(*file).methods).read;
+            (read(file, header.as_mut_ptr().cast(), header.len() as c_int, 0) == 0).then_some(header)
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn main_header(&self, path: &Path) -> Option<[u8; 100]> {
+        use std::io::Read;
+        let mut header = [0; 100];
+        std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+        Some(header)
+    }
+
     /// Opens a file only to read it. Nothing on disk changes: no lock, no "-wal" or "-shm" file next to it. In
     /// return it does not see changes that are still in a "-wal" file, and nobody else may be writing.
     ///

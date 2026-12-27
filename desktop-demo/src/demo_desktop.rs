@@ -636,7 +636,7 @@ impl<P: DesktopPort> Shell<P> {
                 let envelope = demo_input::pen_message(msg);
                 let bound = matches!(self.life.bound(), Some(Device::Pen { id, .. }) if id == envelope.id);
                 let can_start = envelope.kind == Kind::Down && unsafe { GetFocus() } == hwnd && self.capture_available(hwnd);
-                let (mut outcome, mut history) = demo_input::pen(hwnd, msg, can_start, source, |p| self.life.wants_pen_history(p));
+                let (mut outcome, count, mut history) = demo_input::pen(hwnd, msg, can_start, source, |p| self.life.wants_pen_history(p));
                 let mut surface = Surface::Canvas;
                 let mut crossed_controls = false;
                 if let PenRead::Decoded(ref mut p) = outcome {
@@ -658,7 +658,7 @@ impl<P: DesktopPort> Shell<P> {
                 if crossed && matches!(outcome, PenRead::Decoded(_)) && self.life.veto_copy_start(msg.time, surface) {
                     return true;
                 }
-                self.life.pen_batch_on(envelope, outcome, candidate, surface, &history, crossed_controls);
+                self.life.pen_batch_on(envelope, outcome, candidate, surface, count, &history, crossed_controls);
                 self.dirty |= bound && !matches!(surface, Surface::Controls(_))
                     || !matches!(surface, Surface::Controls(_)) && matches!(outcome, PenRead::Decoded(_)) && envelope.kind == Kind::Down;
                 true

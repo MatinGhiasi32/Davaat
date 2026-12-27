@@ -83,18 +83,19 @@ pub fn touch(hwnd: HWND, msg: &MSG, palm_px: f64) -> Touch {
 
 /// Always obtain the ordinary packet first. Only an active drawing move can
 /// request additional geometry, and it cannot change the original read result.
+/// Preserve the reported count even when history is skipped or decoding fails.
 pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INPUT_TYPE>,
-    wants_history: impl FnOnce(Packet) -> bool) -> (PenRead, Vec<Packet>) {
+    wants_history: impl FnOnce(Packet) -> bool) -> (PenRead, u32, Vec<Packet>) {
     let mut pen = POINTER_PEN_INFO::default();
     let outcome = read_pen(hwnd, msg, verified_focus, kind, &mut pen);
-    let PenRead::Decoded(p) = outcome else { return (outcome, Vec::new()) };
+    let PenRead::Decoded(p) = outcome else { return (outcome, 0, Vec::new()) };
     let info = pen.pointerInfo;
     if info.historyCount <= 1 || !wants_history(p) || pointer_flags(msg.wParam) & POINTER_MESSAGE_FLAG_INCONTACT == 0
         || pen.penMask & PEN_MASK_PRESSURE == 0
         || pen.penFlags != 0 || info.pointerFlags.0 & POINTER_FLAG_UPDATE.0 == 0
         || info.pointerFlags.0 & (POINTER_FLAG_CAPTURECHANGED.0 | POINTER_FLAG_NEW.0) != 0
         || info.ButtonChangeType.0 != 0
-    { return (outcome, Vec::new()); }
+    { return (outcome, info.historyCount, Vec::new()); }
     let history = read_pen_history(info.historyCount, |entries: &mut [POINTER_PEN_INFO]| {
         let mut count = entries.len() as u32;
         unsafe { GetPointerPenInfoHistory(info.pointerId, &mut count, Some(entries.as_mut_ptr())) }.ok()?;
@@ -105,7 +106,7 @@ pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INP
             || entry.penFlags != pen.penFlags || entry.penMask & PEN_MASK_PRESSURE == 0 { return None; }
         match decode_pen(hwnd, msg, false, entry) { PenRead::Decoded(q) => Some(q), _ => None }
     });
-    (outcome, history)
+    (outcome, info.historyCount, history)
 }
 
 /// Keep conclusive non-pen and failed evidence distinct. No guessed source/ticks/geometry.

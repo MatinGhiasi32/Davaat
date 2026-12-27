@@ -21,28 +21,38 @@ impl PageEdit {
     pub(crate) fn plan(self, page: &mut Page, clipboard: &[Arc<Item>], mut new_id: impl FnMut() -> Id)
         -> Result<(Edit, Vec<Id>, Vec<Arc<Item>>), EditError>
     {
+        let Self::Erase { path, radius_pt, whole } = &self else {
+            let result = self.plan_items(page, clipboard, new_id)?;
+            page.apply(&result.0);
+            return Ok(result);
+        };
         let mut changes = Gather::default();
+        if path.is_empty() || path.len() > crate::demo_view::MAX_DRAFT_SAMPLES
+            || !(*radius_pt > 0.0 && *radius_pt <= MAX_COORD)
+            || !path.iter().all(|(x, y)| x.abs() <= MAX_COORD && y.abs() <= MAX_COORD)
+        { return Err(EditError::InvalidInk); }
+        let mut from = path[0];
+        // A tap is a single zero-length segment.
+        let segments = if path.len() == 1 { &path[..] } else { &path[1..] };
+        for &to in segments {
+            let part = page.erase(from, to, *radius_pt, *whole, &mut new_id);
+            if part.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
+            page.apply(&part);
+            changes.add(part);
+            from = to;
+        }
+        Ok((changes.finish(), vec![], vec![]))
+    }
+
+    // Unlike successive eraser segments, a selection needs only the original items.
+    pub(crate) fn plan_items(self, page: &Page, clipboard: &[Arc<Item>], mut new_id: impl FnMut() -> Id)
+        -> Result<(Edit, Vec<Id>, Vec<Arc<Item>>), EditError>
+    {
         let mut copies = Vec::new();
         let mut remembered = Vec::new();
         let mut selected = Vec::new();
         let ids: &[Id] = match &self {
-            Self::Erase { path, radius_pt, whole } => {
-                if path.is_empty() || path.len() > crate::demo_view::MAX_DRAFT_SAMPLES
-                    || !(*radius_pt > 0.0 && *radius_pt <= MAX_COORD)
-                    || !path.iter().all(|(x, y)| x.abs() <= MAX_COORD && y.abs() <= MAX_COORD)
-                { return Err(EditError::InvalidInk); }
-                let mut from = path[0];
-                // A tap is a single zero-length segment.
-                let segments = if path.len() == 1 { &path[..] } else { &path[1..] };
-                for &to in segments {
-                    let part = page.erase(from, to, *radius_pt, *whole, &mut new_id);
-                    if part.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
-                    page.apply(&part);
-                    changes.add(part);
-                    from = to;
-                }
-                return Ok((changes.finish(), copies, remembered));
-            }
+            Self::Erase { .. } => unreachable!("eraser needs a scratch page"),
             Self::Paste { .. } => {
                 if clipboard.is_empty() { return Err(EditError::InvalidInk); }
                 if clipboard.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -78,7 +88,7 @@ impl PageEdit {
         let mut z = 0;
         if matches!(self, Self::Duplicate { .. } | Self::Paste { .. }) {
             copies.resize(selected.len(), 0);
-            z = page.items.values().map(|i| i.z).max().unwrap_or(0).max(0);
+            z = page.stacking_base();
         }
         let mut edit = Vec::with_capacity(selected.len());
         for (index, item) in selected {
@@ -103,7 +113,6 @@ impl PageEdit {
             };
             if after != **item { edit.push(page.change(after.id, Some(Arc::new(after)))); }
         }
-        page.apply(&edit);
         Ok((edit, copies, remembered))
     }
 }

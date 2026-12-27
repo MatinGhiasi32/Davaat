@@ -570,12 +570,18 @@ pub struct Bridge {
 /// Start off the event thread. Only the spawned owner opens or calls the editor. The path is not a
 /// volume-safety decision: a future launcher must select an app-owned local library independently.
 pub fn launch(path: PathBuf, now: i64) -> io::Result<(Bridge, Supervisor)> {
-    launch_with(path, now, || {})
+    launch_with(path, now, None, || {})
+}
+
+/// The launcher already admitted and pinned the private library and backup directory.
+pub fn launch_pinned(path: PathBuf, now: i64, desktop: crate::backup::DesktopBackup) -> io::Result<(Bridge, Supervisor)> {
+    launch_with(path, now, Some(desktop), || {})
 }
 
 fn launch_with(
     path: PathBuf,
     now: i64,
+    desktop: Option<crate::backup::DesktopBackup>,
     before_work: impl FnMut() + Send + 'static,
 ) -> io::Result<(Bridge, Supervisor)> {
     // Leave the normal slot free for the next contact even before the owner has
@@ -587,7 +593,7 @@ fn launch_with(
     let shared = signals.clone();
     let owner = thread::Builder::new()
         .name("nightink-demo-owner".into())
-        .spawn(move || run_owner(path, now, owner_rx, owner_tx, &shared, before_work))?;
+        .spawn(move || run_owner(path, now, desktop, owner_rx, owner_tx, &shared, before_work))?;
     Ok((
         Bridge {
             tx,
@@ -1531,12 +1537,13 @@ struct Stop {
 fn run_owner(
     path: PathBuf,
     now: i64,
+    desktop: Option<crate::backup::DesktopBackup>,
     rx: Receiver<Envelope>,
     tx: SyncSender<Reply>,
     signals: &Signals,
     mut before_work: impl FnMut(),
 ) -> OwnerExit {
-    let mut editor = match Editor::open(&path, now) {
+    let mut editor = match Editor::open_with_backup(&path, now, || {}, desktop) {
         Ok(editor) => editor,
         Err(error) => {
             let _ = tx.try_send(Reply::Open(Err(OpenIssue::File(error.clone())), None));
@@ -2441,7 +2448,7 @@ mod tests {
         let (entered_tx, entered) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
         let mut count = 0;
-        let (mut bridge, owner) = launch_with(path.to_owned(), 0, move || {
+        let (mut bridge, owner) = launch_with(path.to_owned(), 0, None, move || {
             count += 1;
             if count == command {
                 entered_tx.send(()).unwrap();

@@ -52,13 +52,7 @@ impl Editor {
         if count(page) >= PAGE_IMAGES || picture.pixels().len() > remaining(page) {
             return Err(EditError::PictureLimit);
         }
-        let z = page
-            .items
-            .values()
-            .map(|i| i.z)
-            .max()
-            .unwrap_or(0)
-            .max(0)
+        let z = page.stacking_base()
             .checked_add(1)
             .ok_or(EditError::ZOrderExhausted)?;
         self.remaining_ids = self.remaining_ids.checked_sub(1).ok_or(EditError::IdsExhausted)?;

@@ -778,11 +778,11 @@ impl<P: Port> Life<P> {
     }
 
     pub(crate) fn pen_batch(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto, surface: Surface, history: &[Packet]) {
-        self.pen_batch_on(message, outcome, candidate, surface, history, false);
+        self.pen_batch_on(message, outcome, candidate, surface, history.len().max(1) as u32, history, false);
     }
 
     pub(crate) fn pen_batch_on(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto,
-        surface: Surface, history: &[Packet], crossed_controls: bool) {
+        surface: Surface, count: u32, history: &[Packet], crossed_controls: bool) {
         if !self.dispatching || self.packet_used { return; }
         let bound = self.contact.filter(|b| matches!(b.start.device, Device::Pen { id, .. } if id == message.id));
         let outcome = match outcome {
@@ -800,7 +800,12 @@ impl<P: Port> Life<P> {
         match outcome {
             PenRead::Decoded(p) => {
                 // Proven unbound hover is not an edit or native evidence for a held contact.
-                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() { self.consume_packet(p, surface, history, crossed_controls); }
+                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() {
+                    // A missing batch is not evidence that the tip stayed still. Keep
+                    // all ordinary routing, ink and cancellation semantics unchanged.
+                    let skipped = count > 1 && (p.kind != Kind::Move || history.len() != count as usize);
+                    self.consume_packet(p, surface, history, crossed_controls, skipped);
+                }
             }
             PenRead::KnownNonPen => {
                 if bound.is_some_and(|b| !older(message.queued_ms, b.start.queued_ms)) {
@@ -835,11 +840,11 @@ impl<P: Port> Life<P> {
 
     pub(crate) fn packet_on(&mut self, p: Packet, surface: Surface) {
         if !self.dispatching || self.packet_used { return; }
-        self.consume_packet(p, surface, &[], false);
+        self.consume_packet(p, surface, &[], false, false);
     }
 
     // Both entry points have checked the one-packet-per-dispatch guard.
-    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet], crossed_controls: bool) {
+    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet], crossed_controls: bool, skipped: bool) {
         self.packet_used = true;
         let prior_floor = self.fence;
         if self.discard_retrieved {
@@ -874,6 +879,7 @@ impl<P: Port> Life<P> {
                 return;
             }
             self.start(p, surface);
+            if skipped { self.view.keep_freehand(); }
             return;
         }
         let Some(bound) = self.contact else {
@@ -945,6 +951,7 @@ impl<P: Port> Life<P> {
         }
         let Binding::Canvas { token, waiting } = bound.binding else { return };
         if waiting && p.buttons != PenButtons::default() { self.lose_contact(); return; }
+        if mouse || skipped || (!history.is_empty() && earlier.is_none()) { self.view.keep_freehand(); }
         if let Some(point) = p.point {
             if !same_sample(p, bound.last) {
                 match self.view.update_with_history(point, p.buttons, f64::from(age), earlier.as_deref().unwrap_or_default()) {
@@ -959,6 +966,8 @@ impl<P: Port> Life<P> {
             self.contact = Some(Bound { last: p, last_turn: self.turn, occurrence_counter, ..bound });
             return;
         }
+        // Straightening must not remove evidence of an out-of-range draft.
+        if self.view.draft().is_some_and(|d| !valid_stroke(d.stroke)) { self.view.keep_freehand(); }
         match self.view.finish(p.buttons, f64::from(age)) {
             Ok(Lift::Lasso(path)) => {
                 self.epochs.record_tail(p);

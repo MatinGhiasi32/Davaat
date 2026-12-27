@@ -37,6 +37,11 @@ pub const PENS: [PenDef; 9] = [
 pub const PAGE: [u8; 3] = rgb(0x201F1E);
 pub const RULE: [u8; 3] = rgb(0x133B57);
 pub const MARGIN: [u8; 3] = rgb(0x910000);
+
+/// Subdued desktop and PDF colours, distinct from the measured originals above.
+pub const SCREEN_RULE: [u8; 3] = rgb(0x303C40);
+pub const SCREEN_MARGIN: [u8; 3] = rgb(0x644646);
+
 /// Distance between rule lines, in points (1/72 inch).
 pub const RULE_SPACING_PT: f32 = 33.12;
 pub const NARROW_SPACING_PT: f32 = 24.0;

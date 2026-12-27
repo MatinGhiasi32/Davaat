@@ -4,7 +4,7 @@
 //! highlighters. Binary coverage uses pixel centers; there is no production smoothing here.
 //! Highlighters blend once per stroke and all go behind opaque ink, including the draft overlay.
 
-use crate::defaults::{MARGIN_X_PT, PAGE, RULE_WIDTH_PT};
+use crate::defaults::{MARGIN_X_PT, PAGE, RULE_WIDTH_PT, SCREEN_MARGIN, SCREEN_RULE};
 use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
 use nightink::image_asset::{Picture, PlacedImage};
@@ -18,8 +18,6 @@ pub const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 pub use nightink::demo_bridge::{MAX_VISIBLE_SAMPLES as MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
 const MAX_BANDS: usize = 6; // includes the caller
 const MAX_INK_WIDTH_PT: f32 = 256.0;
-const SCREEN_RULE: [u8; 3] = [48, 60, 64];
-const SCREEN_MARGIN: [u8; 3] = [100, 70, 70];
 const PDF_END_COLOR: [u8; 3] = [67, 75, 92];
 const PDF_DASH: usize = 8;
 const PDF_DASH_PERIOD: usize = 14;
@@ -1625,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_screen_colours_leave_pdf_ruling_unchanged() {
+    fn pdf_ruling_matches_quiet_screen_colours() {
         use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
         use nightink::model::PageStyle;
         let mut r = Renderer::default();
@@ -1638,8 +1636,10 @@ mod tests {
         }]).unwrap();
         let bytes = nightink::export_pdf::encode_pdf(&plan(&doc, ExportMode::A4).unwrap()).unwrap();
         let pdf = String::from_utf8_lossy(&bytes);
-        assert!(pdf.contains("0.074509804 0.231372549 0.341176471 rg")); // #133B57
-        assert!(pdf.contains("0.568627451 0.000000000 0.000000000 rg")); // #910000
+        for [b, g, red, _] in [pixel(&r, 12, 33), pixel(&r, 37, 33)] {
+            let [red, g, b] = [red, g, b].map(|c| f64::from(c) / 255.);
+            assert!(pdf.contains(&format!("{red:.9} {g:.9} {b:.9} rg")));
+        }
     }
 
     #[test]
