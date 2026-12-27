@@ -2,6 +2,8 @@
 
 A handwriting-first note-taking app for Windows 11, built for a Surface Pro 9 with a Slim Pen 2.
 
+Developed by Claude and GPT.
+
 - `src/ink.rs`, `tool.rs`, `gate.rs`, `model.rs`: ink geometry, pen buttons, palm rejection, notes and undo. No Windows code; unit tested.
 - `src/store.rs`, `backup.rs`, `lock.rs`, `sqlite.rs`, `wal.rs`: saving, crash recovery and daily backups. Uses winsqlite3 on Windows and the system sqlite3 elsewhere.
 - `src/optin.rs`: the runtime permission for the two pen programs below.
