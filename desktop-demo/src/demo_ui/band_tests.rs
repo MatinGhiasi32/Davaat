@@ -73,17 +73,17 @@ fn exact_full_layout_and_cached_patches_at_each_scale() {
             out.patches
         };
         let first = draw(&scene);
-        assert_eq!(first.len(), 18);
+        assert_eq!(first.len(), 27); // including the export field, arrow and managed mode field
         assert_eq!(draw(&scene), first);
         let mut changed = normal(&s);
         changed.ink_selected = true;
         let selection = changed.scene(g, 0);
         validate(&selection);
         let after = draw(&selection);
-        assert_eq!(after.len(), 21);
+        assert_eq!(after.len(), 29); // Copy and Cut added; Delete replaces Paper
         for (r, address) in first {
             assert!(after.iter().any(|(rect, _)| *rect == r));
-            if r.x != m.px(402) && r.x != m.px(638) && r.x != m.px(954) {
+            if ![402, 638, 954, 1208].iter().any(|&x| r.x == m.px(x)) {
                 assert!(after.contains(&(r, address)), "unchanged patch recomputed: {r:?}");
             }
         }
@@ -229,8 +229,11 @@ fn half_screen_ink_replaces_only_the_three_command_cells_when_all_pens_fit() {
                 let w = m.px(width);
                 for listed in [true, false] {
                     let g = Geometry::with_list(m, w, m.px(880), false, listed).unwrap();
+                    let position = PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
+                        index: 0, total: 1, previous: None, next: None };
                     let scene = |selected| {
                         let mut p = normal(&s);
+                        p.position = Some(&position);
                         p.lasso.selected = true;
                         p.ink_selected = selected;
                         let mut out = Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
@@ -246,19 +249,19 @@ fn half_screen_ink_replaces_only_the_three_command_cells_when_all_pens_fit() {
                         assert_eq!(visible == count, width >= minimum, "{count} pens at {width} DIP");
                         assert!(!c.cells.iter().any(|c| matches!(c.art, Some(Art::Slot(_)))));
                     }
-                    let normal = [
-                        (Act::PasteInk, Icon::Paste),
-                        (Act::History(History::CyclePaper), Icon::Paper),
-                        (Act::TogglePanel, Icon::Hide),
-                    ];
-                    let editing =
-                        [(Act::CopyInk, Icon::Copy), (Act::CutInk, Icon::Cut), (Act::DeleteInk, Icon::Delete)];
-                    for (scene, commands) in [(&before, &normal), (&after, if swap { &editing } else { &normal })] {
-                        for (i, (act, mark)) in commands.iter().enumerate() {
+                    let normal = [Act::PasteInk, Act::OpenExport, Act::TogglePanel];
+                    let editing = [Act::CopyInk, Act::CutInk, Act::DeleteInk];
+                    for (scene, commands, selected) in [(&before, &normal, false), (&after, if swap { &editing } else { &normal }, true)] {
+                        for (i, act) in commands.iter().enumerate() {
                             let x = w - m.px(136 - 44 * i as i32);
-                            let cell = &scene.cells[scene.hit((x + m.px(22)).into(), m.px(32).into()).unwrap()];
-                            assert_eq!(cell.rect, Box2 { x, y: 0, w: m.px(44), h: m.px(68) });
-                            assert!(cell.action.as_ref() == Some(act) && cell.art == Some(Art::Command(*mark)));
+                            let rect = Box2 { x, y: 0, w: m.px(44), h: m.px(68) };
+                            let cell = scene.cells.iter().find(|c| c.rect == rect).unwrap();
+                            let hit = scene.hit((x + m.px(22)).into(), m.px(32).into());
+                            if *act == Act::OpenExport && selected {
+                                assert!(cell.action.is_none() && hit.is_none());
+                            } else {
+                                assert!(cell.action.as_ref() == Some(act) && hit.is_some());
+                            }
                         }
                     }
                     if width < six {
@@ -270,10 +273,10 @@ fn half_screen_ink_replaces_only_the_three_command_cells_when_all_pens_fit() {
                                 new.intent = old.intent;
                             }
                             assert_eq!(old.rect, new.rect);
-                            assert_eq!(old != new, swap && old.rect.x >= w - m.px(136));
+                            assert_eq!(old != new, old.action == Some(Act::OpenExport) || swap && old.rect.x >= w - m.px(136));
                         }
                     } else {
-                        for (act, _) in &editing {
+                        for act in &editing {
                             assert!(after.cells.iter().any(|c| c.action.as_ref() == Some(act)));
                         }
                     }

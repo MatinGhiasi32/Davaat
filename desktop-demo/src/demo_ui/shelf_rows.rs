@@ -91,7 +91,7 @@ impl Panel<'_> {
                     if moving.is_some_and(|s| s.id == r.id) {
                         continue;
                     }
-                    if Some(r.id) == section && shelf.picked.as_ref() != Some(b) {
+                    if shelf.picked.as_ref().map_or(Some(r.id) == section, |picked| picked == r) {
                         focus = entries.len();
                     }
                     entries.push(Entry::Item(r));
@@ -121,6 +121,7 @@ impl Panel<'_> {
         let heights: Vec<_> = entries
             .iter()
             .map(|e| match e {
+                Entry::Item(row) if row.kind == Section && Some(row.id) != section && shelf.picked.as_ref() == Some(row) => m.px(92),
                 Entry::Item(row) => extent(m, row.kind, shelf.picked.as_ref() == Some(row), self.form),
                 Entry::Add(kind) if shelf.creating == Some(*kind) => m.px(104),
                 Entry::Add(Section) => m.px(56),
@@ -142,8 +143,12 @@ impl Panel<'_> {
                 Entry::Item(r) => {
                     let open = if r.kind == Notebook { r.id == book } else { Some(r.id) == section };
                     let picked = shelf.picked.as_ref() == Some(r);
-                    if picked || open && r.kind == Section {
-                        out.row_back(block, if !picked && self.form.is_some() { painter::OFF } else { r.color });
+                    let active = if r.kind == Section && moving.is_none() {
+                        out.targets.section == Some(r.id)
+                    } else { open };
+                    if picked || active && r.kind == Section {
+                        let stripe = if !picked && self.form.is_some() { painter::OFF } else { r.color };
+                        out.row_back(block, active.then_some(stripe));
                     }
                     let form = self.form.filter(|_| picked);
                     if form.is_none_or(|f| matches!(f.kind, FormKind::Delete(_))) {
@@ -158,17 +163,17 @@ impl Panel<'_> {
                             r,
                             open,
                             form.is_none().then_some(action),
-                            (open && moving.is_none() && form.is_none()).then_some(picked),
+                            ((open || r.kind == Section) && moving.is_none() && form.is_none()).then_some(picked),
                         );
                     }
                     if let Some(form) = form {
                         out.editor(block, form, r.color);
                     } else if picked {
-                        out.actions(block, r, books, !self.ink_selected);
+                        out.actions(block, r, books, !self.ink_selected, self.pdf_mode, open);
                     }
                 }
                 Entry::Add(k) if shelf.creating == Some(k) => {
-                    out.row_back(block, color);
+                    out.row_back(block, Some(color));
                     if let Some(form) = self.form {
                         out.editor(block, form, color);
                     }

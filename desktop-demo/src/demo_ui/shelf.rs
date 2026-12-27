@@ -53,7 +53,7 @@ impl Shelf {
 impl Browser {
     pub(crate) fn geometry(&self, m: Metrics, width: i32, height: i32, controls_only: bool) -> Option<Geometry> {
         let mut g = self.ordinary_geometry(m, width, height, controls_only)?;
-        if self.pen_open() && !controls_only {
+        if (self.pen_open() || self.export_open) && !controls_only {
             // Keep the strip (and the paper's top) exactly as it was. Borrow
             // only the page-list width. A narrow shelf returns on dismissal.
             if width < m.px(1000) { g.canvas.x = 0; }
@@ -66,14 +66,11 @@ impl Browser {
     pub(super) fn ordinary_geometry(&self, m: Metrics, width: i32, height: i32, controls_only: bool) -> Option<Geometry> {
         let regular = !controls_only && self.normal() && Geometry::fits_lists(m, width, height);
         let listed = !regular
-            || self.export_open
             || self.shelf.tools
             || self.shelf.page_editor()
             || self.shelf.moving.as_ref().is_some_and(|r| r.kind == Page)
             || self.listed.unwrap_or(width >= m.px(1000));
-        let mut g = Geometry::with_list(m, width, height, self.strip, listed)?;
-        // A wide browser can still be browsing folders, without tabs.
-        g.tab_return &= regular && self.prefer_strip;
+        let g = Geometry::with_list(m, width, height, self.strip, listed)?;
         Some(if regular { self.shelf.geometry(g) } else { g })
     }
     pub(crate) fn compact_fallback(&mut self) {
@@ -86,6 +83,13 @@ impl Browser {
     pub(crate) fn toggle_list(&mut self, g: Geometry) {
         if self.export_open {
             self.close_export();
+            self.shelf.tools = false;
+            if g.band.w < g.metrics.px(1000) {
+                // Unlike Back, choosing the list dismisses the covered shelf.
+                // Its hidden menu must not consume the next Escape.
+                self.close_shelf();
+                self.shelf.close_row();
+            }
             self.listed = Some(true);
             return;
         }
@@ -125,6 +129,19 @@ impl Browser {
         }
         sections.snapshot.rows.iter().find(|r| r.id == parent && r.parent == sections.parent && r.deleted.is_none())
     }
+    // Export has no edit authority. A sibling may open its own export menu
+    // without first selecting that page or activating its section.
+    pub(super) fn exportable_row(&self, row: &LibraryRow) -> bool {
+        let Some(list) = self.lists.rows(row.kind) else { return false };
+        row.deleted.is_none() && row.parent.is_some() && row.parent == list.parent
+            && list.snapshot.rows.contains(row) && match row.kind {
+                Notebook => false,
+                Section => self.book() == row.parent && self.shelf.open,
+                Page => self.position.as_ref().is_some_and(|p| {
+                    self.book() == Some(p.notebook.0) && row.parent == Some(p.section.0)
+                }) || self.listed_section().is_some_and(|r| row.parent == Some(r.id)),
+            }
+    }
     fn is_current(&self, row: &LibraryRow) -> bool {
         let Some(list) = self.lists.rows(row.kind) else { return false };
         if list.parent != row.parent || row.deleted.is_some() || !list.snapshot.rows.contains(row) {
@@ -157,6 +174,11 @@ impl Browser {
             }
         }
         if g.band.w < g.metrics.px(1000) && self.shelf.open {
+            // A covered shelf returns on its own button just as on Back.
+            if self.export_open && action == Act::Shelf {
+                self.close_export();
+                return None;
+            }
             if matches!(action, Act::Section(..)) {
                 self.close_shelf();
             }
@@ -165,6 +187,11 @@ impl Browser {
             }
         }
         self.route(action, controls_only, create)
+    }
+    fn toggle_menu(&mut self, row: LibraryRow) {
+        self.shelf.picked = (self.shelf.picked.as_ref() != Some(&row)).then_some(row);
+        self.shelf.first = None;
+        self.first = None;
     }
     pub(super) fn inline_action(&mut self, action: Act) -> Option<LibraryAction> {
         match action {
@@ -180,6 +207,7 @@ impl Browser {
             }
             Act::Utilities => {
                 self.export_open = false;
+                self.strip = false;
                 self.close_shelf();
                 self.shelf.close_row();
                 self.shelf.tools = true;
@@ -219,11 +247,8 @@ impl Browser {
                     }
                 }
             }
-            Act::OpenPageMenu(row) | Act::ShelfDots(row) if self.is_current(&row) => {
-                self.shelf.picked = (self.shelf.picked.as_ref() != Some(&row)).then_some(row);
-                self.shelf.first = None;
-                self.first = None;
-            }
+            Act::ExportMenu(row) if self.exportable_row(&row) => self.toggle_menu(row),
+            Act::OpenPageMenu(row) | Act::ShelfDots(row) if self.is_current(&row) => self.toggle_menu(row),
             Act::NamedPage(id) if self.listed_section()?.id == id => {
                 self.shelf.tools = false;
                 self.shelf.close_row();
@@ -340,12 +365,14 @@ pub(super) enum Tile {
     Back,
     Page(i32),
     Book(Rgb, bool),
-    Section(Rgb),
+    Section(Rgb, bool),
     Add(bool),
     Bin,
     More,
     Dots(bool),
-    Band(Rgb, bool),
+    Band(Option<Rgb>, bool),
+    Export { compact: bool },
+    Format { compact: bool },
     Rename,
     Move,
     Indent,

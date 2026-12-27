@@ -32,7 +32,7 @@ pub(crate) struct Browser {
     pub(crate) action_pending: bool,
     pub(crate) new_page_pending: bool,
     pub(crate) position: Option<nightink::library::PagePosition>,
-    selected: Option<LibraryRow>,
+    pub(super) selected: Option<LibraryRow>,
     pub(crate) moving: Option<LibraryRow>,
     pub(crate) form: Option<Form>,
     pub(crate) status: Status,
@@ -139,7 +139,7 @@ impl Browser {
             self.strip = true;
         }
     }
-    fn parent(&self) -> Option<Id> {
+    pub(super) fn parent(&self) -> Option<Id> {
         self.chain.last().map(|row| row.0)
     }
     fn kind(&self) -> LibraryKind {
@@ -332,12 +332,23 @@ impl Browser {
                 // Withdraw the entry and chooser commands instead: a Down from
                 // the warning must not open, change or start a PDF after OK.
                 if matches!(cell.action, Some(Act::OpenExport))
+                    || lost != 0 && matches!(cell.nav, Some(Nav::Shelf(shelf::Tile::Format { .. })))
                     || lost != 0 && scene.targets.chooser && matches!(cell.action,
                         Some(Act::CloseExport | Act::ExportCurrent(_) | Act::SetPdfMode(_) | Act::Utilities))
                 {
                     cell.action = None;
                     cell.role = Role::Disabled;
                 }
+            }
+        }
+        // Bind the row only after layout: a bare panel has no authority to
+        // start a job. Loss, pending queries and retired rows fail closed.
+        for cell in &mut scene.cells {
+            if matches!(cell.nav, Some(Nav::Shelf(shelf::Tile::Export { .. }))) {
+                let blocked = selection.is_some() || lost != 0 || controls_only;
+                cell.action = scene.targets.selected.and_then(|id| self.row_choice(geometry, id, pdf_mode, blocked))
+                    .map(Act::ExportRow);
+                if cell.action.is_none() { cell.role = Role::Disabled; }
             }
         }
         // Freeze the operation context with this scene. The paint callback must
@@ -439,9 +450,7 @@ impl Browser {
     }
 
     pub(super) fn close_export(&mut self) {
-        if std::mem::take(&mut self.export_open) {
-            self.strip = std::mem::take(&mut self.restore_strip);
-        }
+        self.export_open = false;
     }
 
     pub(crate) fn dismissal(&self) -> Option<Act> {
@@ -466,15 +475,17 @@ impl Browser {
                 _ => None,
             };
         }
-        if self.export_open && matches!(action, Act::Shelf | Act::Sections(_) | Act::NewSection(_) | Act::Section(..) | Act::Page(_)) {
+        if self.export_open && matches!(action, Act::Shelf | Act::Sections(_) | Act::NewSection(_) | Act::Section(..)
+            | Act::Page(_) | Act::ShelfBook(_) | Act::ShelfDots(_) | Act::ShelfBin | Act::NewBook | Act::ExportMenu(_)
+            | Act::PagePart(_) | Act::Rename | Act::Move | Act::Delete)
+        {
             self.close_export();
+            self.shelf.tools = false;
         }
         if action == Act::OpenExport {
             if self.can_open_export(controls_only) {
-                self.close_shelf();
-                self.shelf.close_row();
-                self.shelf.tools = false;
-                self.restore_strip = std::mem::take(&mut self.strip);
+                // Overlay only: Back and the same button restore the exact
+                // underlying strip, shelf, row, list part and tools page.
                 self.export_open = true;
             }
             return None;
@@ -503,6 +514,7 @@ impl Browser {
                 | Act::NewBook
                 | Act::Utilities
                 | Act::OpenPageMenu(_)
+                | Act::ExportMenu(_)
                 | Act::Sections(_)
                 | Act::Put(..)
         ) || (self.shelf.editing() || self.shelf.moving.is_some())

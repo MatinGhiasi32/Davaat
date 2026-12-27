@@ -78,7 +78,6 @@ pub(crate) struct Geometry {
     pub panel: Box2, // zero width when hidden
     pub canvas: Box2,
     pub strip: bool,
-    tab_return: bool, // A manual strip whose Show opens the tab row.
 }
 impl Geometry {
     #[cfg(test)]
@@ -98,8 +97,7 @@ impl Geometry {
         let column = if strip || !listed { 0 } else { metrics.px(PANEL_W) };
         let band = if height < metrics.px(360) { 44 } else { 68 };
         let top = metrics.px(if strip { band } else { band + 40 });
-        let tab_return = strip && !metrics.strip_for(width, false) && Self::fits_lists(metrics, width, height);
-        Some(Self { metrics, strip, tab_return,
+        Some(Self { metrics, strip,
             band: Box2 { x: 0, y: 0, w: width, h: metrics.px(band) },
             panel: Box2 { x: width - column, y: top, w: column, h: height - top },
             canvas: Box2 { x: 0, y: top, w: width - column, h: height - top },
@@ -143,6 +141,7 @@ pub(crate) enum Part { Pages { offset: usize, first: usize }, Shelf(usize), Wind
 pub(crate) enum Act {
     History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
     OpenExport, CloseExport, ExportCurrent(export::Choice),
+    ExportMenu(LibraryRow), ExportRow(export::RowChoice),
     ToggleList, ReturnToPages, Sections(Id), Section(Id, Option<Id>), NewSection(Id),
     Shelf, ShelfBook(LibraryRow), ShelfDots(LibraryRow), ShelfBin, NewBook, NamedPage(Id), Utilities,
     PagePart(Part), Put(Option<Id>, Placement),
@@ -231,7 +230,7 @@ impl Act {
 
     /// A canvas-only action must leave the displayed panel unchanged.
     pub(crate) fn panel_status(&self, current: Status) -> Status {
-        if matches!(self, Self::Jump(_) | Self::ExportPdf(_) | Self::ExportCurrent(_)) { current } else { Status::default() }
+        if matches!(self, Self::Jump(_) | Self::OpenExport | Self::CloseExport | Self::ExportPdf(_) | Self::ExportCurrent(_) | Self::ExportRow(_)) { current } else { Status::default() }
     }
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id) }
@@ -530,7 +529,7 @@ impl Panel<'_> {
     fn browser_rows(&self, compact: bool, listed_section: Option<Id>, dpi: u32) -> Vec<Row> {
         let controls_only = self.palette.is_none();
         let pageless = controls_only && self.unavailable.is_none();
-        let collection = self.selected.filter(|row| row.kind != LibraryKind::Page);
+        let collection = self.selected.filter(|row| row.kind == LibraryKind::Notebook);
         let mut rows = Vec::new();
         if self.position.is_some() && !controls_only && self.moving.is_none() {
             let mut back = Row::new(BUTTON_H);
@@ -653,14 +652,17 @@ impl Panel<'_> {
         jumps.put(62, 170, "Last writing", Some(Act::Jump(Jump::Last)));
         jumps.put(174, 232, "100%", Some(Act::Jump(Jump::Normal)));
         rows.push(jumps);
-        let (label, next) = match self.pdf_mode {
-            ExportMode::A4 => ("PDF: A4", ExportMode::Continuous),
-            ExportMode::Continuous => ("PDF: long", ExportMode::A4),
-        };
         let mut pdf = Row::new(BUTTON_H);
-        pdf.put(8, 112, label, Some(Act::SetPdfMode(next)));
-        let label = if collection.is_some() { "Export page" } else { "Export PDF" };
-        pdf.put(116, 232, label, Some(Act::ExportPdf(None)));
+        if self.selected.is_some() && collection.is_none() {
+            // The format switch is beside the managed item. Make the separate
+            // open-page shortcut unambiguous, even when it is on another panel.
+            pdf.put(8, 232, "Export current page", (!self.ink_selected).then_some(Act::ExportPdf(None)));
+        } else {
+            let (label, next) = export::format_choice(self.pdf_mode);
+            pdf.put(8, 112, label, Some(Act::SetPdfMode(next)));
+            let label = if collection.is_some() { "Export page" } else { "Export PDF" };
+            pdf.put(116, 232, label, Some(Act::ExportPdf(None)));
+        }
         rows.push(pdf);
         if let Some(row) = collection {
             let mut export = Row::new(BUTTON_H);
@@ -718,6 +720,14 @@ impl Panel<'_> {
         } else if let Some(selected) = self.selected {
             // Disable management while recolouring; don't reflow the column.
             let allow = |a| (!self.ink_selected).then_some(a);
+            if selected.kind != LibraryKind::Notebook {
+                let mut row = Row::new(44);
+                let (mode, next) = export::format_choice(self.pdf_mode);
+                let title = if selected.kind == LibraryKind::Page { "Export page" } else { "Export section" };
+                row.label(8, 136, title, Role::Info).nav = Some(Nav::Shelf(shelf::Tile::Export { compact: true }));
+                row.put(136, 232, mode, allow(Act::SetPdfMode(next))).nav = Some(Nav::Shelf(shelf::Tile::Format { compact: true }));
+                rows.push(row);
+            }
             let mut row = Row::new(BUTTON_H);
             row.put(8, 88, "Rename", allow(Act::Rename));
             row.put(92, 152, "Move", allow(Act::Move));
@@ -1210,7 +1220,7 @@ mod tests {
             let Some(n) = next else { break; };
             assert_eq!(n, page + 1);
             page = n;
-            assert!(page < 24);
+            assert!(page <= 24); // One additional managed-page export row at minimum height.
         }
         (actions, page + 1)
     }
@@ -1255,7 +1265,7 @@ mod tests {
             assert_eq!(m.px(Role::Button.size()), ((14 * dpi + 48) / 96) as i32);
             assert_eq!(m.min_client(), (m.px(320), m.px(232)));
             let (all, _) = actions(|i| normal(&snap).scene(geometry, i));
-            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Spacing: Normal", "Export PDF"] {
+            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Spacing: Normal", "Export current page"] {
                 assert!(all.contains(name), "missing {name} at {dpi} DPI");
             }
             for id in 1..=ROWS {
@@ -1371,12 +1381,6 @@ mod tests {
                 recovery.palette = None;
                 assert!(!recovery.scene(geo, 0).has_bitmap);
                 let bank = 40 * snap.pens.presets().len() as i32;
-                // The selected strip reserves the same 64 DIP as the unselected
-                // strip, except where Show preserves this entire bank instead.
-                let compact = !Geometry::fits_lists(geo.metrics, width, height);
-                let preserve = (geo.metrics.px(316 + bank)..geo.metrics.px(384 + bank)).contains(&width);
-                let slot = compact || (strip && !preserve);
-                let bank = bank + if slot { 64 } else { 0 };
                 let swap = geo.band.h == geo.metrics.px(68)
                     && (geo.metrics.px(316 + bank)..geo.metrics.px(452 + bank)).contains(&width);
                 let (buttons, _) = actions(|i| {
@@ -1388,10 +1392,12 @@ mod tests {
                     let scene = panel.scene(geo, i);
                     assert!(scene.retain_bitmap(false, Some(geo)));
                     let export = scene.cells.iter().find(|c| c.nav == Some(Nav::Export));
-                    assert_eq!(export.is_some(), slot);
+                    assert_eq!(export.is_some(), !swap);
                     if let Some(c) = export {
                         assert!(c.role == Role::Disabled && c.action.is_none());
-                        assert_eq!(c.rect.w, geo.metrics.px(64));
+                        let expected = if geo.band.h == geo.metrics.px(44) { 64 }
+                            else if width >= geo.metrics.px(660 + 44 * snap.pens.presets().len() as i32) { 56 } else { 44 };
+                        assert!((c.rect.w - geo.metrics.px(expected)).abs() <= 1);
                     }
                     assert_eq!(scene.cells.iter().any(|c| c.action == Some(Act::TogglePanel)), !swap);
                     if swap {
@@ -1451,7 +1457,7 @@ mod tests {
                 assert!(scene.cells.iter().any(|c| matches!(c.action, Some(Act::TogglePanel))));
                 scene
             });
-            for name in ["Notebooks", "Export PDF", "Edit preset", "New"] { assert!(buttons.contains(name)); }
+            for name in ["Notebooks", "Export current page", "Edit preset", "New"] { assert!(buttons.contains(name)); }
         }
     }
 
@@ -1560,7 +1566,14 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(targets, [("Export page".into(), None), ("Export PDF".into(), Some(2))]);
+                if kind == LibraryKind::Notebook {
+                    assert_eq!(targets, [("Export page".into(), None), ("Export PDF".into(), Some(2))]);
+                } else {
+                    assert_eq!(targets, [("Export current page".into(), None)]);
+                    // The browser binds this cell to a verified row, not a generic collection.
+                    assert!((0..count).any(|i| normal(&snap).scene(geo, i).cells.iter().any(|c|
+                        c.nav == Some(Nav::Shelf(shelf::Tile::Export { compact: true })) && c.text == "Export section")));
+                }
             }
         }
     }

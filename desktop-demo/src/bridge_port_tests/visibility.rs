@@ -660,7 +660,8 @@ fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
                 }
             }
             for name in ["Export", "Tools"] {
-                let button = |scene: &Chrome| scene.cells.iter().position(|c| c.rect.y == 68 && c.text == name);
+                let y = if name == "Export" { 0 } else { 68 };
+                let button = |scene: &Chrome| scene.cells.iter().position(|c| c.rect.y == y && c.text == name);
                 if name == "Tools" && width < 1100 {
                     assert!([&before, &during, &pending, &fresh].into_iter().all(|s| button(s).is_none()));
                     continue;

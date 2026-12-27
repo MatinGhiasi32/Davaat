@@ -849,7 +849,7 @@ fn page_undo(next: bool) {
         assert!(life.history(h));
     }
     assert_eq!(present(&mut life).1, original, "queued Undo removed ink on the new page");
-    for act in [undo.clone(), Act::History(History::Redo), Act::History(History::CyclePaper), Act::PasteInk] {
+    for act in [undo.clone(), Act::History(History::Redo), Act::OpenExport, Act::PasteInk] {
         assert!(press_at(&proof, &after, act.clone(), 1699).is_none());
         assert!(press_at(&proof, &after, act, 1700).is_some());
     }

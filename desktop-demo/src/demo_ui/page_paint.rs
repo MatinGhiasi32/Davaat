@@ -2,7 +2,7 @@
 //! No panel-sized raster or text buffer is part of the retained scene.
 use super::band::Art;
 use super::pages::Nav;
-use super::painter::{Align, Cache, Rgb, Surface, CHROME, OFF, RAISED, SOFT, TEXT, WARNING};
+use super::painter::{Align, Cache, Rgb, Surface, CHROME, OFF, PRESS, RAISED, SOFT, TEXT, WARNING};
 use super::shapes::{luminance, mix, path_distance, Picture};
 use super::{Act, Box2, CellPaint, Geometry, Metrics, Role};
 use nightink::defaults::PAGE;
@@ -41,6 +41,7 @@ pub(super) enum Glyph {
     List,
     Plus,
     Dots,
+    Export,
     Warn,
     Left,
     Pen,
@@ -96,6 +97,12 @@ impl Mark {
                     Glyph::Pen => {
                         &[&[(5., 19.), (6., 15.), (17., 4.), (20., 7.), (9., 18.), (5., 19.)], &[(14., 7.), (17., 10.)]]
                     }
+                    // 20-DIP export stamp expressed on the shared 24-unit grid.
+                    Glyph::Export => &[
+                        &[(3.6, 13.2), (3.6, 20.4), (20.4, 20.4), (20.4, 13.2)],
+                        &[(12., 15.6), (12., 3.)],
+                        &[(6.6, 8.4), (12., 3.), (17.4, 8.4)],
+                    ],
                     Glyph::Move => &[
                         &[(12., 3.5), (12., 20.5)],
                         &[(7.5, 8.), (12., 3.5), (16.5, 8.)],
@@ -205,9 +212,18 @@ pub(super) fn draw(
         Nav::Preset(part) => d.preset(cell, part, disabled)?,
         Nav::Shelf(tile) => d.shelf(g, cell, tile, disabled)?,
         Nav::Export => {
-            let h = m.px(32);
-            d.rounded(Box2 { x: x + m.px(2), y: cy - h / 2, w: r.w - m.px(4), h }, 8, RAISED, CHROME, false)?;
-            d.out.label(r, text, fg, 14, 600, Align::Center)?;
+            let fill = if active { PRESS } else { RAISED };
+            let short = r.h == m.px(44);
+            let w = m.px(if short { 60 } else if r.w >= m.px(52) { 52 } else { 42 });
+            let h = m.px(if short { 32 } else { 52 });
+            let field = Box2 { x: x + (r.w - w) / 2, y: y + (r.h - h) / 2, w, h };
+            d.rounded(field, 8, fill, CHROME, false)?;
+            if short {
+                d.out.label(r, text, fg, 14, 600, Align::Center)?;
+            } else {
+                d.icon(Glyph::Export, cx, y + m.px(26), 20, fg, fill)?;
+                d.out.label(Box2 { y: y + m.px(40), h: m.px(20), ..r }, text, fg, 12, 600, Align::Center)?;
+            }
         }
         Nav::ExportChoice => {
             let name = cell.subtitle.as_deref().ok_or(())?;

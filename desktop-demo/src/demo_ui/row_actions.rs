@@ -10,11 +10,11 @@ impl Chrome {
     pub(super) fn tile(&mut self, r: Box2, text: impl Into<String>, tile: Tile, action: Option<Act>, open: bool) {
         self.nav(r, text, Nav::Shelf(tile), action, open);
     }
-    pub(super) fn row_back(&mut self, r: Box2, color: Rgb) {
+    pub(super) fn row_back(&mut self, r: Box2, stripe: Option<Rgb>) {
         let joined = self.cells.iter().any(|c| {
             matches!(c.nav, Some(Nav::Shelf(Tile::Band(..)))) && c.rect.x == r.x && c.rect.y + c.rect.h == r.y
         });
-        self.tile(r, "", Tile::Band(color, joined), None, false);
+        self.tile(r, "", Tile::Band(stripe, joined), None, false);
     }
     pub(super) fn entry(&mut self, r: Box2, row: &LibraryRow, open: bool, action: Option<Act>, dots: Option<bool>) {
         let m = self.geometry.metrics;
@@ -22,14 +22,24 @@ impl Chrome {
             self.cells.last().is_some_and(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Band(..)))) && c.rect.y == r.y);
         let nav = match row.kind {
             Notebook => Nav::Shelf(Tile::Book(row.color, raised)),
-            Section => Nav::Shelf(Tile::Section(row.color)),
+            Section => Nav::Shelf(Tile::Section(row.color, raised)),
+            Page if raised => Nav::Shelf(Tile::Page(row.level.clamp(0, 2) as i32)),
             Page => Nav::Page { indent: row.level.clamp(0, 2) as i32, flag: row.color },
         };
-        let w = if dots.is_some() { r.w - m.px(56) } else { r.w };
-        self.nav(Box2 { w, ..r }, name(row), nav, action, open);
+        let gap = if row.kind == Page { 58 } else { 56 };
+        let w = if dots.is_some() { r.w - m.px(gap) } else { r.w };
+        // A browsed empty section can own the editor without becoming the
+        // paper's actual section. The active stripe and bold face follow paper.
+        let active = if row.kind == Section && self.targets.moving.is_none() {
+            self.targets.section == Some(row.id)
+        } else { open };
+        self.nav(Box2 { w, ..r }, name(row), nav, action, active);
         if let Some(menu_open) = dots {
             let rect = Box2 { x: r.x + w, w: m.px(44), ..r };
-            self.tile(rect, "", Tile::Dots(raised), Some(Act::ShelfDots(row.clone())), menu_open);
+            let menu = if !open { Act::ExportMenu(row.clone()) } else if row.kind == Page {
+                Act::OpenPageMenu(row.clone())
+            } else { Act::ShelfDots(row.clone()) };
+            self.tile(rect, "", Tile::Dots(raised || open && row.kind == Page), Some(menu), menu_open);
         }
     }
     pub(super) fn editor(&mut self, area: Box2, form: &Form, color: Rgb) {
@@ -60,15 +70,34 @@ impl Chrome {
         }
         self.tile(Box2 { x: x + m.px(104), ..button }, other, Tile::Cancel, Some(Act::Cancel), false);
     }
-    pub(super) fn actions(&mut self, area: Box2, row: &LibraryRow, rows: &ListRows<'_>, allowed: bool) {
+    pub(super) fn actions(&mut self, area: Box2, row: &LibraryRow, rows: &ListRows<'_>, allowed: bool,
+                          mode: ExportMode, current: bool) {
         let m = self.geometry.metrics;
         let mut r = Box2 { y: area.y + m.px(if row.kind == Notebook { 48 } else { 44 }), h: m.px(40), ..area };
+        if row.kind != Notebook {
+            // Keep the five-row page and three-row section budgets even
+            // between two pagers at minimum height. No edit actions on siblings.
+            let (label, next) = export::format_choice(mode);
+            let w = r.w - m.px(100);
+            let title = if row.kind == Page { "Export page" } else { "Export section" };
+            self.tile(Box2 { w, ..r }, title, Tile::Export { compact: false }, None, false);
+            self.tile(Box2 { x: r.x + w, w: r.w - w, ..r }, label, Tile::Format { compact: false },
+                      allowed.then_some(Act::SetPdfMode(next)), false);
+            if !current { return; }
+            r.y += r.h;
+            let w = r.w / 2;
+            self.tile(Box2 { w, ..r }, "Rename", Tile::Rename, allowed.then_some(Act::Rename), false);
+            self.tile(Box2 { x: r.x + w, w: r.w - w, ..r }, "Move", Tile::Move, allowed.then_some(Act::Move), false);
+            r.y += r.h;
+        }
         let mut add = |title, tile, action, enabled| {
             self.tile(r, title, tile, (allowed && enabled).then_some(action), false);
             r.y += r.h;
         };
-        add("Rename", Tile::Rename, Act::Rename, true);
-        add("Move", Tile::Move, Act::Move, true);
+        if row.kind == Notebook {
+            add("Rename", Tile::Rename, Act::Rename, true);
+            add("Move", Tile::Move, Act::Move, true);
+        }
         if row.kind == Page {
             let all = &rows.snapshot.rows;
             let Some(i) = all.iter().position(|r| r == row) else { return };
@@ -146,7 +175,7 @@ impl Panel<'_> {
         let heading = Box2 { x: col.x + m.px(18), w: col.w - m.px(30), h: m.px(52), ..col };
         out.nav(heading, name(section), Nav::EmptySection(color), None, false);
         let block = Box2 { y: col.y + heading.h, h: m.px(104), ..col };
-        out.row_back(block, color);
+        out.row_back(block, Some(color));
         out.editor(block, form, color);
     }
     pub(super) fn page_mode(
@@ -201,7 +230,7 @@ impl Panel<'_> {
                 focus = entries.len();
             }
             entries.push(Some(r));
-            heights.push(extent(m, Page, active, self.form));
+            heights.push(if active && s.page != Some(r.id) { m.px(92) } else { extent(m, Page, active, self.form) });
         }
         if source.is_some() {
             entries.push(None);
@@ -234,17 +263,22 @@ impl Panel<'_> {
             if let Some(src) = source {
                 out.target(row, entries[i], pages.parent, src);
             } else if let Some(r) = entries[i] {
+                let open = s.page == Some(r.id);
+                // Both rows share the raised background and joined corners.
+                // Only the open paper carries the section colour, never the page colour.
+                if open || Some(r) == picked {
+                    out.row_back(area, open.then_some(color));
+                }
                 if Some(r) == picked {
-                    out.row_back(area, color);
                     if self.form.is_none_or(|f| matches!(f.kind, FormKind::Delete(_))) {
                         let w = if self.form.is_none() { row.w - m.px(58) } else { row.w };
-                        out.tile(Box2 { w, ..row }, name(r), Tile::Page(r.level.clamp(0, 2) as i32), None, true);
+                        out.tile(Box2 { w, ..row }, name(r), Tile::Page(r.level.clamp(0, 2) as i32), None, open);
                         if self.form.is_none() {
                             out.nav(
                                 Box2 { x: row.x + w, w: m.px(44), ..row },
                                 "",
                                 Nav::Dots,
-                                Some(Act::OpenPageMenu(r.clone())),
+                                Some(if open { Act::OpenPageMenu(r.clone()) } else { Act::ExportMenu(r.clone()) }),
                                 true,
                             );
                         }
@@ -252,10 +286,10 @@ impl Panel<'_> {
                     if let Some(form) = self.form {
                         out.editor(area, form, color);
                     } else {
-                        out.actions(area, r, pages, !self.ink_selected);
+                        out.actions(area, r, pages, !self.ink_selected, self.pdf_mode, open);
                     }
                 } else {
-                    out.entry(row, r, false, Some(Act::Page(LibraryAction::SelectPage { id: r.id })), None);
+                    out.entry(row, r, open, Some(Act::Page(LibraryAction::SelectPage { id: r.id })), Some(false));
                 }
             }
             row.y += area.h;

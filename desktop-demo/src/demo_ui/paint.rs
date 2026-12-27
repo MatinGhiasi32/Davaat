@@ -57,7 +57,7 @@ impl Targets {
             (_, Some(Intent::Recolour(..))) | (Some(Act::CopyInk | Act::CutInk | Act::DeleteInk), _) => {
                 Target::Page(self.scope, self.ink.clone())
             }
-            (Some(Act::History(_) | Act::Jump(_) | Act::PasteInk | Act::ExportPdf(None)
+            (Some(Act::History(_) | Act::Jump(_) | Act::PasteInk | Act::OpenExport | Act::ExportPdf(None)
                 | Act::Page(LibraryAction::NewPage)), _) => Target::Page(self.scope, None),
             (Some(Act::Rename | Act::Delete | Act::Move | Act::Indent | Act::Outdent), _) => Target::Item(self.selected),
             (Some(Act::Shelf), _) => Target::Shelf(self.book, c.selected),

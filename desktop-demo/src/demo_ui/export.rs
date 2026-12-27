@@ -2,7 +2,21 @@
 //! accepted page activation, library revision, format and collection identity.
 use super::*;
 use browser::Browser;
-use nightink::demo_bridge::{LibraryScope, LibraryVersion};
+use nightink::demo_bridge::{LibraryScope, LibraryVersion, PdfTarget};
+
+pub(super) fn format_choice(mode: ExportMode) -> (&'static str, ExportMode) {
+    match mode {
+        ExportMode::A4 => ("PDF: A4", ExportMode::Continuous),
+        ExportMode::Continuous => ("PDF: long", ExportMode::A4),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct RowChoice {
+    scope: LibraryScope,
+    mode: ExportMode,
+    target: PdfTarget,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Choice {
@@ -13,6 +27,40 @@ pub(crate) struct Choice {
 }
 
 impl Browser {
+    pub(super) fn row_choice(&self, g: Geometry, id: Id, mode: ExportMode, blocked: bool) -> Option<RowChoice> {
+        let scope = self.scope?;
+        if blocked || scope.page.is_none() || self.export_open || self.action_pending || self.section_pending.is_some()
+            || self.querying_lists || self.list.awaiting_reply() || self.form.is_some() || self.trash || self.strip
+            || self.moving.is_some() || self.shelf.moving.is_some() || self.shelf.tools
+        {
+            return None;
+        }
+        let row = if self.browsing {
+            // Compact Manage is bound to the accepted single-window query.
+            let row = self.selected.as_ref()?;
+            if row.parent != self.parent() || !self.list.snapshot()?.rows.contains(row) { return None; }
+            row
+        } else {
+            let row = self.shelf.picked.as_ref()?;
+            if !Geometry::fits_lists(g.metrics, g.client().w, g.client().h) || !self.exportable_row(row) {
+                return None;
+            }
+            row
+        };
+        if row.id != id || row.deleted.is_some() || row.kind == LibraryKind::Notebook { return None; }
+        let target = PdfTarget::Row { id, kind: row.kind, parent: row.parent?, revision: self.revision };
+        Some(RowChoice { scope, mode, target })
+    }
+
+    pub(crate) fn export_row(&self, shown: RowChoice, g: Geometry, owner: &LibraryVersion,
+                             mode: ExportMode, ink_selected: bool) -> Option<PdfTarget> {
+        let PdfTarget::Row { id, revision, .. } = shown.target else { return None };
+        if shown.scope != owner.scope || revision != owner.revision || self.position != owner.position {
+            return None;
+        }
+        (self.row_choice(g, id, mode, ink_selected)? == shown).then_some(shown.target)
+    }
+
     fn current_section(&self, g: Geometry) -> bool {
         let Some(p) = &self.position else { return false };
         let Some(page) = self.scope.and_then(|scope| scope.page) else { return false };
@@ -83,10 +131,11 @@ impl Browser {
         let p = self.position.as_ref().unwrap();
         let tall = g.panel.h >= m.px(300);
         let (pdf_mode, ink_selected, lost) = (panel.pdf_mode, panel.ink_selected, panel.lost);
-        let mut out = if Geometry::fits_lists(m, g.band.w, g.client().h) {
+        let status = panel.status;
+        let regular = Geometry::fits_lists(m, g.band.w, g.client().h);
+        let mut out = if regular {
             // Keep the accepted, measured workspace header, including the
             // active tab, section line and loss gate. Replace only the list.
-            let status = panel.status;
             let mut frame = panel.workspace(
                 g,
                 &pages::Lists::from_owner(&self.lists),
@@ -95,11 +144,7 @@ impl Browser {
                 warning,
                 &self.shelf,
             );
-            frame.cells.retain(|c| c.rect.y < g.panel.y);
-            // On a narrow client the tabs have no room for an ordinary status.
-            if lost == 0 && !status.is_empty() && !frame.cells.iter().any(|c| c.nav == Some(Nav::Message)) {
-                frame.add(Box2 { y: g.panel.y + m.px(314), h: m.px(28), ..g.panel }, status, Role::Info, None);
-            }
+            frame.cells.retain(|c| c.rect.y < g.panel.y || c.rect.x < g.canvas.x);
             frame
         } else {
             let mut frame = Chrome {
@@ -115,27 +160,31 @@ impl Browser {
             panel.band(&mut frame);
             frame
         };
+        // Hidden tabs and narrow workspaces lack room for status in the header.
+        if (regular || g.strip) && lost == 0 && !status.is_empty() && g.panel.h >= m.px(314) + m.px(28)
+            && !out.cells.iter().any(|c| c.nav == Some(Nav::Message))
+        {
+            out.add(Box2 { y: g.panel.y + m.px(314), h: m.px(28), ..g.panel }, status, Role::Info, None);
+        }
         out.targets.chooser = true;
         for c in &mut out.cells {
             if c.action == Some(Act::OpenExport) {
                 c.action = Some(Act::CloseExport);
-                if c.rect.y == 0 {
-                    c.text = "Close".into();
-                }
+                c.selected = true;
             } else if c.nav == Some(Nav::List) {
                 c.selected = self.listed.unwrap_or(g.band.w >= m.px(1000));
             }
         }
         let action = |root| self.choice(g, pdf_mode, ink_selected, root).map(Act::ExportCurrent);
-        let (mode, next) = match pdf_mode {
-            ExportMode::A4 => ("PDF: A4", ExportMode::Continuous),
-            ExportMode::Continuous => ("PDF: long", ExportMode::A4),
-        };
+        let (mode, next) = format_choice(pdf_mode);
         // On very short clients the format and dismissal share the context
         // row instead of paginating either of the primary actions.
+        let inset = if g.strip && !tall { m.px(40) } else { 0 };
         if tall || lost == 0 {
             let row = if tall {
                 Box2 { h: m.px(44), y: g.panel.y + m.px(8), ..g.panel }
+            } else if g.strip {
+                Box2 { h: inset, ..g.panel }
             } else {
                 Box2 { y: g.band.h, h: g.canvas.y - g.band.h, ..g.panel }
             };
@@ -169,7 +218,7 @@ impl Browser {
         };
         let (start, pitch, height) = if tall {
             (64, 76, 64)
-        } else if g.panel.h >= m.px(192) {
+        } else if g.panel.h - inset >= m.px(192) {
             (4, 62, 56)
         } else {
             (2, 48, 44)
@@ -182,13 +231,13 @@ impl Browser {
         .into_iter()
         .enumerate()
         {
-            let top = start + i as i32 * pitch;
+            let top = inset + m.px(start + i as i32 * pitch);
             // Below the normal minimum height, notebook is still in Tools.
-            if m.px(top) + m.px(height) > g.panel.h {
+            if top + m.px(height) > g.panel.h {
                 break;
             }
             let rect =
-                Box2 { x: g.panel.x + m.px(12), y: g.panel.y + m.px(top), w: g.panel.w - m.px(24), h: m.px(height) };
+                Box2 { x: g.panel.x + m.px(12), y: g.panel.y + top, w: g.panel.w - m.px(24), h: m.px(height) };
             let command = action(root);
             let c = out.add(rect, text, if command.is_some() { Role::Button } else { Role::Disabled }, command);
             c.nav = Some(Nav::ExportChoice);

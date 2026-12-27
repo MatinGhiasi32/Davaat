@@ -488,7 +488,7 @@ enum Kind {
     Adopt(ContactKey),
     History(HistoryKey),
     Library(LibraryKey),
-    Pdf(FrameTag, Id),
+    Pdf(FrameTag, PdfTarget),
     Status,
     Backup,
     Close,
@@ -501,7 +501,7 @@ struct Request {
     now: i64,
 }
 enum LibraryPayload { Query(LibraryQuery), Action(LibraryAction) }
-pub use crate::store::pdf::CollectionPlan;
+pub use crate::store::pdf::{CollectionPlan, PdfTarget};
 type PdfReply = Result<crate::store::pdf::Snapshot, &'static str>;
 
 /// The PDF worker, never the event loop, waits for the pinned read transaction.
@@ -655,6 +655,10 @@ impl Bridge {
     pub fn library_version(&self) -> Option<&LibraryVersion> { self.library.as_ref() }
 
     pub fn try_pdf_collection(&mut self, frame: FrameTag, root: Id, now: i64) -> Result<PdfCollection, TryError> {
+        self.try_pdf_target(frame, PdfTarget::Collection(root), now)
+    }
+
+    pub fn try_pdf_target(&mut self, frame: FrameTag, root: PdfTarget, now: i64) -> Result<PdfCollection, TryError> {
         if !self.is_presented(frame) { return Err(TryError::Stale); }
         if self.library_uncertain || self.contact.is_some() || self.history.is_some() { return Err(TryError::Busy); }
         let (tx, rx) = mpsc::channel();
@@ -1837,7 +1841,10 @@ fn owner_loop(
                 {
                     Err("Wait for the page to save, then retry")
                 } else {
-                    crate::store::pdf::Snapshot::open(live.editor.path(), root)
+                    match root {
+                        PdfTarget::Row { revision, .. } if revision != live.revision => Err("Select the item again"),
+                        _ => crate::store::pdf::Snapshot::open(live.editor.path(), root),
+                    }
                 };
                 let _ = reply.send(result);
                 continue;
@@ -2464,7 +2471,7 @@ mod tests {
             (103,{section},3,'Custom',3,0,'',0,0,NULL,'lines=grid;spacing=14.17'),
             (104,{section},3,'Compressed',4,0,'',0,0,NULL,'lines=grid;spacing=8')")).unwrap();
         drop(db);
-        let export = |id| crate::store::pdf::Snapshot::open(&path, id).unwrap().plan(ExportMode::A4).unwrap().1.encode_pdf().unwrap();
+        let export = |id| crate::store::pdf::Snapshot::open(&path, PdfTarget::Collection(id)).unwrap().plan(ExportMode::A4).unwrap().1.encode_pdf().unwrap();
         let pdf = export(section);
         assert_eq!(pdf, export(book));
         assert!(String::from_utf8_lossy(&pdf).contains("/FlateDecode"));

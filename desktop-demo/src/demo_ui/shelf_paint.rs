@@ -90,7 +90,7 @@ impl<S: Surface> Drawing<'_, S> {
                     Align::Left,
                 )?;
             }
-            Tile::Band(color, joined) => {
+            Tile::Band(stripe, joined) => {
                 let left = x == 0;
                 self.out.fill(r, PAGE)?;
                 let a = m.px(8);
@@ -102,25 +102,26 @@ impl<S: Surface> Drawing<'_, S> {
                         )?;
                     }
                 }
-                let w = m.px(4);
-                self.out
-                    .fill(Box2 { x: if left { x } else { x + r.w - w }, w, ..r }, if disabled { OFF } else { color })?;
+                if let Some(color) = stripe {
+                    let w = m.px(4);
+                    self.out.fill(Box2 { x: if left { x } else { x + r.w - w }, w, ..r }, if disabled { OFF } else { color })?;
+                }
             }
-            Tile::Book(color, _) | Tile::Section(color) => {
+            Tile::Book(color, raised) | Tile::Section(color, raised) => {
                 let book = matches!(tile, Tile::Book(..));
                 let c = if disabled { OFF } else { color };
                 if book {
                     self.cover(
                         Box2 { x: x + m.px(18), y: cy - m.px(11), w: m.px(18), h: m.px(22) },
                         c,
-                        if matches!(tile, Tile::Book(_, true)) { PAGE } else { CHROME },
+                        if raised { PAGE } else { CHROME },
                     )?;
                 } else {
                     self.rounded(
                         Box2 { x: x + m.px(48), y: cy - m.px(8), w: m.px(20), h: m.px(16) },
                         5,
                         colors(c).0,
-                        if open { PAGE } else { CHROME },
+                        if raised { PAGE } else { CHROME },
                         true,
                     )?;
                 }
@@ -133,7 +134,7 @@ impl<S: Surface> Drawing<'_, S> {
                         label
                     },
                     text,
-                    if open { fg } else { soft },
+                    if open || raised { fg } else { soft },
                     if book { 16 } else { 15 },
                     if open { 600 } else { 400 },
                     Align::Left,
@@ -148,7 +149,7 @@ impl<S: Surface> Drawing<'_, S> {
                     self.out.fill(Box2 { x: a, y: r.y + m.px(14), w: stroke, h: m.px(10) }, c)?;
                     self.out.fill(Box2 { x: a, y: r.y + m.px(24) - stroke, w: m.px(6), h: stroke }, c)?;
                 }
-                self.out.label(pad(n), text, fg, 15, 600, Align::Left)?;
+                self.out.label(pad(n), text, fg, 15, if open { 600 } else { 400 }, Align::Left)?;
             }
             Tile::Dots(raised) => self.icon(
                 Glyph::Dots,
@@ -174,6 +175,20 @@ impl<S: Surface> Drawing<'_, S> {
                 self.out.label(pad(if section { 80 } else { 48 }), text, soft, 15, 400, Align::Left)?;
             }
             Tile::More => self.out.label(r.inset(m.px(18), 0), text, soft, 14, 400, Align::Right)?,
+            Tile::Export { compact } => {
+                // Compact Manage starts eight DIP inside its column. The full
+                // inline page action needs all 84 DIP after the icon gutter.
+                let left = if compact { g.panel.x + m.px(18) } else { x + m.px(56) };
+                let label = Box2 { x: left, w: x + r.w - left, ..r };
+                self.out.label(label, text, if cell.action.is_none() { OFF } else { fg }, 14, 600, Align::Left)?;
+            }
+            Tile::Format { compact } => {
+                // A smaller field inside the unchanged 100 x 40 menu target.
+                let h = m.px(32);
+                let field = Box2 { x: x + m.px(4), y: cy - h / 2, w: r.w - m.px(if compact { 8 } else { 16 }), h };
+                self.rounded(field, 8, RAISED, if compact { CHROME } else { PAGE }, false)?;
+                self.out.label(field, text, if cell.action.is_none() { OFF } else { fg }, 14, 400, Align::Center)?;
+            }
             Tile::Rename | Tile::Move | Tile::Indent | Tile::Outdent | Tile::Delete => {
                 let glyph = match tile {
                     Tile::Rename => Glyph::Pen,

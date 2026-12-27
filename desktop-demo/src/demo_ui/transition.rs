@@ -30,7 +30,7 @@ fn page(n: Nav) -> bool {
     matches!(n, Nav::New | Nav::Page { .. })
 }
 fn shelf_row(n: Nav) -> bool {
-    matches!(n, Nav::Shelf(Tile::Book(..) | Tile::Section(_) | Tile::Add(_)))
+    matches!(n, Nav::Shelf(Tile::Book(..) | Tile::Section(..) | Tile::Add(_)))
 }
 fn passive(n: Nav) -> bool {
     tab(n)

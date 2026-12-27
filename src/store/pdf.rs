@@ -6,11 +6,20 @@ use crate::export_layout::{
     MAX_LOGICAL_PAGES, MAX_SAMPLES_PER_STROKE, MAX_STYLE_PER_PAGE, MAX_TOTAL_SAMPLES,
 };
 use crate::image_asset::{PAGE_IMAGES, PAGE_PIXELS};
+use crate::library::LibraryKind;
 use crate::model::{Body, Id, Item, Kind, PageStyle};
 use crate::sqlite::{Db, Result as SqlResult};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+
+/// A menu row is more specific than a toolbar collection. In particular a
+/// page ID is never an instruction to export its parent or the open frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PdfTarget {
+    Collection(Id),
+    Row { id: Id, kind: LibraryKind, parent: Id, revision: u64 },
+}
 
 pub(crate) struct Snapshot {
     db: Db,
@@ -20,28 +29,41 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn open(path: &Path, root: Id) -> Result<Self, &'static str> {
+    pub(crate) fn open(path: &Path, target: PdfTarget) -> Result<Self, &'static str> {
+        let root = match target { PdfTarget::Collection(id) | PdfTarget::Row { id, .. } => id };
         let failed = |_| "Could not read the library for PDF";
         let db = Db::open_reader(path).map_err(failed)?;
         // BEGIN alone does not establish a snapshot. The indexed lookup below does.
         db.exec("PRAGMA busy_timeout=0; BEGIN").map_err(failed)?;
         let mut row = db.prepare(
-            "SELECT kind,substr(name,1,56) FROM node n WHERE id=? AND deleted IS NULL AND
+            "SELECT kind,substr(name,1,56),parent FROM node n WHERE id=? AND deleted IS NULL AND
              ((kind=? AND parent IS NULL) OR (kind=? AND EXISTS
-                (SELECT 1 FROM node b WHERE b.id=n.parent AND b.kind=? AND b.deleted IS NULL AND b.parent IS NULL)))",
+                (SELECT 1 FROM node b WHERE b.id=n.parent AND b.kind=? AND b.deleted IS NULL AND b.parent IS NULL))
+              OR (kind=? AND EXISTS
+                (SELECT 1 FROM node s JOIN node b ON b.id=s.parent
+                 WHERE s.id=n.parent AND s.kind=? AND s.deleted IS NULL
+                   AND b.kind=? AND b.deleted IS NULL AND b.parent IS NULL)))",
         ).map_err(failed)?;
         row.bind(&[root.into(), Kind::Notebook.code().into(), Kind::Section.code().into(),
+                   Kind::Notebook.code().into(), Kind::Page.code().into(), Kind::Section.code().into(),
                    Kind::Notebook.code().into()]).map_err(failed)?;
         if !row.next().map_err(failed)? {
-            return Err("Select a notebook or section again");
+            return Err("Select the item again");
         }
         let kind = Kind::from_code(row.int(0));
+        let valid = match target {
+            PdfTarget::Collection(_) => matches!(kind, Kind::Notebook | Kind::Section),
+            PdfTarget::Row { kind: expected, parent, .. } => row.opt_int(2) == Some(parent)
+                && matches!((expected, kind), (LibraryKind::Section, Kind::Section) | (LibraryKind::Page, Kind::Page)),
+        };
+        if !valid { return Err("Select the item again"); }
         let title = row.text(1);
         drop(row);
         Ok(Self { db, root, kind, title })
     }
 
     fn page_ids(&self) -> SqlResult<Vec<Id>> {
+        if self.kind == Kind::Page { return Ok(vec![self.root]); }
         // Library::bounded_snapshot orders siblings by (pos,id); indented pages are
         // siblings in this exact order, not another parent-child relationship.
         let mut rows = self.db.prepare(
@@ -136,6 +158,7 @@ impl Snapshot {
 
 fn message(kind: Kind, error: ExportError) -> String {
     let text = error.pdf_message();
+    if kind == Kind::Page { return text; }
     match error {
         ExportError::Limit(Limit::LogicalPages | Limit::TotalSamples | Limit::Items | Limit::Sheets
             | Limit::StyleBytes | Limit::BreakHints | Limit::KeepMembers | Limit::PdfObjects | Limit::PdfBytes)

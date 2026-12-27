@@ -1,10 +1,9 @@
 //! One PDF export at a time. Neither the editor nor the window waits on PDF I/O.
 use crate::demo_adapter::DesktopPort;
 use crate::demo_lifecycle::Life;
-use nightink::demo_bridge::PdfCollection;
+use nightink::demo_bridge::{PdfCollection, PdfTarget};
 use nightink::export_layout::{ExportError, ExportMode, ExportPlan};
 use nightink::export_pdf::encode_pdf;
-use nightink::model::Id;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -33,7 +32,7 @@ pub struct PdfExport {
 
 impl PdfExport {
     #[cfg(all(windows, feature = "nightink_demo"))]
-    pub(crate) fn start(&mut self, life: &mut Life<impl DesktopPort>, generation: u64, root: Option<Id>) {
+    pub(crate) fn start(&mut self, life: &mut Life<impl DesktopPort>, generation: u64, root: Option<PdfTarget>) {
         self.start_with(life, generation, root, save_profile);
     }
 
@@ -41,7 +40,7 @@ impl PdfExport {
         &mut self,
         life: &mut Life<impl DesktopPort>,
         generation: u64,
-        root: Option<Id>,
+        root: Option<PdfTarget>,
         save: impl FnOnce(&str, &[u8]) -> Result<String, String> + Send + 'static,
     ) {
         if self.active.is_some() {

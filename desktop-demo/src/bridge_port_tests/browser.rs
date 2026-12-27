@@ -175,6 +175,11 @@ fn manage_section(next: bool) {
     desk.tap(|c| matches!(&c.action,Some(Act::Pick(r)) if r.id == id));
     let scene = desk.scene();
     assert_eq!(desk.browser.query(), query, "Manage changed the shown parent or offset");
+    let version = desk.life.transport().library_version().unwrap();
+    let export = scene.cells.iter().find(|c| c.text == "Export section").unwrap();
+    let Some(Act::ExportRow(choice)) = export.action else { panic!("section export") };
+    assert!(matches!(desk.browser.export_row(choice, scene.geometry, version, Default::default(), false),
+        Some(bridge::PdfTarget::Row { id: target, kind: Section, .. }) if target == id));
     assert!(scene.cells.iter().any(|c| c.selected && matches!(&c.action,Some(Act::Pick(r)) if r.id == id)));
     desk.choose(Act::Delete);
     assert_eq!(desk.tap(|c| matches!(c.action, Some(Act::Confirm))), Some(A::SoftDelete { id }));

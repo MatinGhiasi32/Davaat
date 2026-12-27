@@ -280,7 +280,7 @@ fn accepted_item_change_blocks_each_identical_looking_row_menu_question_and_plac
     replaced_at(&old, &new, |a| matches!(a, Act::Shelf));
     replaced_at(&old, &new, |a| matches!(a, Act::ShelfBook(_)));
     replaced_at(&old, &new, |a| matches!(a, Act::Section(..)));
-    replaced_at(&old, &new, |a| matches!(a, Act::ShelfDots(_) | Act::OpenPageMenu(_)));
+    replaced_at(&old, &new, |a| matches!(a, Act::ShelfDots(_) | Act::OpenPageMenu(_) | Act::ExportMenu(_)));
     replaced_at(&old, &new, |a| matches!(a, Act::NewSection(_)));
     replaced_at(&old, &new, |a| matches!(a, Act::Page(LibraryAction::NewPage)));
     replaced_at(&old, &new, |a| matches!(a, Act::Page(LibraryAction::SelectPage { id: 1000 | 6000 })));
@@ -340,8 +340,22 @@ fn the_same_tab_and_book_can_choose_a_different_destination_or_remembered_page()
     let first = draw(&a, g, &shelf, None, None);
     shelf.moving = Some(b.pages.rows[3].clone());
     let second = draw(&b, g, &shelf, None, None);
-    // A quiet section keeps the very same width; the open shelf row loses its dots.
-    replaced_at(&open, &first, |act| matches!(act, Act::Section(id,_) if *id!=a.position.section.0));
+    // Every section now loses its dots when Move begins. Both halves
+    // (the old label and the old dots) must be guarded as new destinations.
+    let proof = PanelPaint::default();
+    full(&proof, &open, 500);
+    change(&proof, &open, &first);
+    let mut checked = 0;
+    for c in &open.cells {
+        let Some(Act::ExportMenu(row)) = &c.action else { continue };
+        if row.kind != Section { continue; }
+        let i = first.cells.iter().position(|a| a.action == Some(Act::Section(row.id, None)) && a.rect.y == c.rect.y).unwrap();
+        for x in [first.cells[i].rect.x + 1, c.rect.x + 1] {
+            hit(&proof, &first, x, c.rect.y + 1, i, false);
+        }
+        checked += 1;
+    }
+    assert!(checked > 0);
     replaced_at(&first, &second, |act| matches!(act, Act::Section(..) | Act::ShelfBook(_) | Act::Put(..)));
     // Same source, same position in two empty lists, different section.
     let [one, two] = [0, 1].map(|i| {

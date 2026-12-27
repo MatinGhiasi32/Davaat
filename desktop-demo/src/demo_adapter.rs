@@ -69,7 +69,7 @@ pub trait DesktopPort: Port {
     fn pdf_page(&self, _generation: u64) -> Result<(String, std::sync::Arc<nightink::export_layout::ExportPlan>), &'static str> {
         Err("No page ready to export")
     }
-    fn pdf_collection(&mut self, _generation: u64, _root: nightink::model::Id) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
+    fn pdf_collection(&mut self, _generation: u64, _root: nightink::demo_bridge::PdfTarget) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
         Err("No library ready to export")
     }
     /// The frame supplying committed ink, including the base beneath an unverified lift.

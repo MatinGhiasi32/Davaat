@@ -8,6 +8,7 @@ struct Probe {
     fills: Vec<(Box2, Rgb)>,
     patches: Vec<(Box2, Rgb)>,
     labels: Vec<(Box2, String, Align)>,
+    styles: Vec<(Box2, Rgb, i32, i32)>,
 }
 impl Probe {
     fn bounds(&self, b: Box2) {
@@ -33,16 +34,17 @@ impl Surface for Probe {
         self.patches.push((b, [pixels[i + 2], pixels[i + 1], pixels[i]]));
         Ok(())
     }
-    fn label(&mut self, b: Box2, s: &str, _: Rgb, size: i32, weight: i32, a: Align) -> Result<(), ()> {
+    fn label(&mut self, b: Box2, s: &str, color: Rgb, size: i32, weight: i32, a: Align) -> Result<(), ()> {
         self.bounds(b);
         assert!(matches!(size, 12 | 14 | 15 | 16 | 18));
         assert!(matches!(weight, 400 | 600));
         self.labels.push((b, s.into(), a));
+        self.styles.push((b, color, size, weight));
         Ok(())
     }
 }
 fn inspect(scene: &Chrome, cache: &mut Cache, draw: bool) -> Probe {
-    let mut surface = Probe { geometry: scene.geometry, fills: vec![], patches: vec![], labels: vec![] };
+    let mut surface = Probe { geometry: scene.geometry, fills: vec![], patches: vec![], labels: vec![], styles: vec![] };
     let m = scene.geometry.metrics;
     for (i, c) in scene.cells.iter().enumerate() {
         let b = c.rect;
@@ -265,7 +267,7 @@ fn only_the_open_menu_has_white_dots_and_move_reuses_the_normal_row_art() {
         assert!(moving.cells.iter().any(|c| matches!(c.action, Some(Act::Put(_, Placement::Before(_))))
             && match row.kind {
                 LibraryKind::Notebook => matches!(c.nav, Some(Nav::Shelf(Tile::Book(..)))),
-                LibraryKind::Section => matches!(c.nav, Some(Nav::Shelf(Tile::Section(_)))),
+                LibraryKind::Section => matches!(c.nav, Some(Nav::Shelf(Tile::Section(..)))),
                 Page => matches!(c.nav, Some(Nav::Page { indent: 1, .. })),
             }));
     }
@@ -273,8 +275,8 @@ fn only_the_open_menu_has_white_dots_and_move_reuses_the_normal_row_art() {
 
 #[test]
 fn review_2_empty_move_destinations_differ_even_with_duplicate_names_and_hidden_tabs() {
-    // Move keeps the disabled Export and Tools slots. With the active ninth
-    // tab reserved, both duplicate names fit at 1600 but not at 1440 or 720.
+    // With Export in the band and the active ninth tab reserved, one of
+    // the two duplicates now fits at 1440. Both fit at 1600, neither at 720.
     for w in [1600, 1440, 720] {
         let g = Geometry::new(Metrics::new(96), w, 880).unwrap();
         let mut sample = Sample::new(1, 0, 9);
@@ -300,7 +302,7 @@ fn review_2_empty_move_destinations_differ_even_with_duplicate_names_and_hidden_
                 .cells
                 .iter()
                 .any(|c| c.selected && matches!(c.nav, Some(Nav::Tab { destination: false, .. }))));
-            assert_eq!(has(Act::Section(dest.id, None)), w == 1600 || i < 6);
+            assert_eq!(has(Act::Section(dest.id, None)), w == 1600 || w == 1440 && i < 7 || i < 6);
             if has(Act::Section(dest.id, None)) {
                 assert!(scene.cells.iter().any(|c| !c.selected
                     && c.action == Some(Act::Section(dest.id, None))
@@ -427,4 +429,54 @@ fn review_9_reused_rectangles_bind_the_item_operation_and_destination_not_the_ty
     }
     let key = |section| Form::new(FormKind::New(Page, Some(section)), "").target();
     assert_ne!(key(10), key(11));
+}
+
+
+#[test]
+fn menu_highlight_is_not_a_second_active_row_and_format_has_its_own_field() {
+    let mut sample = Sample::new(3, 0, 2);
+    sample.pages.rows[0].color = [194, 91, 201]; // page colour differs from the active section
+    sample.pages.rows[0].name = "Mirrors".into();
+    sample.pages.rows[1].name = "Angles".into();
+    sample.sections.rows[0].name = "Projects".into();
+    sample.sections.rows[1].name = "Optics".into();
+    let color = sample.sections.rows[1].color;
+    let mut cache = Cache::default();
+    for dpi in [96, 110, 144, 192, 288] {
+        let m = Metrics::new(dpi);
+        for (row, active, selected) in [
+            (&sample.pages.rows[1], "Mirrors", "Angles"),
+            (&sample.sections.rows[0], "Optics", "Projects"),
+            (&sample.pages.rows[0], "Mirrors", "Mirrors"),
+            (&sample.sections.rows[1], "Optics", "Optics"),
+        ] {
+            let page = row.kind == Page;
+            let shelf = Shelf { open: true, picked: Some(row.clone()), ..Shelf::default() };
+            let g = shelf.geometry(Geometry::new(m, m.px(1440), m.px(880)).unwrap());
+            let scene = sample.panel().workspace(g, &sample.lists(), &Widths::default(), None, false, &shelf);
+            let proof = inspect(&scene, &mut cache, true);
+            let x = if page { g.panel.x } else { 0 };
+            let label = |name| proof.labels.iter().find(|(b, s, _)| b.y >= g.canvas.y && s == name).unwrap().0;
+            let title = label(selected);
+            assert!(proof.styles.contains(&(title, TEXT, 15, if selected == active { 600 } else { 400 })));
+            assert!(proof.styles.contains(&(label(active), TEXT, 15, 600)));
+            let stripe = if page { g.panel.x + g.panel.w - m.px(4) } else { 0 };
+            let bars: Vec<_> = proof.fills.iter().filter(|(r, _)| r.x == stripe && r.w == m.px(4) && r.y >= g.canvas.y).collect();
+            assert_eq!(bars.len(), 1);
+            assert_eq!((bars[0].0.y, bars[0].1), (label(active).y, color));
+            if active != selected && page {
+                assert!(!proof.patches.iter().any(|(b, _)| b.x == x && b.y == title.y - m.px(8)));
+            }
+            for c in scene.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Export { .. } | Tile::Move | Tile::Rename)))) {
+                assert_eq!(label(&c.text).x, c.rect.x + m.px(56));
+            }
+            let format = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Format { .. })))).unwrap();
+            assert_eq!((format.rect.w, format.rect.h), (m.px(100), m.px(40)));
+            let field = label("PDF: A4");
+            assert_eq!(field.h, m.px(32));
+            assert!((field.x - x - m.px(if page { 144 } else { 184 })).abs() <= 1);
+            assert!(proof.fills.contains(&(field, painter::RAISED)));
+            assert!(proof.styles.contains(&(field, TEXT, 14, 400)));
+        }
+    }
 }

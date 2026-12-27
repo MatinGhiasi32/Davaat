@@ -1,22 +1,28 @@
 //! Production fit, accepted snapshots, visible paint labels and physical hit
-//! rectangles only. No desktop, native input, output file or PDF work.
+//! rectangles. Synthetic PDF checks stay in memory; no desktop or output file.
 use super::*;
 use crate::demo_ui::paint::PanelPaint;
 use crate::demo_ui::painter::{Align, Cache, Rgb, Surface};
 use crate::demo_ui::{Box2, Role, Status};
 use nightink::export_layout::ExportMode::{self, Continuous, A4};
 
+const TEXT: Rgb = [244, 241, 237];
+const RAISED: Rgb = [41, 39, 38];
+const PRESS: Rgb = [58, 55, 53];
+
 #[derive(Default)]
-struct Labels(Vec<(String, Box2, Align, Rgb)>);
+struct Labels(Vec<(String, Box2, Align, Rgb)>, Vec<(Box2, Rgb)>, Vec<(Box2, i32, i32)>);
 impl Surface for Labels {
-    fn fill(&mut self, _: Box2, _: Rgb) -> Result<(), ()> {
+    fn fill(&mut self, bounds: Box2, color: Rgb) -> Result<(), ()> {
+        self.1.push((bounds, color));
         Ok(())
     }
     fn patch(&mut self, _: Box2, _: &[u8]) -> Result<(), ()> {
         Ok(())
     }
-    fn label(&mut self, b: Box2, text: &str, color: Rgb, _: i32, _: i32, align: Align) -> Result<(), ()> {
+    fn label(&mut self, b: Box2, text: &str, color: Rgb, size: i32, weight: i32, align: Align) -> Result<(), ()> {
         self.0.push((text.to_owned(), b, align, color));
+        self.2.push((b, size, weight));
         Ok(())
     }
 }
@@ -350,11 +356,12 @@ fn half_screen_reserves_the_second_tab_but_not_tools() {
                 w >= m.px(1100)
             );
             if w == 720 && dpi == 96 {
-                for (title, x, w) in [("Research", 136, 104), ("Projects", 244, 104), ("Export", 424, 72)] {
+                for (title, x, w) in [("Research", 136, 104), ("Projects", 244, 104), ("Ideas", 352, 88)] {
                     assert_eq!(find(&scene, title).rect, Box2 { x, y: 68, w, h: 40 });
                 }
                 let more = scene.cells.iter().find(|c| c.action == Some(Act::Sections(book))).unwrap();
-                assert_eq!(more.rect, Box2 { x: 352, y: 68, w: 44, h: 40 });
+                assert_eq!(more.rect, Box2 { x: 444, y: 68, w: 44, h: 40 });
+                assert_eq!(find(&scene, "Export").rect, Box2 { x: 628, y: 0, w: 44, h: 68 });
             }
         }
     }
@@ -366,7 +373,7 @@ fn pens(scene: &Chrome) -> Vec<Box2> {
 }
 
 #[test]
-fn hidden_strip_keeps_the_complete_bank_only_when_show_leads_to_export() {
+fn hidden_and_shown_export_share_one_slot_and_the_same_pen_bank() {
     use nightink::demo_presets::PenPalette;
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
@@ -402,26 +409,21 @@ fn hidden_strip_keeps_the_complete_bank_only_when_show_leads_to_export() {
                     )
                 };
                 let hidden = scene(&d, false);
-                let omitted = hidden.cells.iter().all(|c| c.text != "Export");
-                assert_eq!(omitted, w >= m.px(584) && (full..extra).contains(&w), "{n} pens @ {dpi}, width {w}");
+                let entry = find(&hidden, "Export");
+                assert!(entry.action == Some(Act::OpenExport));
+                assert_eq!(entry.rect.y, 0);
+                assert_eq!(hidden.cells.iter().filter(|c| c.text == "Export").count(), 1);
                 assert_eq!(pens(&hidden), pens(&scene(&d, true)));
-                if omitted {
-                    assert_eq!(pens(&hidden).len(), n);
-                    visible(&hidden, &mut cache, &[]); // Show is an icon, not necessarily captioned.
-                    assert!(find(&hidden, "Show").action == Some(Act::TogglePanel));
-                    d.browser.toggle_strip();
-                    let shown = scene(&d, false);
-                    assert_eq!(pens(&shown).len(), n);
+                if w >= full { assert_eq!(pens(&hidden).len(), n); }
+                assert!(find(&hidden, "Show").action == Some(Act::TogglePanel));
+                d.browser.toggle_strip();
+                let shown = scene(&d, false);
+                assert_eq!(pens(&shown), pens(&hidden));
+                assert_eq!(find(&shown, "Export").rect, entry.rect);
+                assert!(find(&shown, "Hide").action == Some(Act::TogglePanel));
+                if w == full || w == extra {
+                    visible(&hidden, &mut cache, &["Export"]);
                     visible(&shown, &mut cache, &["Export"]);
-                    assert!(find(&shown, "Export").action == Some(Act::OpenExport));
-                } else {
-                    assert!(find(&hidden, "Export").action == Some(Act::OpenExport));
-                    if w >= extra {
-                        assert_eq!(pens(&hidden).len(), n);
-                    }
-                    if w < full {
-                        assert!(find(&hidden, "Show").action == Some(Act::TogglePanel));
-                    }
                 }
             }
         }
@@ -450,7 +452,7 @@ fn manual_strip_without_a_tab_return_keeps_export() {
 }
 
 #[test]
-fn selected_compact_export_is_dim_and_inert_without_moving_pens() {
+fn selected_compact_export_is_either_dim_or_a_guarded_cut_without_moving_pens() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 320);
@@ -477,13 +479,18 @@ fn selected_compact_export_is_dim_and_inert_without_moving_pens() {
                 None,
             );
             let labels = visible(&ink, &mut cache, &[]);
-            let disabled = find(&ink, "Export");
-            let r = disabled.rect;
-            assert_eq!(r, find(&plain, "Export").rect);
-            assert!(disabled.role == Role::Disabled && disabled.action.is_none());
-            assert!(labels.0.iter().any(|(s, b, _, color)| {
-                s == "Export" && *b == r && *color == [0x6a, 0x65, 0x60]
-            }));
+            let r = find(&plain, "Export").rect;
+            let swap = w == 720 || w == 800;
+            if swap {
+                assert!(ink.cells.iter().any(|c| c.rect == r && c.action == Some(Act::CutInk)));
+            } else {
+                let disabled = find(&ink, "Export");
+                assert_eq!(r, disabled.rect);
+                assert!(disabled.role == Role::Disabled && disabled.action.is_none());
+                assert!(labels.0.iter().any(|(s, b, _, color)| {
+                    s == "Export" && b.x == r.x && b.w == r.w && *color == [0x6a, 0x65, 0x60]
+                }));
+            }
             if (dpi, w, h) == (96, 320, 880) {
                 assert!(!ink.geometry.strip);
                 for x in [235., 260.] {
@@ -505,7 +512,8 @@ fn selected_compact_export_is_dim_and_inert_without_moving_pens() {
                 |s, down| proof.command_hit(s, (r.x + r.w / 2).into(), (r.y + r.h / 2).into(), Some(down), || 1300);
             proof.presented_commands(&plain, || 100);
             proof.presented_commands(&ink, || 500);
-            assert!(hit(&ink, 900).is_none());
+            assert!(hit(&ink, 499).is_none() && hit(&ink, 699).is_none());
+            assert_eq!(hit(&ink, 700).is_some(), swap);
             proof.presented_commands(&plain, || 1000);
             assert!(hit(&plain, 999).is_none() && hit(&plain, 1199).is_none() && hit(&plain, 1200).is_some());
         }
@@ -602,7 +610,7 @@ pub(super) fn assert_dimmed(scene: &Chrome, cell: &CellPaint) {
     let mut labels = Labels::default();
     scene.draw(&mut labels, &mut Cache::default()).unwrap();
     assert!(labels.0.iter().any(|(s, b, _, color)| {
-        *s == cell.text && b.y == cell.rect.y && *color == [0x6a, 0x65, 0x60]
+        *s == cell.text && cell.rect.contains(b.x.into(), b.y.into()) && *color == [0x6a, 0x65, 0x60]
     }));
 }
 
@@ -635,13 +643,11 @@ fn acknowledged_loss_cannot_turn_a_queued_press_into_an_export() {
             let paint = start + 1000;
             let now = paint + 250;
             proof.presented_commands(&menu, || paint);
-            for name in [PAGE, TAB, BOOK, "PDF: A4", "Back", "Tools", "Close"] {
-                if name == "Close" && width != 320 {
-                    continue;
-                }
+            for name in [PAGE, TAB, BOOK, "PDF: A4", "Back", "Tools", "Export"] {
                 let c = find(&menu, name);
-                assert!(loss.hit(c.rect.x.into(), c.rect.y.into()).is_none());
-                assert!(find(&loss, name).action.is_none());
+                let covered = menu.geometry.strip && name == "Export";
+                assert_eq!(loss.hit(c.rect.x.into(), c.rect.y.into()), covered.then_some(ack));
+                assert!(loss.cells.iter().all(|cell| cell.text != name || cell.action.is_none()));
                 assert_eq!(hit(&menu, c.rect, paint as u32 - 1, now), None, "queued {name}");
                 assert_eq!(hit(&menu, c.rect, paint as u32 + 199, now), None);
                 let i = hit(&menu, c.rect, paint as u32 + 200, now).expect("fresh tap");
@@ -652,8 +658,8 @@ fn acknowledged_loss_cannot_turn_a_queued_press_into_an_export() {
             }
             // Ordinary unchanged band tools still repeat immediately after the warning.
             let eraser = find(&menu, "Eraser").rect;
-            assert!(loss.hit(eraser.x.into(), eraser.y.into()).is_none());
-            assert!(hit(&menu, eraser, paint as u32 + 1, now).is_some());
+            assert_eq!(loss.hit(eraser.x.into(), eraser.y.into()), menu.geometry.strip.then_some(ack));
+            assert_eq!(hit(&menu, eraser, paint as u32 + 1, now).is_some(), !menu.geometry.strip);
         }
         route(&mut d, &menu, "Back");
         proof.presented_commands(&entry, || 4000);
@@ -688,6 +694,314 @@ fn chooser_preserves_the_actual_tab_row_instead_of_a_path() {
         d.choose(Act::Shelf);
         assert!(d.browser.shelf.open && d.browser.dismissal().is_none());
         assert!(!d.scene().cells.iter().any(|c| c.text == PAGE));
+    }
+    quit(life, owner);
+}
+
+
+#[test]
+fn row_exports_use_the_painted_item_without_activation_or_writes_to_the_library() {
+    use bridge::PdfTarget::{Collection, Row};
+    let t = Temp::new();
+    let other = seed(&t.path())[0];
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let active = e.page_id().unwrap();
+    let section = e.nodes().find(|r| r.id == active).unwrap().parent.unwrap();
+    let first = e.nodes().find(|r| r.parent == Some(other)).unwrap().id;
+    let add = |e: &mut Editor, parent, title: &str| e.apply_library_action(A::Create {
+        kind: Page, parent: Some(parent), name: title.into(), placement: Placement::End,
+    }, 1).unwrap().created.unwrap();
+    let sibling = add(&mut e, section, "یادداشت");
+    let sub = add(&mut e, section, "یادداشت");
+    let child = add(&mut e, other, "Flowers");
+    for id in [sub, child] { e.apply_library_action(A::Indent { id }, 2).unwrap(); }
+    let last = add(&mut e, other, "Last");
+    e.select_page(active, 3).unwrap();
+    assert!(matches!(e.close(4), CloseOutcome::Closed(r) if r.clean()));
+
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    d.scene();
+    let tag = frame(d.life).0;
+    paint(d.life, tag, false);
+    let version = d.life.transport().library_version().unwrap().clone();
+    let book = version.position.as_ref().unwrap().notebook.0;
+    let revision = version.revision;
+    let db = Db::open_existing(&t.path()).unwrap();
+    let writes = || db.int("PRAGMA data_version", &[]).unwrap().unwrap();
+    let before = writes();
+    for (id, kind, parent, pages) in [
+        (active, Page, section, vec![active]),
+        (sibling, Page, section, vec![sibling]),
+        (sub, Page, section, vec![sub]),
+        (section, Section, book, vec![active, sibling, sub]),
+        (other, Section, book, vec![first, child, last]),
+    ] {
+        if kind == Section && !d.browser.shelf.open { d.choose(Act::Shelf); }
+        assert!(d.tap(|c| matches!(&c.action, Some(Act::OpenPageMenu(r) | Act::ShelfDots(r) | Act::ExportMenu(r))
+            if r.id == id)).is_none());
+        let title = if kind == Page { "Export page" } else { "Export section" };
+        let target = Row { id, kind, parent, revision };
+        for mode in [A4, Continuous] {
+            let menu = fit(&mut d, 96, 1440, 880, false, mode);
+            let button = find(&menu, title);
+            let r = button.rect;
+            let i = menu.hit((r.x + 1).into(), (r.y + 1).into()).unwrap();
+            let Some(Act::ExportRow(choice)) = menu.cells[i].action else { panic!("missing row export") };
+            let allowed = |d: &Desk<'_>, v: &bridge::LibraryVersion, ink| d.browser.export_row(choice, menu.geometry, v, mode, ink);
+            assert_eq!(allowed(&d, &version, false), Some(target));
+            assert_eq!(allowed(&d, &version, true), None);
+            let mut stale = version.clone();
+            stale.revision += 1;
+            assert_eq!(allowed(&d, &stale, false), None);
+            d.browser.action_pending = true;
+            assert_eq!(allowed(&d, &version, false), None);
+            assert!(find(&d.current_scene(), title).action.is_none());
+            d.browser.action_pending = false;
+            let (label, next) = if mode == A4 { ("PDF: A4", Continuous) } else { ("PDF: long", A4) };
+            assert!(find(&menu, label).action == Some(Act::SetPdfMode(next)));
+            assert!(d.browser.export_row(choice, menu.geometry, &version, next, false).is_none());
+            let (name, plan) = d.life.transport().pdf_collection(tag.generation, target).unwrap().plan_for(mode).unwrap();
+            assert_eq!(plan.pages().iter().map(|p| p.page_id).collect::<Vec<_>>(), pages);
+            if id == sub || id == sibling { assert_eq!(name, "یادداشت"); }
+            let expected = plan.encode_pdf().unwrap();
+            let mut export = crate::pdf_export::PdfExport::default();
+            export.mode = mode;
+            export.start_with(d.life, tag.generation, Some(target), move |title, bytes| {
+                assert_eq!(title, name);
+                assert_eq!(bytes, expected);
+                Ok("Test.pdf".into())
+            });
+            await_result(|| (!export.status().starts_with("Exporting")).then_some(()));
+            assert!(export.status().ends_with("Test.pdf"));
+            if mode == Continuous {
+                assert!(d.browser.escape(d.life));
+                assert!(allowed(&d, &version, false).is_none());
+            }
+        }
+        assert_eq!(d.life.transport().library_version().unwrap().scope, version.scope);
+        assert_eq!(d.browser.position, version.position);
+        assert_eq!(writes(), before);
+    }
+    // Manage in the compact layout must not quietly substitute the open page.
+    let mut compact = Desk::new(d.life, 420);
+    compact.choose(Act::TogglePanel);
+    compact.tap(|c| matches!(&c.action, Some(Act::Pick(r)) if r.id == sub));
+    let menu = compact.scene();
+    let Some(Act::ExportRow(choice)) = find(&menu, "Export page").action else { panic!("managed page") };
+    assert_eq!(compact.browser.export_row(choice, menu.geometry, &version, A4, false),
+        Some(Row { id: sub, kind: Page, parent: section, revision }));
+    compact.tap(|c| matches!(&c.action, Some(Act::Pick(r)) if r.id == sibling));
+    assert!(compact.browser.export_row(choice, menu.geometry, &version, A4, false).is_none());
+    for target in [Collection(sub), Row { id: sub, kind: Section, parent: section, revision },
+        Row { id: sub, kind: Page, parent: other, revision }, Row { id: sub, kind: Page, parent: section, revision: revision + 1 }] {
+        assert!(d.life.transport().pdf_collection(tag.generation, target).unwrap().plan().is_err());
+    }
+    drop(db);
+    quit(life, owner);
+}
+
+#[test]
+fn row_export_menu_refuses_lost_or_replaced_rows_and_fits_between_pagers() {
+    let t = Temp::new();
+    let other = seed(&t.path())[0];
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 720);
+    d.choose(Act::Shelf);
+    let old = d.scene();
+    d.tap(|c| matches!(&c.action, Some(Act::ExportMenu(r)) if r.id == other));
+    let version = d.life.transport().library_version().unwrap().clone();
+    for dpi in [96, 110, 144, 192, 288] {
+        let m = Metrics::new(dpi);
+        let menu = fit(&mut d, dpi, m.px(480), m.px(530), false, A4);
+        let export = find(&menu, "Export section");
+        let Some(Act::ExportRow(choice)) = export.action else { panic!("section export") };
+        let mut labels = Labels::default();
+        menu.draw(&mut labels, &mut Cache::default()).unwrap();
+        assert!(labels.0.iter().any(|(s, b, a, _)| s == "Export section" && b.x == m.px(56)
+            && b.x + b.w == export.rect.x + export.rect.w && *a == Align::Left));
+        assert!(!menu.cells.iter().any(|c| matches!(c.action, Some(Act::Delete | Act::Move | Act::Rename))));
+        for (ink, lost) in [(None, 1), (Some(&[1][..]), 0)] {
+            let blocked = d.browser.scene(menu.geometry, A4, Some(&version.palette), Look::default(),
+                Default::default(), Default::default(), ink, lost, None);
+            let c = find(&blocked, "Export section");
+            assert!(c.action.is_none());
+            assert_dimmed(&blocked, c);
+            assert!(blocked.hit(c.rect.x.into(), c.rect.y.into()).is_none());
+        }
+        assert!(d.browser.export_row(choice, menu.geometry, &version, A4, false).is_some());
+    }
+    let menu = d.scene();
+    let proof = PanelPaint::default();
+    proof.presented_commands(&old, || 500);
+    proof.presented_commands(&menu, || 1000);
+    let cell = find(&menu, "Export section");
+    let hit = |time| proof.command_hit(&menu, cell.rect.x.into(), cell.rect.y.into(), Some(time), || 1500);
+    assert!(hit(999).is_none() && hit(1199).is_none() && hit(1200).is_some());
+    let Some(Act::ExportRow(choice)) = cell.action else { unreachable!() };
+    d.browser.lists.show_part(Section, 64);
+    assert!(d.browser.export_row(choice, menu.geometry, &version, A4, false).is_none());
+    quit(life, owner);
+}
+
+
+#[test]
+fn one_fixed_export_button_with_or_without_tabs_and_exact_restoration() {
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut cache = Cache::default();
+    for (w, h, paper, paste, x, toggle) in [
+        (1440, 880, Some(1208), Some(1264), 1320, 1376),
+        (800, 400, Some(620), Some(664), 708, 752),
+        (764, 880, Some(584), Some(628), 672, 716),
+        (763, 880, None, Some(627), 671, 715),
+        (720, 880, None, Some(584), 628, 672),
+        (480, 530, None, Some(344), 388, 432),
+        (320, 232, None, None, 212, 276),
+    ] {
+        let regular = Geometry::fits_lists(Metrics::new(96), w, h);
+        let mut d = Desk::new(&mut life, if regular { 1440 } else { 320 });
+        d.scene();
+        for strip in [false, true] {
+            d.browser.strip = strip;
+            let before = fit(&mut d, 96, w, h, false, A4);
+            let top = |text| before.cells.iter().find(|c| c.text == text && c.rect.y == 0).map(|c| c.rect.x);
+            assert_eq!(top("Paper"), paper);
+            assert_eq!(top("Paste"), paste);
+            assert_eq!(top(if strip { "Show" } else { "Hide" }), Some(toggle));
+            assert_eq!(top("Export"), Some(x));
+            assert_eq!(before.cells.iter().filter(|c| c.text == "Export").count(), 1);
+            let entry = find(&before, "Export");
+            assert_eq!(entry.rect, Box2 { x, y: 0, w: toggle - x, h: if h < 360 { 44 } else { 68 } });
+            let field = match entry.rect.w {
+                56 => Box2 { x: x + 2, y: 8, w: 52, h: 52 },
+                44 => Box2 { x: x + 1, y: 8, w: 42, h: 52 },
+                64 => Box2 { x: x + 2, y: 6, w: 60, h: 32 },
+                _ => unreachable!(),
+            };
+            let labels = visible(&before, &mut cache, &["Export"]);
+            assert!(labels.1.contains(&(field, RAISED)));
+            if h >= 360 {
+                let caption = Box2 { y: 40, h: 20, ..entry.rect };
+                assert!(labels.0.contains(&("Export".into(), caption, Align::Center, TEXT)));
+                assert!(labels.2.contains(&(caption, 12, 600)));
+            }
+            if w == 1440 && !strip {
+                assert_eq!(find(&before, "Tools").rect, Box2 { x: 1156, y: 68, w: 60, h: 40 });
+            }
+            if matches!(w, 720 | 800) {
+                assert_eq!(pens(&before), (0..10).map(|i| Box2 { x: 184 + 40*i, y: 0, w: 40, h: 68 }).collect::<Vec<_>>());
+            }
+            for close in ["Back", "Export"] {
+                route(&mut d, &before, "Export");
+                let chooser = fit(&mut d, 96, w, h, false, A4);
+                let labels = visible(&chooser, &mut cache, &["Export", PAGE, TAB, "Back"]);
+                assert!(labels.1.contains(&(field, PRESS)));
+                assert_eq!(chooser.geometry.strip, strip);
+                assert_eq!(chooser.geometry.canvas.y, before.geometry.canvas.y);
+                assert_eq!(find(&chooser, "Export").rect, entry.rect);
+                route(&mut d, &chooser, close);
+                assert!(fit(&mut d, 96, w, h, false, A4) == before);
+            }
+        }
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn export_preserves_shelf_and_guards_actual_cut_and_delete_overlaps() {
+    let t = Temp::new();
+    seed(&t.path());
+    let (mut life, owner, _) = open(&t.path());
+    for w in [720, 999, 1000, 1440] {
+        let mut d = Desk::new(&mut life, w);
+        d.choose(Act::Shelf);
+        let before = d.scene();
+        for close in ["Back", "Export"] {
+            d.choose(Act::OpenExport);
+            let chooser = d.scene();
+            assert_eq!(chooser.geometry.canvas.x, if w >= 1000 { 280 } else { 0 });
+            assert_eq!(chooser.geometry.panel.w, 240);
+            if w >= 1000 {
+                for c in before.cells.iter().filter(|c| c.rect.x < 280 && c.rect.y >= 108) {
+                    assert!(chooser.cells.contains(c), "lost shelf row {}", c.text);
+                }
+            }
+            route(&mut d, &chooser, close);
+            assert!(d.scene() == before);
+        }
+        d.choose(Act::Shelf);
+        let version = d.life.transport().library_version().unwrap().clone();
+        for strip in [false, true] {
+            d.browser.strip = strip;
+            let main = d.scene();
+            let scene = |selection, palette| d.browser.scene(main.geometry, A4, palette, Look::default(),
+                Default::default(), Default::default(), selection, 0, None);
+            let recovery = scene(None, None);
+            let disabled = find(&recovery, "Export");
+            assert!(disabled.action.is_none());
+            assert_dimmed(&recovery, disabled);
+            let ink = scene(Some(&[1]), Some(&version.palette));
+            assert_eq!(pens(&main), pens(&ink));
+            if w == 1440 {
+                for (title, x) in [("Copy", 1096), ("Cut", 1152), ("Delete", 1208), ("Paste", 1264), ("Export", 1320)] {
+                    assert_eq!(find(&ink, title).rect.x, x);
+                }
+                assert!(find(&ink, "Export").action.is_none());
+                assert_dimmed(&ink, find(&ink, "Export"));
+            }
+            if w != 720 { continue; }
+            for (name, action) in [("Export", Act::CutInk), (if strip { "Show" } else { "Hide" }, Act::DeleteInk)] {
+                let r = find(&main, name).rect;
+                assert!(ink.cells.iter().any(|c| c.rect == r && c.action.as_ref() == Some(&action)));
+                let proof = PanelPaint::default();
+                let hit = |scene, down| proof.command_hit(scene, (r.x + 22).into(), 32., Some(down), || 3000);
+                proof.presented_commands(&main, || 500);
+                for (new, time) in [(&ink, 1000), (&main, 2000)] {
+                    proof.presented_commands(new, || time);
+                    assert!(hit(new, time as u32 - 1).is_none());
+                    assert!(hit(new, time as u32 + 199).is_none());
+                    assert!(hit(new, time as u32 + 200).is_some());
+                }
+            }
+        }
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn chooser_list_exit_drops_only_the_hidden_shelf_menu_before_escape() {
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    for width in [720, 999, 1000, 1440] {
+        let mut d = Desk::new(&mut life, width);
+        d.choose(Act::Shelf);
+        d.tap(|c| matches!(&c.action, Some(Act::ShelfDots(row)) if row.kind == Section));
+        let picked = d.browser.shelf.picked.clone().unwrap();
+        let before = d.scene();
+        for close in ["Back", "Export"] {
+            d.choose(Act::OpenExport);
+            let chooser = d.scene();
+            route(&mut d, &chooser, close);
+            assert!(d.scene() == before);
+        }
+        d.choose(Act::OpenExport);
+        d.choose(Act::ToggleList);
+        let list = d.scene();
+        assert_eq!(list.geometry.panel.w, 240);
+        if width >= 1000 {
+            assert!(d.browser.shelf.open && list.geometry.canvas.x == 280);
+            assert_eq!(d.browser.shelf.picked, Some(picked));
+            assert!(d.browser.dismissal() == Some(Act::Cancel));
+        } else {
+            assert!(!d.browser.shelf.open && list.geometry.canvas.x == 0);
+            assert!(d.browser.shelf.picked.is_none(), "hidden section menu at {width} DIP");
+            assert!(d.browser.dismissal().is_none());
+            d.choose(Act::Lasso);
+            assert!(d.life.lasso.selected);
+            assert!(d.browser.escape(d.life));
+            assert!(!d.life.lasso.selected, "first Escape must cancel lasso");
+        }
     }
     quit(life, owner);
 }

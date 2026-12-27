@@ -933,9 +933,9 @@ impl DesktopPort for BridgePort {
         let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
         self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")?.pdf_page()
     }
-    fn pdf_collection(&mut self, generation: u64, root: nightink::model::Id) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
+    fn pdf_collection(&mut self, generation: u64, root: nightink::demo_bridge::PdfTarget) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
         let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
-        self.bridge.try_pdf_collection(tag, root, self.now()).map_err(|_| "Wait for the page to save, then retry")
+        self.bridge.try_pdf_target(tag, root, self.now()).map_err(|_| "Wait for the page to save, then retry")
     }
     fn images(&self, navigating: bool) -> &[nightink::image_asset::PlacedImage] {
         let frame = if navigating { self.bridge.prepared_view() } else { self.bridge.frame() };
@@ -1195,6 +1195,7 @@ pub(crate) use custody::FrontCustody;
 
 #[cfg(test)]
 mod admission_tests {
+    use nightink::demo_bridge::PdfTarget;
     use super::*;
     use crate::demo_bitmap::Renderer;
     use crate::demo_lifecycle::PaintTag;
@@ -1497,7 +1498,7 @@ mod admission_tests {
         assert_eq!(export.mode, ExportMode::A4);
         export.mode = ExportMode::Continuous;
         for (root, count) in [(None, 1), (Some(section), 2), (Some(book), 2)] {
-            export.start_with(&mut life, 1, root, move |_, bytes| {
+            export.start_with(&mut life, 1, root.map(PdfTarget::Collection), move |_, bytes| {
                 let pdf = String::from_utf8_lossy(bytes);
                 assert!(pdf.contains(&format!("/Count {count} ")));
                 assert!(pdf.contains("/MediaBox [0 0 595.280000000 1737.500000000]"));
@@ -1545,11 +1546,11 @@ mod admission_tests {
         for (root, message) in [(100, "Page 2 could not be read or drawn".to_owned()),
                                 (103, "This section has no pages".into()),
                                 (104, format!("PDF limit: {MAX_LOGICAL_PAGES} pages; export pages separately"))] {
-            export.start_with(&mut life, 1, Some(root), |_, _| panic!("must never attempt a write"));
+            export.start_with(&mut life, 1, Some(PdfTarget::Collection(root)), |_, _| panic!("must never attempt a write"));
             wait(|| (!export.status().starts_with("Exporting")).then_some(()));
             assert_eq!(export.status(), message);
         }
-        export.start_with(&mut life, 1, Some(section), |title, bytes| {
+        export.start_with(&mut life, 1, Some(PdfTarget::Collection(section)), |title, bytes| {
             assert_eq!(title, "Notes");
             assert!(String::from_utf8_lossy(bytes).contains("/Count 2 "));
             Ok("Notes.pdf".into())
@@ -1599,7 +1600,7 @@ mod admission_tests {
         let (resume, paused) = mpsc::channel();
         let file = tmp.0.join("Notes.pdf");
         let output = file.clone();
-        export.start_with(&mut life, 1, Some(section), move |_, bytes| {
+        export.start_with(&mut life, 1, Some(PdfTarget::Collection(section)), move |_, bytes| {
             let mut f = std::fs::File::create_new(output).unwrap();
             let (head, tail) = bytes.split_at(bytes.len() / 2);
             f.write_all(head).unwrap();

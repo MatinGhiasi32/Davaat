@@ -330,26 +330,14 @@ impl Panel<'_> {
         let steps = w - m.px(224);
         let page = |id| Act::Page(LibraryAction::SelectPage { id });
         out.nav(Box2 { x: steps, w: m.px(44), ..row }, "", Nav::Up, p.previous.map(page), false);
-        // Keep both arrows, the active tab and a real text label even with no
-        // toolbar captions, page list, shelf or room for the page count.
         let count = Box2 { x: steps + m.px(44), w: w - m.px(96) - steps - m.px(44), ..row };
-        // The workspace modal filter disables these cells in place. Keep
-        // the same tab limit when a form or Move returns to pending lists.
-        let steps = if w >= m.px(640) {
-            out.nav(count, format!("{} of {}", p.index + 1, p.total), Nav::Count, None, false);
-            let x = steps - m.px(72);
-            out.nav(Box2 { x, w: steps - x, ..row }, "Export", Nav::Export, Some(Act::OpenExport), false);
-            if w >= m.px(1100) {
-                let left = steps - m.px(132);
-                out.add(Box2 { x: left, w: x - left, ..row }, "Tools", Role::Quiet, Some(Act::Utilities));
-                left
-            } else {
-                x // Keep the space for tabs. Tools is also in the chooser.
-            }
-        } else {
-            out.nav(count, "Export", Nav::Export, Some(Act::OpenExport), false);
-            steps
-        };
+        out.nav(count, format!("{} of {}", p.index + 1, p.total), Nav::Count, None, false);
+        // Export lives in the band, leaving the full tab run before Tools.
+        let steps = if w >= m.px(1100) {
+            let left = steps - m.px(60);
+            out.add(Box2 { x: left, w: steps - left, ..row }, "Tools", Role::Quiet, Some(Act::Utilities));
+            left
+        } else { steps };
         out.nav(Box2 { x: w - m.px(96), w: m.px(44), ..row }, "", Nav::Down, p.next.map(page), false);
         out.nav(Box2 { x: w - m.px(48), w: m.px(40), ..row }, "", Nav::List, Some(Act::ToggleList), g.panel.w > 0);
         let reserve = if w >= m.px(1000) { m.px(216) } else { 0 };
@@ -522,16 +510,10 @@ impl Panel<'_> {
             let open = current && index == p.index && s.page == Some(r.id);
             let nav = Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color };
             let action = Act::Page(LibraryAction::SelectPage { id: r.id });
-            out.nav(Box2 { w: row.w - if open { m.px(58) } else { 0 }, ..row }, name(r), nav, Some(action), open);
-            if open {
-                out.nav(
-                    Box2 { x: row.x + row.w - m.px(58), w: m.px(44), ..row },
-                    "",
-                    Nav::Dots,
-                    Some(Act::OpenPageMenu(r.clone())),
-                    false,
-                );
-            }
+            let w = row.w - m.px(58);
+            out.nav(Box2 { w, ..row }, name(r), nav, Some(action), open);
+            let menu = if open { Act::OpenPageMenu(r.clone()) } else { Act::ExportMenu(r.clone()) };
+            out.tile(Box2 { x: row.x + w, w: m.px(44), ..row }, "", shelf::Tile::Dots(open), Some(menu), false);
             row.y += row.h;
         }
         if more {

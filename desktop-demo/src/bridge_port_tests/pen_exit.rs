@@ -143,7 +143,7 @@ fn dispatch(width: i32, key: bool, full: bool) {
 }
 #[test]
 fn changed_geometry_commands() {
-    dispatch(720, false, false);
+    dispatch(800, false, false);
 }
 #[test]
 fn unchanged_geometry_commands() {
@@ -151,7 +151,7 @@ fn unchanged_geometry_commands() {
 }
 #[test]
 fn changed_geometry_shortcuts_and_full() {
-    dispatch(720, true, true);
+    dispatch(800, true, true);
 }
 #[test]
 fn unchanged_geometry_shortcuts_and_full() {
@@ -195,7 +195,7 @@ fn dispatch_loss_and_real_resize_still_veto_the_old_offer() {
     for resize in [false, true] {
         let t = Temp::new();
         let (mut life, owner, _) = open(&t.path());
-        let mut d = Desk::new(&mut life, 720);
+        let mut d = Desk::new(&mut life, 800);
         edit(&mut d);
         let scene = d.current_scene();
         let g = scene.geometry;
@@ -235,11 +235,10 @@ fn strip_exit(route: &str) {
         if route == "Tools" {
             d.choose(Act::Utilities);
             d.choose(Act::ReturnToPages);
-        } else {
+        } else if route == "Show" {
             d.choose(Act::TogglePanel);
-            if route == "Show" {
-                d.choose(Act::TogglePanel);
-            }
+        } else {
+            d.choose(Act::CloseExport);
         }
         let prior = (d.browser.strip, d.browser.prefer_strip);
         assert_eq!(prior.0, route == "Hidden");

@@ -17,7 +17,7 @@ use crate::demo_ui::interaction;
 use crate::view_navigation::{Limits, Navigation, Point, TouchPhase};
 use crate::demo_lifecycle::{CopyDowns, PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{action_status, ListReply};
-use nightink::demo_bridge::{LibraryResult, TryError};
+use nightink::demo_bridge::{LibraryResult, PdfTarget, TryError};
 use nightink::library::{LibraryAction, LibraryKind, Placement, MAX_LIBRARY_NAME_BYTES};
 use nightink::model::Look;
 use std::cell::{Cell, RefCell};
@@ -538,18 +538,27 @@ impl<P: DesktopPort> Shell<P> {
                 return;
             }
             Act::SetPdfMode(mode) => self.pdf.mode = mode,
+            Act::ExportRow(choice) => {
+                if self.life.lost_strokes() != 0 { return; }
+                if let Some(g) = self.geometry {
+                    if let Some(target) = self.browser.export_row(choice, g, &version, self.pdf.mode, self.life.selection.is_some()) {
+                        self.pdf.start(&mut self.life, hit.tag.generation, Some(target));
+                    }
+                }
+                return;
+            }
             Act::ExportCurrent(choice) => {
                 if self.life.lost_strokes() != 0 { return; }
                 if let Some(g) = self.geometry {
                     if let Some(root) = self.browser.export_root(choice, g, &version, self.pdf.mode, self.life.selection.is_some()) {
-                        self.pdf.start(&mut self.life, hit.tag.generation, root);
+                        self.pdf.start(&mut self.life, hit.tag.generation, root.map(PdfTarget::Collection));
                     }
                 }
                 return;
             }
             Act::ExportPdf(root) => {
                 // No chrome redraw: exporting must not invalidate the next pen contact.
-                self.pdf.start(&mut self.life, hit.tag.generation, root);
+                self.pdf.start(&mut self.life, hit.tag.generation, root.map(PdfTarget::Collection));
                 return;
             }
             Act::Open(row) if row.kind == LibraryKind::Page && pageless => return,
