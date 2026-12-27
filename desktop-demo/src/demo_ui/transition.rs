@@ -43,6 +43,11 @@ fn passive(n: Nav) -> bool {
 /// until a complete new scene is staged. Only an internal relayout may keep ink.
 pub(crate) struct Waiting(pub(crate) Chrome);
 impl Waiting {
+    #[cfg(test)]
+    pub(crate) fn assert_display_only(&self) {
+        assert!(self.0.cells.iter().all(|c| c.action.is_none() && c.intent.is_none()));
+    }
+
     /// Return whether to invalidate the whole client now. Relayout waits for
     /// replacement in place; a page change must clear the old paper at once.
     pub(crate) fn withdraw(
@@ -77,8 +82,20 @@ impl Waiting {
         if prior != scope {
             old.has_bitmap = false;
             old.section_line = None;
+        }
+        if old.targets.chooser {
+            // Even a same-page relayout must not hold Close (also Nav::Export),
+            // the chooser header, names or messages. Keep just the toolbar art.
+            old.cells.retain(|c| c.art.is_some());
+        } else if prior != scope {
             let workspace = old.targets.book.is_some();
-            old.cells.retain(|c| c.art.is_some() || workspace && c.nav.is_some_and(passive));
+            let row = old.geometry.band.h;
+            old.cells.retain(|c| {
+                // Identify the quiet tab-row button by its paint, not Act::Utilities:
+                // a preceding shelf-close hold already removed all actions.
+                let tools = c.rect.y == row && c.nav.is_none() && c.role == Role::Quiet;
+                c.art.is_some() || c.nav == Some(Nav::Export) || workspace && (tools || c.nav.is_some_and(passive))
+            });
         }
         for cell in &mut old.cells {
             cell.action = None;

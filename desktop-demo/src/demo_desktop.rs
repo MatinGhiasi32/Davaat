@@ -481,7 +481,6 @@ impl<P: DesktopPort> Shell<P> {
             return;
         }
         let Some(version) = self.life.transport().library_version().cloned() else { return };
-        let palette = version.palette;
         let pageless = self.life.scope().is_none();
         let controls_create = if controls_only && pageless && version.scope.page.is_none() { self.browser.controls_create(None) }
             else if controls_only && self.canvas_refusal.is_some() {
@@ -496,6 +495,7 @@ impl<P: DesktopPort> Shell<P> {
             _ => false,
         } { return; }
         self.browser.status = action.panel_status(self.browser.status);
+        let palette = &version.palette;
         let mut mutation = None;
         match action {
             Act::History(_) | Act::Acknowledge(_) | Act::PanelPage(_) | Act::TogglePanel | Act::ToggleList | Act::PasteInk => unreachable!("handled above"),
@@ -510,6 +510,15 @@ impl<P: DesktopPort> Shell<P> {
                 return;
             }
             Act::SetPdfMode(mode) => self.pdf.mode = mode,
+            Act::ExportCurrent(choice) => {
+                if self.life.lost_strokes() != 0 { return; }
+                if let Some(g) = self.geometry {
+                    if let Some(root) = self.browser.export_root(choice, g, &version, self.pdf.mode, self.life.selection.is_some()) {
+                        self.pdf.start(&mut self.life, hit.tag.generation, root);
+                    }
+                }
+                return;
+            }
             Act::ExportPdf(root) => {
                 // No chrome redraw: exporting must not invalidate the next pen contact.
                 self.pdf.start(&mut self.life, hit.tag.generation, root);
@@ -530,7 +539,7 @@ impl<P: DesktopPort> Shell<P> {
             }
             Act::EditPen => {
                 self.browser.shelf.close_row();
-                self.browser.form(FormKind::Pen(palette), "");
+                self.browser.form(FormKind::Pen(version.palette), "");
             }
             Act::Preset(edit) => if let Some(form) = self.browser.form.as_mut() { edit.apply(form); },
             other => if let Some(g)=self.geometry { mutation = self.browser.route_at(g,other,controls_only,controls_create); },

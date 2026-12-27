@@ -62,6 +62,8 @@ impl Browser {
             self.close_shelf();
         }
         if controls_only
+            || self.export_open
+            || self.shelf.tools
             || self.form.is_some()
             || self.shelf.editing()
             || self.shelf.open

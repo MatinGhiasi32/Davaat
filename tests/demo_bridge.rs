@@ -1635,18 +1635,14 @@ fn paste_rolls_back_as_one_change_and_preserves_ink_through_history_and_recovery
     clean_close(b, owner, 5);
 }
 
-#[test]
-fn pdf_collection_orders_subpages_and_starts_each_page_on_a_fresh_sheet() {
-    use nightink::library::LibraryQuery;
-    let t = Temp::new();
-    let path = t.file();
-    let first = empty_fixture(&path);
-    let db = Db::open_existing(&path).unwrap();
+fn pdf_scope_fixture(path: &Path) -> (Id, Id) {
+    let first = empty_fixture(path);
+    let db = Db::open_existing(path).unwrap();
     let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
     db.exec(&format!("INSERT INTO node VALUES
         (100,{book},2,'Early',-10,0,'',0,0,NULL,''),
         (101,100,3,'Blank',3,0,'',0,0,NULL,''),
-        (102,100,3,'Parent',1,0,'',0,0,NULL,''),
+        (102,100,3,'Parent',1,0,'',0,0,NULL,'dir=rtl'),
         (103,100,3,'Child',1,1,'',0,0,NULL,''),
         (104,100,3,'Grandchild',2,2,'',0,0,NULL,''),
         (105,100,3,'Removed',4,0,'',0,0,1,''),
@@ -1655,9 +1651,83 @@ fn pdf_collection_orders_subpages_and_starts_each_page_on_a_fresh_sheet() {
         (108,NULL,1,'Other',7,0,'',0,0,NULL,''),
         (109,108,2,'Unrelated',1,0,'',0,0,NULL,''),
         (110,109,3,'Elsewhere',1,0,'',0,0,NULL,'')")).unwrap();
-    fixture_item(&db, 102, 90, 1, (20., 900.), 1);
-    fixture_item(&db, 103, 91, 1, (20., 120.), 2);
-    drop(db);
+    // Two marks on the RTL parent, then distinct marks even on excluded pages.
+    // The parent's source starts at 2476.72 pt, so its dots print at x=50 and 60.
+    fixture_item(&db, 102, 90, 1, (2526.72, 120.), 1);
+    fixture_item(&db, 102, 91, 2, (2536.72, 900.), 1);
+    for (page, x) in [(103, 30.), (104, 40.), (first, 70.), (105, 80.), (107, 90.), (110, 100.)] {
+        fixture_item(&db, page, 200 + page, 1, (x, 120.), 1);
+    }
+    (book, first)
+}
+
+// Follow the PDF's page tree and content references, not object order or plan IDs.
+// These short, ink-only streams stay uncompressed; each 2 pt dot starts at its right edge.
+fn assert_pdf_dots(bytes: &[u8], expected: &[&[i32]]) {
+    let pdf = std::str::from_utf8(&bytes[15..]).unwrap();
+    let object = |id: &str| pdf.split_once(&format!("\n{} 0 obj\n", id.trim())).unwrap().1
+        .split_once("endobj").unwrap().0;
+    let kids = pdf.split_once("/Kids [").unwrap().1.split_once(']').unwrap().0;
+    let pages: Vec<_> = kids.trim().split_terminator(" 0 R").collect();
+    assert_eq!(pages.len(), expected.len());
+    assert_eq!(pdf.matches("/Type /Page ").count(), expected.len());
+    assert!(pdf.contains(&format!("/Count {} ", expected.len())));
+    for (i, id) in pages.iter().enumerate() {
+        let contents = object(id).split_once("/Contents ").unwrap().1.split_once(" 0 R").unwrap().0;
+        let dots: Vec<_> = object(contents).lines().filter(|l| l.ends_with(" m")).map(|l| {
+            let x = l.split_whitespace().next().unwrap().parse::<f64>().unwrap();
+            (x - 1.).round() as i32
+        }).collect();
+        assert_eq!(dots, expected[i], "sheet {}", i + 1);
+    }
+}
+
+#[test]
+fn pdf_page_and_section_encode_only_their_own_ink_in_reading_order() {
+    use nightink::export_layout::ExportMode;
+    use nightink::export_pdf::encode_pdf;
+    use nightink::library::LibraryAction;
+    let t = Temp::new();
+    let path = t.file();
+    let (_, first) = pdf_scope_fixture(&path);
+    let (mut bridge, owner, _) = start(&path);
+    let tag = frame(&mut bridge, 0., 1);
+    library_act(&mut bridge, tag, LibraryAction::SelectPage { id: first }, 2);
+    let tag = frame(&mut bridge, 0., 3);
+    assert_eq!(tag.scope.page, first); // Export the other tab without switching to it.
+    for mode in [ExportMode::A4, ExportMode::Continuous] {
+        let (_, section) = bridge.try_pdf_collection(tag, 100, 4).unwrap().plan_for(mode).unwrap();
+        let sheets: &[&[i32]] = match mode {
+            ExportMode::A4 => &[&[50], &[60], &[30], &[40], &[]],
+            ExportMode::Continuous => &[&[50, 60], &[30], &[40], &[]],
+        };
+        assert_pdf_dots(&section.encode_pdf().unwrap(), sheets);
+    }
+    let mut check_page = |id, now, a4: &[&[i32]], long: &[i32]| {
+        let tag = bridge.frame().unwrap().tag;
+        library_act(&mut bridge, tag, LibraryAction::SelectPage { id }, now);
+        assert_eq!(frame(&mut bridge, 0., now + 1).scope.page, id);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let page = loop {
+            if let Ok((_, plan)) = bridge.frame().unwrap().pdf_page() { break plan; }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_pdf_dots(&encode_pdf(&page).unwrap(), a4);
+        let continuous = page.replan(ExportMode::Continuous).unwrap();
+        assert_pdf_dots(&encode_pdf(&continuous).unwrap(), &[long]);
+    };
+    check_page(102, 5, &[&[50], &[60]], &[50, 60]); // no descendants
+    check_page(103, 7, &[&[30]], &[30]); // neither parent nor grandchild
+    clean_close(bridge, owner, 9);
+}
+
+#[test]
+fn pdf_collection_orders_subpages_and_starts_each_page_on_a_fresh_sheet() {
+    use nightink::library::LibraryQuery;
+    let t = Temp::new();
+    let path = t.file();
+    let (book, first) = pdf_scope_fixture(&path);
     let (mut bridge, owner, _) = start(&path);
     let reader = Db::open_existing(&path).unwrap();
     let version = || reader.int("PRAGMA data_version", &[]).unwrap().unwrap();
@@ -1675,6 +1745,7 @@ fn pdf_collection_orders_subpages_and_starts_each_page_on_a_fresh_sheet() {
         assert_eq!(notebook.sheets().nth(page.sheet_range.start).unwrap().start_y_pt, 0.);
     }
     let pdf = notebook.encode_pdf().unwrap();
+    assert_pdf_dots(&pdf, &[&[50], &[60], &[30], &[40], &[], &[70]]);
     let text = String::from_utf8_lossy(&pdf);
     assert!(text.contains("/Count 6 "));
     assert_eq!(text.matches("/MediaBox [0 0 595.280000000 841.890000000]").count(), 6);

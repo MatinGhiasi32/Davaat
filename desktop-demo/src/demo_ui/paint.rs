@@ -11,6 +11,7 @@ use std::rc::Rc;
 #[derive(Default, PartialEq)]
 pub(super) struct Targets {
     pub scope: Option<LibraryScope>,
+    pub chooser: bool,
     pub ink: Option<Rc<[Id]>>,
     pub section: Option<Id>,
     pub parent: Option<Id>,
@@ -71,6 +72,8 @@ pub(crate) struct PanelPaint {
     retried: Cell<Option<PaintTag>>,
     // Last accepted paint only. No ink epochs or receipt IDs.
     commands: RefCell<Vec<Command>>,
+    chooser: Cell<bool>,
+    pager_until: RefCell<Option<u64>>,
 }
 
 struct Command {
@@ -106,13 +109,22 @@ fn ready(until: &mut Option<u64>, down: u32, now: u64) -> bool {
 impl PanelPaint {
     /// Call only after a successful EndPaint and acceptance of this exact scene.
     pub(crate) fn presented_commands(&self, scene: &Chrome, clock: impl FnOnce() -> u64) {
-        // A visible disabled command retains its identity but Chrome::hit still
-        // refuses it. An absent control cannot survive a paint of another scene.
+        // Keep repeatable tools and page-step intents across temporary disablement;
+        // Chrome::hit still refuses disabled cells. The browser withdraws Export
+        // actions during loss, so acknowledgement starts a new guard for them.
         let cells = scene.cells.iter().filter(|c| c.action.is_some() || c.intent.is_some())
             .map(|c| (c, scene.targets.of(c)));
         let mut old = self.commands.borrow_mut();
-        if old.len() == cells.clone().count() && old.iter().zip(cells.clone()).all(|(p, (c, t))| p.same(c, &t)) { return; }
+        let chooser = scene.targets.chooser;
+        if self.chooser.get() == chooser && old.len() == cells.clone().count()
+            && old.iter().zip(cells.clone()).all(|(p, (c, t))| p.same(c, &t)) { return; }
         let deadline = clock() + 200;
+        // Paging normally repeats immediately, even when its destination changes.
+        // Only a chooser boundary or change restarts the pager guard. Carry it
+        // across any intervening list replies, including a change of pager.
+        if self.chooser.replace(chooser) || chooser {
+            self.pager_until.replace(Some(deadline));
+        }
         *old = cells.map(|(c, target)| Command {
             until: old.iter().find(|p| p.same(c, &target)).map_or(Some(deadline), |p| p.until),
             rect: c.rect, target, action: c.action.clone(), intent: c.intent,
@@ -125,7 +137,10 @@ impl PanelPaint {
         let index = scene.hit(x, y)?;
         let cell = &scene.cells[index];
         if let Some(down) = down_ms {
-            if matches!(cell.action, Some(Act::PanelPage(_) | Act::PagePart { .. })) { return Some(index); }
+            if matches!(cell.action, Some(Act::PanelPage(_) | Act::PagePart(_))) {
+                let mut until = self.pager_until.borrow_mut();
+                return (until.is_none() || ready(&mut until, down, clock())).then_some(index);
+            }
             let mut commands = self.commands.borrow_mut();
             let target = scene.targets.of(cell);
             let command = commands.iter_mut().find(|p| p.same(cell, &target))?;

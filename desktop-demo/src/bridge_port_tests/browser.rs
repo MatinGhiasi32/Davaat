@@ -1,4 +1,7 @@
 //! Drive the production Browser with actual scene hits, keyed owner replies and synthetic SQLite.
+#[path = "export_ui.rs"]
+mod export_ui;
+
 use super::*;
 use crate::demo_ui::{browser::Browser, Act, CellPaint, Chrome, Geometry, Metrics};
 use nightink::editor::{CloseOutcome, Editor};

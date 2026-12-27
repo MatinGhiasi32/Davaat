@@ -19,6 +19,7 @@ mod shelf_paint;
 mod shelf_rows;
 mod row_actions;
 mod preset;
+mod export;
 mod band;
 pub(crate) mod pages;
 mod page_paint;
@@ -77,6 +78,7 @@ pub(crate) struct Geometry {
     pub panel: Box2, // zero width when hidden
     pub canvas: Box2,
     pub strip: bool,
+    tab_return: bool, // A manual strip whose Show opens the tab row.
 }
 impl Geometry {
     #[cfg(test)]
@@ -96,7 +98,8 @@ impl Geometry {
         let column = if strip || !listed { 0 } else { metrics.px(PANEL_W) };
         let band = if height < metrics.px(360) { 44 } else { 68 };
         let top = metrics.px(if strip { band } else { band + 40 });
-        Some(Self { metrics, strip,
+        let tab_return = strip && !metrics.strip_for(width, false) && Self::fits_lists(metrics, width, height);
+        Some(Self { metrics, strip, tab_return,
             band: Box2 { x: 0, y: 0, w: width, h: metrics.px(band) },
             panel: Box2 { x: width - column, y: top, w: column, h: height - top },
             canvas: Box2 { x: 0, y: top, w: width - column, h: height - top },
@@ -139,6 +142,7 @@ pub(crate) enum Part { Pages { offset: usize, first: usize }, Shelf(usize), Wind
 #[derive(Clone, PartialEq)]
 pub(crate) enum Act {
     History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
+    OpenExport, CloseExport, ExportCurrent(export::Choice),
     ToggleList, ReturnToPages, Sections(Id), Section(Id, Option<Id>), NewSection(Id),
     Shelf, ShelfBook(LibraryRow), ShelfDots(LibraryRow), ShelfBin, NewBook, NamedPage(Id), Utilities,
     PagePart(Part), Put(Option<Id>, Placement),
@@ -227,7 +231,7 @@ impl Act {
 
     /// A canvas-only action must leave the displayed panel unchanged.
     pub(crate) fn panel_status(&self, current: Status) -> Status {
-        if matches!(self, Self::Jump(_) | Self::ExportPdf(_)) { current } else { Status::default() }
+        if matches!(self, Self::Jump(_) | Self::ExportPdf(_) | Self::ExportCurrent(_)) { current } else { Status::default() }
     }
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id) }
@@ -286,6 +290,7 @@ enum Intent {
 pub(crate) struct CellPaint {
     intent: Option<Intent>,
     nav: Option<Nav>, art: Option<Art>,
+    subtitle: Option<Box<str>>,
     pub rect: Box2, pub text: String, pub action: Option<Act>, pub swatch: Option<Swatch>,
     pub role: Role, pub selected: bool, pub divider_after: bool,
 }
@@ -295,7 +300,7 @@ impl CellPaint {
     fn same_picture(&self, other: &Self) -> bool {
         self.rect == other.rect && self.role == other.role && self.nav == other.nav && self.art == other.art
             && self.selected == other.selected && self.divider_after == other.divider_after
-            && self.swatch == other.swatch && self.text == other.text
+            && self.swatch == other.swatch && self.text == other.text && self.subtitle == other.subtitle
             && self.action.as_ref().map(std::mem::discriminant) == other.action.as_ref().map(std::mem::discriminant)
     }
     pub(crate) fn swatch_rim(&self) -> bool {
@@ -328,7 +333,7 @@ impl Chrome {
             let x = x0 + self.geometry.metrics.px(c.left);
             let w = x0 + self.geometry.metrics.px(c.right) - x;
             CellPaint {
-                intent: c.intent, nav: c.nav, art: None, rect: Box2 { x, y, w, h: height }, text: c.text, action: c.action, swatch: c.swatch,
+                intent: c.intent, nav: c.nav, art: None, subtitle: None, rect: Box2 { x, y, w, h: height }, text: c.text, action: c.action, swatch: c.swatch,
                 role: c.role, selected: c.selected, divider_after: row.divider && i == 0,
             }
         }));
@@ -1343,6 +1348,12 @@ mod tests {
                 recovery.palette = None;
                 assert!(!recovery.scene(geo, 0).has_bitmap);
                 let bank = 40 * snap.pens.presets().len() as i32;
+                // The selected strip reserves the same 64 DIP as the unselected
+                // strip, except where Show preserves this entire bank instead.
+                let compact = !Geometry::fits_lists(geo.metrics, width, height);
+                let preserve = (geo.metrics.px(316 + bank)..geo.metrics.px(384 + bank)).contains(&width);
+                let slot = compact || (strip && !preserve);
+                let bank = bank + if slot { 64 } else { 0 };
                 let swap = geo.band.h == geo.metrics.px(68)
                     && (geo.metrics.px(316 + bank)..geo.metrics.px(452 + bank)).contains(&width);
                 let (buttons, _) = actions(|i| {
@@ -1353,6 +1364,12 @@ mod tests {
                     panel.lasso.select();
                     let scene = panel.scene(geo, i);
                     assert!(scene.retain_bitmap(false, Some(geo)));
+                    let export = scene.cells.iter().find(|c| c.nav == Some(Nav::Export));
+                    assert_eq!(export.is_some(), slot);
+                    if let Some(c) = export {
+                        assert!(c.role == Role::Disabled && c.action.is_none());
+                        assert_eq!(c.rect.w, geo.metrics.px(64));
+                    }
                     assert_eq!(scene.cells.iter().any(|c| c.action == Some(Act::TogglePanel)), !swap);
                     if swap {
                         for act in [Act::CopyInk, Act::CutInk, Act::DeleteInk] {

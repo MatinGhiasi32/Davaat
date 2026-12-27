@@ -110,7 +110,7 @@ fn check_hold(old: Chrome, next: Geometry, scope: LibraryScope, same: bool) -> C
         assert_eq!(held.0.geometry, g);
         assert_eq!(held.0.has_bitmap, same);
         assert!(held.0.cells.iter().any(|c| c.text == "Eraser"));
-        assert!(held.0.cells.iter().all(|c| c.action.is_none()));
+        held.assert_display_only();
         assert_eq!(panel.get(), None);
         assert!(!panel.permits(probe(tag, false), tag, Some(tag.generation)));
     }
@@ -362,6 +362,7 @@ fn narrow_section_closes_before_owner_reply_then_retires_only_old_paper() {
     let mut d = Desk::new(&mut life, 900);
     d.choose(Act::Shelf);
     let old = d.scene();
+    let before = d.current_scene();
     let mut live = Some(d.current_scene());
     let prior = scope(&mut d);
     let (_, tag) = ready(&mut d);
@@ -383,10 +384,14 @@ fn narrow_section_closes_before_owner_reply_then_retires_only_old_paper() {
     let next = scope(&mut d);
     assert_ne!(prior.page, next.page);
     let direct = Waiting::begin(old, g, next).unwrap();
+    let fresh = d.scene();
     for pass in 0..2 {
         assert_eq!(Waiting::withdraw(&mut live, &mut held, &panel, g, next), pass == 0);
-        let shell = &held.as_ref().expect("second withdrawal lost the whole shell").0;
+        let waiting = held.as_ref().expect("second withdrawal lost the whole shell");
+        waiting.assert_display_only();
+        let shell = &waiting.0;
         assert!(*shell == direct.0 && !shell.has_bitmap);
+        lasting_controls(&before, shell, &fresh);
         assert!(shell.cells.iter().any(|c| c.text == "Botany" && !c.selected));
         assert!(shell.cells.iter().all(|c| c.action.is_none()));
         assert!(live.is_none() && panel.get().is_none());
@@ -514,4 +519,168 @@ fn ordinary_refresh_does_not_fence_immediate_ink() {
     assert_eq!(d.life.bound(), Some(Device::Mouse));
     d.life.acknowledge_cancel();
     quit(life, owner);
+}
+
+// Compare the actual intersection, not a list of the controls we remembered
+// to add. Do not expect any old target, selection or hit authority to survive.
+fn lasting_controls(before: &Chrome, held: &Chrome, fresh: &Chrome) {
+    assert!(held.cells.iter().all(|c| c.action.is_none()));
+    let mut missing = vec![];
+    for c in before.cells.iter().filter(|c| c.action.is_some()) {
+        let same = |b: &CellPaint| b.rect == c.rect && b.text == c.text && b.role == c.role;
+        if fresh.cells.iter().any(|b| same(b) && b.action == c.action) {
+            let r = c.rect;
+            assert!(held.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).is_none());
+            if !held.cells.iter().any(same) {
+                missing.push((&c.text, r));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "lasting controls disappeared: {missing:?}");
+}
+
+#[test]
+fn lasting_controls_survive_page_section_and_creation_holds() {
+    for width in [1440, 720, 320, 560] {
+        let (_t, mut life, owner, sibling, other) = fixture();
+        let mut d = Desk::new(&mut life, width);
+        if width == 720 {
+            d.choose(Act::ToggleList);
+        }
+        let book = d.browser.position.as_ref().unwrap().notebook.0;
+        for step in 0..4 {
+            if step == 3 {
+                // The compact strip has no New section form. Exercise the
+                // actual tab-plus confirmation and its same-scope relayout.
+                if width < 584 {
+                    break;
+                }
+                d.choose(Act::NewSection(book));
+                d.browser.form.as_mut().unwrap().text = "Fresh".encode_utf16().collect();
+            }
+            let before = d.scene();
+            let old = d.current_scene();
+            if step != 3 {
+                assert!(old.cells.iter().any(|c| c.action == Some(Act::OpenExport)));
+                assert_eq!(old.cells.iter().any(|c| c.action == Some(Act::Utilities)), width >= 1100);
+            }
+            let action = match step {
+                0 if !old.geometry.strip => d.tap(|c| c.action == Some(Act::Page(A::SelectPage { id: sibling }))).unwrap(),
+                1 if !old.geometry.strip => d.tap(|c| matches!(c.action, Some(Act::Section(id, _)) if id == other)).unwrap(),
+                2 if !old.geometry.strip => d.tap(|c| c.action == Some(Act::Page(A::NewPage))).unwrap(),
+                // A collapsed strip still follows owner activations without a visible list.
+                0 => A::SelectPage { id: sibling },
+                1 => A::SelectSection { id: other, preferred: None },
+                2 => A::NewPage,
+                _ => d.tap(|c| c.action == Some(Act::Confirm)).unwrap(),
+            };
+            let prior = scope(&mut d);
+            accept(&mut d, action);
+            let next = scope(&mut d);
+            assert_eq!(prior == next, step == 3);
+            let fresh = d.scene();
+            let held = check_hold(old, fresh.geometry, next, prior == next);
+            lasting_controls(&before, &held, &fresh);
+        }
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn chooser_never_leaves_close_choices_or_messages_in_a_hold() {
+    for width in [1440, 720, 320] {
+        let (_t, mut life, owner, sibling, _) = fixture();
+        let mut d = Desk::new(&mut life, width);
+        d.choose(Act::OpenExport);
+        d.browser.status = crate::demo_ui::Status::Info("transient message");
+        let prior = scope(&mut d);
+        for next in [prior, LibraryScope { page: Some(sibling), activation: prior.activation + 1, ..prior }] {
+            let chooser = d.scene();
+            assert!(chooser.cells.iter().any(|c| c.action == Some(Act::CloseExport)));
+            assert!(chooser.cells.iter().any(|c| c.text == "Export current page"));
+            assert!(chooser.cells.iter().any(|c| c.text == "transient message"));
+            let g = chooser.geometry;
+            let held = check_hold(chooser, g, next, next == prior);
+            assert!(held.cells.iter().all(|c| c.rect.y == 0 && c.text != "Close"));
+        }
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
+    use crate::demo_ui::pages::{Lists, Widths};
+    use crate::demo_ui::Role;
+    for width in [640, 720, 1100, 1440] {
+        for mode in ["New section", "New page", "Rename", "Move"] {
+            let (_t, mut life, owner, _, _) = fixture();
+            let mut d = Desk::new(&mut life, width);
+            if d.scene().geometry.panel.w == 0 { d.choose(Act::ToggleList); }
+            d.browser.widths = Widths::measure(&Lists::from_owner(&d.browser.lists), |_| Ok(54)).unwrap();
+            let before = d.scene();
+            let p = d.browser.position.clone().unwrap();
+            match mode {
+                "New section" => {
+                    if !before.cells.iter().any(|c| c.action == Some(Act::NewSection(p.notebook.0))) {
+                        d.choose(Act::Sections(p.notebook.0));
+                    }
+                    d.choose(Act::NewSection(p.notebook.0));
+                }
+                "New page" => {
+                    if width < 1100 { d.choose(Act::OpenExport); }
+                    d.choose(Act::Utilities);
+                    d.choose(Act::NamedPage(p.section.0));
+                }
+                _ => {
+                    d.tap(|c| matches!(c.action, Some(Act::OpenPageMenu(_))));
+                    d.choose(if mode == "Rename" { Act::Rename } else { Act::Move });
+                }
+            }
+            if mode != "Move" {
+                d.browser.form.as_mut().unwrap().text = "Fresh".encode_utf16().collect();
+            }
+            let during = d.scene();
+            let action = d.tap(|c| if mode == "Move" {
+                matches!(c.action, Some(Act::Put(_, Placement::End)))
+            } else {
+                c.action == Some(Act::Confirm)
+            }).unwrap();
+            accept(&mut d, action);
+            assert!(d.browser.lists.refreshing());
+            let mut pending = d.current_scene();
+            d.browser.stabilize(&mut pending, Some(&during));
+            let fresh = d.scene();
+            for scene in [&before, &during, &pending, &fresh] {
+                let row: Vec<_> = scene.cells.iter().filter(|c| c.rect.y == scene.geometry.band.h).collect();
+                for (i, c) in row.iter().enumerate() {
+                    for b in &row[i + 1..] {
+                        assert!(c.rect.x + c.rect.w <= b.rect.x || b.rect.x + b.rect.w <= c.rect.x,
+                            "{mode} {width}: {} {:?} overlaps {} {:?}", c.text, c.rect, b.text, b.rect);
+                    }
+                }
+            }
+            for name in ["Export", "Tools"] {
+                let button = |scene: &Chrome| scene.cells.iter().position(|c| c.rect.y == 68 && c.text == name);
+                if name == "Tools" && width < 1100 {
+                    assert!([&before, &during, &pending, &fresh].into_iter().all(|s| button(s).is_none()));
+                    continue;
+                }
+                let r = before.cells[button(&before).unwrap()].rect;
+                let c = &during.cells[button(&during).expect("missing modal button")];
+                assert_eq!(c.rect, r);
+                assert!(c.role == Role::Disabled && c.action.is_none());
+                super::export_ui::assert_dimmed(&during, c);
+                assert!(during.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).is_none());
+                for scene in [&pending, &fresh] {
+                    let i = button(scene).unwrap();
+                    assert_eq!(scene.cells[i].rect, r);
+                    assert_eq!(scene.hit(r.x.into(), r.y.into()), Some(i));
+                }
+            }
+            if mode != "Move" {
+                assert!(during.cells.iter().any(|c| c.text == "Fresh" && c.rect.w >= 200));
+            }
+            quit(life, owner);
+        }
+    }
 }

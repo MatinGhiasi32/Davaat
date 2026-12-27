@@ -8,6 +8,8 @@ use nightink::library::{LibraryLists, ListRows, MAX_LIBRARY_ROWS};
 pub(super) enum Nav {
     Shelf(shelf::Tile),
     Menu,
+    Export,
+    ExportChoice,
     Book(Rgb),
     Tab { color: Rgb, left: Rgb, right: Rgb, destination: bool },
     Plus,
@@ -121,7 +123,7 @@ pub(super) fn name(row: &LibraryRow) -> String {
 
 impl Chrome {
     pub(super) fn nav(&mut self, rect: Box2, text: impl Into<String>, nav: Nav, action: Option<Act>, selected: bool) {
-        let role = if nav == Nav::New && action.is_none() { Role::Disabled } else { Role::Info };
+        let role = if matches!(nav, Nav::New | Nav::Export) && action.is_none() { Role::Disabled } else { Role::Info };
         let cell = self.add(rect, text, role, action);
         cell.selected = selected;
         if matches!(nav, Nav::Up | Nav::Down) {
@@ -321,13 +323,26 @@ impl Panel<'_> {
         let steps = w - m.px(224);
         let page = |id| Act::Page(LibraryAction::SelectPage { id });
         out.nav(Box2 { x: steps, w: m.px(44), ..row }, "", Nav::Up, p.previous.map(page), false);
-        out.nav(
-            Box2 { x: steps + m.px(44), w: w - m.px(96) - steps - m.px(44), ..row },
-            format!("{} of {}", p.index + 1, p.total),
-            Nav::Count,
-            None,
-            false,
-        );
+        // Keep both arrows, the active tab and a real text label even with no
+        // toolbar captions, page list, shelf or room for the page count.
+        let count = Box2 { x: steps + m.px(44), w: w - m.px(96) - steps - m.px(44), ..row };
+        // The workspace modal filter disables these cells in place. Keep
+        // the same tab limit when a form or Move returns to pending lists.
+        let steps = if w >= m.px(640) {
+            out.nav(count, format!("{} of {}", p.index + 1, p.total), Nav::Count, None, false);
+            let x = steps - m.px(72);
+            out.nav(Box2 { x, w: steps - x, ..row }, "Export", Nav::Export, Some(Act::OpenExport), false);
+            if w >= m.px(1100) {
+                let left = steps - m.px(132);
+                out.add(Box2 { x: left, w: x - left, ..row }, "Tools", Role::Quiet, Some(Act::Utilities));
+                left
+            } else {
+                x // Keep the space for tabs. Tools is also in the chooser.
+            }
+        } else {
+            out.nav(count, "Export", Nav::Export, Some(Act::OpenExport), false);
+            steps
+        };
         out.nav(Box2 { x: w - m.px(96), w: m.px(44), ..row }, "", Nav::Down, p.next.map(page), false);
         out.nav(Box2 { x: w - m.px(48), w: m.px(40), ..row }, "", Nav::List, Some(Act::ToggleList), g.panel.w > 0);
         let reserve = if w >= m.px(1000) { m.px(216) } else { 0 };

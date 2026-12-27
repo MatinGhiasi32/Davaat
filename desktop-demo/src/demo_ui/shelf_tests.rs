@@ -273,7 +273,9 @@ fn only_the_open_menu_has_white_dots_and_move_reuses_the_normal_row_art() {
 
 #[test]
 fn review_2_empty_move_destinations_differ_even_with_duplicate_names_and_hidden_tabs() {
-    for w in [1440, 720] {
+    // Move keeps the disabled Export and Tools slots. With the active ninth
+    // tab reserved, both duplicate names fit at 1600 but not at 1440 or 720.
+    for w in [1600, 1440, 720] {
         let g = Geometry::new(Metrics::new(96), w, 880).unwrap();
         let mut sample = Sample::new(1, 0, 9);
         let mut shelf = Shelf::default();
@@ -298,12 +300,13 @@ fn review_2_empty_move_destinations_differ_even_with_duplicate_names_and_hidden_
                 .cells
                 .iter()
                 .any(|c| c.selected && matches!(c.nav, Some(Nav::Tab { destination: false, .. }))));
+            assert_eq!(has(Act::Section(dest.id, None)), w == 1600 || i < 6);
             if has(Act::Section(dest.id, None)) {
                 assert!(scene.cells.iter().any(|c| !c.selected
                     && c.action == Some(Act::Section(dest.id, None))
                     && matches!(c.nav, Some(Nav::Tab { destination: true, .. }))));
             } else {
-                assert!(w == 720 && i >= 6);
+                assert!(has(Act::Sections(sample.position.notebook.0)));
             }
             let probe = inspect(&scene, &mut cache, true);
             let words: Vec<_> = probe

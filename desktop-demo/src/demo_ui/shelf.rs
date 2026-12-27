@@ -54,15 +54,18 @@ impl Browser {
     pub(crate) fn geometry(&self, m: Metrics, width: i32, height: i32, controls_only: bool) -> Option<Geometry> {
         let regular = !controls_only && self.normal() && Geometry::fits_lists(m, width, height);
         let listed = !regular
+            || self.export_open
             || self.shelf.tools
             || self.shelf.page_editor()
             || self.shelf.moving.as_ref().is_some_and(|r| r.kind == Page)
             || self.listed.unwrap_or(width >= m.px(1000));
-        let g = Geometry::with_list(m, width, height, self.strip, listed)?;
+        let mut g = Geometry::with_list(m, width, height, self.strip, listed)?;
+        // A wide browser can still be browsing folders, without tabs.
+        g.tab_return &= regular && self.prefer_strip;
         Some(if regular { self.shelf.geometry(g) } else { g })
     }
     pub(crate) fn compact_fallback(&mut self) {
-        if self.shelf.open || self.shelf.tools || self.shelf.editing() || self.shelf.moving.is_some() {
+        if self.shelf.open || self.shelf.editing() || self.shelf.moving.is_some() {
             self.close_shelf();
             self.shelf.close_row();
             self.shelf.tools = false;
@@ -159,6 +162,7 @@ impl Browser {
                 self.shelf.open = !close;
             }
             Act::Utilities => {
+                self.export_open = false;
                 self.close_shelf();
                 self.shelf.close_row();
                 self.shelf.tools = true;

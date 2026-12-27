@@ -530,7 +530,7 @@ fn queued_second_pen_form_cancel_must_not_delete_selected_ink() {
     quit(life, owner);
 }
 
-fn queued_return_to_second_pen(done: bool) {
+fn queued_return_from_pen_form(done: bool, width: i32) {
     use crate::demo_lifecycle::SelectionAction;
     use crate::demo_ui::FormKind;
     let t = Temp::new();
@@ -546,8 +546,8 @@ fn queued_return_to_second_pen(done: bool) {
     rectangle(&mut life, 10, 2.);
     assert!(life.selection.is_some());
     let proof = PanelPaint::default();
-    let show = |life: &mut Life<BridgePort>, b: &Browser, time: u64| {
-        let g = Geometry::layout(Metrics::new(96), 320, 880, b.strip).unwrap();
+    let show = |life: &mut Life<BridgePort>, b: &Browser, width: i32, time: u64| {
+        let g = Geometry::layout(Metrics::new(96), width, 880, b.strip).unwrap();
         let pens = life.transport().library_version().unwrap().palette.clone();
         let scene = b.scene(
             g,
@@ -563,25 +563,26 @@ fn queued_return_to_second_pen(done: bool) {
         let (tag, _, _) = frame_for(life, g.canvas.w as u32, g.canvas.h as u32);
         paint(life, tag, false);
         assert_eq!(
-            proof.painted(Damage::new(PaintRect { left: 0, top: 0, right: 320, bottom: 880 }, g, true), Some(tag)),
+            proof.painted(Damage::new(PaintRect { left: 0, top: 0, right: width, bottom: 880 }, g, true), Some(tag)),
             Some(tag)
         );
         proof.presented_commands(&scene, || time);
         scene
     };
     let visible = |scene: &Chrome, act: Act| {
-        let r = scene.cells.iter().find(|c| c.action.as_ref() == Some(&act)).expect("visible control").rect;
-        assert!(scene.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).is_some());
+        let i = scene.cells.iter().position(|c| c.action.as_ref() == Some(&act)).expect("visible control");
+        let r = scene.cells[i].rect;
+        assert_eq!(scene.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()), Some(i));
     };
-    visible(&show(&mut life, &b, 100), Act::TogglePanel);
+    visible(&show(&mut life, &b, 320, 100), Act::TogglePanel);
     b.toggle_strip();
     let query = b.query();
     read_list(&mut life, &mut b.list, query);
-    visible(&show(&mut life, &b, 400), Act::PanelPage(1));
+    visible(&show(&mut life, &b, 320, 400), Act::PanelPage(1));
     b.panel_page = 1;
-    visible(&show(&mut life, &b, 700), Act::EditPen);
+    visible(&show(&mut life, &b, 320, 700), Act::EditPen);
     b.form(FormKind::Pen(life.transport().library_version().unwrap().palette.clone()), "");
-    let form = show(&mut life, &b, 1000);
+    let form = show(&mut life, &b, 320, 1000);
     let x = if done { 235. } else { 260. };
     let exit = form.cells[form.hit(x, 32.).unwrap()].action.clone().unwrap();
     assert!(exit == if done { Act::Confirm } else { Act::Cancel });
@@ -595,20 +596,36 @@ fn queued_return_to_second_pen(done: bool) {
         }
         b.finish_form_action(&reply.result);
     }
-    let returned = show(&mut life, &b, 1500);
-    assert!(returned.cells[returned.hit(x, 32.).unwrap()].action == Some(Act::Pen(1)));
+    // Cancel sits in the rightmost 60 DIP; no pen shares that space at
+    // fixed width. Widen the compact client before the returning paint,
+    // keeping the exact exit point and the original presentation times.
+    let returned = show(&mut life, &b, width, 1500);
+    let overlap = width == 384;
+    if overlap {
+        assert!(returned.cells[returned.hit(x, 32.).unwrap()].action == Some(Act::Pen(1)));
+    } else {
+        assert_eq!(width, 320);
+        let slot = returned.cells.iter().find(|c| c.rect.contains(x, 32.)).unwrap();
+        assert_eq!(slot.text, "Export");
+        assert!(slot.role == crate::demo_ui::Role::Disabled && slot.action.is_none());
+        assert!(returned.hit(x, 32.).is_none());
+    }
     let tag = proof.get().unwrap();
     for down in [1499, 1700] {
         for (kind, time) in [(Kind::Down, down), (Kind::Up, down + 10)] {
             let hit = proof
                 .command_hit(&returned, x, 32., (kind == Kind::Down).then_some(time), || u64::from(time.max(1500)))
                 .map(|index| PaintHit { index, tag, lost: 0 });
+            if kind == Kind::Down {
+                assert_eq!(hit.is_some(), overlap && down == 1700);
+            }
             life.pump_before(Before::default());
             let mut p = mouse(kind, time, x);
             p.point.as_mut().unwrap().y = 32.;
             life.packet_on(p, Surface::Controls(hit));
             let pressed = life.finish_control(proof.get());
             life.pump_after(After::default());
+            assert_eq!(pressed.is_some(), overlap && down == 1700 && kind == Kind::Up);
             if let Some(h) = pressed {
                 let Some(Act::Pen(slot)) = returned.cells[h.index].action else { panic!("recolour") };
                 let color = life.transport().library_version().unwrap().palette.presets()[slot].color;
@@ -616,24 +633,57 @@ fn queued_return_to_second_pen(done: bool) {
             }
         }
         let (_, ink) = present(&mut life);
-        if down == 1499 {
+        if down == 1499 || !overlap {
             assert_eq!(ink, original, "second editor tap recoloured ink");
         } else {
             assert_eq!(ink[0].color, [255, 244, 33]);
         }
     }
-    assert!(life.history(History::Undo));
-    assert_eq!(present(&mut life).1, original);
+    if overlap {
+        assert!(life.history(History::Undo));
+        assert_eq!(present(&mut life).1, original);
+    } else {
+        assert!(life.selection.is_some() && b.dismissal().is_none());
+        // Follow only visible More links. The expanded clipboard rows can
+        // push the last colour group onto a separate page.
+        let mut missing = vec![Act::CopyInk, Act::CutInk, Act::DeleteInk, Act::PasteInk];
+        missing.extend((1..10).map(Act::Pen));
+        let mut page = returned;
+        for next in 1..=3 {
+            missing.retain(|act| {
+                if page.cells.iter().any(|c| c.action.as_ref() == Some(act)) {
+                    visible(&page, act.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if missing.is_empty() {
+                break;
+            }
+            visible(&page, Act::PanelPage(next));
+            b.panel_page = next;
+            page = show(&mut life, &b, 320, 2000 + 300 * next as u64);
+        }
+        assert!(missing.is_empty());
+    }
     quit(life, owner);
 }
 
 #[test]
 fn queued_done_over_second_pen() {
-    queued_return_to_second_pen(true);
+    queued_return_from_pen_form(true, 384);
 }
 #[test]
 fn queued_cancel_left_edge_over_second_pen() {
-    queued_return_to_second_pen(false);
+    queued_return_from_pen_form(false, 384);
+}
+
+#[test]
+fn compact_pen_exits_over_disabled_export_reject_queued_and_fresh_taps() {
+    for done in [true, false] {
+        queued_return_from_pen_form(done, 320);
+    }
 }
 
 #[test]

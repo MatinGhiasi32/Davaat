@@ -201,6 +201,20 @@ pub(super) fn draw(
     let soft = if disabled { OFF } else { SOFT };
     match *nav {
         Nav::Shelf(tile) => d.shelf(g, cell, tile, disabled)?,
+        Nav::Export => {
+            let h = m.px(32);
+            d.rounded(Box2 { x: x + m.px(2), y: cy - h / 2, w: r.w - m.px(4), h }, 8, RAISED, CHROME, false)?;
+            d.out.label(r, text, fg, 14, 600, Align::Center)?;
+        }
+        Nav::ExportChoice => {
+            let name = cell.subtitle.as_deref().ok_or(())?;
+            d.rounded(r, 8, RAISED, CHROME, false)?;
+            let label = r.inset(m.px(12), 0);
+            // The caption and name have independent reading order and ellipses.
+            let title = Box2 { y: cy - m.px(21), h: m.px(22), ..label };
+            d.out.label(title, text, fg, 14, 600, Align::Left)?;
+            d.out.label(Box2 { y: cy + m.px(1), h: m.px(20), ..label }, name, soft, 14, 400, Align::Left)?;
+        }
         Nav::Menu => {
             let back = matches!(cell.action, Some(Act::ReturnToPages));
             let ink = if disabled {

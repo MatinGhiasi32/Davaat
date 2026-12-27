@@ -4,7 +4,7 @@ use crate::demo_ui::interaction::normal_view;
 
 #[test]
 fn review_1_ink_outlives_dots_move_escape_and_close() {
-    for mode in ["open", "shelf", "dots", "move", "delete", "rename", "new", "bin", "closing"] {
+    for mode in ["open", "shelf", "dots", "move", "delete", "rename", "new", "bin", "closing", "export"] {
         let t = Temp::new();
         let (mut life, owner, _) = open(&t.path());
         let mut d = Desk::new(&mut life, 1440);
@@ -19,6 +19,9 @@ fn review_1_ink_outlives_dots_move_escape_and_close() {
                 "rename" => d.choose(Act::Rename),
                 _ => (),
             }
+        }
+        if mode == "export" {
+            d.choose(Act::OpenExport);
         }
         if mode == "new" {
             d.choose(Act::NewBook);

@@ -7,7 +7,8 @@ use nightink::library::{LibraryLists, LibraryQuery};
 
 #[derive(Default)]
 pub(crate) struct Browser {
-    scope: Option<LibraryScope>,
+    pub(super) scope: Option<LibraryScope>,
+    pub(super) export_open: bool,
     chain: Vec<(Id, String)>,
     pub(crate) trash: bool,
     pub(crate) offset: usize,
@@ -154,6 +155,7 @@ impl Browser {
         }
     }
     pub(crate) fn form(&mut self, kind: FormKind, text: &str) {
+        self.close_export();
         self.panel_page = 0;
         self.restore_strip = std::mem::take(&mut self.strip);
         self.form = Some(Form::new(kind, text));
@@ -230,12 +232,12 @@ impl Browser {
         if let Some(row) = panel.selected {
             panel.title = pages::name(row);
         }
-        let mut scene = if !controls_only
-            && self.normal()
-            && Geometry::fits_lists(geometry.metrics, geometry.client().w, geometry.client().h)
-        {
+        let regular = Geometry::fits_lists(geometry.metrics, geometry.client().w, geometry.client().h);
+        let mut scene = if self.export_open && !controls_only && self.normal() && self.form.is_none() {
+            self.export_scene(geometry, panel, warning)
+        } else if !controls_only && self.normal() && (regular || self.shelf.tools) {
             if self.shelf.tools {
-                let section = self.listed_section();
+                let section = self.listed_section().filter(|_| regular);
                 let mut shown = self.position.clone().unwrap();
                 if let Some(book) = self
                     .lists
@@ -283,6 +285,20 @@ impl Browser {
                 panel.browser_scene(geometry, self.panel_page, warning, &self.widths, section)
             }
         };
+        if !self.can_open_export(controls_only) || selection.is_some() || lost != 0 {
+            for cell in &mut scene.cells {
+                // Loss normally leaves repeatable tools in the command history.
+                // Withdraw the entry and chooser commands instead: a Down from
+                // the warning must not open, change or start a PDF after OK.
+                if matches!(cell.action, Some(Act::OpenExport))
+                    || lost != 0 && scene.targets.chooser && matches!(cell.action,
+                        Some(Act::CloseExport | Act::ExportCurrent(_) | Act::SetPdfMode(_) | Act::Utilities))
+                {
+                    cell.action = None;
+                    cell.role = Role::Disabled;
+                }
+            }
+        }
         // Freeze the operation context with this scene. The paint callback must
         // never consult a later selection, activation or browser window.
         scene.targets.scope = self.scope;
@@ -299,6 +315,7 @@ impl Browser {
     }
 
     pub(crate) fn follow(&mut self, version: LibraryVersion, changed_scope: bool) {
+        self.close_export();
         let follow = changed_scope || self.revision == 0 || self.new_page_pending;
         self.scope = Some(version.scope);
         self.lists.follow(&version);
@@ -338,6 +355,7 @@ impl Browser {
     }
 
     pub(crate) fn toggle_strip(&mut self) {
+        self.export_open = false;
         self.close_shelf();
         self.shelf.close_row();
         self.shelf.tools = false;
@@ -354,7 +372,19 @@ impl Browser {
         self.status = Status::default();
     }
 
+    fn can_open_export(&self, controls_only: bool) -> bool {
+        !controls_only && self.normal() && !self.export_open && !self.action_pending
+            && self.form.is_none() && self.shelf.moving.is_none() && !self.trash
+    }
+
+    fn close_export(&mut self) {
+        if std::mem::take(&mut self.export_open) {
+            self.strip = std::mem::take(&mut self.restore_strip);
+        }
+    }
+
     pub(crate) fn dismissal(&self) -> Option<Act> {
+        if self.export_open { return Some(Act::CloseExport); }
         (self.form.is_some() || self.shelf.editing() || self.shelf.moving.is_some() || self.moving.is_some())
             .then_some(Act::Cancel)
     }
@@ -366,6 +396,20 @@ impl Browser {
         controls_only: bool,
         controls_create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
+        if action == Act::OpenExport {
+            if self.can_open_export(controls_only) {
+                self.close_shelf();
+                self.shelf.close_row();
+                self.shelf.tools = false;
+                self.restore_strip = std::mem::take(&mut self.strip);
+                self.export_open = true;
+            }
+            return None;
+        }
+        if action == Act::CloseExport {
+            self.close_export();
+            return None;
+        }
         if matches!(action, Act::Rename | Act::Move | Act::Delete | Act::Indent | Act::Outdent) {
             if self.form.is_some() {
                 return None;

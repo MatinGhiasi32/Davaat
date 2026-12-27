@@ -42,6 +42,7 @@ impl Chrome {
         self.cells.push(CellPaint {
             rect,
             text: text.into(),
+            subtitle: None,
             role,
             action,
             intent: None,
@@ -121,26 +122,44 @@ impl Panel<'_> {
         let m = g.metrics;
         let count = self.palette.map_or(0, |p| p.presets().len()) as i32;
         let tray = 104 + 44 * count + 92;
-        let full = g.band.h == m.px(68) && g.band.w >= m.px(tray + 464);
-        let room = if full { 48 } else { 44 };
-        let command = if full { 56 } else { 44 };
+        // No tab row on a strip or in the compact browser. Export is text,
+        // never a caption under an icon (those disappear on small clients).
+        let tabs = Geometry::fits_lists(m, g.band.w, g.client().h);
+        // On a manual strip, Show leads straight to the tab-row Export. Keep
+        // the complete bank if the extra button alone would crowd it out.
+        // Compare the same rounded edges as the three-command layout below;
+        // the last pen may borrow the four-DIP gap after Redo, Export may not.
+        let room_for_bank = g.band.w - m.px(4) - m.px(3 * 44) - m.px(88) - m.px(count * 40);
+        let keep_bank = g.tab_return && (m.px(4 + 2 * 44)..m.px(96) + m.px(64)).contains(&room_for_bank);
+        let export = self.position.is_some() && self.palette.is_some() && (g.strip || !tabs) && !keep_bank;
+        let extra = if export { 64 } else { 0 };
+        let full = g.band.h == m.px(68) && g.band.w >= m.px(tray + 464 + extra);
+        let tiny = export && g.band.w < m.px(348);
+        let room = if full { 48 } else if tiny { 40 } else { 44 };
+        let command = if full { 56 } else { room };
+        let start = if tiny { 4 + 2 * command } else { 96 };
         let right = g.band.w - m.px(if full { 8 } else { 4 });
         let mut tray_x = if full {
             // Share the rounded physical boundary with Copy, including at the breakpoint.
-            ((g.band.w - m.px(tray) + 1) / 2).min(right - m.px(6 * command) - m.px(tray))
+            ((g.band.w - m.px(tray) + 1) / 2).min(right - m.px(6 * command) - m.px(tray) - m.px(extra))
         } else {
-            m.px(96)
+            m.px(start)
         };
-        let mut tools = tray_x + m.px(if full { 104 } else { 88 });
+        let mut tools = tray_x + m.px(if full { 104 } else { 2 * room });
         // Preserve the full pen bank on half-screen clients when possible.
-        let right_count = if full || tools + m.px(count * 40) <= right - m.px(6 * command) {
+        let right_count = if full || tools + m.px(count * 40) + m.px(extra) <= right - m.px(6 * command) {
             6
-        } else if g.band.w >= m.px(364) {
+        } else if g.band.w >= m.px(364 + extra) {
             3
         } else {
             1
         };
-        let pen_limit = right - m.px(right_count * command);
+        let pen_limit = right - m.px(right_count * command) - m.px(extra);
+        if export {
+            // Selection changes the command, not the space available for pens.
+            let action = (!self.ink_selected).then_some(Act::OpenExport);
+            out.nav(Box2 { x: pen_limit, w: m.px(extra), ..g.band }, "Export", Nav::Export, action, false);
+        }
         if right_count == 3 {
             // Borrow only the gap after Redo if that fits the last pen. Keep
             // the four-DIP right margin and the same tray with or without ink.
@@ -192,7 +211,7 @@ impl Panel<'_> {
         for (i, label, icon, direction) in
             [(0, "Undo", Icon::Undo, History::Undo), (1, "Redo", Icon::Redo, History::Redo)]
         {
-            let (left, width) = if full { (8, 52) } else { (4, 44) };
+            let (left, width) = if full { (8, 52) } else { (4, command) };
             let x = left + i * width;
             add(m.px(x), m.px(x + width) - m.px(x), label, Act::History(direction), false, Art::Command(icon));
         }
