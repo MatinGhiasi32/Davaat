@@ -4,7 +4,7 @@ use super::band::{Art, Icon, Tool};
 use super::painter::{Rgb, CHROME, DANGER, OFF, PRESS, RAISED, RIM, SOFT, TEXT};
 use super::Metrics;
 use nightink::defaults::PAGE;
-use nightink::model::{Pen, PenKind};
+use nightink::model::PenKind;
 
 pub(super) fn luminance(c: Rgb) -> f32 {
     let [r, g, b] = c.map(|v| {
@@ -33,110 +33,31 @@ pub(super) fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     std::array::from_fn(|i| (f32::from(a[i]) * (1. - t) + f32::from(b[i]) * t + 0.5) as u8)
 }
 
-fn gradient(t: f32, stops: &[(f32, Rgb)]) -> Rgb {
-    for pair in stops.windows(2) {
-        let [(a, left), (b, right)] = [pair[0], pair[1]];
-        if t <= b {
-            return mix(left, right, (t - a) / (b - a));
-        }
-    }
-    stops.last().unwrap().1
+// Signed distances are positive inside. Measure perpendicular to the curve so
+// the line stays the same weight through the shoulder and around the point.
+fn normal_distance(delta: f32, slope: f32) -> f32 {
+    delta / (1. + slope * slope).sqrt()
 }
 
-fn shadow(y: f32, color: Rgb) -> Rgb {
-    let shade = [0.50, 0.38, 0.27, 0.18, 0.10, 0.05];
-    mix(color, [0; 3], shade.get(y as usize).copied().unwrap_or(0.))
-}
-
-// Signed distance: positive inside. A one-DIP rim straddles the boundary.
-fn edge(distance: f32, scale: f32, color: Rgb, rim: bool) -> Rgb {
-    if rim {
-        let base = mix(CHROME, RIM, (distance + 0.5) * scale + 0.5);
-        mix(base, color, (distance - 0.5) * scale + 0.5)
+// Distance inside two edges meeting at a rounded corner.
+fn corner(side: f32, bottom: f32, radius: f32) -> f32 {
+    if side >= radius || bottom >= radius {
+        side.min(bottom)
     } else {
-        mix(CHROME, color, distance * scale + 0.5)
+        radius - (radius - side).hypot(radius - bottom)
     }
 }
 
-// x is distance from barrel axis, y height above the tip. k is 1.1 at full size.
-fn pen_pixel(p: &Pen, x: f32, y: f32, top: f32, scale: f32, rim: bool) -> Rgb {
-    let marker = p.kind == PenKind::Highlighter;
-    let half = if marker { 14. } else { 11. };
-    let t = (x / half + 1.) * 0.5;
-    let bevel = 2.5 + 0.5 * x;
-    let x = x.abs();
-    let c = p.color;
-    if y >= if marker { 27. } else { 24.5 } {
-        let color = gradient(
-            t,
-            &[
-                (0., mix(c, [0; 3], 0.66)),
-                (0.14, c),
-                (0.22, mix(c, [255; 3], 0.28)),
-                (0.34, c),
-                (0.72, c),
-                (1., mix(c, [0; 3], 0.58)),
-            ],
-        );
-        return edge(half - x, scale, shadow(top, color), rim);
-    }
-    if marker {
-        if y < 9. {
-            // Slanted chisel: the left edge reaches the tip first.
-            return edge((5. - x).min(y - bevel), scale, c, rim);
-        }
-        let v = ((y - 13.) / 9.).clamp(0., 1.);
-        let neck = 7. + 7. * v * v * (3. - 2. * v);
-        let color = gradient(t, &[(0., [35, 33, 31]), (0.25, [107, 103, 99]), (0.6, [74, 70, 67]), (1., [29, 27, 26])]);
-        return edge(neck - x, scale, color, false);
-    }
-    if y >= 21.9 {
-        return edge(half - x, scale, [26, 24, 23], false);
-    }
-    if y >= 7.4 {
-        let v = (y - 7.) / 16.;
-        let cone = 3.6 + v * (7. + 4. * v * (1. - v));
-        let color =
-            gradient(t, &[(0., [111, 107, 103]), (0.3, [239, 236, 232]), (0.55, [201, 197, 192]), (1., [91, 87, 83])]);
-        return edge(cone - x, scale, color, false);
-    }
-    let nib = (p.width_mm * 96. / 25.4).clamp(1.6, 5.) * 0.5;
-    let side = nib + (3.7 - nib) * (y - 0.8).max(0.) / 6.6;
-    let distance = (side - x).min(y - 0.7 * (x / nib).powi(2).min(1.));
-    edge(if rim { distance.min(7.4 - y) } else { distance }, scale, c, rim)
-}
-
-fn rubber(x: f32, y: f32, top: f32, scale: f32, whole: bool) -> Rgb {
-    if y >= 16. {
-        let sleeve = gradient(
-            (x + 13.) / 26.,
-            &[
-                (0., [94, 90, 86]),
-                (0.2, [142, 137, 131]),
-                (0.34, [123, 118, 113]),
-                (0.75, [107, 102, 98]),
-                (1., [63, 60, 57]),
-            ],
-        );
-        let color = if (21. ..24.).contains(&y) { [233, 229, 224] } else { shadow(top, sleeve) };
-        return edge(13. - x.abs(), scale, color, false);
-    }
-    let mut color = gradient(
-        (x + 12.) / 24.,
-        &[
-            (0., [184, 109, 126]),
-            (0.22, [246, 186, 198]),
-            (0.4, [237, 160, 176]),
-            (0.75, [229, 148, 165]),
-            (1., [168, 95, 112]),
-        ],
-    );
+#[rustfmt::skip]
+fn eraser_mark(point: Point, whole: bool) -> f32 {
     if whole {
-        let d = (x.abs() - 8.).max(0.).hypot(y - 7.);
-        color = mix(color, [126, 51, 70], (1. - d) * scale + 0.5);
+        path_distance(point, &[(-6.5,1.1),(-5.2,-0.8),(-3.6,-1.8),(-2.,-1.3),(0.,0.3),
+            (2.,1.6),(3.6,1.7),(5.2,0.5),(6.5,-1.2)])
+    } else {
+        let left = path_distance(point, &[(-6.8,1.1),(-5.4,-0.8),(-3.7,-1.8),(-2.2,-1.4)]);
+        let right = path_distance(point, &[(2.2,1.7),(3.7,1.7),(5.4,0.6),(6.8,-1.2)]);
+        left.min(right)
     }
-    let corner = (x.abs() - 7.).max(0.).hypot((5. - y).max(0.));
-    edge(5. - corner, scale, color, false)
 }
 
 type Point = (f32, f32);
@@ -182,48 +103,29 @@ pub(super) fn path_distance(p: Point, path: &[Point]) -> f32 {
 }
 
 fn lasso(x: f32, y: f32, rectangle: bool) -> f32 {
-    let paths: &[&[Point]] = if rectangle {
-        &[
-            &[(-10., -8.), (-6., -8.)],
-            &[(-3., -8.), (1., -8.)],
-            &[(4., -8.), (8., -8.)],
-            &[(10., -6.), (10., -2.)],
-            &[(10., 2.), (10., 6.)],
-        ]
-    } else {
-        &[
-            &[(-3., 7.), (-6.5, 6.)],
-            &[(-9.5, 3.8), (-11., 0.4)],
-            &[(-10.7, -3.), (-9.7, -5.), (-8.4, -6.5)],
-            &[(-5.5, -8.5), (-2., -9.8)],
-            &[(1.5, -10.), (5., -9.1)],
-            &[(8., -7.5), (10.5, -4.5)],
-            &[(11., -1.), (10.3, 2.4)],
-            &[(8., 5.), (4.7, 6.5)],
-            &[
-                (1., 7.2),
-                (-1.5, 7.8),
-                (-2.6, 9.2),
-                (-2.3, 10.8),
-                (-1., 11.5),
-                (1., 11.2),
-                (2., 9.5),
-                (1.3, 8.),
-                (-1., 7.),
-            ],
-        ]
-    };
-    paths
-        .iter()
-        .map(|path| {
-            let d = path_distance((x, y), path);
-            if rectangle {
-                d.min(path_distance((-x, -y), path))
-            } else {
-                d
-            }
-        })
-        .fold(f32::INFINITY, f32::min)
+    if rectangle {
+        let dashes = [
+            [(-10., -8.), (-6., -8.)],
+            [(-3., -8.), (1., -8.)],
+            [(4., -8.), (8., -8.)],
+            [(10., -6.), (10., -2.)],
+            [(10., 2.), (10., 6.)],
+        ];
+        return dashes
+            .iter()
+            .map(|&[a, b]| distance((x, y), a, b).min(distance((-x, -y), a, b)))
+            .fold(f32::INFINITY, f32::min);
+    }
+    // Left half and centre of nine equal dashes on the oval (radii 10.6 and 7.8).
+    let dashes = [
+        [(-1.6, 6.3), (-3.6, 5.9), (-5.5, 5.3)],
+        [(-7.9, 3.8), (-9.2, 2.5), (-10., 1.1)],
+        [(-10.6, -1.2), (-10.4, -2.8), (-9.9, -4.3)],
+        [(-8.3, -6.3), (-6.8, -7.4), (-5.1, -8.3)],
+        [(-2.1, -9.), (0., -9.2), (2.1, -9.)],
+    ];
+    let knot = (x.hypot(y - 8.6) - 2.).abs();
+    dashes.iter().map(|path| path_distance((-x.abs(), y), path)).fold(knot, f32::min)
 }
 
 #[rustfmt::skip]
@@ -245,7 +147,7 @@ fn slot_pixel(tool: &Tool, x: f32, y: f32, s: f32, rim: bool) -> Rgb {
             let end = if *whole { 26. - x.abs() } else { (26. - x.abs()).min(x.abs() - 9.) };
             mix(bg, if *whole { OFF } else { SOFT }, (1.2 - (y - 28.).abs()).min(end) * s + 0.5)
         }
-        Tool::Lasso(rect) => mix(bg, SOFT, (0.85 - lasso(x / 0.85, (y - 27.) / 0.85, *rect)) * 0.85 * s + 0.5),
+        Tool::Lasso(rect) => mix(bg, SOFT, (0.8 - lasso(x / 0.85, (y - 27.) / 0.85, *rect)) * 0.85 * s + 0.5),
         Tool::Pen(p) => {
             let width = (p.width_mm * 96. / 25.4).min(14.);
             let d = width / 2. - path_distance((x, y - 28.), if width > 5. { BOW } else { WAVE });
@@ -275,11 +177,33 @@ impl Picture {
         bytes.try_reserve_exact((self.w * self.h * 4) as usize).map_err(|_| ())?;
         let s = self.metrics.dpi() as f32 / 96.;
         let slim = self.h == self.metrics.px(44);
-        let (k, rest, down) = if slim { (0.95, 32., 42.) } else { (1.1, 50., 66.) };
-        let tip = if self.selected { down } else { rest };
-        let rim = match &self.art {
-            Art::Tool(Tool::Pen(p)) | Art::Slot(Tool::Pen(p)) => dim(p.color),
-            _ => false,
+        let (k, rest, down) = if slim { (0.9, 32, 42) } else { (1., 50, 66) };
+        let tip = self.metrics.px(if self.selected { down } else { rest }) as f32 / s;
+        // Snap the upright edges and levels once. An odd cell has a pixel on its axis.
+        let offset = (self.w % 2) as f32 * 0.5;
+        let across = |v: f32| ((v * k * s - offset).round() + offset) / s;
+        let up = |v: f32| (v * k * s).round() / s;
+        let line = s.round().max(1.) / s;
+        // Outer half widths of barrel and point; levels of neck and cross line.
+        let pen = (across(11.), 3.5 * k, up(8.5), up(23.));
+        let marker = (across(13.), across(6.5), up(11.), up(25.));
+        let eraser = (across(12.), across(9.), up(10.), up(24.));
+        let shoulder = up(34.);
+        let rim = matches!(&self.art, Art::Slot(Tool::Pen(p)) if dim(p.color));
+        let outlined = |d: f32, color| {
+            let edge = mix(CHROME, TEXT, d * s + 0.5);
+            mix(edge, color, (d - line) * s + 0.5)
+        };
+        // The split between body and nib and both cross-line edges fall between rows.
+        let body = |d, y, cut: f32, barrel, neck| {
+            let fill = if y >= cut + line {
+                barrel
+            } else if y >= cut {
+                TEXT
+            } else {
+                neck
+            };
+            outlined(d, fill)
         };
         let pixel = |x: f32, y: f32| match &self.art {
             Art::Mark(mark) => mark.pixel(x, y, self.w as f32 / s, self.h as f32 / s, s),
@@ -308,10 +232,57 @@ impl Picture {
                 if x.abs() > 13. || (y - cy).abs() > 13. {
                     return bg;
                 }
-                mix(bg, if self.selected { TEXT } else { SOFT }, (0.85 - lasso(x, y - cy, *rect)) * s + 0.5)
+                mix(bg, TEXT, (0.8 - lasso(x, y - cy, *rect)) * s + 0.5)
             }
-            Art::Tool(Tool::Pen(p)) => pen_pixel(p, x / k, (tip - y) / k, if slim { 6. } else { y / k }, s * k, rim),
-            Art::Tool(Tool::Eraser(whole)) => rubber(x / k, (tip - y) / k, y / k, s * k, *whole),
+            Art::Tool(Tool::Pen(p)) => {
+                let chisel = p.kind == PenKind::Highlighter;
+                let (half, top, nib, cut) = if chisel { marker } else { pen };
+                let y = tip - y;
+                let side = x.abs();
+                if side >= half + 0.5 / s || y < 0. {
+                    return CHROME;
+                }
+                if y < nib {
+                    if chisel {
+                        let slope = 5.2 / (2. * top);
+                        let floor = normal_distance(y - (x + top) * slope, slope);
+                        return outlined(corner(top - side, floor, 1.2), p.color);
+                    }
+                    // Rounded bullet, independent of the width shown in the slot.
+                    let u = side / top;
+                    let v = u * u;
+                    let floor = nib * v * (0.55 + 0.45 * v);
+                    let slope = nib / top * u * (1.1 + 1.8 * v);
+                    return outlined(normal_distance(y - floor, slope), p.color);
+                }
+                let (width, slope) = if chisel {
+                    let span = cut - 1. - nib;
+                    let v = ((y - nib) / span).clamp(0., 1.);
+                    let gap = half - top - 1.;
+                    (top + 1. + gap * v * v * (3. - 2. * v), 6. * gap * v * (1. - v) / span)
+                } else {
+                    let span = shoulder - nib;
+                    let v = ((shoulder - y) / span).max(0.);
+                    let gap = half - 4.5 * k;
+                    (half - gap * v * v, 2. * gap * v / span)
+                };
+                body(normal_distance(width - side, slope).min(y - nib), y, cut, p.color, CHROME)
+            }
+            Art::Tool(Tool::Eraser(whole)) => {
+                let (half, top, nib, cut) = eraser;
+                let y = tip - y;
+                if y < nib {
+                    return outlined(corner(top - x.abs(), y, 4.), [154, 78, 170]);
+                }
+                let dy = (nib + cut + line) * 0.5 - y;
+                let neck = if x.abs() <= 9. && dy.abs() <= 4. {
+                    let d = eraser_mark((x, dy), *whole);
+                    mix(CHROME, TEXT, (0.8 - d) * s + 0.5)
+                } else {
+                    CHROME
+                };
+                body(corner(half - x.abs(), y - nib, 2.), y, cut, [100, 97, 94], neck)
+            }
             Art::Slot(tool) => slot_pixel(tool, x, y, s, rim),
         };
         for y in 0..self.h {

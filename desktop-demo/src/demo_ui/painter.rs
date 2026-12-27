@@ -224,11 +224,23 @@ mod tests {
         [bytes[i + 2], bytes[i + 1], bytes[i]]
     }
 
+    fn tool_picture(tool: Tool, m: Metrics, height: i32, selected: bool) -> Picture {
+        Picture {
+            art: Art::Tool(tool),
+            metrics: m,
+            w: m.px(44),
+            h: m.px(height),
+            selected,
+            disabled: false,
+            captions: height == 68,
+        }
+    }
+
     #[test]
-    fn tips_barrels_and_rims_use_the_selected_ink_at_native_size() {
+    fn tips_and_barrels_use_the_selected_ink_at_native_size() {
         for dpi in [96, 144, 192, 288] {
             let m = Metrics::new(dpi);
-            for i in [3, 7, 8, 9] {
+            for i in [0, 3, 7, 8, 9] {
                 let marker = i == 9;
                 let color = PENS[if marker { 1 } else { i }].color;
                 let pen = Pen {
@@ -238,26 +250,91 @@ mod tests {
                 };
                 assert_eq!(super::super::shapes::dim(color), i == 8);
                 for selected in [true, false] {
-                    let pic = Picture {
-                        art: Art::Tool(Tool::Pen(pen.clone())),
-                        metrics: m,
-                        w: m.px(44),
-                        h: m.px(68),
-                        selected,
-                        disabled: false,
-                        captions: true,
-                    };
+                    let pic = tool_picture(Tool::Pen(pen.clone()), m, 68, selected);
                     let data = pic.render().unwrap();
                     assert_eq!(data.len(), (pic.w * pic.h * 4) as usize);
                     let center = |y| pixel(&data, pic.w, pic.w / 2, y);
                     let tip = m.px(if selected { 66 } else { 50 });
-                    assert_ne!(center(0), CHROME);
+                    assert_eq!(center(0), color);
                     assert_eq!(center(m.px(10)), color);
                     assert_eq!(center(tip - m.px(5)), color);
                     assert_eq!(center(tip + m.px(1)), CHROME);
                     if marker {
-                        assert_eq!(pixel(&data, pic.w, m.px(18), tip - m.px(2)), color);
+                        // At two DIP the new chisel shows its outline, not the fill.
+                        let edge = pixel(&data, pic.w, m.px(18), tip - m.px(2));
+                        assert!(edge != CHROME && edge != color);
+                        assert_eq!(pixel(&data, pic.w, m.px(18), tip - m.px(4)), color);
+                        assert_eq!(pixel(&data, pic.w, m.px(26), tip - m.px(4)), CHROME);
                         assert_eq!(pixel(&data, pic.w, m.px(26), tip - m.px(2)), CHROME);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn black_and_white_pens_have_a_sharp_continuous_outline_and_hollow_neck() {
+        // Physical pixels; include the odd 55-pixel-wide cell at 125%.
+        for (dpi, line, nib, edge) in [(96, 1, 9, 11), (120, 1, 11, 14), (144, 2, 13, 16), (192, 2, 17, 22)] {
+            let m = Metrics::new(dpi);
+            let mid = m.px(44) / 2;
+            let tip = m.px(50);
+            let cut = tip - m.px(23);
+            for color in [PAGE, PENS[0].color] {
+                let pen = Pen { color, width_mm: 0.35, kind: PenKind::Pen };
+                let pic = tool_picture(Tool::Pen(pen), m, 68, false);
+                let data = pic.render().unwrap();
+                let at = |x, y| pixel(&data, pic.w, x, y);
+                assert_eq!(at(edge - 1, 0), CHROME);
+                for x in edge..edge + line {
+                    assert_eq!(at(x, 0), TEXT);
+                }
+                assert_eq!(at(edge + line, 0), color);
+                assert_eq!(at(mid, cut - line - 1), color);
+                for y in cut - line..cut {
+                    assert_eq!(at(mid, y), TEXT);
+                }
+                for y in cut..tip - nib - line {
+                    assert_eq!(at(mid, y), CHROME);
+                    // Sum fractional line coverage on one side. The curved edge
+                    // projects slightly wider than its perpendicular weight.
+                    let red: i32 = (0..mid).map(|x| i32::from(at(x, y)[0] - CHROME[0])).sum();
+                    let width = red as f32 / f32::from(TEXT[0] - CHROME[0]);
+                    assert!((width - line as f32).abs() < 0.4, "{dpi} dpi, row {y}: {width}");
+                }
+                for y in 1..tip {
+                    // On the page-colour pen only the outline can connect rows.
+                    assert!((0..mid).all(|x| at(x, y) == at(pic.w - 1 - x, y)));
+                    assert!((1..mid).any(|x| at(x, y)[0] > 100 && (x - 1..=x + 1).any(|u| at(u, y - 1)[0] > 100)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hanging_tools_reach_the_tip_in_both_bands_and_show_the_eraser_mode() {
+        for dpi in [96, 144, 192] {
+            let m = Metrics::new(dpi);
+            for (height, selected, level) in [(68, false, 50), (68, true, 66), (44, false, 32), (44, true, 42)] {
+                let tip = m.px(level);
+                let color = PENS[1].color;
+                let pen = Pen { color, width_mm: 0.35, kind: PenKind::Pen };
+                let marker = Pen { color, width_mm: 4., kind: PenKind::Highlighter };
+                for tool in [Tool::Pen(pen), Tool::Pen(marker), Tool::Eraser(false), Tool::Eraser(true)] {
+                    let pic = tool_picture(tool.clone(), m, height, selected);
+                    let data = pic.render().unwrap();
+                    let center = |y| pixel(&data, pic.w, pic.w / 2, y);
+                    let last = (0..pic.h).rfind(|&y| (0..pic.w).any(|x| pixel(&data, pic.w, x, y) != CHROME));
+                    assert_eq!(last, Some(tip - 1));
+                    if let Tool::Eraser(whole) = tool {
+                        assert_eq!(center(0), [100, 97, 94]);
+                        assert_eq!(center(tip - m.px(5)), [154, 78, 170]);
+                        let marked = |x| (m.px(13)..m.px(20)).any(|h| pixel(&data, pic.w, m.px(x), tip - h) != CHROME);
+                        assert!(marked(17) && marked(27));
+                        assert_eq!(marked(22), whole);
+                    } else {
+                        assert_eq!(center(0), color);
+                        assert_eq!(center(tip - m.px(5)), color);
                     }
                 }
             }
