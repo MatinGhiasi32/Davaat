@@ -296,3 +296,37 @@ fn each_sheet_uses_its_own_paper_without_changing_the_dark_background() {
     assert!(grid.matches("0.750000000 841.890000000 re f").count() > 1);
     assert_eq!(blank.matches(" re f").count(), 1);
 }
+
+#[test]
+fn writing_start_frames_both_pdf_modes_and_extends_for_marks_on_either_side() {
+    let doc = |text, items: &[Item]| ExportDocument::try_new(&[ExportPageInput {
+        page_id: 7, style: &PageStyle::decode(text), items,
+    }]).unwrap();
+    let middle = [ink(1, false, vec![sample(2520., 50., 0.5), sample(3010., 50., 0.5)])];
+    let ends = [ink(2, false, vec![sample(0., 50., 0.5), sample(3072., 50., 0.5)])];
+    for mode in [ExportMode::A4, ExportMode::Continuous] {
+        for (text, start, end, margin) in [("dir=rtl", 2476.72, 3072., 557.405),
+            ("dir=rtl;edge=900", 304.72, 900., 557.405), ("dir=ltr;edge=2110", 2110., 2705.28, 37.125)] {
+            let input = doc(text, if end == 3072. { &middle } else { &[] });
+            let output = plan(&input, mode).unwrap();
+            assert_eq!(output.sheets().len(), 1);
+            let sheet = output.sheets().next().unwrap();
+            assert!((sheet.source_left_pt - start).abs() < 1e-9);
+            assert!((sheet.source_right_pt - end).abs() < 1e-9);
+            assert_eq!(output.pages()[0].right_edge_pt, sheet.source_right_pt);
+            assert_eq!(sheet.scale, 1.);
+            assert!((sheet.width_pt - 595.28).abs() < 1e-9);
+            let pdf = encode_pdf(&output).unwrap();
+            assert!(String::from_utf8_lossy(&pdf).contains(&format!("{margin:.9} 0.000000000 0.750000000 ")));
+        }
+        let output = plan(&doc("dir=rtl;edge=900", &ends), mode).unwrap();
+        let sheet = output.sheets().next().unwrap();
+        assert!(sheet.source_left_pt < 0. && sheet.source_right_pt > 3072.);
+        assert_eq!(sheet.scale < 1., mode == ExportMode::A4);
+        assert!(encode_pdf(&output).is_ok());
+        let original = encode_pdf(&plan(&doc("", &middle), mode).unwrap()).unwrap();
+        for bad in ["dir=ltr", "dir=rtl;edge=NaN", "dir=rtl;edge=-2", "dir=rtl;edge=3073", "dir=bad;edge=900"] {
+            assert_eq!(encode_pdf(&plan(&doc(bad, &middle), mode).unwrap()).unwrap(), original);
+        }
+    }
+}

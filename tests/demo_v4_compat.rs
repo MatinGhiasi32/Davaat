@@ -23,6 +23,7 @@ const WHITE: [u8; 3] = [0xed, 0xeb, 0xe9];
 const STYLE_A: &str = "paper=28313A;lines=grid;spacing=18.5;line=314355;margin=0;margin_color=64202B;future_pattern=stripe";
 const STYLE_B: &str = "paper=392D27;lines=ruled;spacing=25;line=435135;margin=1;margin_color=6D3626";
 const LOOK_A: Look = Look {
+    start: nightink::model::WritingStart::LEFT,
     paper: [0x28, 0x31, 0x3a],
     lines: Lines::Grid,
     spacing: 18.5,
@@ -31,6 +32,7 @@ const LOOK_A: Look = Look {
     margin_color: [0x64, 0x20, 0x2b],
 };
 const LOOK_B: Look = Look {
+    start: nightink::model::WritingStart::LEFT,
     paper: [0x39, 0x2d, 0x27],
     lines: Lines::Ruled,
     spacing: 25.0,

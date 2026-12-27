@@ -16,7 +16,7 @@ fn picture(value: u8) -> Arc<Picture> {
     parse_dib(&dib).unwrap().into()
 }
 fn paste(e: &mut Editor, value: u8) {
-    assert!(e.paste(picture(value), Rect::new((0., 0.), (100., 100.)), 1).unwrap());
+    assert!(e.paste(picture(value), Rect::new((0., 0.), (100., 100.)), 1., 1).unwrap());
 }
 fn rows(e: &mut Editor) -> Vec<Item> {
     assert_eq!(e.flush(40).waiting_ops, 0);

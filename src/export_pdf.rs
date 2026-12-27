@@ -1,5 +1,5 @@
 //! Dark pages in the exact order, cut positions and stacking order of the display plan.
-use crate::defaults::{MARGIN_X_PT, PAGE, RULE_WIDTH_PT, SCREEN_MARGIN, SCREEN_RULE};
+use crate::defaults::{PAGE, RULE_WIDTH_PT, SCREEN_MARGIN, SCREEN_RULE};
 use crate::export_layout::{ExportError, ExportMode, ExportPlan, Limit, SheetLayout};
 use crate::ink::{radius, Sample, Stroke};
 use crate::image_asset::Picture;
@@ -329,7 +329,7 @@ fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
         return Ok(());
     }
     color(out, SCREEN_MARGIN)?;
-    let (x, y) = xy(s, f64::from(MARGIN_X_PT) - half, bottom);
+    let (x, y) = xy(s, look.start.margin() - half, bottom);
     rect(out, x, y, 2.0 * half * s.scale, (bottom - top) * s.scale)
 }
 

@@ -4,7 +4,7 @@
 //! highlighters. Binary coverage uses pixel centers; there is no production smoothing here.
 //! Highlighters blend once per stroke and all go behind opaque ink, including the draft overlay.
 
-use crate::defaults::{MARGIN_X_PT, PAGE, RULE_WIDTH_PT, SCREEN_MARGIN, SCREEN_RULE};
+use crate::defaults::{PAGE, RULE_WIDTH_PT, SCREEN_MARGIN, SCREEN_RULE};
 use crate::demo_view::{PageGuides, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{radius, Sample, Stroke};
 use nightink::image_asset::{Picture, PlacedImage};
@@ -239,7 +239,7 @@ impl Band<'_> {
         let spacing = f64::from(self.paper.rule_spacing_pt());
         let step = spacing * scale;
         let half_line = (f64::from(RULE_WIDTH_PT) * scale).max(1.0) / 2.0;
-        let margin_x = (f64::from(MARGIN_X_PT) - view.scroll_x_pt()) * scale;
+        let margin_x = (self.paper.start.margin() - view.scroll_x_pt()) * scale;
         let w = self.layout.w;
         let margin = if self.paper.lines == Lines::Ruled {
             pixels(margin_x - half_line, margin_x + half_line, w)

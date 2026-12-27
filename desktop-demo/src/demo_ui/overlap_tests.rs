@@ -35,6 +35,7 @@ fn draw(a: &Sample, g: Geometry, shelf: &Shelf, form: Option<&Form>, bin: Option
         position: Some(a.position.clone()),
         palette: a.pages.pens.clone(),
         resume: None,
+        start: Default::default(),
         whole_eraser: false,
     });
     let mut lists = a.lists();

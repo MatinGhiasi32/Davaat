@@ -595,3 +595,127 @@ fn read_overlap_open_bin() {
 fn read_overlap_switch_book() {
     down_during_read("book");
 }
+
+#[test]
+fn rtl_ink_during_a_shelf_read_uses_the_painted_right_edge_and_reopens_once() {
+    use crate::view_navigation::{Limits, Navigation};
+    let t = Temp::new();
+    let (book, _, _) = second_book(&t.path());
+    let (mut life, owner, opened) = open(&t.path());
+    let tag = frame_for(&mut life, 960, 772).0;
+    paint(&mut life, tag, false);
+    assert!(life.history(History::SwitchStart(96)));
+    settle(&mut life);
+    let start = life.transport().library_version().unwrap().start;
+    assert!(start.right());
+    let mut d = Desk::new(&mut life, 1200);
+    d.choose(Act::Shelf);
+    let g = d.scene().geometry;
+    assert_eq!((g.canvas.x, g.canvas.w), (280, 680));
+    let limits = Limits::new(g.canvas.w, g.canvas.h, g.metrics.page_scale()).with_shelf(g.canvas.x);
+    let mut nav = Navigation::default();
+    nav.open(start, None);
+    let view = nav.reflow(limits, d.life.viewport(), limits.normal, start);
+    assert!(d.life.apply_layout(view, g.canvas.w as u32, g.canvas.h as u32));
+    nav.applied(limits, start);
+    assert_eq!(nav.place(view, limits.normal, start).scroll_x_pt(), 3072.);
+    let tag = frame_for(d.life, g.canvas.w as u32, g.canvas.h as u32).0;
+    paint(d.life, tag, false);
+    d.open_book(book);
+    // Do not call scene() or drive() until Up: the matching list reply is unpolled.
+    assert!(d.browser.lists.send_next(|rev, q| d.life.transport().try_library_query(rev, q)).unwrap());
+    assert!(d.life.is_current() && d.life.transport().owner_needs_settlement());
+    assert!(d.life.navigation_generation().is_none());
+    for (kind, tick, x) in [(Kind::Down, 251, 600.), (Kind::Move, 252, 620.), (Kind::Up, 253, 620.)] {
+        d.life.begin_dispatch(false, false);
+        quick_packet(d.life, kind, tick, x);
+        if kind == Kind::Down { assert_eq!(d.life.preview().unwrap().samples[0].x, 3012.); }
+        d.life.pump_after(After::default());
+        assert!(d.life.take_paste_point().is_none());
+    }
+    assert!(d.life.transport().take_library_reply().is_none());
+    settle(d.life);
+    assert!(d.browser.lists.receive(d.life.transport().take_library_reply().unwrap()).unwrap());
+    assert_eq!(d.life.viewport(), view);
+    quit(life, owner);
+    let (mut life, owner, again) = open(&t.path());
+    assert_eq!(again.scope.page, opened.scope.page);
+    assert_eq!(life.transport().library_version().unwrap().start, start);
+    assert!(life.set_viewport(view));
+    let (tag, ink, _) = frame_for(&mut life, g.canvas.w as u32, g.canvas.h as u32);
+    paint(&mut life, tag, false);
+    assert!(life.navigation_generation().is_some());
+    assert_eq!(ink.len(), 1);
+    assert_eq!((ink[0].samples[0].x, ink[0].samples.last().unwrap().x), (3012., 3027.));
+    quit(life, owner);
+}
+
+#[test]
+fn rtl_shelf_list_forms_bin_and_compact_tools_keep_the_same_page() {
+    use crate::view_navigation::{Limits, Navigation};
+    let t = Temp::new();
+    let mut editor = Editor::open(&t.path(), 0).unwrap();
+    let first = editor.page_id().unwrap();
+    let section = editor.nodes().find(|r| r.id == first).unwrap().parent;
+    for i in 1..24 { blank(&mut editor, Page, section, &format!("Page {i}")); }
+    let deleted = blank(&mut editor, Page, section, "Deleted page");
+    editor.apply_library_action(A::SoftDelete { id: deleted }, 1).unwrap();
+    editor.select_page(first, 2).unwrap();
+    close_editor(editor);
+    let (mut life, owner, _) = open(&t.path());
+    let tag = frame_for(&mut life, 960, 772).0;
+    paint(&mut life, tag, false);
+    assert!(life.history(History::SwitchStart(96)));
+    settle(&mut life);
+    let start = life.transport().library_version().unwrap().start;
+    let original = life.scope();
+    assert!(start.right());
+    let mut nav = Navigation::default();
+    nav.open(start, None);
+    for width in [420, 479, 480, 540, 720, 999, 1000, 1200] {
+        let mut d = Desk::new(&mut life, width);
+        if d.browser.strip { d.choose(Act::TogglePanel); }
+        let check = |d: &mut Desk<'_>, nav: &mut Navigation| {
+            let g = d.scene().geometry;
+            let limits = Limits::new(g.canvas.w, g.canvas.h, g.metrics.page_scale()).with_shelf(g.canvas.x);
+            let v = nav.reflow(limits, d.life.viewport(), limits.normal, start);
+            assert!(d.life.apply_layout(v, g.canvas.w as u32, g.canvas.h as u32));
+            nav.applied(limits, start);
+            assert_eq!(nav.place(v, limits.normal, start).scroll_x_pt(), 3072., "width={width}");
+            assert_eq!(d.life.scope(), original);
+            assert_eq!(d.life.transport().library_version().unwrap().start, start);
+            g
+        };
+        if width >= 480 {
+            if d.scene().geometry.panel.w == 0 { d.choose(Act::ToggleList); }
+            assert_eq!(check(&mut d, &mut nav).panel.w, 240);
+            assert_eq!(d.dots(Page), first);
+            d.choose(Act::Rename);
+            assert!(d.browser.form.is_some());
+            check(&mut d, &mut nav);
+            d.choose(d.browser.dismissal().unwrap());
+            d.tap(|c| matches!(c.action, Some(Act::PagePart(_))) && c.text.ends_with("more pages"));
+            assert!(d.scene().cells.iter().any(|c| c.text == "Page 23"));
+            d.tap(|c| matches!(c.action, Some(Act::PagePart(_))) && c.text.ends_with("earlier pages"));
+            d.choose(Act::Shelf);
+            let g = check(&mut d, &mut nav);
+            assert_eq!((g.canvas.x, g.panel.w), (280, if width < 1000 { 0 } else { 240 }));
+            d.choose(Act::ShelfBin);
+            assert!(d.scene().cells.iter().any(|c| c.action == Some(Act::Restore(deleted))));
+            check(&mut d, &mut nav);
+            d.choose(Act::ShelfBin);
+            d.choose(Act::Utilities);
+        } else {
+            assert_eq!(check(&mut d, &mut nav).canvas.x, 0);
+            d.menu(Act::Books);
+        }
+        check(&mut d, &mut nav);
+        for page in 0..8 {
+            let scene = d.scene();
+            if scene.cells.iter().any(|c| c.text == "Writing starts: Right" && c.action == Some(Act::History(History::SwitchStart(96)))) { break; }
+            d.choose(Act::PanelPage(page + 1));
+            assert!(page < 7, "missing direction row at width {width}");
+        }
+    }
+    quit(life, owner);
+}

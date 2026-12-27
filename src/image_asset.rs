@@ -37,14 +37,20 @@ impl Picture {
         &self.rgb
     }
 
-    pub(crate) fn fit(&self, view: Rect, page_width: f32) -> Option<Rect> {
-        let right = view.x1.min(page_width);
-        let (w, h) = (self.width as f32, self.height as f32);
-        let scale = (0.9 * (right - view.x0) / w).min(0.9 * view.h() / h).min(0.75);
-        let x0 = (view.x0 + right - w * scale) / 2.0;
-        let y0 = view.y0 + (view.h() - h * scale) / 2.0;
-        let rect = Rect { x0, y0, x1: x0 + w * scale, y1: y0 + h * scale };
-        (rect.w() > 0.0 && rect.h() > 0.0 && view.contains(&rect)).then_some(rect)
+    pub(crate) fn fit(&self, view: Rect, sheet: (f32, f32)) -> Option<Rect> {
+        let place = |(left, right): (f32, f32)| {
+            let left = view.x0.max(left);
+            let right = view.x1.min(right);
+            if left >= right { return None; }
+            let (w, h) = (self.width as f32, self.height as f32);
+            let scale = (0.9 * (right - left) / w).min(0.9 * view.h() / h).min(0.75);
+            let x0 = (left + right - w * scale) / 2.0;
+            let y0 = view.y0 + (view.h() - h * scale) / 2.0;
+            let rect = Rect { x0, y0, x1: x0 + w * scale, y1: y0 + h * scale };
+            (rect.w() > 0.0 && rect.h() > 0.0 && view.contains(&rect)).then_some(rect)
+        };
+        // Panned past the sheet, or its visible sliver cannot hold a nonempty rectangle.
+        place(sheet).or_else(|| place((0., crate::defaults::PAGE_WIDTH_PT as f32)))
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -263,9 +269,47 @@ mod tests {
             assert!(Picture::decode(&encoded[..end], 1299).is_none());
         }
         let view = Rect::new((125., 200.), (800., 500.));
-        let rect = p.fit(view, 300.).unwrap();
+        let rect = p.fit(view, (0., 300.)).unwrap();
         assert!(view.contains(&rect) && rect.x1 < 300. && rect.x0 > 125.);
         assert!((rect.w() / rect.h() - 433. / 3.).abs() < 0.01);
-        assert!(p.fit(view, 120.).is_none());
+        assert_eq!(p.fit(view, (0., 120.)).unwrap().center().0, 462.5);
+        assert_eq!(p.fit(Rect::new((3072., 4.), (3200., 500.)), (0., 120.)), None);
+    }
+
+    #[test]
+    fn visible_left_sheet_is_bit_identical_to_original_picture_placement() {
+        // The pre-direction formula. Compare exact f32 values, not rounded screen positions.
+        fn old(p: &Picture, view: Rect, page_width: f32) -> Option<Rect> {
+            let right = view.x1.min(page_width);
+            let (w, h) = (p.width as f32, p.height as f32);
+            let scale = (0.9 * (right - view.x0) / w).min(0.9 * view.h() / h).min(0.75);
+            let x0 = (view.x0 + right - w * scale) / 2.0;
+            let y0 = view.y0 + (view.h() - h * scale) / 2.0;
+            let rect = Rect { x0, y0, x1: x0 + w * scale, y1: y0 + h * scale };
+            (rect.w() > 0.0 && rect.h() > 0.0 && view.contains(&rect)).then_some(rect)
+        }
+        for (width, height) in [(1, 1), (2, 337), (433, 3), (120, 120), (1024, 600)] {
+            let p = Picture { width, height, rgb: vec![[1, 2, 3]; width * height] };
+            for w in [300., 595.28, 1024., 14400.] {
+                for (left, top, right, bottom) in [(0., 0., 220., 180.), (0., 0., 900., 770.),
+                    (145.25, 705., 1200., 880.), (299., 1., 400., 117.), (450., 64., 760., 160.),
+                    (0., 0., 4320., 2480.), (594.99, 500., 664., 610.), (2700., 0., 3072., 247.)] {
+                    let view = Rect::new((left, top), (right, bottom));
+                    if let Some(expected) = old(&p, view, w) {
+                        assert_eq!(p.fit(view, (0., w)), Some(expected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_sheet_and_off_sheet_fallback_use_only_visible_horizontal_space() {
+        let p = Picture { width: 20, height: 8, rgb: vec![[0, 0, 0]; 160] };
+        for (x0, x1, expected) in [(0., 1200., 650.), (250., 700., 550.), (770., 950., 835.),
+            (900., 1100., 1000.), (0., 250., 125.), (2600., 3500., 2836.)] {
+            let view = Rect::new((x0, 25.), (x1, 125.));
+            assert_eq!(p.fit(view, (400., 900.)).unwrap().center(), (expected, 75.));
+        }
     }
 }

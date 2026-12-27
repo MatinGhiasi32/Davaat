@@ -91,7 +91,8 @@ impl<P: DesktopPort> Shell<P> {
             || self.life.shown() != Some(frame.tag.generation) || self.controls_only()
         { return None; }
         let canvas = frame.canvas;
-        Some((canvas, Limits::new(canvas.w, canvas.h, self.normal_scale).with_shelf(canvas.x)))
+        let limits = Limits::new(canvas.w, canvas.h, self.normal_scale).with_shelf(canvas.x);
+        Some((canvas, limits.for_start(self.navigation.start)))
     }
 
     pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe) {

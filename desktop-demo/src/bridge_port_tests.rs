@@ -6,6 +6,8 @@ mod half_ink;
 #[cfg(target_os = "linux")]
 mod recovery;
 mod straighten;
+mod writing;
+mod paste_view;
 use crate::bridge_port::{BridgePort, FrontCustody};
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::Renderer;
@@ -1994,7 +1996,7 @@ fn new_previous_next_and_list_restore_places_for_the_current_canvas() {
         let next = life.transport().scope().unwrap();
         let previous = (life.scope(), life.viewport());
         assert!(life.change_scope(next, top));
-        nav.switched(previous.0, previous.1, dpi.page_scale(), next);
+        nav.switched(previous.0, previous.1, dpi.page_scale(), next, Default::default());
         canvas = target;
         let limits = Limits::new(canvas.w, canvas.h, dpi.page_scale());
         if let Some(view) = nav.restore.take() { assert!(life.set_viewport(limits.restore(view))); }
@@ -2068,7 +2070,7 @@ fn view_returns_by_page_id_and_reopens_at_the_last_painted_jump() {
         let next = life.transport().scope().unwrap();
         let previous = (life.scope(), life.viewport());
         assert!(life.change_scope(next, top));
-        nav.switched(previous.0, previous.1, limits.normal, next);
+        nav.switched(previous.0, previous.1, limits.normal, next, Default::default());
         if let Some(view) = nav.restore.take() { assert!(life.set_viewport(limits.restore(view))); }
         assert!(!life.is_current());
         life.viewport()
@@ -2406,7 +2408,7 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         send(&mut life, Kind::Up, 42, false);
         assert!(life.pending().is_none() && !life.is_current());
         settle(&mut life);
-        assert_eq!(life.transport().take_page_edit_reply(), Some(Ok(vec![])));
+        assert_eq!(life.transport().take_page_edit_reply(), Some(Ok(Default::default())));
         let (tag, cut, _) = frame(&mut life);
         if whole { assert!(cut.is_empty()); } else { assert_eq!(cut.len(), 2); }
         assert!(erase_pixels(&mut life, &cut) == preview);

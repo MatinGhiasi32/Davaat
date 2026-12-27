@@ -45,8 +45,8 @@ pub trait DesktopPort: Port {
     fn try_page_edit(&mut self, _generation: u64, _edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
         Err(TryError::NotReady)
     }
-    /// A duplicate or paste returns its new IDs. Other successful gestures return an empty list.
-    fn take_page_edit_reply(&mut self) -> Option<Result<Vec<nightink::model::Id>, nightink::demo_bridge::Reject>> { None }
+    /// Only the matching durable Paste may carry a preflighted viewport alongside its IDs.
+    fn take_page_edit_reply(&mut self) -> Option<Result<nightink::demo_bridge::PageEditResult, nightink::demo_bridge::Reject>> { None }
 
     fn last_writing(&self, _generation: u64) -> Result<Option<(f32, f32)>, TryError> { Err(TryError::NotReady) }
     fn remember_on_close(&mut self, _scope: Scope, _view: Viewport) {}

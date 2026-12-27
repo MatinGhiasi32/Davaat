@@ -447,7 +447,8 @@ impl Panel<'_> {
         } else {
             let compact = self.band(&mut out);
             if geometry.strip { return out; }
-            let rows = if tools {self.tools_rows(compact,listed_section)} else {self.browser_rows(compact, listed_section)};
+            let rows = if tools { self.tools_rows(compact, listed_section, m.dpi()) }
+                else { self.browser_rows(compact, listed_section, m.dpi()) };
             if menu { menu_rows(rows) } else { rows }
         };
         let panel = geometry.panel;
@@ -497,7 +498,7 @@ impl Panel<'_> {
         out
     }
 
-    fn browser_rows(&self, compact: bool, listed_section: Option<Id>) -> Vec<Row> {
+    fn browser_rows(&self, compact: bool, listed_section: Option<Id>, dpi: u32) -> Vec<Row> {
         let controls_only = self.palette.is_none();
         let pageless = controls_only && self.unavailable.is_none();
         let collection = self.selected.filter(|row| row.kind != LibraryKind::Page);
@@ -586,13 +587,13 @@ impl Panel<'_> {
             }
             return rows;
         };
-        self.append_tools(&mut rows,compact,palette,collection);
+        self.append_tools(&mut rows,compact,palette,collection,dpi);
         rows
     }
 
     // Until the paper and pen columns land, More keeps the existing tools,
     // including the clipboard on a narrow client. No duplicate library menu.
-    fn tools_rows(&self,compact:bool,listed_section:Option<Id>)->Vec<Row> {
+    fn tools_rows(&self,compact:bool,listed_section:Option<Id>,dpi:u32)->Vec<Row> {
         let mut back=Row::new(BUTTON_H);
         back.put(8,232,"Back to pages",Some(Act::ReturnToPages));
         let mut edit=Row::new(BUTTON_H);
@@ -604,7 +605,7 @@ impl Panel<'_> {
             add.put(8,232,format!("New page in {section}"),Some(Act::NamedPage(id)));
             rows.push(add);
         }
-        self.append_tools(&mut rows,compact,self.palette.unwrap(),None);
+        self.append_tools(&mut rows,compact,self.palette.unwrap(),None,dpi);
         if let Some(p)=self.position {
             for (name,item) in [("Export section",&p.section),("Export notebook",&p.notebook)] {
                 if item.1.is_empty() {continue;}
@@ -616,7 +617,7 @@ impl Panel<'_> {
         rows
     }
 
-    fn append_tools(&self,rows:&mut Vec<Row>,compact:bool,palette:&PenPalette,collection:Option<&LibraryRow>){
+    fn append_tools(&self,rows:&mut Vec<Row>,compact:bool,palette:&PenPalette,collection:Option<&LibraryRow>,dpi:u32){
         let mut jumps = Row::new(BUTTON_H);
         jumps.divider = true;
         jumps.put(8, 58, "Top", Some(Act::Jump(Jump::Top)));
@@ -638,7 +639,12 @@ impl Panel<'_> {
             rows.push(export);
         }
         let mut paper = Row::new(BUTTON_H);
-        paper.put(8, 78, "Paper", Some(Act::History(History::CyclePaper)));
+        paper.put(8, 232, "Paper", Some(Act::History(History::CyclePaper)));
+        rows.push(paper);
+        let mut start = Row::new(BUTTON_H);
+        let label = if self.paper.start.right() { "Writing starts: Right" } else { "Writing starts: Left" };
+        start.put(8, 232, label, Some(Act::History(History::SwitchStart(dpi))));
+        rows.push(start);
         if self.paper.lines != Lines::Blank {
             let name = match self.paper.rule_spacing_pt() {
                 NARROW_SPACING_PT => "Narrow".into(),
@@ -646,9 +652,10 @@ impl Panel<'_> {
                 WIDE_SPACING_PT => "Wide".into(),
                 pt => format!("{pt:.2} pt"),
             };
-            paper.put(82, 232, format!("Spacing: {name}"), Some(Act::History(History::CycleSpacing)));
+            let mut spacing = Row::new(BUTTON_H);
+            spacing.put(8, 232, format!("Spacing: {name}"), Some(Act::History(History::CycleSpacing)));
+            rows.push(spacing);
         }
-        rows.push(paper);
         if compact {
             // No cycling through colours to reach a hidden slot: with a selection
             // each intermediate tap would otherwise commit a recolour.

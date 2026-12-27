@@ -13,7 +13,7 @@ use crate::demo_view::{ViewSample, Viewport};
 use crate::guide_paint::{clip_covers_canvas, copy_late_rows, GuideKey, GuidePaint, PaintRect};
 use crate::demo_ui::paint::{Damage, PanelPaint};
 use crate::demo_ui::interaction;
-use crate::view_navigation::{bookmark, Limits, Navigation, Point, TouchPhase};
+use crate::view_navigation::{Limits, Navigation, Point, TouchPhase};
 use crate::demo_lifecycle::{CopyDowns, PaintHit, Surface};
 use crate::demo_lifecycle::control_list::{action_status, ListReply};
 use nightink::demo_bridge::{LibraryResult, TryError};
@@ -101,6 +101,7 @@ struct Callbacks {
     chrome: RefCell<Option<Chrome>>,
     pictures: RefCell<Cache>,
     chrome_painted: PanelPaint,
+    paste_paint: crate::paint_receipt::PastePaint,
     controls_full_paint: Cell<Option<PaintTag>>,
     painted: Cell<Option<PaintTag>>,
     painting: Cell<bool>,
@@ -150,7 +151,6 @@ struct Shell<P: DesktopPort> {
     geometry: Option<Geometry>,
     client_size: (i32, i32),
     page_dpi: Metrics,
-    view_left: i32,
     canvas_refusal: Option<&'static str>,
     capture_fault: bool,
     raster: u64,
@@ -173,11 +173,13 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
     };
     let mut shell = Shell {
         life, dirty: true, scroll: 0.0, last_frame: None,
-        last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), view_left: 0, canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
+        last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
         navigation: Navigation::default(), copy_downs: CopyDowns::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
     };
     shell.navigation.timings = timings.take();
-    shell.navigation.restore = shell.life.transport().library_version().and_then(|v| v.resume);
+    if let Some(v) = shell.life.transport().library_version() {
+        shell.navigation.open(v.start, v.resume);
+    }
     let mut window = None;
     let result = catch_unwind(AssertUnwindSafe(|| {
         let hwnd = match open_window() {
@@ -253,6 +255,8 @@ impl<P: DesktopPort> Shell<P> {
             let probe = self.probe_presentation(hwnd);
             let signal = take_signals();
             self.life.pump_before(Before { close: signal.close, lost: signal.lost(), presented: None });
+            // A retrieved Down can be older than a newly available paint receipt.
+            if let Some(time) = CB.with(|cb| cb.paste_paint.take()) { self.life.retire_unrouted(time); }
             self.publish_pen_binding();
             self.geometry_signal(hwnd, &signal);
             self.withdraw_damaged_controls(hwnd, probe);
@@ -291,7 +295,12 @@ impl<P: DesktopPort> Shell<P> {
             let maintenance = self.last_drive.is_none_or(|t| t.elapsed() >= DRIVE_EVERY);
             self.life.pump_after(After { close: false, lost: false, maintenance });
             self.life.finish_eraser();
+            let prior = self.life.viewport();
             self.life.finish_lasso(self.pt_per_dip());
+            if self.life.viewport() != prior {
+                if let Some(generation) = self.life.desired() { CB.with(|cb| cb.paste_paint.arm(generation)); }
+                self.dirty = true;
+            }
             if self.life.take_clipboard_success() && self.browser.status.text() == crate::demo_lifecycle::NOTHING_TO_PASTE {
                 self.browser.status = Status::default();
                 self.dirty = true;
@@ -301,6 +310,11 @@ impl<P: DesktopPort> Shell<P> {
             if maintenance { self.last_drive = Some(Instant::now()); }
             self.release_capture(hwnd, false);
             if library_synced {
+                if let Some(point) = self.life.take_paste_point() {
+                    if let Some((_, limits)) = self.navigation_canvas() {
+                        self.navigation.reveal_paste(limits, self.life.viewport(), point);
+                    }
+                }
                 self.drive_navigation(hwnd);
                 self.finish_wheel_and_list(hwnd);
             } else { self.scroll = 0.0; }
@@ -320,7 +334,8 @@ impl<P: DesktopPort> Shell<P> {
             match self.life.close() {
                 Close::Clean => {
                     if let Some(scope) = self.life.scope() {
-                        let view = self.navigation.restore.unwrap_or_else(|| bookmark(Limits::uncovered(self.life.viewport(), self.view_left), self.page_dpi.page_scale()));
+                        let start = self.life.transport().library_version().map(|v| v.start).unwrap_or_default();
+                        let view = self.navigation.place(self.life.viewport(), self.page_dpi.page_scale(), start);
                         self.life.transport().remember_on_close(scope, view);
                     }
                     if unsafe { DestroyWindow(hwnd) }.is_ok() { return End::Clean; }
@@ -351,8 +366,7 @@ impl<P: DesktopPort> Shell<P> {
                 self.hide(hwnd);
                 return false;
             };
-            self.navigation.switched(previous.0, Limits::uncovered(previous.1, self.view_left), self.page_dpi.page_scale(), scope);
-            self.view_left = 0;
+            self.navigation.switched(previous.0, previous.1, self.page_dpi.page_scale(), scope, version.start);
             if let Some(geometry) = self.geometry { self.page_dpi = geometry.metrics; }
             self.canvas_refusal = None;
             if was_recovery {
@@ -360,6 +374,7 @@ impl<P: DesktopPort> Shell<P> {
                 self.geometry = None; // Fit the first writable page after controls-only recovery.
             }
         }
+        self.dirty |= self.navigation.start != version.start;
         if changed_scope || version.revision != self.browser.revision {
             if next.is_some() && !self.life.set_pen(version.palette.active_pen().clone()) { self.hide(hwnd); return false; }
             self.browser.follow(version, changed_scope);
@@ -487,7 +502,7 @@ impl<P: DesktopPort> Shell<P> {
                     if let Some((_, limits)) = self.navigation_canvas() {
                         let Ok(last) = self.life.transport().last_writing(hit.tag.generation) else { return };
                         let exact = self.life.viewport();
-                        self.navigation.set_target(limits.jump(exact, jump, last), exact);
+                        self.navigation.set_target(limits.page_jump(exact, jump, last, self.navigation.start), exact);
                     }
                 }
                 return;
@@ -1009,21 +1024,21 @@ impl<P: DesktopPort> Shell<P> {
         }
         // Refresh runs after geometry loss has cancelled a live contact. For recovery (no active
         // page) or closing, retry applying the base DPI when the lifecycle next allows a view.
-        if (resized || self.page_dpi != dpi || self.view_left != geometry.canvas.x || self.navigation.restore.is_some()) && self.life.scope().is_some() {
+        let start = self.life.transport().library_version().map(|v| v.start).unwrap_or_default();
+        if self.life.scope().is_some() && (resized || self.page_dpi != dpi || self.navigation.restore.is_some()
+            || self.navigation.view_left != geometry.canvas.x || self.navigation.start != start
+            || self.navigation.canvas_width != f64::from(geometry.canvas.w))
+        {
             let old = self.life.viewport();
             let scale = dpi.rescale_page(self.page_dpi, old.scale());
             let limits = Limits::new(geometry.canvas.w, geometry.canvas.h, self.normal_scale).with_shelf(geometry.canvas.x);
-            let viewport = match self.navigation.restore {
-                Some(saved) => limits.restore(saved),
-                None if self.view_left != geometry.canvas.x && dpi == self.page_dpi => limits.reframe(old, self.view_left),
-                None => limits.bound(scale, Limits::uncovered(old, self.view_left).scroll_x_pt()
-                    + f64::from(geometry.canvas.x) / scale, old.scroll_y_pt()),
-            };
-            if self.life.set_viewport(viewport) {
+            let viewport = self.navigation.reflow(limits, old, scale, start);
+            if self.life.apply_layout(viewport, geometry.canvas.w as u32, geometry.canvas.h as u32) {
                 self.page_dpi = dpi;
-                self.view_left = geometry.canvas.x;
-                self.navigation.restore = None;
-            } else if self.view_left != geometry.canvas.x {
+                if let Some(message) = self.navigation.applied(limits, start) {
+                    self.browser.status = Status::Info(message);
+                }
+            } else if self.navigation.view_left != geometry.canvas.x {
                 self.dirty = true;
                 return;
             }
@@ -1442,6 +1457,9 @@ fn paint(hwnd: HWND) {
             }
             if let Some(key) = authoritative.and_then(|f| f.guide_key) { cb.guides.painted(key); }
             cb.painted.set(Some(tag));
+            if controls.is_none() {
+                cb.paste_paint.painted(tag, || unsafe { windows::Win32::System::SystemInformation::GetTickCount() });
+            }
         } else if controls.is_some() {
             cb.paint_failed.set(true);
         } else if authoritative.is_some_and(|f| cb.chrome_painted.request_retry(f.tag)) {

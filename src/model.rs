@@ -4,6 +4,9 @@ use crate::defaults;
 use crate::ink::{radius, Sample, Stroke};
 use std::sync::Arc;
 
+mod writing;
+pub use writing::WritingStart;
+
 pub type Id = i64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,6 +153,7 @@ pub enum Lines {
 /// How a page looks, as far as this version can tell.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
+    pub start: WritingStart,
     pub paper: [u8; 3],
     pub lines: Lines,
     pub spacing: f32,
@@ -161,6 +165,7 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Self {
         Look {
+            start: WritingStart::LEFT,
             paper: defaults::PAGE,
             lines: Lines::Ruled,
             spacing: defaults::RULE_SPACING_PT,
@@ -252,7 +257,7 @@ impl Size {
 }
 
 /// Keys about what is on a page, which no other page and no default may get.
-const FOR_ONE_PAGE: [&str; 2] = ["breaks", "keep"];
+const FOR_ONE_PAGE: [&str; 3] = ["breaks", "keep", "edge"];
 const MAX_BREAKS: usize = 1000;
 /// In all groups of a page together.
 const MAX_KEPT: usize = 10_000;
@@ -289,6 +294,7 @@ impl PageStyle {
         for (key, value) in s.split(';').filter_map(|part| part.split_once('=')) {
             p.look.read(key, value);
         }
+        p.look.start = WritingStart::read(s).unwrap_or_default();
         for (key, value) in Look::default().known() {
             if s.split(';').all(|part| key_of(part) != key) {
                 p.put(key, Some(&value));
@@ -431,7 +437,14 @@ impl PageStyle {
     pub fn for_new_page(&self) -> PageStyle {
         let known = self.look.known();
         let parts: Vec<&str> = self.text.split(';').filter(|p| key_of(p) == "size" || known.iter().any(|k| k.0 == key_of(p))).collect();
-        PageStyle { text: parts.join(";"), look: self.look }
+        let mut next = PageStyle { text: parts.join(";"), look: self.look };
+        next.look.start = WritingStart::LEFT;
+        if self.look.start.right() {
+            next.set_start(WritingStart::RIGHT);
+        } else if self.values("dir").any(|d| d == "ltr") {
+            next.set_start(WritingStart::LEFT);
+        }
+        next
     }
 }
 
@@ -762,7 +775,7 @@ mod tests {
         s.set_paper([1, 2, 3]);
         s.set_line_color([4, 5, 6]);
         s.set_margin_color([7, 8, 9]);
-        let look = Look { paper: [1, 2, 3], lines: Lines::Grid, spacing: 14.17, line_color: [4, 5, 6], margin: false, margin_color: [7, 8, 9] };
+        let look = Look { start: WritingStart::LEFT, paper: [1, 2, 3], lines: Lines::Grid, spacing: 14.17, line_color: [4, 5, 6], margin: false, margin_color: [7, 8, 9] };
         assert_eq!((s.look(), s.encode().split(';').count()), (&look, 6));
         assert_eq!(PageStyle::decode(&s.encode()), s);
         let odd = PageStyle::decode("future=1;spacing=junk");

@@ -548,6 +548,7 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
             ExportMode::A4 => (a4_w, a4_h),
             ExportMode::Continuous => points(page.size),
         };
+        let (sheet_left, sheet_right) = page.look.start.sheet(nominal_w);
         let first = out.sheets.len();
         let span_top = page.protected.first().map_or(0.0, |b| 0.0f64.min(b.y0));
         let end_of_ink = page.protected.last().map_or(span_top, |b| b.y1);
@@ -565,8 +566,8 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
                 }
             }
             ExportMode::Continuous => {
-                let left = page.protected.iter().fold(0.0f64, |x, b| x.min(b.x0));
-                let right = page.protected.iter().fold(nominal_w, |x, b| x.max(b.x1));
+                let left = page.protected.iter().fold(sheet_left, |x, b| x.min(b.x0));
+                let right = page.protected.iter().fold(sheet_right, |x, b| x.max(b.x1));
                 // Protected spans include images and the full stroke radii. Keep a blank
                 // page at its paper size; otherwise leave half an inch below the last mark.
                 let bottom = if page.protected.is_empty() { nominal_h } else { end_of_ink + 36.0 };
@@ -621,7 +622,7 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
         }
         out.pages.push(LogicalPage {
             page_id: page.id,
-            right_edge_pt: nominal_w,
+            right_edge_pt: sheet_right,
             sheet_range: first..past,
         });
     }
@@ -674,7 +675,8 @@ fn paginate(
     let blocks = &page.protected;
     let mut i = 0;
     let mut hint_index = 0;
-    let oversized = |b: Bounds| b.y1 - b.y0 > h || b.x0 < 0.0 || b.x1 > w;
+    let (sheet_left, sheet_right) = page.look.start.sheet(w);
+    let oversized = |b: Bounds| b.y1 - b.y0 > h || b.x0 < sheet_left || b.x1 > sheet_right;
     loop {
         let nominal = top + h;
         let mut bottom = nominal;
@@ -703,7 +705,7 @@ fn paginate(
         while hints.get(hint_index).is_some_and(|&y| y <= top) {
             hint_index += 1;
         }
-        let (mut left, mut right, mut source_top, mut scale) = (0.0_f64, w, top, 1.0_f64);
+        let (mut left, mut right, mut source_top, mut scale) = (sheet_left, sheet_right, top, 1.0_f64);
         // An existing safe hint in the current interval also governs a final sheet with no
         // subsequent writing yet; appending non-intersecting ink must not activate it retroactively.
         if let Some(y) = hints.get(hint_index).copied().filter(|&y| y <= bottom) {

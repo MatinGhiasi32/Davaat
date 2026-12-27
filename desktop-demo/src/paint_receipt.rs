@@ -28,3 +28,24 @@ pub(crate) struct Provisional {
     pub tag: PaintTag,
     pub previously_shown: Option<u64>,
 }
+
+/// Fence a queued Down that predates the first successful paint of a pasted view.
+/// A retry or later resize can supersede the requested generation, never an old front.
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+#[derive(Default)]
+pub(crate) struct PastePaint {
+    waiting: std::cell::Cell<Option<u64>>,
+    painted_at: std::cell::Cell<Option<u32>>,
+}
+
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+impl PastePaint {
+    pub(crate) fn arm(&self, generation: u64) { self.waiting.set(Some(generation)); }
+    pub(crate) fn painted(&self, tag: PaintTag, clock: impl FnOnce() -> u32) {
+        if self.waiting.get().is_some_and(|generation| tag.generation >= generation) {
+            self.waiting.set(None);
+            self.painted_at.set(Some(clock()));
+        }
+    }
+    pub(crate) fn take(&self) -> Option<u32> { self.painted_at.take() }
+}

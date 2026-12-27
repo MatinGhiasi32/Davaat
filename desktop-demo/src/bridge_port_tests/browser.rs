@@ -54,12 +54,14 @@ impl<'a> Desk<'a> {
     }
     fn current_scene(&mut self) -> Chrome {
         let g = self.browser.geometry(Metrics::new(96), self.width, 880, false).unwrap();
-        let palette = self.life.transport().library_version().unwrap().palette.clone();
+        let version = self.life.transport().library_version().unwrap();
+        let paper = Look { start: version.start, ..Look::default() };
+        let palette = version.palette.clone();
         self.browser.scene(
             g,
             Default::default(),
             Some(&palette),
-            Look::default(),
+            paper,
             self.life.eraser,
             self.life.lasso,
             self.life.selection.as_ref().map(|s| s.ids.as_slice()),

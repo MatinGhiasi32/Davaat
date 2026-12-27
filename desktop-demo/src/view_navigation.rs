@@ -1,6 +1,8 @@
 //! Portable page navigation. Coordinates are physical canvas pixels, not screen pixels.
 //! No touch routed here can produce an ink packet; the panel gets only a qualified tap.
 
+mod writing;
+
 use crate::demo_lifecycle::{PaintHit, Scope, DEMO_COORD_PT};
 use std::time::{Duration, Instant};
 
@@ -51,11 +53,12 @@ pub(crate) struct Limits {
     pub normal: f64,
     pub slop: f64,
     shelf: f64,
+    right: bool,
 }
 impl Limits {
     pub(crate) fn new(width: i32, height: i32, normal: f64) -> Self {
         Self { width: f64::from(width), height: f64::from(height), normal,
-            shelf: 0.0, slop: (normal * 4.0).clamp(4.0, 20.0) }
+            shelf: 0.0, right: false, slop: (normal * 4.0).clamp(4.0, 20.0) }
     }
 
     pub(crate) fn with_shelf(mut self, width: i32) -> Self {
@@ -84,8 +87,11 @@ impl Limits {
     pub(crate) fn bound(self, scale: f64, x: f64, y: f64) -> Viewport {
         let scale = self.scale(scale);
         let page_width = PAGE_WIDTH_PT.max((self.width + self.shelf) / self.normal);
-        let min_x = self.shelf / scale;
-        let max_x = (page_width - self.width / scale).max(min_x);
+        // The covered width remains available even when zoomed farther out
+        // than the paper. Only a left bookmark must exclude it at the low end.
+        let covered = self.shelf / scale;
+        let min_x = if self.right { 0. } else { covered };
+        let max_x = (page_width - self.width / scale).max(covered);
         let max_y = (f64::from(DEMO_COORD_PT) - self.height / scale).max(0.0);
         Viewport::with_offset(scale, x.clamp(min_x, max_x), y.clamp(0.0, max_y)).expect("bounded view")
     }
@@ -220,6 +226,9 @@ impl NavTimings {
 pub(crate) struct Navigation {
     pages: std::collections::HashMap<u64, Viewport>,
     pub restore: Option<Viewport>,
+    pub start: nightink::model::WritingStart,
+    pub canvas_width: f64,
+    pub view_left: i32,
     fingers: [Option<Finger>; 2],
     tap: Option<Tap>,
     moved: bool,
@@ -235,9 +244,12 @@ pub(crate) struct Navigation {
 
 impl Navigation {
     /// Called only after change_scope succeeds. Activation changes, page ID does not.
-    pub(crate) fn switched(&mut self, old: Option<Scope>, view: Viewport, normal: f64, next: Scope) {
-        if let Some(old) = old { self.pages.insert(old.page, bookmark(view, normal)); }
-        self.restore = self.pages.remove(&next.page);
+    pub(crate) fn switched(&mut self, old: Option<Scope>, view: Viewport, normal: f64, next: Scope,
+        start: nightink::model::WritingStart,
+    ) {
+        if let Some(old) = old { self.pages.insert(old.page, self.place(view, normal, self.start)); }
+        let saved = self.pages.remove(&next.page);
+        self.open(start, saved);
     }
 
     pub(crate) fn active(&self) -> bool { self.fingers[0].is_some() || self.fingers[1].is_some() }

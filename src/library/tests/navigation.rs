@@ -24,6 +24,7 @@ fn section_taps_remember_only_this_session_and_fall_back_to_the_first_live_page(
         position: library.page_position(c),
         palette: PenPalette::default(),
         resume: None,
+        start: Default::default(),
         whole_eraser: true,
     };
     assert!(lists.follow(&version));

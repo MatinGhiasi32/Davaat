@@ -22,7 +22,7 @@ use crate::demo_presets::PenPalette;
 use crate::ink::{radius, Stroke};
 use crate::image_asset::{Picture, PlacedImage};
 use crate::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryReceipt, LibrarySnapshot, Placement};
-use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Lines, Look, Rect};
+use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Lines, Look, Rect, WritingStart};
 use crate::page_edit::PageEdit;
 use crate::page::{band_of, bands_for, Page, PaperChoice, TALL_BAND};
 use crate::sqlite;
@@ -36,6 +36,23 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+mod paste_view;
+
+/// The IDs and optional reveal are one result, owned by a single matching history reply.
+#[derive(Debug, Default, PartialEq)]
+pub struct PageEditResult {
+    pub ids: Vec<Id>,
+    pub reveal: Option<PasteLanding>,
+}
+
+/// Only this exact submitted canvas was preflighted for the checked view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PasteLanding {
+    pub submitted: ViewSpec,
+    pub point: (f32, f32),
+    pub checked: Viewport,
+}
 
 pub const MAX_VISIBLE_STROKES: usize = 8192;
 pub const MAX_VISIBLE_SAMPLES: usize = 524_288; // 64 samples per stroke at the stroke ceiling
@@ -79,6 +96,8 @@ pub enum Direction {
     Redo,
     CyclePaper,
     CycleSpacing,
+    /// Effective DPI of the painted canvas (not the current zoom).
+    SwitchStart(u32),
     SetPaper(PaperChoice),
     Paste,
     PageEdit,
@@ -309,6 +328,8 @@ pub struct LibraryVersion {
     pub position: Option<crate::library::PagePosition>,
     /// Opening page only; scale here is a zoom ratio, independent of the screen DPI.
     pub resume: Option<Viewport>,
+    /// Available before the first frame; refreshed on an accepted paper edit or replay.
+    pub start: WritingStart,
     pub whole_eraser: bool,
 }
 
@@ -505,7 +526,7 @@ enum ResultBody {
     Reserve(Result<Reservation, Reject>),
     Discard(Result<(), Reject>),
     Adopt(SavePhase),
-    History(Result<bool, Reject>, Vec<Id>),
+    History(Result<bool, Reject>, PageEditResult, WritingStart),
     Status(Status),
     Library(LibraryUpdate),
     Backup(BackupOutcome),
@@ -566,7 +587,7 @@ pub struct Bridge {
     view: Option<DemoView>,
     contact: Option<FrontContact>,
     history: Option<HistoryKey>,
-    duplicate_ids: Vec<Id>,
+    page_edit_result: PageEditResult,
 }
 
 /// Start off the event thread. Only the spawned owner opens or calls the editor. The path is not a
@@ -621,7 +642,7 @@ fn launch_with(
             view: None,
             contact: None,
             history: None,
-            duplicate_ids: vec![],
+            page_edit_result: PageEditResult::default(),
         },
         Supervisor(owner),
     ))
@@ -1028,7 +1049,8 @@ impl Bridge {
     }
 
     /// In input order, after the matching durable history receipt and before another edit.
-    pub fn take_duplicate_ids(&mut self) -> Vec<Id> { std::mem::take(&mut self.duplicate_ids) }
+    pub fn take_duplicate_ids(&mut self) -> Vec<Id> { self.take_page_edit_result().ids }
+    pub fn take_page_edit_result(&mut self) -> PageEditResult { std::mem::take(&mut self.page_edit_result) }
 
     fn send_history(&mut self, direction: Direction, now: i64, payload: Option<Payload>) -> Result<HistoryKey, TryError> {
         self.ready()?;
@@ -1047,7 +1069,7 @@ impl Bridge {
         if direction == Direction::Paste && !matches!(payload, Some(Payload::Paste(_))) { return Err(TryError::WrongPhase); }
         if direction == Direction::PageEdit && !matches!(payload, Some(Payload::PageEdit(..))) { return Err(TryError::WrongPhase); }
         self.send_with(Kind::History(key), payload, now)?;
-        self.duplicate_ids.clear();
+        self.page_edit_result = PageEditResult::default();
         self.history = Some(key);
         self.invalidate_view();
         Ok(key)
@@ -1199,8 +1221,14 @@ impl Bridge {
                 };
                 Update::Ink(InkReceipt { key, phase })
             }
-            (Kind::History(key), ResultBody::History(result, ids)) if self.history == Some(key) => {
-                self.duplicate_ids = ids;
+            (Kind::History(key), ResultBody::History(result, edit, start)) if self.history == Some(key) => {
+                if let Some(version) = &mut self.library {
+                    if result == Ok(true) && version.start != start {
+                        version.start = start;
+                        version.resume = None;
+                    }
+                }
+                self.page_edit_result = edit;
                 if result != Ok(true) {
                     self.history = None;
                 }
@@ -1741,7 +1769,9 @@ fn owner_loop(
                 if !live.library_uncertain && live.lease.as_ref().is_none_or(|l| l.state == LeaseState::Adopted) {
                     if let Some(Payload::Preferences(prefs)) = payload {
                         if let Some((scope, view)) = prefs.view.filter(|(scope, _)| live.same_scope(*scope)) {
-                            live.editor.remember_view(format!("{}:{}:{}:{}", scope.page,
+                            // A right-side bookmark must not be read as a left origin by older builds.
+                            let marker = if live.writing_start().right() { ":r" } else { "" };
+                            live.editor.remember_view(format!("{}:{}:{}:{}{marker}", scope.page,
                                 view.scale(), view.scroll_x_pt(), view.scroll_y_pt()));
                         }
                         if let Some(whole) = prefs.whole_eraser { live.editor.remember_eraser(whole); }
@@ -1779,17 +1809,18 @@ fn owner_loop(
             Kind::Discard(key) => ResultBody::Discard(live.discard(key)),
             Kind::Adopt(key) => ResultBody::Adopt(live.adopt(key, now)),
             Kind::History(key) => {
-                let (result, ids) = match payload {
-                    None => (live.history(key, now, None), vec![]),
-                    Some(Payload::HistoryAdmission(admit)) => (live.history(key, now, Some(admit)), vec![]),
-                    Some(Payload::Paste(picture)) => (live.paste(key, now, picture), vec![]),
-                    Some(Payload::PageEdit(edit, admit)) => match live.page_edit(key, now, edit, admit) {
-                        Ok((applied, ids)) => (Ok(applied), ids),
-                        Err(e) => (Err(e), vec![]),
-                    },
+                let mut edit_result = PageEditResult::default();
+                let result = match payload {
+                    None => live.history(key, now, None),
+                    Some(Payload::HistoryAdmission(admit)) => live.history(key, now, Some(admit)),
+                    Some(Payload::Paste(picture)) => live.paste(key, now, picture),
+                    Some(Payload::PageEdit(edit, admit)) => live.page_edit(key, now, edit, admit).map(|(applied, reply)| {
+                        edit_result = reply;
+                        applied
+                    }),
                     _ => return Stop { cause: ExitCause::Protocol, request: None, now },
                 };
-                ResultBody::History(result, ids)
+                ResultBody::History(result, edit_result, live.writing_start())
             }
             Kind::Library(key) => {
                 if key.id != request.serial { return Stop { cause: ExitCause::Protocol, request: None, now }; }
@@ -1846,10 +1877,17 @@ fn owner_loop(
 fn root_library_query() -> LibraryQuery { LibraryQuery::Children { parent: None, offset: 0, limit: 1 } }
 
 impl Live {
+    fn writing_start(&self) -> WritingStart {
+        self.editor.paper().map(|p| p.look().start).unwrap_or_default()
+    }
+
     fn library_version(&self) -> LibraryVersion {
-        let resume = self.scope.page.filter(|_| self.scope.activation == 1)
-            .and_then(|id| decode_view(self.editor.saved_view()?, id));
-        LibraryVersion { scope: self.scope, revision: self.revision, palette: self.palette.clone(),
+        let start = self.writing_start();
+        let resume = self.scope.page.filter(|_| self.scope.activation == 1).and_then(|id| {
+            let saved = self.editor.saved_view()?;
+            decode_view(if start.right() { saved.strip_suffix(":r")? } else { saved }, id)
+        });
+        LibraryVersion { start, scope: self.scope, revision: self.revision, palette: self.palette.clone(),
             position: self.editor.page_position(), resume, whole_eraser: self.editor.whole_eraser() }
     }
 
@@ -2110,22 +2148,34 @@ impl Live {
         let spec = key.frame.spec;
         let a = spec.viewport.to_page(0.0, 0.0).map_err(|_| Reject::HistoryNotDrawable)?;
         let b = spec.viewport.to_page(spec.width.into(), spec.height.into()).map_err(|_| Reject::HistoryNotDrawable)?;
-        let applied = self.editor.paste(picture, Rect::new(a, b), now).map_err(Reject::Editor)?;
+        let applied = self.editor.paste(picture, Rect::new(a, b), spec.viewport.scale(), now).map_err(Reject::Editor)?;
         self.lease = None;
         self.history = applied.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
         Ok(applied)
     }
     fn page_edit(&mut self, key: HistoryKey, now: i64, edit: PageEdit, admit: fn(&Frame) -> bool)
-        -> Result<(bool, Vec<Id>), Reject>
+        -> Result<(bool, PageEditResult), Reject>
     {
         self.begin_history(key, now)?;
         let paper = *self.editor.paper().ok_or(Reject::Stale)?.look();
-        let result = self.editor.page_edit(edit, now, |preview| {
-            query_indexed_frame(preview, paper, key.frame, &ItemDelta::new()).is_ok_and(|f| admit(&f))
+        let paste = matches!(edit, PageEdit::Paste { .. });
+        let mut reveal = None;
+        let (applied, ids) = self.editor.page_edit_with_ids(edit, now, |preview, copies| {
+            let fits = |tag| query_indexed_frame(preview, paper, tag, &ItemDelta::new()).is_ok_and(|f| admit(&f));
+            if !fits(key.frame) { return false; }
+            if paste {
+                reveal = paste_view::reveal(preview, copies, key.frame.spec, paper.start);
+                if let Some(PasteLanding { checked: viewport, .. }) = reveal {
+                    // Price the full target, including unrelated ink there, before either write.
+                    let spec = ViewSpec { viewport, ..key.frame.spec };
+                    return fits(FrameTag { spec, ..key.frame });
+                }
+            }
+            true
         }).map_err(|e| if e == EditError::InvalidInk { Reject::HistoryNotDrawable } else { Reject::Editor(e) })?;
         self.lease = None;
-        self.history = result.0.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
-        Ok(result)
+        self.history = applied.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
+        Ok((applied, PageEditResult { ids, reveal }))
     }
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         self.begin_history(key, now)?;
@@ -2136,6 +2186,23 @@ impl Live {
                 frame.paper = choice.preview(frame.paper);
                 if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
                 self.editor.set_paper(choice, now)
+            }
+            Direction::SwitchStart(dpi) => {
+                let check = admit.ok_or(Reject::Protocol)?;
+                if dpi == 0 { return Err(Reject::Protocol); }
+                let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                // The visible frame misses offscreen marks; Page::extent also remembers erasures.
+                let page = self.editor.loaded_current_page().ok_or(Reject::Stale)?;
+                let ink = page.items.values().filter_map(|item| match &item.body {
+                    crate::model::Body::Image { rect, .. } => Some(*rect),
+                    crate::model::Body::Ink(s) if !s.samples.is_empty() => Some(item.bounds),
+                    _ => None,
+                }).reduce(|a, b| a.union(&b)).map(|r| (f64::from(r.x0), f64::from(r.x1)));
+                let width = f64::from(key.frame.spec.width) / (f64::from(dpi) / 72.0);
+                let start = frame.paper.start.switched(width, ink);
+                frame.paper.start = start;
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.change_paper(now, |style| style.set_start(start))
             }
             Direction::CyclePaper => {
                 // A new edit, not a replay of whatever is on the redo stack.

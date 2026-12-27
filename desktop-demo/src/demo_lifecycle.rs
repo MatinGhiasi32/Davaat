@@ -18,6 +18,13 @@ pub(crate) enum SelectionAction { Copy(u32), Remember(u32), Cut(u32), Delete, Re
 #[derive(Clone, Copy)]
 struct Clipboard { sequence: u32, bounds: Rect, has_picture: bool }
 
+// A deliberate move cancels this; layout reflow alone keeps the landing eligible.
+struct PasteFollow {
+    scope: Scope,
+    size: Option<(u32, u32)>,
+    point: Option<(f32, f32)>,
+}
+
 enum AfterEdit {
     Clear,
     Recolor,
@@ -46,7 +53,7 @@ pub struct Token { pub scope: Scope, pub serial: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket { pub token: Token, pub attempt: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum History { Undo, Redo, CyclePaper, CycleSpacing, SetPaper(nightink::page::PaperChoice) }
+pub enum History { Undo, Redo, CyclePaper, CycleSpacing, SwitchStart(u32), SetPaper(nightink::page::PaperChoice) }
 
 #[derive(Debug, PartialEq)]
 pub enum Edit { Ink(Stroke), History(History), Paste(std::sync::Arc<nightink::image_asset::Picture>) }
@@ -302,6 +309,7 @@ pub struct Life<P: Port> {
     clipboard: Option<Clipboard>,
     clipboard_succeeded: bool,
     after_edit: AfterEdit,
+    paste_follow: Option<PasteFollow>,
     /// Queue-clock high water for future starts, not validation of a currently bound packet.
     /// A tie cannot start another contact, including after a queue-only orphan observation.
     fence: Option<u32>,
@@ -348,6 +356,7 @@ impl<P: Port> Life<P> {
             port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
             eraser, eraser_trail: None,
             lasso: Lasso::default(), selection: None, lasso_lift: None, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
+            paste_follow: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
             closing: false, loss: None, lost_strokes: 0, incomplete_cancelled: false,
@@ -540,10 +549,24 @@ impl<P: Port> Life<P> {
         if self.wanted == Some(generation) { self.shown = Some(generation); }
     }
     pub fn resize_or_presentation_lost(&mut self) {
+        // A resize signal can precede both the Paste reply and the new layout.
+        if let Some(follow) = &mut self.paste_follow { follow.size = None; }
         self.lose_contact();
         self.invalidate();
     }
     pub fn set_viewport(&mut self, viewport: Viewport) -> bool {
+        if !self.install_viewport(viewport) { return false; }
+        self.paste_follow = None;
+        true
+    }
+
+    pub(crate) fn apply_layout(&mut self, viewport: Viewport, width: u32, height: u32) -> bool {
+        if viewport != self.viewport() && !self.install_viewport(viewport) { return false; }
+        if let Some(follow) = &mut self.paste_follow { follow.size = Some((width, height)); }
+        true
+    }
+
+    fn install_viewport(&mut self, viewport: Viewport) -> bool {
         if self.scope.is_none() || self.closing || !self.waiting.is_empty() || self.view.set_viewport(viewport).is_err() { return false; }
         self.invalidate();
         true
@@ -1417,8 +1440,9 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         if self.dispatching { return; }
         if let Some(result) = self.port.take_page_edit_reply() {
             let effect = std::mem::replace(&mut self.after_edit, AfterEdit::Clear);
+            let follow = self.paste_follow.take();
             // No clipboard or selection change on a refused save.
-            if let Ok(ids) = result {
+            if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal }) = result {
                 self.clipboard_succeeded |= matches!(effect, AfterEdit::Remember(_) | AfterEdit::Cut(_) | AfterEdit::SelectCopies(..));
                 match effect {
                     AfterEdit::Remember(clip) => self.clipboard = Some(clip),
@@ -1427,6 +1451,17 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                         self.notice = Notice::Cut;
                     }
                     AfterEdit::SelectCopies(clip, by) => {
+                        if let (Some(mut follow), Some(landing)) = (follow, reveal) {
+                            if self.scope != Some(follow.scope) { return; }
+                            let spec = landing.submitted;
+                            if follow.size == Some((spec.width, spec.height)) && self.viewport() == spec.viewport {
+                                self.set_viewport(landing.checked);
+                            } else {
+                                // The write is complete. Wait for the resized base, then navigate once.
+                                follow.point = Some(landing.point);
+                                self.paste_follow = Some(follow);
+                            }
+                        }
                         self.clipboard = Some(clip);
                         self.selection = Some(Selection { ids, bounds: by.rect(clip.bounds), has_picture: clip.has_picture });
                     }
@@ -1500,8 +1535,24 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         self.submit_page_edit(PageEdit::Paste { dx: by.dx, dy: by.dy }, AfterEdit::SelectCopies(clip, by));
     }
 
+    pub(crate) fn take_paste_point(&mut self) -> Option<(f32, f32)> {
+        let point = self.paste_follow.as_ref()?.point?;
+        // The shelf may still be reading against this very paint. Leave the point
+        // pending until the owner is free, but let a new contact supersede it.
+        if !self.is_current() || (self.contact.is_none() && self.port.owner_needs_settlement()) { return None; }
+        let follow = self.paste_follow.take()?;
+        (self.scope == Some(follow.scope) && self.navigation_generation().is_some()).then_some(point)
+    }
+
     fn submit_page_edit(&mut self, edit: PageEdit, effect: AfterEdit) {
+        // The presented basis is still available here; try_page_edit retires it.
+        let follow = if matches!(edit, PageEdit::Paste { .. }) {
+            self.port.ink_basis().map(|basis| PasteFollow {
+                scope: basis.scope, size: Some((basis.view.width, basis.view.height)), point: None,
+            })
+        } else { None };
         self.notice = if self.idle_for_library() && self.wanted.is_some_and(|g| self.port.try_page_edit(g, edit).is_ok()) {
+            self.paste_follow = follow;
             self.after_edit = effect;
             self.invalidate();
             Notice::Idle

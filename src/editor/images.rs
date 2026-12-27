@@ -41,12 +41,24 @@ pub(super) fn touches_picture(edit: &Edit) -> bool {
 }
 
 impl Editor {
-    pub(crate) fn paste(&mut self, picture: Arc<Picture>, view: Rect, now: i64) -> Result<bool, EditError> {
+    pub(crate) fn paste(&mut self, picture: Arc<Picture>, view: Rect, scale: f64, now: i64) -> Result<bool, EditError> {
         self.advance(now);
         if !self.submitted.is_empty() { self.flush(now); }
         self.allow_edit()?;
-        let width = self.paper().ok_or(EditError::NoPage)?.size().points().0;
-        let rect = picture.fit(view, width).ok_or(EditError::PictureLimit)?;
+        let paper = self.paper().ok_or(EditError::NoPage)?;
+        let width = paper.size().points().0;
+        let start = paper.look().start;
+        // Keep the original 0..width placement for left pages, even with a custom margin.
+        let sheet = if start.right() {
+            let edge = start.edge() as f32;
+            (edge - width, edge)
+        } else { (0., width) };
+        let mut rect = picture.fit(view, sheet).ok_or(EditError::PictureLimit)?;
+        // A sliver of the right sheet can fit mathematically but cover no pixel centre.
+        // Preserve the exact historic placement on left pages, including narrow slivers.
+        if start.right() && f64::from(rect.w().min(rect.h())) * scale < 1. {
+            rect = picture.fit(view, (0., crate::defaults::PAGE_WIDTH_PT as f32)).ok_or(EditError::PictureLimit)?;
+        }
         let page = self.page.as_mut().ok_or(EditError::NoPage)?;
         trim(page);
         if count(page) >= PAGE_IMAGES || picture.pixels().len() > remaining(page) {

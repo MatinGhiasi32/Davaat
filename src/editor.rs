@@ -604,7 +604,7 @@ impl Editor {
         self.change_paper(now, |style| style.set_spacing(spacing))
     }
 
-    fn change_paper(&mut self, now: i64, change: impl FnOnce(&mut PageStyle)) -> Result<bool, EditError> {
+    pub(crate) fn change_paper(&mut self, now: i64, change: impl FnOnce(&mut PageStyle)) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
         let id = self.page_id().ok_or(EditError::NoPage)?;
@@ -621,6 +621,12 @@ impl Editor {
     pub fn page_edit(&mut self, action: crate::page_edit::PageEdit, now: i64, admit: impl FnOnce(&Page) -> bool)
         -> Result<(bool, Vec<Id>), EditError>
     {
+        self.page_edit_with_ids(action, now, |page, _| admit(page))
+    }
+
+    pub(crate) fn page_edit_with_ids(&mut self, action: crate::page_edit::PageEdit, now: i64,
+        admit: impl FnOnce(&Page, &[Id]) -> bool,
+    ) -> Result<(bool, Vec<Id>), EditError> {
         self.advance(now);
         // Finish saving an earlier change (such as a new paper style) instead of refusing this one.
         if !self.submitted.is_empty() { self.flush(now); }
@@ -697,7 +703,7 @@ impl Editor {
                 }
             }
         }
-        if !admit(&preview) { return Err(EditError::InvalidInk); }
+        if !admit(&preview, &copies) { return Err(EditError::InvalidInk); }
         if pictures {
             self.commit_picture(&edit, ops)?;
             if pasting { self.page.as_mut().unwrap().pictures = preview.pictures; }
@@ -1410,7 +1416,7 @@ mod tests {
                 let id = ids[random() % ids.len()];
                 match op {
                     3 => {
-                        editor.paste(picture.clone(), view, now).unwrap();
+                        editor.paste(picture.clone(), view, 1., now).unwrap();
                         assert_eq!(editor.loaded_current_page().unwrap().items.values().map(|i| i.z).max(), Some(z));
                     }
                     4 => { editor.page_edit(Delete { ids: vec![ids.pop().unwrap()] }, now, |_| true).unwrap(); }

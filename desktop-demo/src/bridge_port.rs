@@ -65,7 +65,7 @@ pub struct BridgePort {
     work: Work,
     history_offer: Option<(Token, FrameTag)>,
     library_reply: Option<LibraryUpdate>,
-    page_edit_reply: Option<Result<Vec<nightink::model::Id>, Reject>>,
+    page_edit_reply: Option<Result<nightink::demo_bridge::PageEditResult, Reject>>,
     failed: bool,
     save_warning: Option<&'static str>,
     #[cfg(test)]
@@ -211,14 +211,14 @@ impl BridgePort {
                     Err(Reject::HistoryNotDrawable) => Some("Page edit exceeds drawing limits; nothing changed"),
                     Err(_) => Some("Could not apply page edit; nothing changed"),
                 };
-                self.page_edit_reply = Some(result.map(|_| vec![]));
+                self.page_edit_reply = Some(result.map(|_| Default::default()));
                 self.work = Work::Idle;
                 Some(Ack::FrameRetired)
             }
             (Work::PageEdit { key, adopted: true }, Update::Status(s)) => {
                 match s.history.filter(|h| h.key == key).map(|h| h.phase) {
                     Some(SavePhase::Durable) => {
-                        self.page_edit_reply = Some(Ok(self.bridge.take_duplicate_ids()));
+                        self.page_edit_reply = Some(Ok(self.bridge.take_page_edit_result()));
                         self.save_warning = None;
                         self.work = Work::Idle;
                         Some(Ack::FrameRetired)
@@ -390,13 +390,17 @@ impl BridgePort {
                         Some(Ack::NoChange(ticket))
                     }
                     Err(nightink::demo_bridge::Reject::HistoryNotDrawable) => {
-                        self.save_warning = Some("Undo or redo would exceed this view's drawing limits; nothing changed");
+                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_)) {
+                            "Paper change would exceed this view's drawing limits; nothing changed"
+                        } else { "Undo or redo would exceed this view's drawing limits; nothing changed" });
                         self.work = Work::Idle;
                         Some(Ack::NoChange(ticket))
                     }
                     Err(Reject::Editor(nightink::editor::EditError::SaveBlocked)) => {
                         // The writer refused this transaction before moving either history stack.
-                        self.save_warning = Some("Undo or redo not saved; nothing changed");
+                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_)) {
+                            "Paper change not saved; nothing changed"
+                        } else { "Undo or redo not saved; nothing changed" });
                         self.work = Work::Idle;
                         Some(Ack::NoChange(ticket))
                     }
@@ -696,6 +700,7 @@ impl Port for BridgePort {
                             History::Redo => Direction::Redo,
                             History::CyclePaper => Direction::CyclePaper,
                             History::CycleSpacing => Direction::CycleSpacing,
+                            History::SwitchStart(dpi) => Direction::SwitchStart(*dpi),
                             History::SetPaper(choice) => Direction::SetPaper(*choice),
                         };
                         self.bridge.try_history_checked(dir, self.now(), admit_history_frame)
@@ -838,7 +843,7 @@ impl DesktopPort for BridgePort {
         self.forget_frame();
         Ok(())
     }
-    fn take_page_edit_reply(&mut self) -> Option<Result<Vec<nightink::model::Id>, Reject>> {
+    fn take_page_edit_reply(&mut self) -> Option<Result<nightink::demo_bridge::PageEditResult, Reject>> {
         self.page_edit_reply.take()
     }
     fn scope(&self) -> Option<Scope> {
@@ -1271,6 +1276,25 @@ mod admission_tests {
     }
 
     #[test]
+    fn writing_start_rejections_name_the_paper_not_undo_or_redo() {
+        let t = Temp::new();
+        let (mut port, owner) = open(&t.path());
+        let (paint, _, _) = frame(&mut port, 1, 800);
+        assert!(port.commit_presentation(paint));
+        let key = HistoryKey { frame: port.presented.unwrap(), serial: 1, direction: Direction::SwitchStart(96) };
+        let ticket = ticket(&port, 1);
+        for (error, message) in [
+            (Reject::HistoryNotDrawable, "Paper change would exceed this view's drawing limits; nothing changed"),
+            (Reject::Editor(nightink::editor::EditError::SaveBlocked), "Paper change not saved; nothing changed"),
+        ] {
+            port.work = Work::History { ticket, key, adopted: false };
+            assert_eq!(port.settle_reply(Update::History(key, Err(error))), Some(Ack::NoChange(ticket)));
+            assert_eq!(port.save_warning(), Some(message));
+        }
+        close(port, owner);
+    }
+
+    #[test]
     fn paste_requires_a_painted_frame_and_settles_before_ink() {
         let tmp = Temp::new();
         let (mut port, owner) = open(&tmp.path());
@@ -1338,7 +1362,7 @@ mod admission_tests {
             let by = s.drag(&path, 3.0).unwrap(); // 200% DPI, 2/3 px per point
             port.try_page_edit(generation, PageEdit::Transform { ids: s.ids, by }).unwrap();
             assert_eq!(ack(port), Ack::FrameRetired);
-            assert_eq!(port.take_page_edit_reply(), Some(Ok(vec![])));
+            assert_eq!(port.take_page_edit_reply(), Some(Ok(Default::default())));
         }
 
         let tmp = Temp::new();

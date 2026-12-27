@@ -2003,3 +2003,40 @@ fn new_page_survives_a_refused_open_without_changing_the_active_page() {
     assert_eq!((p.total, p.next), (2, receipt.created));
     clean_close(b, owner, 4);
 }
+
+#[test]
+fn writing_start_is_per_page_in_saved_section_and_notebook_pdfs() {
+    use nightink::export_layout::ExportMode;
+    let t = Temp::new();
+    let path = t.file();
+    let first = empty_fixture(&path);
+    let db = Db::open_existing(&path).unwrap();
+    let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+    let section = db.int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+    db.exec(&format!("INSERT INTO node VALUES
+        (101,{section},3,'From right',1,0,'',0,0,NULL,'dir=rtl'),
+        (102,{section},3,'Custom left',2,0,'',0,0,NULL,'dir=ltr;edge=2020'),
+        (103,{section},3,'Custom right',3,0,'',0,0,NULL,'dir=rtl;edge=900')")).unwrap();
+    for (id, x) in [(first, 30.), (101, 3020.), (102, 2100.), (103, 855.)] {
+        fixture_item(&db, id, id + 201, 1, (x, 150.), 1);
+    }
+    drop(db);
+    let (mut bridge, owner, _) = start(&path);
+    let tag = frame(&mut bridge, 0., 1);
+    for mode in [ExportMode::A4, ExportMode::Continuous] {
+        for root in [section, book] {
+            let (_, output) = bridge.try_pdf_collection(tag, root, 3).unwrap().plan_for(mode).unwrap();
+            assert_eq!(output.sheets().len(), 4);
+            for (sheet, (page, left)) in output.sheets().zip([(first, 0.), (101, 2476.72), (102, 2020.), (103, 304.72)]) {
+                assert_eq!(sheet.page_id, page);
+                assert!((sheet.source_left_pt - left).abs() < 1e-9);
+                assert_eq!(sheet.scale, 1.);
+            }
+            let bytes = output.encode_pdf().unwrap();
+            let pdf = String::from_utf8_lossy(&bytes);
+            assert_eq!(pdf.matches("557.405000000 0.000000000 0.750000000 ").count(), 2);
+            assert_eq!(pdf.matches("37.125000000 0.000000000 0.750000000 ").count(), 2);
+        }
+    }
+    clean_close(bridge, owner, 5);
+}
