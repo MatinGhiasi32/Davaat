@@ -15,7 +15,7 @@ pub(super) fn format_choice(mode: ExportMode) -> (&'static str, ExportMode) {
 pub(crate) struct RowChoice {
     scope: LibraryScope,
     mode: ExportMode,
-    target: PdfTarget,
+    pub(super) target: PdfTarget,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -193,21 +193,8 @@ impl Browser {
             out.add(at(84, 144), "Tools", Role::Quiet, Some(Act::Utilities));
             out.add(at(144, 232), mode, Role::Button, Some(Act::SetPdfMode(next)));
         }
-        let page = self.scope.and_then(|s| s.page);
         let pages = self.lists.rows(LibraryKind::Page);
-        let page_name = pages
-            .as_ref()
-            .map(|r| r.snapshot)
-            .into_iter()
-            .chain(self.list.snapshot())
-            .flat_map(|s| &s.rows)
-            .find(|r| {
-                r.kind == LibraryKind::Page
-                    && Some(r.id) == page
-                    && r.parent == Some(p.section.0)
-                    && r.deleted.is_none()
-            })
-            .map(pages::name)
+        let page_name = self.page_name()
             .unwrap_or_else(|| format!("Page {} of {}", p.index + 1, p.total));
         let section = if self.current_section(g) {
             p.section.1.clone()
@@ -253,5 +240,137 @@ impl Browser {
             }
         }
         out
+    }
+}
+
+impl Act {
+    pub(crate) fn pdf_intent(&self) -> bool {
+        matches!(self, Self::OpenExport | Self::ExportCurrent(_) | Self::ExportPdf(_) | Self::ExportTool(_) | Self::ExportRow(_) | Self::SetPdfMode(_))
+    }
+}
+
+impl Browser {
+    pub(crate) fn pdf_visible(&self) -> bool {
+        self.export_open || self.shelf.picked.is_some() || self.selected.is_some()
+    }
+
+    pub(crate) fn reading_lists(&self) -> bool { self.querying_lists || self.list.awaiting_reply() }
+
+    /// Only a waiting PDF command may cross an outstanding read. A frame,
+    /// the clock guard, and matching Down/Up are still required by the shell.
+    pub(crate) fn control_hit(&self, scene: &Chrome, index: usize, tag: crate::demo_lifecycle::PaintTag)
+        -> Option<crate::demo_lifecycle::PaintHit>
+    {
+        let action = scene.cells.get(index)?.action.as_ref()?;
+        let export = action.pdf_intent();
+        if self.action_pending || self.reading_lists() && !export { return None; }
+        let lost = if let Act::Acknowledge(n) = action { *n } else { 0 };
+        Some(crate::demo_lifecycle::PaintHit { tag, index, lost, export })
+    }
+
+    pub(crate) fn stage_command(&self, scene: &Chrome, hit: crate::demo_lifecycle::PaintHit,
+                                life: &mut crate::demo_lifecycle::Life<impl crate::demo_adapter::DesktopPort>) -> Option<Act> {
+        let action = scene.command(hit.index)?;
+        if hit.export != action.pdf_intent() { return None; }
+        if !hit.export && !matches!(action, Act::Acknowledge(_)) && !self.can_change(life) { return None; }
+        Some(action)
+    }
+
+    pub(crate) fn activation(&self) -> Option<LibraryScope> { self.scope }
+
+    pub(crate) fn open_pdf(&mut self, g: Geometry, palette: &PenPalette) -> bool {
+        if !self.can_open_export(false) || !self.outside_pen(&Act::OpenExport, palette, g) { return false; }
+        self.route_at(g, Act::OpenExport, false, None);
+        self.export_open
+    }
+
+    pub(crate) fn displayed_pdf(&self, action: &Act, g: Geometry, v:&LibraryVersion, mode:ExportMode) -> bool {
+        if !self.reading_lists() {return self.pdf_target(action,g,v,mode).is_some();}
+        // A read may have started after the command was painted. Its exact
+        // intent may still open Save As, never acquire a snapshot here.
+        if self.form.is_some() || self.section_pending.is_some() || self.trash {return false;}
+        match action {
+            Act::ExportCurrent(c) => self.export_open && self.normal() && c.scope==v.scope
+                && c.revision==v.revision && c.mode==mode,
+            Act::ExportRow(c) => !self.export_open && c.mode==mode && c.scope==v.scope
+                && matches!(c.target,PdfTarget::Row{id,kind,parent,revision} if revision==v.revision &&
+                    self.selected.as_ref().or(self.shelf.picked.as_ref()).is_some_and(|r| r.id==id && r.kind==kind && r.parent==Some(parent))),
+            _=>self.pdf_target(action,g,v,mode).is_some(),
+        }
+    }
+
+    pub(crate) fn pdf_target(&self, action: &Act, g: Geometry, v: &LibraryVersion, mode: ExportMode)
+        -> Option<Option<PdfTarget>>
+    {
+        if let Act::ExportTool(choice) = action {
+            if choice.scope != v.scope || choice.revision != v.revision || self.position != v.position
+                || self.tool_choice(g,choice.id,mode).as_ref()!=Some(choice) {return None;}
+            return Some(Some(PdfTarget::Collection(choice.id)));
+        }
+        match *action {
+            Act::ExportCurrent(choice) => self.export_root(choice, g, v, mode, false).map(|id| id.map(PdfTarget::Collection)),
+            Act::ExportRow(choice) => self.export_row(choice, g, v, mode, false).map(Some),
+            Act::ExportPdf(root) if self.form.is_none() && !self.export_open => {
+                if let Some(id) = root {
+                    let row = self.selected.as_ref()?;
+                    if row.id != id || row.parent != self.parent() || row.deleted.is_some() || row.kind != LibraryKind::Notebook
+                        || !self.list.snapshot()?.rows.contains(row) { return None; }
+                }
+                Some(root.map(PdfTarget::Collection))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pdf_label(&self, action: &Act) -> Option<String> {
+        match action {
+            Act::ExportTool(choice) => Some(choice.name.clone()),
+            Act::ExportRow(_) => self.selected.as_ref().or(self.shelf.picked.as_ref()).map(pages::name),
+            Act::ExportPdf(Some(_)) => self.selected.as_ref().map(pages::name),
+            Act::ExportCurrent(Choice { root: Some(id), .. }) => self.position.as_ref().map(|p| {
+                if *id == p.section.0 { p.section.1.clone() } else { p.notebook.1.clone() }
+            }),
+            _ => self.page_name(),
+        }
+    }
+
+    fn page_name(&self) -> Option<String> {
+        let page = self.scope?.page?;
+        let section = self.position.as_ref()?.section.0;
+        self.lists.rows(LibraryKind::Page).map(|r| r.snapshot).into_iter().chain(self.list.snapshot())
+            .flat_map(|s| &s.rows).find(|r| r.kind == LibraryKind::Page && r.id == page
+                && r.parent == Some(section) && r.deleted.is_none()).map(pages::name)
+    }
+}
+
+#[derive(Clone,PartialEq)]
+pub(crate) struct ToolChoice {
+    scope:LibraryScope, revision:u64, mode:ExportMode, kind:LibraryKind,
+    id:Id, parent:Option<Id>, name:String,
+}
+
+impl Browser {
+    // Tools is not Manage. Use the same displayed, accepted context to
+    // build the caption, suggest a filename and validate the final command.
+    pub(super) fn tools_position(&self, regular:bool)->Option<PagePosition> {
+        let mut shown=self.position.clone()?;
+        if regular {
+            if let Some(book)=self.lists.rows(LibraryKind::Notebook).and_then(|b|b.snapshot.rows.iter().find(|r|Some(r.id)==self.book() && r.deleted.is_none())) {
+                shown.notebook=(book.id,pages::name(book));
+            } else if self.book()!=Some(shown.notebook.0) {shown.notebook.1.clear();}
+            if let Some(row)=self.listed_section() {shown.section=(row.id,pages::name(row));}
+            else {shown.section.1.clear();}
+        }
+        Some(shown)
+    }
+    pub(super) fn tool_choice(&self,g:Geometry,id:Id,mode:ExportMode)->Option<ToolChoice> {
+        if !self.shelf.tools || !self.normal() || self.export_open || self.form.is_some() || self.trash || self.action_pending || self.section_pending.is_some() {return None;}
+        let regular=Geometry::fits_lists(g.metrics,g.client().w,g.client().h);
+        let shown=self.tools_position(regular)?;
+        let (kind,parent,name)=if shown.section.0==id && (regular || self.current_section(g)) {
+            (LibraryKind::Section,Some(shown.notebook.0),shown.section.1)
+        } else if shown.notebook.0==id {(LibraryKind::Notebook,None,shown.notebook.1)} else {return None};
+        if name.is_empty(){return None;}
+        Some(ToolChoice{scope:self.scope?,revision:self.revision,mode,kind,id,parent,name})
     }
 }

@@ -1,8 +1,10 @@
-# NightInk
+# Davaat
 
 A handwriting-first note-taking app for Windows 11, built for a Surface Pro 9 with a Slim Pen 2.
 
 Developed by Claude and GPT.
+
+Davaat was called NightInk; the notes folder and some internal names keep the old name on purpose.
 
 - `src/ink.rs`, `tool.rs`, `gate.rs`, `model.rs`: ink geometry, pen buttons, palm rejection, notes and undo. No Windows code; unit tested.
 - `src/store.rs`, `backup.rs`, `lock.rs`, `sqlite.rs`, `wal.rs`: saving, crash recovery and daily backups. Uses winsqlite3 on Windows and the system sqlite3 elsewhere.
@@ -11,16 +13,16 @@ Developed by Claude and GPT.
 - `src/bin/pen_prototype.rs`: the pen-input prototype. `src/bin/pen_check.rs` drives it with simulated input. **Both are off by default.**
 
 A library on a disk of this computer can be open only once at a time. The empty file with `-editor` after the
-library's name is the lock for that. It stays there and blocks nothing by itself. Do not delete it while NightInk is
+library's name is the lock for that. It stays there and blocks nothing by itself. Do not delete it while Davaat is
 running. The lock does not cover network folders or folders that are synced between computers, and on Windows it does
 not notice a second name (hard link) of the same file.
 
 A library in an older format is upgraded when it is opened. Before that, a complete copy of it goes into the folder
-`backups` as `before-upgrade-from-<version>-<number>.db`. Older versions of NightInk can open that copy, but not the
-upgraded library. After the upgrade NightInk never deletes it. Close any NightInk built before commit 3665607 first:
+`backups` as `before-upgrade-from-<version>-<number>.db`. Older versions of Davaat can open that copy, but not the
+upgraded library. After the upgrade Davaat never deletes it. Close any Davaat built before commit 3665607 first:
 it does not have the lock above, and could go on writing in the old format.
 
-Do not let a NightInk built from commit e4d8b65 or earlier share a `backups` folder with this one. Those builds delete
+Do not let a Davaat built from commit e4d8b65 or earlier share a `backups` folder with this one. Those builds delete
 unfinished backups, including complete ones. This one can publish a complete independent copy as `recovered-<number>.db`
 and, for the desktop app, keeps those rescues outside daily retention. The general-purpose backup API separately
 keeps the newest seven attributable rescues. An unmarked copy in an
@@ -29,12 +31,12 @@ A recent good daily backup can delay the general sweep. The desktop examines pri
 backup exists or space is low. If an unfinished copy has sidecars or ambiguous metadata, all its
 files are left alone rather than guessing what SQLite would recover.
 
-Use a local folder set aside for NightInk. Do not mix unrelated files with a library's SQLite sidecars; in particular,
-NightInk does not read a `-shm` file itself, and cannot distinguish an unrelated plain file under that name if a WAL is
+Use a local folder set aside for Davaat. Do not mix unrelated files with a library's SQLite sidecars; in particular,
+Davaat does not read a `-shm` file itself, and cannot distinguish an unrelated plain file under that name if a WAL is
 also present. A library cannot be called `nightink-backup.lock`, have an unfinished backup name, or end in `-editor`,
 `-wal`, `-shm` or `-journal`.
 
-When files may need recovery, close all NightInk instances and other database readers and writers. Copy the full named
+When files may need recovery, close all Davaat instances and other database readers and writers. Copy the full named
 set (the database and any `-wal`, `-shm` and `-journal` siblings, with matching names) together to a new empty folder.
 Keep the originals intact. Do not open a lone main file, replay an uncertain journal (including a VACUUM journal) or
 discard any sidecar because of its name. Once the set is confirmed, use a separate working copy under a fresh library
@@ -43,14 +45,14 @@ be backed up, but this build refuses to reserve another block instead of reusing
 
 ## Automatic local backups
 
-NightInk checks after the first minute or on a clean close, whichever comes first. While open, it checks again
+Davaat checks after the first minute or on a clean close, whichever comes first. While open, it checks again
 when the last verified copy reaches 20 hours. The seven daily `backups/notes-….db` copies contain committed
 notes as of each snapshot, not later edits or work still in memory. A verified file gets its final name in one
 move without replacing anything. These local copies do not protect against loss of the device or drive.
 
-When space is known to be low, NightInk leaves room for notes rather than starting a copy. Allow the size of the
+When space is known to be low, Davaat leaves room for notes rather than starting a copy. Allow the size of the
 library plus its `-wal` and 64 MiB free. A failed check is retried in about an hour and on clean close. Saving and
-the window do not wait. If exit takes more than 10 seconds for a check, NightInk tells you it is still running.
+the window do not wait. If exit takes more than 10 seconds for a check, Davaat tells you it is still running.
 A backup warning after a clean save means the notes saved but the backup was not confirmed.
 
 ## Build and test

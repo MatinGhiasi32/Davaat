@@ -61,7 +61,10 @@ impl Native {
 }
 impl painter::Surface for Native {
     fn advance(&mut self, text: &str, m: Metrics) -> Result<i32, ()> {
-        let height = m.px(15);
+        self.advance_at(text, m, 15)
+    }
+    fn advance_at(&mut self, text: &str, m: Metrics, size: i32) -> Result<i32, ()> {
+        let height = m.px(size);
         if self.font.as_ref().is_none_or(|f| (f.height, f.weight) != (height, 400)) {
             drop(self.font.take());
             self.font = Some(SelectedFont::new(self.hdc, height, 400)?);

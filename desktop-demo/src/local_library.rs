@@ -49,6 +49,8 @@ use windows::Win32::UI::Shell::{
 pub struct LocalLibrary {
     path: PathBuf,
     _pins: Vec<File>,
+    // Values only: the launcher retains all handles and sole custody.
+    pub(crate) export_exclusions: [crate::pdf_export::DirectoryId; 2],
     _ownership_lock: File,
 }
 impl LocalLibrary {
@@ -411,7 +413,7 @@ fn open_directory_pin(path: &Path) -> Check<File> {
     // CreateFileW returned a valid handle owned by this invocation.
     Ok(unsafe { File::from_raw_handle(handle.0) })
 }
-fn inspect(
+pub(crate) fn inspect(
     file: &File,
     spelling: &str,
     guid: &str,
@@ -447,7 +449,7 @@ fn inspect(
     }
     Ok(info)
 }
-fn volume(root: &str) -> Check<String> {
+pub(crate) fn volume(root: &str) -> Check<String> {
     let wdrive = wide(&root[..2]);
     let mut mapping = [0; 256];
     let n = unsafe { QueryDosDeviceW(PCWSTR(wdrive.as_ptr()), Some(&mut mapping)) } as usize;
@@ -568,7 +570,7 @@ pub fn validate(request: RequestedLibrary) -> Check<LocalLibrary> {
     }
     let backup =
         open_directory_pin(&backups).map_err(|_| "Cannot pin the app backup directory")?;
-    inspect(
+    let backup_id = inspect(
         &backup,
         backups.to_str().ok_or("Unexpected backup directory")?,
         &guid,
@@ -616,7 +618,7 @@ pub fn validate(request: RequestedLibrary) -> Check<LocalLibrary> {
     )?;
     check_acl(&marker, &ids, acl::Place::PrivateFile)?;
     marker.try_lock().map_err(|_| {
-        "NightInk is already open or still finishing a PDF. Wait a few seconds and start it again."
+        "Davaat is already open or still finishing a PDF. Wait a few seconds and start it again."
     })?;
     if !fresh {
         let mut bytes = Vec::new();
@@ -708,6 +710,7 @@ pub fn validate(request: RequestedLibrary) -> Check<LocalLibrary> {
     Ok(LocalLibrary {
         path: PathBuf::from(selected),
         _pins: pins,
+        export_exclusions: [&id, &backup_id].map(crate::pdf_export::DirectoryId::from_handle_info),
         _ownership_lock: marker,
     })
 }

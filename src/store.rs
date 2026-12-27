@@ -285,7 +285,7 @@ pub(crate) fn check_name(file: &Path) -> Result<()> {
         }
         _ => how_to_rescue(file),
     };
-    Err(Error { code: -7, message: format!("{file:?} cannot be opened as a library, because NightInk or its database uses such names for other files. {advice}") })
+    Err(Error { code: -7, message: format!("{file:?} cannot be opened as a library, because Davaat or its database uses such names for other files. {advice}") })
 }
 
 /// For as long as this lasts, `file` can have no other editor. Two would give out the same ids and overwrite each
@@ -294,20 +294,20 @@ pub(crate) fn check_name(file: &Path) -> Result<()> {
 /// computers.
 fn lock_editor(file: &Path, lock: &Path) -> Result<Lock> {
     let failed = |message| Error { code: -7, message };
-    let busy = || Error { code: ALREADY_OPEN, message: format!("{file:?} is already open in NightInk") };
+    let busy = || Error { code: ALREADY_OPEN, message: format!("{file:?} is already open in Davaat") };
     try_lock(lock).map_err(failed)?.ok_or_else(busy)
 }
 
 fn check_owner(app: i64, version: i64) -> Result<()> {
     if app != APP_ID {
-        return Err(Error { code: -2, message: "this file is not a NightInk library".into() });
+        return Err(Error { code: -2, message: "this file is not a Davaat library".into() });
     }
     if version < 1 {
         // Every program has always written both numbers in one transaction, so nothing is known about such a file.
-        return Err(Error { code: -2, message: "this file says that it is a NightInk library, but not in which version of the format".into() });
+        return Err(Error { code: -2, message: "this file says that it is a Davaat library, but not in which version of the format".into() });
     }
     if version > VERSION {
-        return Err(Error { code: NEWER, message: "these notes were saved by a newer version of NightInk".into() });
+        return Err(Error { code: NEWER, message: "these notes were saved by a newer version of Davaat".into() });
     }
     Ok(())
 }
@@ -361,21 +361,21 @@ fn interrupted_checkpoint(path: &Path, len: u64, wal: &Path, journal: &Path, pha
 }
 
 fn checkpoint_refusal(mut e: Error) -> Error {
-    e.message = format!("Your notes may still be intact, but NightInk could not verify them after an interrupted save. \
+    e.message = format!("Your notes may still be intact, but Davaat could not verify them after an interrupted save. \
         Keep all the files together. Do not delete, move or replace any file, especially the -wal file. ({})", e.message);
     e
 }
 
 // These assurances apply to one failed step, not to an open that already recovered a WAL.
-const UNCHANGED: &str = ". NightInk has changed nothing in them";
+const UNCHANGED: &str = ". Davaat has changed nothing in them";
 const UNCHANGED_BY_THIS: &str = ", but they are unchanged by this";
 
 fn checkpoint_open_error(mut e: Error, library: &Path, copy: &Path, finished: bool) -> Error {
     let name = copy.file_name().unwrap_or_default().to_string_lossy();
     let what = if finished {
-        "NightInk recovered these notes after an interrupted save, but could not open them yet."
+        "Davaat recovered these notes after an interrupted save, but could not open them yet."
     } else {
-        "A save was interrupted. NightInk could not confirm recovery. Keep all the files together."
+        "A save was interrupted. Davaat could not confirm recovery. Keep all the files together."
     };
     // File errors quote paths with Debug. Keep the backup names, not the user's folder.
     let mut folder = format!("{:?}", library.with_file_name(""));
@@ -477,7 +477,7 @@ pub(crate) fn upgrade<L>(db: &Db, steps: &[&str], copy: impl FnOnce(i64) -> Resu
     }
     let failed = |what: String, e: Error| Error {
         code: e.code,
-        message: format!("these notes are in the format of an older NightInk, and {what} ({})", e.message),
+        message: format!("these notes are in the format of an older Davaat, and {what} ({})", e.message),
     };
     let (copy, _lock) = copy(version).map_err(|e| {
         let what = format!("they were not upgraded, because no copy of them could be made first{UNCHANGED}. \

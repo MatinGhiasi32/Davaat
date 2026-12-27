@@ -12,11 +12,11 @@ set "ERRORLEVEL="
 "%~dp0nightink_demo.exe" --allow-cpu-demo --library "%LOCALAPPDATA%\NightInkCpuDemoV1\notes.db"
 set "NIGHTINK_EXIT=%ERRORLEVEL%"
 if "%NIGHTINK_EXIT%"=="0" exit /b 0
-echo NightInk CPU demo failed with exit code %NIGHTINK_EXIT%. 1>&2
+echo Davaat failed with exit code %NIGHTINK_EXIT%. 1>&2
 pause
 exit /b %NIGHTINK_EXIT%
 
 :invalid_localappdata
-echo NightInk CPU demo: LOCALAPPDATA is missing or not an ordinary demo path. Exit code 1. 1>&2
+echo Davaat: LOCALAPPDATA is missing or not an ordinary demo path. Exit code 1. 1>&2
 pause
 exit /b 1

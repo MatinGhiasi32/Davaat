@@ -182,6 +182,20 @@ pub(crate) fn marker(volume: &str, serial: u32, file_hi: u32, file_lo: u32) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Display branding must not create another library or bypass an existing instance.
+    #[test]
+    fn installed_library_and_locks_keep_their_original_identity() {
+        let local = r"C:\Users\Demo\AppData\Local";
+        assert_eq!(demo_path(local).as_deref(), Some(r"C:\Users\Demo\AppData\Local\NightInkCpuDemoV1\notes.db"));
+        assert_eq!(format!(r"{local}\{HOME}\{BACKUPS}"), r"C:\Users\Demo\AppData\Local\NightInkCpuDemoV1\backups");
+        assert_eq!(BACKUP_LOCK, "nightink-backup.lock");
+        assert_eq!(crate::backup::LOCK_FILE, BACKUP_LOCK);
+        assert_eq!(EDITOR_SENTINEL, "notes.db-editor");
+        assert_eq!(MARKER, "nightink-demo-owner.v1");
+        assert_eq!(marker("Volume", 1, 2, 3), "NightInk isolated CPU demo v1\nvolume\n000000010000000200000003\n");
+        assert!(include_str!("demo_desktop.rs").contains(r#"w!("NightInk.CpuDemo.2")"#));
+    }
+
     #[test]
     fn interrupted_checkpoint_pair_fits_existing_startup_policy() {
         let mut set = LibrarySet::default();
@@ -957,7 +971,7 @@ fn adjacent_launcher_keeps_exact_arguments_and_process_status() {
             invoke,
             "set \"NIGHTINK_EXIT=%ERRORLEVEL%\"",
             "if \"%NIGHTINK_EXIT%\"==\"0\" exit /b 0",
-            "echo NightInk CPU demo failed with exit code %NIGHTINK_EXIT%. 1>&2",
+            "echo Davaat failed with exit code %NIGHTINK_EXIT%. 1>&2",
             "pause",
             "exit /b %NIGHTINK_EXIT%",
         ]

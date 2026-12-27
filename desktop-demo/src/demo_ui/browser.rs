@@ -9,6 +9,7 @@ use nightink::library::{LibraryLists, LibraryQuery};
 pub(crate) struct Browser {
     pub(super) scope: Option<LibraryScope>,
     pub(super) export_open: bool,
+    pub(crate) receipt: Option<crate::pdf_export::Receipt>,
     chain: Vec<(Id, String)>,
     pub(crate) trash: bool,
     pub(crate) offset: usize,
@@ -245,6 +246,7 @@ impl Browser {
             ink_selected: selection.is_some(),
             lost,
             pdf_mode,
+            receipt_row: self.receipt.as_ref().and_then(|r| r.row()),
             title: if showing_open { String::new() } else { title },
             snapshot: self.list.snapshot(),
             palette,
@@ -267,22 +269,17 @@ impl Browser {
             self.export_scene(geometry, panel, warning)
         } else if !controls_only && self.normal() && (regular || self.shelf.tools) {
             if self.shelf.tools {
-                let section = self.listed_section().filter(|_| regular);
-                let mut shown = self.position.clone().unwrap();
-                if let Some(book) = self
-                    .lists
-                    .rows(LibraryKind::Notebook)
-                    .and_then(|b| b.snapshot.rows.iter().find(|r| Some(r.id) == self.book()))
-                {
-                    shown.notebook = (book.id, pages::name(book));
-                }
-                if let Some(row) = section {
-                    shown.section = (row.id, pages::name(row));
-                } else {
-                    shown.section.1.clear();
-                }
+                let shown = self.tools_position(regular).unwrap();
+                let section = (!shown.section.1.is_empty()).then_some(shown.section.0);
                 panel.position = Some(&shown);
-                panel.utility_scene(geometry, self.panel_page, warning, &self.widths, section.map(|r| r.id), true)
+                let mut tools = panel.utility_scene(geometry, self.panel_page, warning, &self.widths, section, true);
+                for c in &mut tools.cells {
+                    if let Some(Act::ExportPdf(Some(id))) = c.action {
+                        c.action = self.tool_choice(geometry,id,pdf_mode).map(Act::ExportTool);
+                        if c.action.is_none() {c.role = Role::Disabled;}
+                    }
+                }
+                tools
             } else {
                 panel.workspace(
                     geometry,
@@ -354,6 +351,7 @@ impl Browser {
         // Freeze the operation context with this scene. The paint callback must
         // never consult a later selection, activation or browser window.
         scene.targets.scope = self.scope;
+        scene.targets.pdf_mode = pdf_mode;
         scene.targets.ink = selection.map(|ids| {
             let mut ids = std::rc::Rc::<[Id]>::from(ids);
             std::rc::Rc::make_mut(&mut ids).sort_unstable();
@@ -366,6 +364,15 @@ impl Browser {
             Some(FormKind::Pen(draft)) => Some(draft.selected()),
             _ => palette.map(|p| p.selected()),
         };
+        if !controls_only && lost == 0 { self.show_receipt(&mut scene); }
+        if lost != 0 || selection.is_some() {
+            for cell in &mut scene.cells {
+                if matches!(cell.action, Some(Act::ExportPdf(_) | Act::ExportTool(_))) {
+                    cell.action = None;
+                    cell.role = Role::Disabled;
+                }
+            }
+        }
         scene
     }
 
@@ -427,6 +434,7 @@ impl Browser {
     }
 
     pub(crate) fn toggle_strip(&mut self) {
+        self.leave_receipt();
         self.export_open = false;
         self.close_shelf();
         self.shelf.close_row();
@@ -444,12 +452,13 @@ impl Browser {
         self.status = Status::default();
     }
 
-    fn can_open_export(&self, controls_only: bool) -> bool {
+    pub(crate) fn can_open_export(&self, controls_only: bool) -> bool {
         !controls_only && self.normal() && !self.export_open && !self.action_pending
             && (self.form.is_none() || self.pen_open()) && self.shelf.moving.is_none() && !self.trash
     }
 
     pub(super) fn close_export(&mut self) {
+        if self.export_open { self.leave_receipt(); }
         self.export_open = false;
     }
 
@@ -466,6 +475,17 @@ impl Browser {
         controls_only: bool,
         controls_create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
+        if action == Act::DismissReceipt {
+            if let Some(r) = &mut self.receipt {
+                if r.phase == crate::pdf_export::Phase::Working { r.action = Act::OpenExport; }
+                else { self.receipt = None; }
+            }
+            return None;
+        }
+        if matches!(action, Act::OpenPageMenu(_) | Act::ExportMenu(_) | Act::ShelfDots(_) | Act::Pick(_)
+            | Act::OpenExport | Act::CloseExport | Act::Utilities | Act::Shelf | Act::Cancel) {
+            self.leave_receipt();
+        }
         if self.pen_open() {
             // Only the explicit Done command can construct a storage mutation.
             // Outside commands have to pass the clean-draft gate first.

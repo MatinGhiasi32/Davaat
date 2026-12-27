@@ -356,7 +356,7 @@ fn guide_ready_without_normal_refresh_keeps_the_proved_control_down_and_up() {
     // No normal refresh: readiness is only data. There was no stage, raster swap, invalidate,
     // or change to the already-proved panel hit map. A real existing damage gate is unchanged.
     let probe = PaintProbe { receipt: None, front: Some(tag), damaged: false };
-    let hit = (!probe.damaged && probe.front == Some(tag)).then_some(PaintHit { tag, index: 4, lost: 0 });
+    let hit = (!probe.damaged && probe.front == Some(tag)).then_some(PaintHit { export: false, tag, index: 4, lost: 0 });
     assert!(state.shown_rows(view).is_empty());
     assert!(!state.begin_late(key, true)); // no plan stage or ordinary receipt
     state.defer(); // retrieved Down; only optional guide state is affected
@@ -472,7 +472,7 @@ fn controls_require_the_same_proved_target_and_never_reserve_or_leave_ink() {
     let mut t = Trace::new();
     t.paint();
     let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
-    let hit = PaintHit { tag, index: 4, lost: 0 };
+    let hit = PaintHit { export: false, tag, index: 4, lost: 0 };
     t.life.pump_before(Before::default());
     t.life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
     assert!(t.life.bound_to_control());
@@ -560,7 +560,7 @@ fn recovery_requires_whole_paint_and_occurrence_fence_survives_page_activation()
     assert!(!life.set_pen(nightink::demo_presets::PenPalette::default().active_pen().clone()));
     let tag = PaintTag { generation: life.desired().unwrap(), raster: 91 };
     let full = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
-    let hit = PaintHit { tag, index: 4, lost: 0 };
+    let hit = PaintHit { export: false, tag, index: 4, lost: 0 };
     life.pump_before(Before::default());
     life.presentation_before(full);
     life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
@@ -640,18 +640,18 @@ fn navigation_limit_is_title_only_and_yields_to_ink_and_new_views() {
     t.paint();
     t.life.navigation_limited = true;
     assert!(t.life.window_title("", "", "").starts_with("Too much ink to show at this zoom."));
-    assert_eq!(t.life.window_title("", SAVE_UNCONFIRMED, ""), format!("{SAVE_UNCONFIRMED} — NightInk"));
+    assert_eq!(t.life.window_title("", SAVE_UNCONFIRMED, ""), format!("{SAVE_UNCONFIRMED} — Davaat"));
     assert_eq!(t.life.window_title("", "Nothing changed. Try again.", "Saved to example.pdf"),
-        "Nothing changed. Try again. — Saved to example.pdf — NightInk");
+        "Nothing changed. Try again. — Saved to example.pdf — Davaat");
     assert!(t.life.is_current());
     assert!(t.life.set_viewport(Viewport::new(1.0, 10.).unwrap()));
     t.paint();
-    assert_eq!(t.life.window_title("", "", ""), "Saved — NightInk");
+    assert_eq!(t.life.window_title("", "", ""), "Saved — Davaat");
     t.life.navigation_limited = true;
     t.event(pen(Kind::Down, 1, 21, 100));
-    assert_eq!(t.life.window_title("", "", ""), "Writing… — NightInk");
+    assert_eq!(t.life.window_title("", "", ""), "Writing… — Davaat");
     t.event(pen(Kind::Up, 2, 22, 101));
-    assert_eq!(t.life.window_title("", "", ""), "Saving… — NightInk");
+    assert_eq!(t.life.window_title("", "", ""), "Saving… — Davaat");
     let first = t.life.pending().unwrap().ticket;
     t.ack(Ack::Offer(first, Disposition::Adopted));
     t.turn(Before::default(), None, After::default());
@@ -705,7 +705,7 @@ fn loss_button_needs_a_fresh_idle_hit_and_matches_escape_even_during_close() {
         t.event(pen(Kind::Down, 1, 21, 100));
         t.turn(Before { lost: true, ..Before::default() }, None, After::default());
         let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
-        let hit = PaintHit { tag, index: 0, lost: 1 };
+        let hit = PaintHit { export: false, tag, index: 0, lost: 1 };
         assert_eq!(t.life.lost_strokes(), 1);
         if input == "touch" {
             // A late tap cannot cancel a later live stroke or acknowledge the next loss.
@@ -1027,7 +1027,7 @@ fn preview_down_over_band_tabs_or_column_never_starts_ink_or_pan() {
         let mut t=Trace::new();
         t.paint();
         let tag=PaintTag { generation:t.life.shown().unwrap(),raster:2 };
-        let hit=PaintHit {tag,index:2,lost:0};
+        let hit=PaintHit { export: false, tag, index: 2, lost: 0 };
         let surface=if g.canvas_input(x,y,false) {Surface::Canvas} else {Surface::Controls(Some(hit))};
         let raw=envelope(Kind::Down,10);
         let mut queued=CopyDowns::queued(Some(raw),Some(12));

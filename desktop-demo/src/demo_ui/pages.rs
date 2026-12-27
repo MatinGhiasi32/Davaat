@@ -11,6 +11,8 @@ pub(super) enum Nav {
     Menu,
     Export,
     ExportChoice,
+    PdfBadge(crate::pdf_export::Phase),
+    Receipt(crate::pdf_export::Phase),
     Book(Rgb),
     Tab { color: Rgb, left: Rgb, right: Rgb, destination: bool },
     Plus,

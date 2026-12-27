@@ -121,7 +121,8 @@ impl Panel<'_> {
         let heights: Vec<_> = entries
             .iter()
             .map(|e| match e {
-                Entry::Item(row) if row.kind == Section && Some(row.id) != section && shelf.picked.as_ref() == Some(row) => m.px(92),
+                Entry::Item(row) if row.kind == Section && Some(row.id) != section && shelf.picked.as_ref() == Some(row) =>
+                    m.px(if self.receipt_row == Some(row.id) { 172 } else { 92 }),
                 Entry::Item(row) => extent(m, row.kind, shelf.picked.as_ref() == Some(row), self.form),
                 Entry::Add(kind) if shelf.creating == Some(*kind) => m.px(104),
                 Entry::Add(Section) => m.px(56),

@@ -412,9 +412,12 @@ fn shelf_more_reaches_utilities_and_all_fallback_pens_without_management_menu() 
             Act::Jump(Jump::Last),
             Act::Jump(Jump::Normal),
             Act::ExportPdf(None),
-            Act::ExportPdf(Some(p.notebook.0)),
-            Act::ExportPdf(Some(p.section.0)),
             Act::ReturnToPages,
+        ];
+        assert_ne!(p.notebook.0, p.section.0);
+        let mut collections = vec![
+            (format!("Export notebook: {}", p.notebook.1), p.notebook.0),
+            (format!("Export section: {}", p.section.1), p.section.0),
         ];
         let mut pdf = false;
         let mut pens = std::collections::BTreeSet::new();
@@ -432,6 +435,16 @@ fn shelf_more_reaches_utilities_and_all_fallback_pens_without_management_menu() 
                 if matches!(a, Act::SetPdfMode(_)) {
                     pdf = true;
                 }
+                if let Act::ExportTool(_) = a {
+                    let version = d.life.transport().library_version().unwrap();
+                    // Desk::current_scene paints the default mode. Require the exact
+                    // displayed label AND the independently expected collection id.
+                    let resolved = d.browser.pdf_target(a, scene.geometry, version, Default::default());
+                    let index = collections.iter().position(|(label, id)| {
+                        c.text == *label && matches!(resolved, Some(Some(bridge::PdfTarget::Collection(found))) if found == *id)
+                    }).unwrap_or_else(|| panic!("wrong or duplicate Tools export at {width}: {}", c.text));
+                    collections.remove(index);
+                }
                 required.retain(|r| r != a);
             }
             if !scene.cells.iter().any(|c| c.text == "More" && c.action.is_some()) {
@@ -439,6 +452,7 @@ fn shelf_more_reaches_utilities_and_all_fallback_pens_without_management_menu() 
             }
             d.tap(|c| c.text == "More");
         }
+        assert!(collections.is_empty(), "missing Tools exports at {width}: {collections:?}");
         assert!(pdf && required.is_empty(), "missing {} utility actions at {width}", required.len());
         if width < 1000 {
             assert_eq!(pens.len(), 10);

@@ -24,7 +24,7 @@ pub(crate) fn preserve_set(file: &Path) -> String {
         side.push(end);
         side
     });
-    format!("First close every NightInk and other database reader or writer. Copy the full named set together to a \
+    format!("First close every Davaat and other database reader or writer. Copy the full named set together to a \
         new empty folder: {name:?} and any {wal:?}, {shm:?} and {journal:?}, with matching names. Keep the originals; \
         do not delete, move or replace any of them. Do not open the main file alone or replay or discard an uncertain \
         sidecar, including an unfinished VACUUM journal. Confirm which files belong together before opening a \
@@ -41,7 +41,7 @@ pub(crate) fn try_lock(path: &Path) -> Result<Option<Lock>, String> {
     match crate::wal::plain(path) {
         // Not even opened: it could be a library that is in use, and on Unix closing it again would drop SQLite's own
         // locks on it.
-        Ok(Some(m)) if m.len() > 0 => return Err(format!("{path:?} is in the way, because NightInk needs an empty file there. {}", how_to_rescue(path))),
+        Ok(Some(m)) if m.len() > 0 => return Err(format!("{path:?} is in the way, because Davaat needs an empty file there. {}", how_to_rescue(path))),
         Ok(_) => {}
         Err(e) => return Err(format!("cannot look at {path:?}: {e}")),
     }

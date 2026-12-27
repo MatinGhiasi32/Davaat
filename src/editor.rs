@@ -30,7 +30,7 @@ use history::PageHistory;
 const VIEW_KEY: &str = "nightink.view.v1";
 const ERASER_KEY: &str = "nightink.eraser.v1";
 pub const RETRY_MS: i64 = 500;
-pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep NightInk open until they are saved.";
+pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep Davaat open until they are saved.";
 pub const BACKUP_MS: i64 = 20 * 60 * 60 * 1_000;
 const BACKUP_ERROR_MS: i64 = 60 * 1_000;
 pub const MAX_STROKE_SAMPLES: usize = 16_384;

@@ -42,6 +42,8 @@ pub(super) enum Glyph {
     Plus,
     Dots,
     Export,
+    Check,
+    Failed,
     Warn,
     Left,
     Pen,
@@ -136,6 +138,8 @@ impl Mark {
                         &[(8., 16.), (16., 16.)],
                     ],
                     Glyph::Cross => &[&[(6., 6.), (18., 18.)], &[(6., 18.), (18., 6.)]],
+                    Glyph::Check => &[&[(4., 12.), (9., 17.), (20., 6.)]],
+                    Glyph::Failed => &[&[(12., 4.), (12., 14.)], &[(12., 18.), (12., 18.1)]],
                     Glyph::Warn => &[
                         &[(12., 4.), (21., 19.5), (3., 19.5), (12., 4.)],
                         &[(12., 10.), (12., 14.5)],
@@ -211,7 +215,12 @@ pub(super) fn draw(
     match *nav {
         Nav::Preset(part) => d.preset(cell, part, disabled)?,
         Nav::Shelf(tile) => d.shelf(g, cell, tile, disabled)?,
-        Nav::Export => {
+        Nav::Receipt(phase) => d.receipt(cell, phase)?,
+        Nav::Export | Nav::PdfBadge(_) => {
+            let (glyph, fg) = match *nav {
+                Nav::PdfBadge(phase) => (phase.glyph(), if matches!(phase, crate::pdf_export::Phase::Failed { .. }) { WARNING } else { fg }),
+                _ => (Glyph::Export, fg),
+            };
             let fill = if active { PRESS } else { RAISED };
             let short = r.h == m.px(44);
             let w = m.px(if short { 60 } else if r.w >= m.px(52) { 52 } else { 42 });
@@ -221,13 +230,13 @@ pub(super) fn draw(
             if short {
                 d.out.label(r, text, fg, 14, 600, Align::Center)?;
             } else {
-                d.icon(Glyph::Export, cx, y + m.px(26), 20, fg, fill)?;
+                d.icon(glyph, cx, y + m.px(26), 20, fg, fill)?;
                 d.out.label(Box2 { y: y + m.px(40), h: m.px(20), ..r }, text, fg, 12, 600, Align::Center)?;
             }
         }
         Nav::ExportChoice => {
             let name = cell.subtitle.as_deref().ok_or(())?;
-            d.rounded(r, 8, RAISED, CHROME, false)?;
+            d.rounded(r, 8, if active { PRESS } else { RAISED }, CHROME, false)?;
             let label = r.inset(m.px(12), 0);
             // The caption and name have independent reading order and ellipses.
             let title = Box2 { y: cy - m.px(21), h: m.px(22), ..label };

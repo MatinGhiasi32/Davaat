@@ -193,6 +193,9 @@ impl Frame {
         self.guides.as_ref()?.ready()
     }
 
+    /// Display name on this exact frame; independent of PDF plan readiness.
+    pub fn page_name(&self) -> &str { &self.page_name }
+
     /// The full committed page, not just the visible rows in this frame.
     pub fn pdf_page(&self) -> Result<(String, Arc<crate::export_layout::ExportPlan>), &'static str> {
         let plan = self.guides.as_ref().ok_or("Page not ready for PDF")?.pdf_plan()?;

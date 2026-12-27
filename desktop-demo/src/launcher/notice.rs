@@ -27,7 +27,7 @@ impl RecoveryNotice {
         if let Some(path) = copy {
             // Only the generated name, never the user's path.
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            text = format!("NightInk recovered your notes after an interrupted save. Please check the last thing you wrote.\n\n\
+            text = format!("Davaat recovered your notes after an interrupted save. Please check the last thing you wrote.\n\n\
                 The original files are kept in the backups folder:\n{name}\n{name}-wal");
         }
         if draft {

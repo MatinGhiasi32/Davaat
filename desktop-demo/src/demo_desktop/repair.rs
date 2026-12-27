@@ -6,7 +6,7 @@ impl<P: DesktopPort> Shell<P> {
     // disallowed for navigation, pending owner actions, recovery or damage.
     // The caller already cancelled a possible touch tap; a held mouse/pen
     // control also rules this out. No dispatch or input pump inside this path.
-    pub(super) fn repair_controls(&mut self, hwnd: HWND) -> bool {
+    pub(super) fn repair_controls(&mut self, hwnd: HWND, pdf_only: bool) -> bool {
         if self.dirty
             || self.browser.action_pending
             || self.controls_only()
@@ -21,7 +21,13 @@ impl<P: DesktopPort> Shell<P> {
             return false;
         }
         let Some(frame) = CB.with(|cb| cb.front.get()) else { return false };
-        if frame.preview || frame.controls_only || !frame.authoritative || !self.life.can_toggle_panel(frame.tag) {
+        // A read-only owner query must not hide a waiting PDF notice. This
+        // only permits same-layout control pixels on an already-proved base;
+        // never settle ink here, grant an edit, or mint a new page receipt.
+        let notice = pdf_only && self.life.is_current() && self.life.shown() == Some(frame.tag.generation)
+            && self.life.lost_strokes() == 0 && self.life.close() == Close::Open
+            && !self.life.has_local_overlay() && !self.life.transport().has_unverified_ink();
+        if frame.preview || frame.controls_only || !frame.authoritative || !notice && !self.life.can_toggle_panel(frame.tag) {
             return false;
         }
         let Some(version) = self.life.transport().library_version() else { return false };
@@ -77,7 +83,7 @@ impl<P: DesktopPort> Shell<P> {
             cb.chrome.replace(Some(next));
             let chrome = cb.chrome.borrow();
             let Some(scene) = chrome.as_ref() else { return false };
-            cb.chrome_painted.present_repairs(
+            let copied = cb.chrome_painted.present_repairs(
                 scene,
                 &regions,
                 |region| {
@@ -92,7 +98,11 @@ impl<P: DesktopPort> Shell<P> {
                         && !unsafe { GetUpdateRect(hwnd, None, false) }.as_bool()
                 },
                 || unsafe { GetTickCount64() },
-            )
+            );
+            // A failed native copy is not merely a skipped repair. It clears
+            // the command proof, so schedule a normal re-presentation.
+            if pdf_only && !copied { self.dirty = true; }
+            copied
         })
     }
 }

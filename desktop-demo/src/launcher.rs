@@ -33,7 +33,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     mode.detach_console(|| unsafe { FreeConsole() }); // Best effort, before any validation or open.
     match catch_unwind(AssertUnwindSafe(|| run_checked(args, mode))) {
         Ok(result) => result,
-        Err(_) => refused(mode, "NightInk stopped unexpectedly. Do not remove the library or its sidecars; unsaved work may not have been saved."),
+        Err(_) => refused(mode, "Davaat stopped unexpectedly. Do not remove the library or its sidecars; unsaved work may not have been saved."),
     }
 }
 
@@ -100,7 +100,7 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
         match thread::Builder::new()
             .name("nightink-demo-window".into())
             .spawn_scoped(scope, || {
-                demo_desktop::run(slot.take().expect("launcher installed a port"), &mut timings)
+                demo_desktop::run(slot.take().expect("launcher installed a port"), &mut timings, &library)
             }) {
             Ok(window) => window.join().ok(),
             Err(_) => None,
@@ -153,11 +153,12 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
             StartupMode::Direct => show_dialog(text),
             StartupMode::Explicit => console_notice(text),
         };
-        if !daily.finish_after_save(|| notice("Notes saved. NightInk is still checking the local backup. Please leave it running until the check finishes.")) {
-            notice("Notes saved. NightInk could not verify a recent local backup. If space is low it skips the copy to leave room for notes. Check free disk space and keep the library and backups together. NightInk will retry next time.");
+        if !daily.finish_after_save(|| notice("Notes saved. Davaat is still checking the local backup. Please leave it running until the check finishes.")) {
+            notice("Notes saved. Davaat could not verify a recent local backup. If space is low it skips the copy to leave room for notes. Check free disk space and keep the library and backups together. Davaat will retry next time.");
         }
-        if let Some(pdf) = pdf { pdf.finish_after_save(); }
+        let pdf_notice = pdf.and_then(|pdf| pdf.finish_after_save());
         recovery_notice.finish_after_save(show_dialog);
+        if let Some(text) = pdf_notice { notice(text); }
         // Never put an extra file in the strictly checked library directory.
         // Only the explicit launcher can request this numeric stdout stream.
         if let Some(log) = timings { let _ = log.write(io::stdout().lock()); }
@@ -207,7 +208,7 @@ fn retain(
     // All owner requests, retries and collection are already finished on these paths. Keep
     // custody while the dialog is visible and after it is dismissed; it is not a close button.
     if mode == StartupMode::Direct {
-        let mut message = format!("{detail}\n\nNightInk is still running to hold any unsaved work it could retain. Do not end this app: ending it can lose unsaved work.\n\n");
+        let mut message = format!("{detail}\n\nDavaat is still running to hold any unsaved work it could retain. Do not end this app: ending it can lose unsaved work.\n\n");
         front.describe(owner.as_ref(), |line| { message.push_str(line); message.push('\n'); });
         if let RecoveryNotice::Deferred(text) = recovery_notice { message.push_str(&text); message.push('\n'); }
         message.push_str("\nDo not reopen, move, or delete the library set. No automatic replay or export.");
@@ -236,9 +237,9 @@ fn show_dialog(message: &str) {
     // No application window or rendering context is needed. The owned UTF-16 buffer stays
     // alive for this synchronous notification. Call only off the editor and event lanes.
     let text: Vec<u16> = message.replace('\0', "\u{fffd}").encode_utf16().chain([0]).collect();
-    let _ = unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("NightInk CPU demo"), MB_OK | MB_ICONERROR) };
+    let _ = unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Davaat"), MB_OK | MB_ICONERROR) };
 }
 
 fn console_notice(message: &str) {
-    let _ = writeln!(io::stderr().lock(), "NightInk CPU demo: {message}");
+    let _ = writeln!(io::stderr().lock(), "Davaat: {message}");
 }

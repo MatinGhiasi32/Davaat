@@ -49,7 +49,7 @@ fn checkpoint_advisory_survives_status_and_first_stroke_until_dismissed() {
     assert!(name.starts_with("recovered-") && name.ends_with(".db"));
     assert_eq!(copy.parent().unwrap(), temp.0.join(BACKUPS));
     assert!(std::fs::read(copy).unwrap() == main && std::fs::read(copy.with_file_name(format!("{name}-wal"))).unwrap() == wal);
-    let expected = format!("NightInk recovered your notes after an interrupted save. Please check the last thing you wrote.\n\n\
+    let expected = format!("Davaat recovered your notes after an interrupted save. Please check the last thing you wrote.\n\n\
         The original files are kept in the backups folder:\n{name}\n{name}-wal");
     let (shown, messages) = mpsc::channel();
     let (dismiss, wait) = mpsc::channel();

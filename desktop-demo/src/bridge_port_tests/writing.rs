@@ -324,7 +324,7 @@ fn menu_hit_uses_the_painted_width_and_dpi_not_zoom_and_shows_the_new_side() {
                 let (x, y) = (f64::from(c.rect.x + c.rect.w / 2), f64::from(c.rect.y + c.rect.h / 2));
                 let index = scene.hit(x, y).unwrap();
                 assert!(scene.cells[index].action == Some(Act::History(History::SwitchStart(144))));
-                hit = Some((page, x, y, PaintHit { tag, index, lost: 0 }));
+                hit = Some((page, x, y, PaintHit { export: false, tag, index, lost: 0 }));
             }
         }
         if !scene.cells.iter().any(|c| c.action == Some(Act::PanelPage(page + 1))) { break; }

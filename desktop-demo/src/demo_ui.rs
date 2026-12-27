@@ -20,6 +20,7 @@ mod shelf_rows;
 mod row_actions;
 mod preset;
 mod export;
+mod pdf_receipt;
 mod band;
 pub(crate) mod pages;
 mod page_paint;
@@ -140,8 +141,8 @@ pub(crate) enum Part { Pages { offset: usize, first: usize }, Shelf(usize), Wind
 #[derive(Clone, PartialEq)]
 pub(crate) enum Act {
     History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
-    OpenExport, CloseExport, ExportCurrent(export::Choice),
-    ExportMenu(LibraryRow), ExportRow(export::RowChoice),
+    OpenExport, CloseExport, DismissReceipt, ExportCurrent(export::Choice),
+    ExportMenu(LibraryRow), ExportRow(export::RowChoice), ExportTool(export::ToolChoice),
     ToggleList, ReturnToPages, Sections(Id), Section(Id, Option<Id>), NewSection(Id),
     Shelf, ShelfBook(LibraryRow), ShelfDots(LibraryRow), ShelfBin, NewBook, NamedPage(Id), Utilities,
     PagePart(Part), Put(Option<Id>, Placement),
@@ -410,6 +411,7 @@ pub(crate) struct Panel<'a> {
     pub ink_selected: bool,
     pub lost: usize,
     pub pdf_mode: ExportMode,
+    pub receipt_row: Option<Id>,
     pub title: String,
     pub position: Option<&'a PagePosition>,
     pub snapshot: Option<&'a LibrarySnapshot>,
@@ -794,7 +796,7 @@ mod tests {
     pub(super) fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
             eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), ink_selected: false, lost: 0,
-            pdf_mode: ExportMode::default(),
+            pdf_mode: ExportMode::default(), receipt_row: None,
             position: None, title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
             unavailable: None, status: "Choose an action for this item", form: None, trash: false,
             create: Some((LibraryKind::Page, Some(23))), prior_items: true, moving: None, moving_here: false, selected: s.rows.get(1),

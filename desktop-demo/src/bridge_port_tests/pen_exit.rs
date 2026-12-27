@@ -46,7 +46,7 @@ fn accept(d: &mut Desk<'_>, scene: &Chrome, tag: PaintTag, requested: Act, key: 
     let hit =
         |down| panel.command_hit(scene, (r.x + r.w / 2).into(), (r.y + r.h / 2).into(), Some(down), || tick.into());
     assert!(hit(tick - 100).is_none());
-    let hit = PaintHit { tag, index: hit(tick).unwrap(), lost: 0 };
+    let hit = PaintHit { export: false, tag, index: hit(tick).unwrap(), lost: 0 };
     d.life.pump_before(Before::default());
     d.life.packet_on(mouse(Kind::Down, tick, 10.), Surface::Controls(Some(hit)));
     d.life.pump_after(After::default());

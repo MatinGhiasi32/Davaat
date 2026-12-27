@@ -12,6 +12,7 @@ use std::rc::Rc;
 pub(super) struct Targets {
     pub scope: Option<LibraryScope>,
     pub chooser: bool,
+    pub pdf_mode: super::ExportMode,
     pub clean_pen: bool,
     pub ink: Option<Rc<[Id]>>,
     pub section: Option<Id>,
@@ -32,6 +33,7 @@ pub(super) enum Target {
     Refused, // a draft blocks this outside action, even if its pixels never change
     Bound, // already explicit in Act/Intent, or no context needed
     Page(Option<LibraryScope>, Option<Rc<[Id]>>),
+    Pdf(Option<LibraryScope>, super::ExportMode),
     Item(Option<Id>), List(Option<Id>, bool), Placement(Option<Id>, Option<Id>),
     Pen(Option<usize>), Draft(u64),
     Shelf(Option<Id>, bool), Recover(Option<i64>, bool),
@@ -57,8 +59,9 @@ impl Targets {
             (_, Some(Intent::Recolour(..))) | (Some(Act::CopyInk | Act::CutInk | Act::DeleteInk), _) => {
                 Target::Page(self.scope, self.ink.clone())
             }
-            (Some(Act::History(_) | Act::Jump(_) | Act::PasteInk | Act::OpenExport | Act::ExportPdf(None)
+            (Some(Act::History(_) | Act::Jump(_) | Act::PasteInk | Act::OpenExport
                 | Act::Page(LibraryAction::NewPage)), _) => Target::Page(self.scope, None),
+            (Some(Act::ExportPdf(_)), _) => Target::Pdf(self.scope, self.pdf_mode),
             (Some(Act::Rename | Act::Delete | Act::Move | Act::Indent | Act::Outdent), _) => Target::Item(self.selected),
             (Some(Act::Shelf), _) => Target::Shelf(self.book, c.selected),
             (Some(Act::ShelfBook(_) | Act::Section(..) | Act::Put(..)), _) => Target::Item(self.moving),

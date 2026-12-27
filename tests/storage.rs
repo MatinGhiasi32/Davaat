@@ -581,16 +581,16 @@ fn checkpoint_cut_reports_recovery_when_upgrade_then_refuses_for_low_space() {
     assert!(pair == &(main, wal));
     // FULL already completed. The next attempt is just an ordinary upgrade.
     let ordinary = refuse();
-    assert!(ordinary.contains("NightInk has changed nothing in them.") && !ordinary.contains(name), "{ordinary}");
+    assert!(ordinary.contains("Davaat has changed nothing in them.") && !ordinary.contains(name), "{ordinary}");
     let (s, c) = Store::open(&t, || {}).unwrap();
     assert!(c.old_copy.is_some() && c.checkpoint_copy.is_none());
     assert!(!c.settings.contains_key("late") && s.read_page(3).unwrap().iter().all(|i| i.id != 6));
     s.close().unwrap();
     assert!(pair_bytes(path) == *pair);
-    assert!(refusal.starts_with("NightInk recovered") && refusal.contains("check the last thing you wrote"), "{refusal}");
+    assert!(refusal.starts_with("Davaat recovered") && refusal.contains("check the last thing you wrote"), "{refusal}");
     assert!(refusal.contains(&format!("{name} and {name}-wal")) && !refusal.contains("changed nothing"), "{refusal}");
     assert!(!refusal.contains(t.dir.to_str().unwrap()));
-    assert_eq!(refusal.split_once("\n\n").unwrap().1, ordinary.replace(". NightInk has changed nothing in them", ""));
+    assert_eq!(refusal.split_once("\n\n").unwrap().1, ordinary.replace(". Davaat has changed nothing in them", ""));
 }
 
 #[test]
@@ -625,7 +625,7 @@ fn checkpoint_cut_busy_keeps_the_pair_and_allows_a_retry() {
     let base = name.file_name().unwrap().to_str().unwrap();
     assert!(e.message.contains(&format!("{base} and {base}-wal")), "{e}");
     assert!(e.message.contains("interrupted") && e.message.contains("check the last thing you wrote"), "{e}");
-    assert!(!e.message.contains("NightInk recovered") && !e.message.contains(t.dir.to_str().unwrap()));
+    assert!(!e.message.contains("Davaat recovered") && !e.message.contains(t.dir.to_str().unwrap()));
     drop(writer);
     assert_twice(&t, 3, [1, 2, 3, 5].into());
     assert!(pair_bytes(name) == before);
@@ -1727,7 +1727,7 @@ fn files_that_are_not_ours_or_newer_stay_exactly_as_they_are() {
         std::fs::remove_file(&make).unwrap();
         let before = contents_of(&dir);
         let e = Store::open(&path, || {}).err().unwrap_or_else(|| panic!("opened {what}"));
-        assert!(e.message.contains(if what.starts_with("newer") { "newer version" } else { "not a NightInk library" }), "{what}: {e}");
+        assert!(e.message.contains(if what.starts_with("newer") { "newer version" } else { "not a Davaat library" }), "{what}: {e}");
         assert!(contents_of(&dir) == before, "{what}: Store::open changed something");
         assert!(daily_backup(&path).is_err(), "{what}");
         assert!(contents_of(&dir) == before, "{what}: daily_backup changed something");
@@ -1773,7 +1773,7 @@ fn a_wal_file_that_does_not_belong_to_its_file_is_not_used() {
         std::fs::write(plus(&path, "-wal"), wal).unwrap();
         let before = contents_of(&dir);
         let e = Store::open(&path, || {}).err().unwrap_or_else(|| panic!("opened {what}"));
-        assert!(e.message.contains(if what.contains("newer") { "newer version" } else { "not a NightInk library" }), "{what}: {e}");
+        assert!(e.message.contains(if what.contains("newer") { "newer version" } else { "not a Davaat library" }), "{what}: {e}");
         assert!(daily_backup(&path).is_err(), "{what}");
         assert!(contents_of(&dir) == before, "{what}: something changed");
     }
@@ -2753,7 +2753,7 @@ fn an_older_wal_file_is_never_mixed_into_a_newer_library() {
     }
     // What the message says helps, in this order.
     let e = Store::open(&t, || {}).err().unwrap().message;
-    let at = ["close every NightInk", "full named set together", "Keep the originals", "Do not open the main file alone"].map(|what| e.find(what).expect(what));
+    let at = ["close every Davaat", "full named set together", "Keep the originals", "Do not open the main file alone"].map(|what| e.find(what).expect(what));
     assert!(at.is_sorted(), "{e}");
     std::fs::create_dir(t.dir.join("away")).unwrap();
     copy_live(&t, &t.dir.join("away/both.db"));
@@ -3103,7 +3103,7 @@ fn an_uncertain_file_is_not_explained_wrongly() {
     names.push(std::os::unix::ffi::OsStringExt::from_vec(b"\xffnotes".to_vec()));
     let careful = |path: &Path| {
         let e = refused_as_taken(path);
-        assert!(e.contains("not certain") && e.contains("close every NightInk") && e.contains("full named set together") && e.contains("new empty folder") && e.contains("Keep the originals"), "{e}");
+        assert!(e.contains("not certain") && e.contains("close every Davaat") && e.contains("full named set together") && e.contains("new empty folder") && e.contains("Keep the originals"), "{e}");
         assert!(!["Open those", "open the notes", "open the other", "rename it"].iter().any(|w| e.contains(w)), "{e}");
     };
     for name in names {
@@ -3352,7 +3352,7 @@ fn advice_preserves_the_hot_rollback_set_not_just_the_uncommitted_main() {
     let files = [&stage, &plus(&stage, "-journal")];
     let before = files.map(|p| std::fs::read(p).unwrap());
     let e = Store::open(&stage, || {}).err().unwrap().message;
-    for needed in ["close every NightInk", "full named set together", "matching names", "Keep the originals", "Do not open the main file alone", "uncertain"] {
+    for needed in ["close every Davaat", "full named set together", "matching names", "Keep the originals", "Do not open the main file alone", "uncertain"] {
         assert!(e.contains(needed), "{e}");
     }
     make_old(&backup);

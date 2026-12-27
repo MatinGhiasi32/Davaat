@@ -1,0 +1,363 @@
+//! Save As selects exactly one new destination. Never overwrite or rename a user's file.
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+#[path = "pdf_publish.rs"]
+mod publish;
+
+pub(crate) type Answer = Result<Option<Destination>, String>;
+
+pub(crate) struct Dialog {
+    pub(super) modal: Option<super::modal::Controller>,
+    answer: mpsc::Receiver<Answer>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Dialog {
+    pub(crate) fn new() -> (Self, mpsc::Sender<Answer>, Arc<AtomicBool>) {
+        let (send, answer) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        (Self { modal: None, answer, cancelled: cancelled.clone() }, send, cancelled)
+    }
+    pub(crate) fn prepare(&mut self) -> super::modal::Setup {
+        let (controller, setup) = super::modal::Controller::pair();
+        self.modal = Some(controller);
+        setup
+    }
+    pub(super) fn confirmed(&self) -> bool {
+        self.modal.as_ref().is_some_and(|m| m.accepted())
+    }
+    pub(super) fn poll(&self) -> Option<Answer> {
+        let result = match self.answer.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(_) => Err("Save As stopped".into()),
+        };
+        Some(if self.cancelled.load(Ordering::Acquire) { Ok(None) } else { result })
+    }
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub(super) fn suggested(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .take(100)
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    let mut name = clean.trim_matches([' ', '.']);
+    if name.get(name.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".pdf")) {
+        name = &name[..name.len() - 4];
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+        });
+    if name.is_empty() {
+        "Notes.pdf".into()
+    } else if reserved {
+        format!("_{name}.pdf")
+    } else {
+        format!("{name}.pdf")
+    }
+}
+
+const EXISTS: &str = "File already exists. Choose a different name.";
+pub(super) const LOCAL_FOLDER: &str = "Choose a local folder on a fixed NTFS drive.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectoryId {
+    volume: u64,
+    index: u64,
+}
+
+#[cfg(windows)]
+impl DirectoryId {
+    pub(crate) fn from_handle_info(info: &windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION) -> Self {
+        Self {
+            volume: info.dwVolumeSerialNumber.into(),
+            index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        }
+    }
+}
+
+pub(crate) struct Destination {
+    path: PathBuf,
+    folder: publish::Folder,
+}
+
+fn failure(e: io::Error) -> String {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        return EXISTS.into();
+    }
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(32) {
+        return "The file is open in another program.".into();
+    }
+    format!("PDF write failed: {e}")
+}
+
+impl Destination {
+    /// Only the launcher has the identities of the two admitted, pinned
+    /// directories. A different drive or path spelling is not an exclusion.
+    pub(crate) fn outside_pinned(path: PathBuf, library: &Path, excluded: [DirectoryId; 2]) -> Result<Self, String> {
+        let chosen = Self::outside_library(path, library)?;
+        chosen.folder.exclude(excluded)?;
+        Ok(chosen)
+    }
+
+    /// The launcher refuses unknown files in its private directory or
+    /// backups. Resolve the parent (not the leaf) on the dialog lane so
+    /// ordinary folder aliases cannot put a PDF or our temp file there.
+    fn outside_library(path: PathBuf, library: &Path) -> Result<Self, String> {
+        let parent = path.parent().ok_or("Choose a folder for the PDF.")?;
+        #[cfg(windows)]
+        publish::check_drive(parent).map_err(|_| LOCAL_FOLDER)?;
+        let folder = fs::canonicalize(parent).map_err(|_| LOCAL_FOLDER)?;
+        let private = fs::canonicalize(library.parent().ok_or("Choose another folder.")?).map_err(failure)?;
+        let chosen = Self::chosen(folder.join(path.file_name().ok_or("Choose a PDF file.")?))?;
+        chosen.folder.verify(&folder).map_err(failure)?;
+        if folder.ancestors().any(|p| p.as_os_str().eq_ignore_ascii_case(private.as_os_str())) {
+            return Err("Choose a folder outside the notes library.".into());
+        }
+        Ok(chosen)
+    }
+
+    /// Called off the pump, immediately after Save As returns. Do not silently
+    /// append an extension after Windows returned a different name.
+    pub(crate) fn chosen(path: PathBuf) -> Result<Self, String> {
+        if !path.is_absolute()
+            || !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+            || path.components().any(|c| match c {
+                Component::Normal(s) => s.to_string_lossy().contains(':'),
+                Component::ParentDir => true,
+                _ => false,
+            })
+        {
+            return Err("Choose a PDF file ending in .pdf.".into());
+        }
+        let folder = publish::Folder::pin(path.parent().ok_or("Choose a folder for the PDF.")?)
+            .map_err(|_| LOCAL_FOLDER)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(EXISTS.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failure(e)),
+        }
+        Ok(Self { path, folder })
+    }
+    pub(super) fn folder(&self) -> String {
+        self.path
+            .parent()
+            .map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    pub(crate) fn save(&self, bytes: &[u8]) -> Result<String, String> {
+        self.write(|f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+    }
+    fn write(&self, write_and_sync: impl FnOnce(&mut File) -> io::Result<()>) -> Result<String, String> {
+        // Only a successful create_new grants cleanup rights. Use a short
+        // sibling name independent of the chosen (possibly maximum-size) name.
+        // The DOS spelling is only for verification and display. Stage and
+        // publish through the pinned volume, not a mutable drive mapping.
+        let output = self.folder.stable.join(self.path.file_name().unwrap());
+        for n in 0..128 {
+            let temp = output.with_file_name(format!(".nightink-{}-{n}.tmp", std::process::id()));
+            let parent = self.path.parent().unwrap();
+            self.folder.verify(parent).map_err(failure)?;
+            let mut file = match publish::create(&temp) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(failure(e)),
+            };
+            let written = write_and_sync(&mut file);
+            let published = written
+                .and_then(|_| self.folder.verify(parent))
+                .and_then(|_| publish::commit(&file, &temp, &output))
+                .map_err(|e| {
+                    // Some filesystems report an occupied read-only leaf as
+                    // access denied. This check is diagnostic, never permission.
+                    if fs::symlink_metadata(&self.path).is_ok() {
+                        EXISTS.into()
+                    } else {
+                        failure(e)
+                    }
+                });
+            if let Err(why) = published {
+                return Err(if publish::remove(&file, &temp).is_ok() {
+                    why
+                } else {
+                    format!("PDF write failed; incomplete file may remain: {why}")
+                });
+            }
+            return Ok(self.path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        Err("Could not create a temporary PDF file.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b28_output_must_be_the_confirmed_filename() {
+        let folder = std::env::temp_dir().join("b28-chosen");
+        fs::create_dir(&folder).unwrap();
+        let chosen = folder.join("Chosen.pdf");
+        let private = folder.join("library");
+        let backups = private.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let library = private.join("notes.db");
+        assert!(Destination::outside_library(chosen.clone(), &library).is_ok());
+        for dir in [&private, &backups] {
+            assert!(Destination::outside_library(dir.join("danger.pdf"), &library).is_err());
+        }
+        fs::remove_dir_all(private).unwrap();
+        let other = folder.join(format!(".nightink-{}-0.tmp", std::process::id()));
+        fs::write(&other, b"another job").unwrap();
+        let new = Destination::chosen(chosen.clone()).unwrap();
+        assert_eq!(new.save(b"prior").unwrap(), "Chosen.pdf");
+        assert!(new.save(b"not confirmed").is_err());
+        assert_eq!(Destination::chosen(chosen.clone()).err().unwrap(), EXISTS);
+        let spare = folder.join("second.pdf");
+        let next = Destination::chosen(spare.clone()).unwrap();
+        assert!(next
+            .write(|f| {
+                f.write_all(b"partial")?;
+                Err(io::Error::other("disk full"))
+            })
+            .unwrap_err()
+            .contains("disk full"));
+        // A competitor creates the chosen leaf after all preflight checks,
+        // immediately before the single atomic no-replace operation.
+        assert_eq!(
+            next.write(|f| {
+                f.write_all(b"new")?;
+                f.sync_all()?;
+                fs::write(&spare, b"other")
+            })
+            .unwrap_err(),
+            EXISTS
+        );
+        assert_eq!(fs::read(&spare).unwrap(), b"other");
+        assert_eq!(fs::read(&chosen).unwrap(), b"prior");
+        assert_eq!(fs::read(other).unwrap(), b"another job");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+        for bad in ["skip.txt", "notes.db:stream.pdf", "wrong.pdf.exe"] {
+            assert!(Destination::chosen(folder.join(bad)).is_err());
+        }
+        assert!(Destination::chosen(folder.join("یادداشت.PDF")).is_ok());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn b28_suggested_title_is_a_leaf_not_a_path() {
+        assert_eq!(suggested("یادداشت"), "یادداشت.pdf");
+        assert_eq!(suggested("CON"), "_CON.pdf");
+        assert_eq!(suggested("Plans.PDF"), "Plans.pdf");
+        assert_eq!(suggested("../家/part:1"), "_家_part_1.pdf");
+        assert_eq!(suggested("..."), "Notes.pdf");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod b28_new_only {
+    use super::*;
+    fn root(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir(&folder).unwrap();
+        folder
+    }
+    #[test]
+    fn b28_integrated_alias_to_either_protected_directory_never_stages() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = root("alias-check");
+        // Model two other spellings: canonical names differ from the library
+        // path, but the pinned identifiers are those of the selected folders.
+        let named = dir.join("library");
+        let aliases = [dir.join("other-name"), dir.join("other-backups-name")];
+        let docs = dir.join("Documents");
+        for path in [&named, &aliases[0], &aliases[1], &docs] {
+            fs::create_dir(path).unwrap();
+        }
+        let library = named.join("notes.db");
+        let excluded = aliases.each_ref().map(|path| {
+            let m = File::open(path).unwrap().metadata().unwrap();
+            DirectoryId { volume: m.dev(), index: m.ino() }
+        });
+        for alias in aliases {
+            let path = alias.join("private.pdf");
+            assert!(Destination::outside_library(path.clone(), &library).is_ok()); // spelling alone would admit it
+            let result = Destination::outside_pinned(path, &library, excluded).and_then(|d| d.save(b"must not write"));
+            assert_eq!(result.unwrap_err(), "Choose a folder outside the notes library.");
+            assert_eq!(fs::read_dir(alias).unwrap().count(), 0);
+        }
+        let normal = Destination::outside_pinned(docs.join("new.pdf"), &library, excluded).unwrap();
+        assert_eq!(normal.folder(), "Documents");
+        assert_eq!(normal.save(b"ok").unwrap(), "new.pdf");
+        assert_eq!(fs::read(docs.join("new.pdf")).unwrap(), b"ok");
+    }
+    #[test]
+    fn between_dialog_and_first_stat() {
+        let dir = root("early");
+        let path = dir.join("notes.pdf");
+        fs::write(&path, b"other").unwrap();
+        let result = Destination::chosen(path.clone()).and_then(|d| d.save(b"mine"));
+        assert_eq!(fs::read(path).unwrap(), b"other");
+        assert_eq!(result.unwrap_err(), "File already exists. Choose a different name.");
+    }
+    #[test]
+    fn substituted_parent_before_staging() {
+        let dir = root("parent");
+        let parent = dir.join("out");
+        let private = dir.join("library");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&private).unwrap();
+        let d = Destination::outside_library(parent.join("my.pdf"), &private.join("notes.db")).unwrap();
+        fs::rename(&parent, dir.join("old")).unwrap();
+        std::os::unix::fs::symlink(&private, &parent).unwrap();
+        assert!(d.save(b"mine").is_err());
+        assert_eq!(fs::read_dir(private).unwrap().count(), 0);
+    }
+    fn substitute(fail: bool) {
+        let dir = root(if fail { "cleanup" } else { "publish" });
+        let path = dir.join("new.pdf");
+        let d = Destination::chosen(path.clone()).unwrap();
+        let temp = dir.join(format!(".nightink-{}-0.tmp", std::process::id()));
+        let result = d.write(|f| {
+            f.write_all(b"mine")?;
+            f.sync_all()?;
+            fs::rename(&temp, dir.join("moved"))?;
+            fs::write(&temp, b"other")?;
+            if fail {
+                Err(io::Error::other("write failed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err() && !path.exists());
+        assert_eq!(fs::read(temp).unwrap(), b"other");
+    }
+    #[test]
+    fn substituted_temp_never_published() {
+        substitute(false);
+    }
+    #[test]
+    fn substituted_temp_never_removed() {
+        substitute(true);
+    }
+}

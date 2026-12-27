@@ -44,7 +44,7 @@ fn half_screen_mouse_and_touch_cannot_cross_the_command_switch_either_way() {
             let index = down.hit(x, 32.).unwrap();
             assert_eq!(up.hit(x, 32.), Some(index));
             assert!(down.cells[index].action != up.cells[index].action);
-            let old = PaintHit { tag, index, lost: 0 };
+            let old = PaintHit { export: false, tag, index, lost: 0 };
             let new = PaintHit { tag: next, ..old };
             let mut nav = Navigation::default();
             for (phase, hit) in [(TouchPhase::Down, old), (TouchPhase::Up, new)] {
@@ -117,7 +117,7 @@ fn half_screen_real_selection_commands_and_undo_after_delete() {
     assert_eq!(proof.painted(damage(), Some(tag)), Some(tag));
     let mut previous = original.clone();
     for (tick, x, expected) in [(20, 606., Act::CopyInk), (30, 650., Act::CutInk), (40, 694., Act::DeleteInk)] {
-        let hit = PaintHit { tag, index: scene.hit(x, 32.).unwrap(), lost: 0 };
+        let hit = PaintHit { export: false, tag, index: scene.hit(x, 32.).unwrap(), lost: 0 };
         life.pump_before(Before::default());
         life.packet_on(mouse(Kind::Down, tick, x), Surface::Controls(Some(hit)));
         life.pump_after(After::default());
@@ -237,7 +237,7 @@ fn queued_press(input: Input, through_form: bool) {
                     {
                         let hit = proof
                             .command_hit(new, x, 32., (kind == Kind::Down).then_some(time), || u64::from(now) + 300)
-                            .map(|index| PaintHit { index, tag, lost: 0 });
+                            .map(|index| PaintHit { export: false, index, tag, lost: 0 });
                         life.pump_before(Before::default());
                         let surface = Surface::Controls(hit);
                         match input {
@@ -404,7 +404,7 @@ fn cut_then_paste(menu: bool) {
         let x = f64::from(c.rect.x + c.rect.w / 2);
         let y = f64::from(c.rect.y + c.rect.h / 2);
         let index = proof.command_hit(&scene, x, y, Some(tick), || u64::from(tick)).unwrap();
-        let hit = PaintHit { tag, index, lost: 0 };
+        let hit = PaintHit { export: false, tag, index, lost: 0 };
         for kind in [Kind::Down, Kind::Up] {
             tick += 1;
             life.pump_before(Before::default());
@@ -509,7 +509,7 @@ fn queued_second_pen_form_cancel_must_not_delete_selected_ink() {
         for (kind, time) in [(Kind::Down, down), (Kind::Up, down + 10)] {
             let hit = proof
                 .command_hit(&returned, 694., 32., (kind == Kind::Down).then_some(time), || u64::from(time.max(1500)))
-                .map(|index| PaintHit { index, tag, lost: 0 });
+                .map(|index| PaintHit { export: false, index, tag, lost: 0 });
             life.pump_before(Before::default());
             let mut p = mouse(kind, time, 694.);
             p.point.as_mut().unwrap().y = 32.;
@@ -618,7 +618,7 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
         for (kind, time) in [(Kind::Down, down), (Kind::Up, down + 10)] {
             let hit = proof
                 .command_hit(&returned, x, 32., (kind == Kind::Down).then_some(time), || u64::from(time.max(1500)))
-                .map(|index| PaintHit { index, tag, lost: 0 });
+                .map(|index| PaintHit { export: false, index, tag, lost: 0 });
             if kind == Kind::Down {
                 assert_eq!(hit.is_some(), overlap && down == 1700);
             }
@@ -940,7 +940,7 @@ fn pen_column_paper_contact_is_only_a_dismissal_on_a_clean_proved_lift() {
             packet.frame = time;
             packet.counter = u64::from(time);
             packet.point.as_mut().unwrap().y = 265.;
-            let hit = PaintHit { index: scene.pen_paper(x, 265.).unwrap(), tag, lost: 0 };
+            let hit = PaintHit { export: false, index: scene.pen_paper(x, 265.).unwrap(), tag, lost: 0 };
             life.pump_before(Before::default());
             life.pen_retrieved_surface(
                 PenMessage { id: 7, kind, queued_ms: time }, PenRead::Decoded(packet),

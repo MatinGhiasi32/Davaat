@@ -52,7 +52,7 @@ enum FrameState {
     Rejected,
 }
 
-const SAVE_REFUSED: &str = "Could not save. Keep NightInk open.";
+const SAVE_REFUSED: &str = "Could not save. Keep Davaat open.";
 
 pub struct BridgePort {
     bridge: Bridge,
@@ -70,6 +70,8 @@ pub struct BridgePort {
     save_warning: Option<&'static str>,
     #[cfg(test)]
     injected_time: Option<i64>,
+    #[cfg(test)]
+    pub(crate) defer_pdf_plan: bool,
 }
 
 pub fn now_ms() -> i64 {
@@ -105,6 +107,8 @@ impl BridgePort {
             save_warning: None,
             #[cfg(test)]
             injected_time: None,
+            #[cfg(test)]
+            defer_pdf_plan: false,
         })
     }
     fn now(&self) -> i64 {
@@ -480,7 +484,7 @@ impl BridgePort {
             }
             Some(SavePhase::Pending | SavePhase::Adopted) => {
                 self.save_warning =
-                    blocked.then_some("Save delayed. Retrying… Keep NightInk open.");
+                    blocked.then_some("Save delayed. Retrying… Keep Davaat open.");
                 None
             }
             _ => {
@@ -928,9 +932,15 @@ impl DesktopPort for BridgePort {
         })?;
         with_strokes(frame, |strokes| consume(strokes, overlay))
     }
+    fn presented_page_name(&self, generation: u64) -> Option<&str> {
+        let tag = self.presented_frame(generation)?;
+        Some(self.bridge.frame().filter(|f| f.tag == tag)?.page_name())
+    }
     fn pdf_page(&self, generation: u64) -> Result<(String, Arc<nightink::export_layout::ExportPlan>), &'static str> {
         // A submitted lift/history retires the frame; Work becomes Idle only after proof.
         let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
+        #[cfg(test)]
+        if self.defer_pdf_plan { return Err("Preparing page; try Export PDF again"); }
         self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")?.pdf_page()
     }
     fn pdf_collection(&mut self, generation: u64, root: nightink::demo_bridge::PdfTarget) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
@@ -1464,7 +1474,7 @@ mod admission_tests {
         assert!(String::from_utf8_lossy(&pdf).contains("/HL gs"));
         release.send(()).unwrap();
         wait(|| (!export.status().starts_with("Exporting")).then_some(()));
-        assert_eq!(export.status(), "PDF: NightInkExports\\First.pdf");
+        assert_eq!(export.status(), "PDF: First.pdf");
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
     }
 
@@ -1505,7 +1515,7 @@ mod admission_tests {
                 Ok("Long.pdf".into())
             });
             wait(|| (!export.status().starts_with("Exporting")).then_some(()));
-            assert_eq!(export.status(), "PDF: NightInkExports\\Long.pdf");
+            assert_eq!(export.status(), "PDF: Long.pdf");
         }
         assert_eq!(life.transport().pdf_page(1).unwrap().1.end_guides(), a4.end_guides());
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
@@ -1545,7 +1555,7 @@ mod admission_tests {
         let before = version();
         for (root, message) in [(100, "Page 2 could not be read or drawn".to_owned()),
                                 (103, "This section has no pages".into()),
-                                (104, format!("PDF limit: {MAX_LOGICAL_PAGES} pages; export pages separately"))] {
+                                (104, "Too much for one PDF. Try fewer pages.".into())] {
             export.start_with(&mut life, 1, Some(PdfTarget::Collection(root)), |_, _| panic!("must never attempt a write"));
             wait(|| (!export.status().starts_with("Exporting")).then_some(()));
             assert_eq!(export.status(), message);
@@ -1561,7 +1571,7 @@ mod admission_tests {
             saw_count |= status == "Exporting 2 pages…";
             (!status.starts_with("Exporting")).then_some(())
         });
-        assert_eq!(export.status(), "PDF: NightInkExports\\Notes.pdf");
+        assert_eq!(export.status(), "PDF: Notes.pdf");
         assert!(saw_count);
         assert_eq!(version(), before);
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);

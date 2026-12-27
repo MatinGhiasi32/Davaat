@@ -81,6 +81,7 @@ impl Browser {
         }
     }
     pub(crate) fn toggle_list(&mut self, g: Geometry) {
+        self.leave_receipt();
         if self.export_open {
             self.close_export();
             self.shelf.tools = false;

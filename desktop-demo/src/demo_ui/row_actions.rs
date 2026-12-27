@@ -230,7 +230,7 @@ impl Panel<'_> {
                 focus = entries.len();
             }
             entries.push(Some(r));
-            heights.push(if active && s.page != Some(r.id) { m.px(92) } else { extent(m, Page, active, self.form) });
+            heights.push(if active && s.page != Some(r.id) { m.px(if self.receipt_row == Some(r.id) { 172 } else { 92 }) } else { extent(m, Page, active, self.form) });
         }
         if source.is_some() {
             entries.push(None);

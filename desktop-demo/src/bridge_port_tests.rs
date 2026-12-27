@@ -428,10 +428,10 @@ fn history_is_paint_bound_and_noop_is_not_mislabeled_as_an_adopted_edit() {
     let (tag, _, _) = frame(&mut life);
     paint(&mut life, tag, false);
     genuine_lift(&mut life, 10);
-    assert_eq!(life.window_title("", "", ""), "Saving… — NightInk");
+    assert_eq!(life.window_title("", "", ""), "Saving… — Davaat");
     await_result(|| { life.drive(); life.accepted().next() });
     assert_eq!(life.transport().save_warning(), None, "no stale Undo hint before the first save reply");
-    assert_eq!(life.window_title("", "", ""), "Saving… — NightInk");
+    assert_eq!(life.window_title("", "", ""), "Saving… — Davaat");
     settle(&mut life);
     assert!(!life.history(History::Undo)); // adoption invalidated the earlier presentation
     let (tag, ink, _) = frame(&mut life);
@@ -593,8 +593,8 @@ fn waiting_and_mismatched_store_proof_have_distinct_nonclean_status_and_keep_exa
             life.transport().set_test_time(now);
             life.drive();
             let status = life.transport().save_warning();
-            if is_mismatch { (status == Some("Save not confirmed. Keep NightInk open. Do not retry.")).then_some(()) }
-            else { (status == Some("Save delayed. Retrying… Keep NightInk open.")).then_some(()) }
+            if is_mismatch { (status == Some("Save not confirmed. Keep Davaat open. Do not retry.")).then_some(()) }
+            else { (status == Some("Save delayed. Retrying… Keep Davaat open.")).then_some(()) }
         });
         let title = life.window_title("", "", "Exporting PDF…");
         assert!(title.starts_with(if is_mismatch { "Save not confirmed." } else { "Save delayed." }));
@@ -980,7 +980,7 @@ fn pageless_recovery_gesture_through_real_port_restores_ancestors_and_original_f
         assert_eq!(read_ink(&db), ink);
         drop(db);
         let tag = PaintTag { generation: life.desired().unwrap(), raster: 110 + i as u64 };
-        let hit = PaintHit { tag, index, lost: 0 };
+        let hit = PaintHit { export: false, tag, index, lost: 0 };
         let restore = || LibraryAction::Restore { id };
         assert!(life.transport().stage_recovery_presentation(tag, proof));
         assert_eq!(life.transport().try_recovery_action(tag, proof, restore()), Err(TryError::Stale));
@@ -1089,7 +1089,7 @@ fn exact_marker_budget_refuses_only_the_extra_lift_and_keeps_history_usable() {
 
 fn choose_control(life: &mut Life<BridgePort>, tag: PaintTag, tick: u32) -> PaintTag {
     use crate::demo_lifecycle::{PaintHit, Surface};
-    let hit = PaintHit { tag, index: 0, lost: 0 };
+    let hit = PaintHit { export: false, tag, index: 0, lost: 0 };
     life.pump_before(Before::default());
     life.packet_on(mouse(Kind::Down, tick, 10.0), Surface::Controls(Some(hit)));
     assert!(life.bound_to_control());
@@ -2869,7 +2869,7 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             let paper = life.transport().paper();
             let lost = life.lost_strokes();
             let v = life.transport().library_version().unwrap();
-            Panel { eraser, lasso, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
+            Panel { receipt_row: None, eraser, lasso, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
                 snapshot: list.snapshot(), title: String::new(), pdf_mode: Default::default(), status: "",
                 unavailable: None, form: None, trash: false, create: v.position.as_ref().map(|p| (nightink::library::LibraryKind::Page, Some(p.section.0))), prior_items: false,
                 moving: None, moving_here: false, selected: None }.scene(g, 0)
@@ -2902,11 +2902,11 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
                 paint(life, tag, false);
             }
         };
-        assert_eq!(life.window_title("", "", ""), "Saved — NightInk");
+        assert_eq!(life.window_title("", "", ""), "Saved — Davaat");
         let xs = [10., 33., 52.];
         for (i, &x) in xs.iter().enumerate() {
             quick_lift(&mut life, 1 + 3 * i as u32, x, i == 1);
-            assert_eq!(life.window_title("", "", ""), "Saving… — NightInk");
+            assert_eq!(life.window_title("", "", ""), "Saving… — Davaat");
             assert!(!life.history(undo)); // first save or a queued stroke still holds the page
             assert!(!life.can_toggle_panel(first) && !life.idle_for_library());
             refresh(&mut life, None);
@@ -2935,7 +2935,7 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
         life.begin_dispatch(false, false);
         quick_packet(&mut life, Kind::Down, 20, 66.);
         life.pump_after(After::default());
-        assert_eq!(life.window_title("", "", ""), "Writing… — NightInk");
+        assert_eq!(life.window_title("", "", ""), "Writing… — Davaat");
         refresh(&mut life, None);
         life.begin_dispatch(false, false);
         quick_packet(&mut life, Kind::Up, 21, 66.);
@@ -3075,7 +3075,7 @@ fn quick_failed_first_save_retains_both_waiting_lifts_through_refresh_and_retry(
         life.pump_before(Before::default());
         life.pump_after(After { maintenance: true, ..After::default() });
         assert!(!life.is_current() && !life.loss_needs_ack() && life.save_failed());
-        assert_eq!(life.transport().save_warning(), Some("Could not save. Keep NightInk open."));
+        assert_eq!(life.transport().save_warning(), Some("Could not save. Keep Davaat open."));
     }
     life.pump_before(Before { close: true, ..Before::default() });
     life.pump_after(After { maintenance: true, ..After::default() });
@@ -3194,7 +3194,7 @@ fn refused_library_action_survives_list_refresh_in_both_titles() {
     assert!(matches!(list.receive(query, rev, owner_list_reply(&mut life)), ListReply::Refreshed));
     let tag = frame(&mut life).0;
     paint(&mut life, tag, false);
-    assert_eq!(life.window_title("", "", ""), "Saved — NightInk"); // otherwise fully settled
+    assert_eq!(life.window_title("", "", ""), "Saved — Davaat"); // otherwise fully settled
     for strip in [false, true] {
         for action in [refused, stale] {
             let title = life.window_title("", list.title_status(action, "", strip), "");
@@ -3218,12 +3218,12 @@ fn empty_undo_does_not_hide_pdf_success_or_write_failure() {
     paint(&mut life, tag, false);
     await_result(|| life.transport().pdf_page(tag.generation).ok());
     let mut export = crate::pdf_export::PdfExport::default();
-    for (outcome, expected) in [(Ok("Notes.pdf".into()), "PDF: NightInkExports\\Notes.pdf"),
-        (Err("PDF write failed: disk full".into()), "PDF write failed: disk full")] {
+    for (outcome, expected) in [(Ok("Notes.pdf".into()), "PDF: Notes.pdf"),
+        (Err("PDF write failed: disk full".into()), "Could not save the file. Try another folder.")] {
         export.start_with(&mut life, tag.generation, None, move |_, _| outcome);
         await_result(|| (!export.status().starts_with("Exporting")).then_some(()));
         assert_eq!(export.status(), expected);
-        assert_eq!(life.window_title("", "", export.status()), format!("Nothing to undo on this page — {expected} — NightInk"));
+        assert_eq!(life.window_title("", "", export.status()), format!("Nothing to undo on this page — {expected} — Davaat"));
     }
     quit(life, owner);
 }

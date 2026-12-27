@@ -252,6 +252,8 @@ impl Navigation {
         self.open(start, saved);
     }
 
+    pub(crate) fn holding_control(&self) -> bool { self.tap.is_some() }
+    pub(crate) fn holding_export(&self) -> bool { self.tap.is_some_and(|tap| tap.hit.export) }
     pub(crate) fn active(&self) -> bool { self.fingers[0].is_some() || self.fingers[1].is_some() }
     pub(crate) fn pen_near(&mut self, id: u32, time: u32) {
         self.pen = Some(id);
@@ -701,7 +703,7 @@ mod tests {
     fn hovering_pen_and_grace_period_block_controls_on_both_edges() {
         for (x,y) in [(1350., 280.), (86., 22.)] {
             let mut n = Navigation::default();
-            let hit = PaintHit { tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
+            let hit = PaintHit { export: false, tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
             let send = |n: &mut Navigation, phase, time, contact| n.touch(
                 Touch { time, ..event(5, phase, x, y) }, Viewport::new(2.,0.).unwrap(),
                 Limits::new(1200,772,2.), false, Some(hit), contact);
@@ -726,7 +728,7 @@ mod tests {
     #[test]
     fn only_a_short_tap_on_the_same_painted_button_acts() {
         let mut n = Navigation::default();
-        let hit = PaintHit { tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
+        let hit = PaintHit { export: false, tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
         let mut send = |phase, x, hit, contact| n.touch(event(5, phase, x, 20.0),
             Viewport::new(2.0, 0.0).unwrap(), Limits::new(900, 600, 2.0), false, Some(hit), contact);
         assert_eq!(send(Down, 10.0, hit, false), None);

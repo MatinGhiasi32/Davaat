@@ -34,7 +34,7 @@ enum AfterEdit {
 }
 
 pub(crate) const NOTHING_TO_PASTE: &str = "Nothing to paste";
-pub(crate) const SAVE_UNCONFIRMED: &str = "Save not confirmed. Keep NightInk open. Do not retry.";
+pub(crate) const SAVE_UNCONFIRMED: &str = "Save not confirmed. Keep Davaat open. Do not retry.";
 pub const DEMO_COORD_PT: f32 = 1_000_000.0;
 use nightink::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT;
 pub(crate) const MAX_ACCEPTED: usize = 4;
@@ -172,6 +172,8 @@ fn redundant(a: ViewSample, p: ViewSample, b: ViewSample) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PaintHit {
     pub tag: PaintTag, pub index: usize,
+    /// A proved PDF intent can wait for settlement. It never authorizes an edit.
+    pub export: bool,
     /// Number shown by the acknowledgement button; zero for all other controls.
     pub lost: usize,
 }
@@ -299,6 +301,7 @@ pub struct Life<P: Port> {
     scope: Option<Scope>,
     recovery_opening: Option<(u64,u64)>,
     seq: u64,
+    edit_cut: u64, // new local edits only, not owner adoption or paint generations
     view: DemoView,
     contact: Option<Bound>,
     pub(crate) eraser: Eraser,
@@ -353,7 +356,7 @@ impl<P: Port> Life<P> {
     fn new_inner(scope: Option<Scope>, recovery_opening: Option<(u64,u64)>, viewport: Viewport, port: P) -> Self {
         let eraser = Eraser { selected: false, whole: port.whole_eraser() };
         Self {
-            port, scope, recovery_opening, seq: 0, view: DemoView::new(viewport), contact: None, fence: None,
+            port, scope, recovery_opening, seq: 0, edit_cut: 0, view: DemoView::new(viewport), contact: None, fence: None,
             eraser, eraser_trail: None,
             lasso: Lasso::default(), selection: None, lasso_lift: None, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
             paste_follow: None,
@@ -393,6 +396,7 @@ impl<P: Port> Life<P> {
     pub fn desired(&self) -> Option<u64> { self.wanted }
     pub fn shown(&self) -> Option<u64> { self.shown }
     pub fn is_current(&self) -> bool { self.wanted.is_some() && self.wanted == self.shown }
+    pub(crate) fn edit_cut(&self) -> u64 { self.edit_cut }
     pub fn save_failed(&self) -> bool { self.save_failed }
     pub fn pending(&self) -> Option<&Pending> { self.pending.as_ref().or(self.waiting.first()) }
     pub fn accepted(&self) -> impl Iterator<Item = Ticket> + '_ { self.accepted.iter().flatten().copied() }
@@ -405,7 +409,7 @@ impl<P: Port> Life<P> {
     pub(crate) fn idle_for_capture(&self, surface: Surface) -> bool {
         match surface {
             Surface::Canvas => self.idle_for_edit(),
-            Surface::Controls(Some(hit)) => self.idle_for_control(hit.lost),
+            Surface::Controls(Some(hit)) => self.admit_hit(hit),
             Surface::Controls(None) => false,
         }
     }
@@ -501,16 +505,23 @@ impl<P: Port> Life<P> {
             && !self.discard_retrieved && !self.save_failed
     }
 
+    fn admit_hit(&self, hit: PaintHit) -> bool {
+        if !hit.export { return self.idle_for_control(hit.lost); }
+        hit.lost == 0 && self.lost_strokes == 0 && !self.closing && !self.handoff
+            && !self.discard_retrieved && self.contact.is_none() && self.is_current()
+            && self.shown == Some(hit.tag.generation) && self.scope.is_some()
+    }
+
     /// Called only following the final native paint/loss recheck. The staged Up is single use.
     pub(crate) fn finish_control(&mut self, exact: Option<PaintTag>) -> Option<PaintHit> {
         let (_, hit) = self.control_in_dispatch.take()?;
-        (self.dispatching && self.idle_for_control(hit.lost) && exact == Some(hit.tag)).then_some(hit)
+        (self.dispatching && self.admit_hit(hit) && exact == Some(hit.tag)).then_some(hit)
     }
 
     /// A touch tap is already matched to the same painted hit at Down and Up. It does not
     /// participate in native ink epochs, and still has to pass the final paint/loss recheck.
     pub(crate) fn stage_touch_control(&mut self, hit: PaintHit) {
-        if self.dispatching && self.provisional.is_none() && self.idle_for_control(hit.lost)
+        if self.dispatching && self.provisional.is_none() && self.admit_hit(hit)
             && self.shown == Some(hit.tag.generation)
         { self.control_in_dispatch = Some((None, hit)); }
     }
@@ -1006,6 +1017,7 @@ impl<P: Port> Life<P> {
                 self.contact = None;
                 self.lift_in_dispatch = Some(p.device);
                 let valid = valid_stroke(&stroke);
+                self.edit_cut = self.edit_cut.wrapping_add(1);
                 let lift = Pending {
                     ticket: Ticket { token, attempt: 0 }, edit: Edit::Ink(stroke),
                     hold: if valid { Hold::Retryable } else { Hold::Rejected },
@@ -1200,6 +1212,7 @@ impl<P: Port> Life<P> {
             self.notice = Notice::NotReady; return false;
         }
         self.ink_run = None;
+        self.edit_cut = self.edit_cut.wrapping_add(1);
         self.pending = Some(Pending { ticket: Ticket { token, attempt: 0 }, edit, hold: Hold::Retryable });
         self.history_in_dispatch |= self.dispatching;
         true
@@ -1355,7 +1368,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         let accepted = self.accepted().next().is_some();
         let saving = pending.is_some() || accepted || self.port.has_unverified_ink() || self.port.owner_needs_settlement();
         let warning = match pending.map(|p| p.hold) {
-            Some(Hold::Rejected) => Some("Change not saved. Keep NightInk open."),
+            Some(Hold::Rejected) => Some("Change not saved. Keep Davaat open."),
             Some(Hold::Uncertain) => Some(SAVE_UNCONFIRMED),
             _ if self.save_failed || self.port.failed() => Some(self.port.save_warning().unwrap_or(SAVE_UNCONFIRMED)),
             // Until adoption the port may still carry a hint about the previous edit.
@@ -1409,7 +1422,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                 else if saving { "Saving…" } else if !self.is_current() { "Loading page…" }
                 else if self.navigation_limited { "Too much ink to show at this zoom." } else { "Saved" });
         }
-        parts.push("— NightInk");
+        parts.push("— Davaat");
         parts.join(" ")
     }
 
@@ -1552,6 +1565,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             })
         } else { None };
         self.notice = if self.idle_for_library() && self.wanted.is_some_and(|g| self.port.try_page_edit(g, edit).is_ok()) {
+            self.edit_cut = self.edit_cut.wrapping_add(1);
             self.paste_follow = follow;
             self.after_edit = effect;
             self.invalidate();

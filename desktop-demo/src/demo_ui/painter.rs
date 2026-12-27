@@ -85,6 +85,7 @@ pub(crate) trait Surface {
     fn advance(&mut self, text: &str, m: Metrics) -> Result<i32, ()> {
         Ok(m.px(text.chars().count() as i32 * 8))
     }
+    fn advance_at(&mut self, text: &str, m: Metrics, _size: i32) -> Result<i32, ()> { self.advance(text, m) }
     fn fill(&mut self, bounds: Box2, color: Rgb) -> Result<(), ()>;
     fn patch(&mut self, bounds: Box2, pixels: &[u8]) -> Result<(), ()>;
     fn label(&mut self, bounds: Box2, text: &str, color: Rgb, size: i32, weight: i32, align: Align) -> Result<(), ()>;

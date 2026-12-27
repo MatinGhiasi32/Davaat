@@ -9,6 +9,8 @@ const _: () = assert!(
 );
 
 pub use nightink::{defaults, demo_view, ink, tool};
+#[cfg(test)]
+use nightink::backup;
 pub mod bridge_port;
 #[cfg(test)]
 mod bridge_port_tests;

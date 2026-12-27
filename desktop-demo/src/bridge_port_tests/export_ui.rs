@@ -1005,3 +1005,6 @@ fn chooser_list_exit_drops_only_the_hidden_shelf_menu_before_escape() {
     }
     quit(life, owner);
 }
+
+#[path = "pdf_dispatch.rs"]
+mod pdf_dispatch;

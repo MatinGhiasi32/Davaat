@@ -4,13 +4,21 @@ use crate::demo_lifecycle::Life;
 use nightink::demo_bridge::{PdfCollection, PdfTarget};
 use nightink::export_layout::{ExportError, ExportMode, ExportPlan};
 use nightink::export_pdf::encode_pdf;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "pdf_intent.rs"]
+mod intent;
+#[path="pdf_modal.rs"]
+pub(crate) mod modal;
+#[path = "pdf_destination.rs"]
+mod destination;
+pub(crate) use destination::{Destination, Dialog};
+#[cfg(windows)]
+pub(crate) use destination::DirectoryId;
+pub(crate) use intent::{Change, Phase, Receipt};
 
 enum Source {
     Page((String, Arc<ExportPlan>)),
@@ -19,23 +27,22 @@ enum Source {
 
 enum Update {
     Pages(usize),
-    Done(String),
+    Done(Result<String,String>),
 }
 
 #[derive(Default)]
 pub struct PdfExport {
     pub(crate) mode: ExportMode,
+    pending: Option<intent::Pending>,
+    dialog: Option<Dialog>,
+    last_writing: Option<Instant>,
+    unseen_failure: bool,
     active: Option<(Receiver<Update>, thread::JoinHandle<()>)>,
     status: String,
     updated: Option<Instant>,
 }
 
 impl PdfExport {
-    #[cfg(all(windows, feature = "nightink_demo"))]
-    pub(crate) fn start(&mut self, life: &mut Life<impl DesktopPort>, generation: u64, root: Option<PdfTarget>) {
-        self.start_with(life, generation, root, save_profile);
-    }
-
     pub(crate) fn start_with(
         &mut self,
         life: &mut Life<impl DesktopPort>,
@@ -44,6 +51,7 @@ impl PdfExport {
         save: impl FnOnce(&str, &[u8]) -> Result<String, String> + Send + 'static,
     ) {
         if self.active.is_some() {
+            self.status = "Exporting PDF…".into();
             return;
         }
         self.updated = Some(Instant::now());
@@ -85,9 +93,9 @@ impl PdfExport {
                             (name, plan.encode_pdf()?)
                         }
                     };
-                    save(&name, &bytes).map(|file| format!("PDF: NightInkExports\\{file}"))
+                    save(&name, &bytes).map(|file| format!("PDF: {file}"))
                 };
-                let _ = send.send(Update::Done(export().unwrap_or_else(|why| why)));
+                let _ = send.send(Update::Done(export()));
             });
         if let Ok(worker) = worker {
             self.status = if root.is_some() { "Exporting pages to PDF…" } else { "Exporting PDF…" }.into();
@@ -99,21 +107,26 @@ impl PdfExport {
 
     /// Only the launcher waits, after a verified editor close. Export failure is not
     /// an ink failure; the worker owns its read snapshot and needs no UI or owner reply.
-    pub(crate) fn finish_after_save(self) {
-        if let Some((_, worker)) = self.active {
-            let _ = worker.join();
-        }
+    pub(crate) fn finish_after_save(self) -> Option<&'static str> {
+        let incomplete = if let Some((updates, worker)) = self.active {
+            worker.join().is_err() || !updates.try_iter().any(|u|matches!(u, Update::Done(Ok(_))))
+        } else {
+            self.unseen_failure || self.pending.as_ref().is_some_and(|p|p.destination.is_some())
+                || self.dialog.as_ref().is_some_and(Dialog::confirmed)
+        };
+        incomplete.then_some("PDF not saved. Export again after reopening the app.")
     }
 
     pub(crate) fn status(&mut self) -> &str {
         if let Some((result, _)) = &self.active {
             self.status = match result.try_recv() {
-                Ok(Update::Done(message)) => message,
+                Ok(Update::Done(Ok(message))) => message,
+                Ok(Update::Done(Err(why))) => {self.unseen_failure=true; Receipt::reason(&why).into()},
                 Ok(Update::Pages(n)) => {
                     self.status = format!("Exporting {n} pages…");
                     return &self.status;
                 }
-                Err(TryRecvError::Disconnected) => "PDF export stopped before completion".into(),
+                Err(TryRecvError::Disconnected) => { self.unseen_failure=true; "The export stopped. Try again.".into() },
                 Err(TryRecvError::Empty) => return &self.status,
             };
             self.active = None;
@@ -129,83 +142,6 @@ impl PdfExport {
     }
 }
 
-#[cfg(all(windows, feature = "nightink_demo"))]
-fn save_profile(name: &str, bytes: &[u8]) -> Result<String, String> {
-    use std::path::PathBuf;
-    use windows::Win32::System::SystemInformation::GetLocalTime;
-
-    let profile = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or("Could not find your profile folder")?;
-    let now = unsafe { GetLocalTime() };
-    let time = [
-        now.wYear,
-        now.wMonth,
-        now.wDay,
-        now.wHour,
-        now.wMinute,
-        now.wSecond,
-    ];
-    save_at(&profile.join("NightInkExports"), name, time, |file| {
-        write_pdf(file, bytes)
-    })
-}
-
-fn write_pdf(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()
-}
-
-fn save_at(
-    folder: &Path,
-    name: &str,
-    [year, month, day, hour, minute, second]: [u16; 6],
-    write_and_sync: impl FnOnce(&mut File) -> io::Result<()>,
-) -> Result<String, String> {
-    // No dots, separators or drive/stream syntax. The date is part of the basename, so
-    // reserved Windows names like CON cannot be the whole stem. Preserve Unicode titles.
-    let clean: String = name
-        .chars()
-        .take(56)
-        .map(|c| match c {
-            c if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '\u{200c}') => c,
-            _ => '_',
-        })
-        .collect();
-    let title = clean.trim_matches([' ', '_']);
-    let title = if title.is_empty() { "Notes" } else { title };
-    let stem = format!("{title} {year:04}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}");
-    fs::create_dir_all(folder).map_err(|e| format!("Cannot create NightInkExports: {e}"))?;
-    for i in 1..=999 {
-        let file_name = if i == 1 {
-            format!("{stem}.pdf")
-        } else {
-            format!("{stem} ({i}).pdf")
-        };
-        let path = folder.join(&file_name);
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Cannot create PDF: {e}")),
-        };
-        let result = write_and_sync(&mut file);
-        drop(file);
-        if let Err(e) = result {
-            // Never clean up a collision, only the file we just created.
-            return Err(match fs::remove_file(&path) {
-                Ok(()) => format!("PDF write failed; incomplete file removed: {e}"),
-                Err(_) => {
-                    format!("PDF write failed; incomplete file may remain: {file_name} ({e})")
-                }
-            });
-        }
-        return Ok(file_name);
-    }
-    Err("Too many PDFs with the same name; try again".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,32 +150,36 @@ mod tests {
     fn idle_or_panicked_export_does_not_prevent_clean_close() {
         let idle = PdfExport::default();
         assert!(idle.active.is_none());
-        idle.finish_after_save();
+        assert_eq!(idle.finish_after_save(),None);
         let (_, receive) = mpsc::channel();
         let worker = thread::spawn(|| panic!("synthetic PDF failure"));
-        PdfExport { active: Some((receive, worker)), ..Default::default() }.finish_after_save();
+        assert!(PdfExport { active: Some((receive, worker)), ..Default::default() }.finish_after_save().is_some());
     }
 
-    #[test]
-    fn unicode_names_collisions_and_one_failed_write() {
-        let root = std::env::temp_dir().join(format!("pdf-export-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let folder = root.join("NightInkExports");
-        let title = "../یادداشت:東京\\عدد?";
-        let time = [2024, 2, 29, 17, 8, 2];
-        let first = save_at(&folder, title, time, |f| write_pdf(f, b"original")).unwrap();
-        let second = save_at(&folder, title, time, |f| write_pdf(f, b"new")).unwrap();
-        assert_eq!(first, "یادداشت_東京_عدد 2024-02-29 17-08-02.pdf");
-        assert_eq!(second, "یادداشت_東京_عدد 2024-02-29 17-08-02 (2).pdf");
-        let reason = save_at(&folder, title, time, |file| {
-            file.write_all(b"partial")?;
-            Err(io::Error::other("disk full"))
-        })
-        .unwrap_err();
-        assert!(reason.contains("removed") && reason.contains("disk full"));
-        assert_eq!(fs::read(folder.join(first)).unwrap(), b"original");
-        assert_eq!(fs::read(folder.join(second)).unwrap(), b"new");
-        assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
-        fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn b28_r2_terminal_failures_are_distinct_from_note_close() {
+    for result in ["ok","error","panic","disconnected"] {
+        let (send,recv)=mpsc::channel();
+        let worker=thread::spawn(move ||{
+            send.send(Update::Pages(3)).unwrap();
+            match result {
+                "ok"=>send.send(Update::Done(Ok("PDF: chosen.pdf".into()))).unwrap(),
+                "error"=>send.send(Update::Done(Err("PRIVATE\\NAME".into()))).unwrap(),
+                "panic"=>panic!("synthetic failure"),
+                _=>{}
+            }
+        });
+        let pdf=PdfExport{active:Some((recv,worker)),..Default::default()};
+        let warning=pdf.finish_after_save();
+        assert_eq!(warning.is_none(),result=="ok");
+        assert!(!warning.unwrap_or("").contains("PRIVATE"));
     }
+    let (send,recv)=mpsc::channel();
+    let worker=thread::spawn(move ||send.send(Update::Done(Err("PDF write failed: PRIVATE\\NAME".into()))).unwrap());
+    let mut pdf=PdfExport{active:Some((recv,worker)),..Default::default()};
+    while pdf.active.is_some(){pdf.status();thread::yield_now();}
+    assert!(!pdf.title().contains("PRIVATE"));
+    assert!(pdf.finish_after_save().is_some());
 }
