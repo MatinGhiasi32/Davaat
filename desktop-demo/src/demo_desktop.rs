@@ -143,6 +143,7 @@ struct Shell<P: DesktopPort> {
     dirty: bool,
     scroll: f64, // legacy vertical escape when no exact canvas exists
     navigation: Navigation,
+    pen_view: Option<(Geometry, Viewport)>,
     copy_downs: CopyDowns,
     touch_control_id: Option<u32>,
     normal_scale: f64,
@@ -176,7 +177,7 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
     let mut shell = Shell {
         life, dirty: true, scroll: 0.0, last_frame: None,
         last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(),
-        navigation: Navigation::default(), copy_downs: CopyDowns::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
+        navigation: Navigation::default(), pen_view: None, copy_downs: CopyDowns::default(), touch_control_id: None, normal_scale: BASE_PAGE_SCALE,
     };
     shell.navigation.timings = timings.take();
     if let Some(v) = shell.life.transport().library_version() {
@@ -259,6 +260,7 @@ impl<P: DesktopPort> Shell<P> {
             self.life.pump_before(Before { close: signal.close, lost: signal.lost(), presented: None });
             // A retrieved Down can be older than a newly available paint receipt.
             if let Some(time) = CB.with(|cb| cb.paint_fence.take()) { self.life.retire_unrouted(time); }
+            if let Some(time) = CB.with(|cb| cb.chrome_painted.take_editor_floor()) { self.life.retire_unrouted(time); }
             self.publish_pen_binding();
             self.geometry_signal(hwnd, &signal);
             self.withdraw_damaged_controls(hwnd, probe);
@@ -296,6 +298,15 @@ impl<P: DesktopPort> Shell<P> {
             }
             let maintenance = self.last_drive.is_none_or(|t| t.elapsed() >= DRIVE_EVERY);
             self.life.pump_after(After { close: false, lost: false, maintenance });
+            if self.browser.finish_pen_redraw(&self.life) {
+                self.redraw_chrome(hwnd);
+            } else if self.browser.pen_redraw {
+                // Full: withdraw the native input front now, but keep the one
+                // staged offer's proof until maintenance retries it. A genuine
+                // resize or presentation loss still follows geometry_signal.
+                self.stop_navigation();
+                self.withdraw();
+            }
             self.life.finish_eraser();
             let prior = self.life.viewport();
             self.life.finish_lasso(self.pt_per_dip());
@@ -323,7 +334,7 @@ impl<P: DesktopPort> Shell<P> {
             // The loss button changes pixels, not geometry. Never invalidate waiting lifts.
             self.dirty |= lost != self.life.lost_strokes() && CB.with(|cb| cb.front.get().is_some());
             self.sync_frame(hwnd);
-            let settled = self.navigation.target.is_none() && !navigation::preview_visible();
+            let settled = !self.browser.pen_redraw && self.navigation.target.is_none() && !navigation::preview_visible();
             if self.dirty && settled && !self.life.bound_to_control() {
                 // A missing post-save base can be requested before the next raster slot.
                 let due = self.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY);
@@ -357,6 +368,7 @@ impl<P: DesktopPort> Shell<P> {
         let Some(version) = self.life.transport().library_version().cloned() else { return false };
         let changed_scope = next != self.life.scope();
         if changed_scope {
+            self.pen_view = None;
             if !self.wait_for_scene(hwnd) { return false; }
             self.stop_navigation();
             self.scroll = 0.0; // A wheel from the preceding page cannot cross activation.
@@ -428,6 +440,7 @@ impl<P: DesktopPort> Shell<P> {
     }
 
     fn redraw_chrome(&mut self, hwnd: HWND) {
+        if self.browser.pen_redraw { return; }
         self.stop_navigation();
         if self.repair_controls(hwnd) { return; }
         // Retiring a paint receipt is not a geometry loss. The actual
@@ -440,7 +453,7 @@ impl<P: DesktopPort> Shell<P> {
     fn stage_choice(&mut self, hwnd: HWND, hit: PaintHit) -> Option<(PaintHit, Act, bool)> {
         let (action, controls_only) = CB.with(|cb| {
             let frame = cb.front.get().filter(|f| f.tag == hit.tag && f.authoritative)?;
-            let action = cb.chrome.try_borrow().ok()?.as_ref()?.cells.get(hit.index)?.action.clone()?;
+            let action = cb.chrome.try_borrow().ok()?.as_ref()?.command(hit.index)?;
             Some((action, frame.controls_only))
         })?;
         if let Act::Acknowledge(count) = action {
@@ -448,7 +461,9 @@ impl<P: DesktopPort> Shell<P> {
             return None;
         }
         if !self.browser.can_change(&mut self.life) { return None; }
-        // Like Ctrl+Z/Y, stage before pump_after for a prompt offer, without a panel redraw.
+        if matches!(action, Act::History(_) | Act::PasteInk)
+            && !self.allow_pen_action(hwnd, &action, controls_only) { return None; }
+        // Use the accepted command once, never a second hit-test after closing.
         if let Act::History(direction) = action {
             if !controls_only { let _ = self.life.history(direction); }
             return None;
@@ -460,8 +475,19 @@ impl<P: DesktopPort> Shell<P> {
         Some((hit, action, controls_only))
     }
 
+    fn allow_pen_action(&mut self, hwnd: HWND, action: &Act, controls_only: bool) -> bool {
+        if !self.browser.pen_open() { return true; }
+        if controls_only { return false; }
+        let Some(g) = self.geometry else { return false };
+        let Some(version) = self.life.transport().library_version() else { return false };
+        if version.revision != self.browser.revision { return false; }
+        if self.browser.outside_pen(action, &version.palette, g) { return true; }
+        self.redraw_chrome(hwnd);
+        false
+    }
+
     fn choose(&mut self, hwnd: HWND, hit: PaintHit, action: Act, controls_only: bool) {
-        if !self.browser.can_change(&mut self.life) { return; }
+        if !self.browser.can_change(&mut self.life) || !self.allow_pen_action(hwnd, &action, controls_only) { return; }
         if matches!(action, Act::TogglePanel | Act::ToggleList) {
             if !controls_only && self.life.can_toggle_panel(hit.tag) {
                 if matches!(action, Act::ToggleList) {
@@ -494,7 +520,9 @@ impl<P: DesktopPort> Shell<P> {
                 FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent)))),
             _ => false,
         } { return; }
-        self.browser.status = action.panel_status(self.browser.status);
+        if !self.browser.pen_open() && action != Act::EditPen {
+            self.browser.status = action.panel_status(self.browser.status);
+        }
         let palette = &version.palette;
         let mut mutation = None;
         match action {
@@ -538,8 +566,10 @@ impl<P: DesktopPort> Shell<P> {
                 mutation = Some(LibraryAction::SelectPen { slot });
             }
             Act::EditPen => {
-                self.browser.shelf.close_row();
                 self.browser.form(FormKind::Pen(version.palette), "");
+                self.pen_view = self.geometry.filter(|g|
+                    self.browser.geometry(g.metrics, g.client().w, g.client().h, false) != Some(*g)
+                ).map(|g| (g, self.life.viewport()));
             }
             Act::Preset(edit) => if let Some(form) = self.browser.form.as_mut() { edit.apply(form); },
             other => if let Some(g)=self.geometry { mutation = self.browser.route_at(g,other,controls_only,controls_create); },
@@ -615,15 +645,15 @@ impl<P: DesktopPort> Shell<P> {
         }
     }
 
-    fn input_surface(&mut self, hwnd: HWND, point: Option<ViewSample>, probe: PaintProbe, msg: &MSG) -> Surface {
+    fn input_surface(&mut self, hwnd: HWND, point: Option<ViewSample>, probe: PaintProbe, msg: &MSG, pen: bool) -> Surface {
         let controls_only = self.controls_only();
-        let Some(p) = point else { return if controls_only || self.life.bound_to_control() { Surface::Controls(None) } else { Surface::Canvas } };
+        let Some(p) = point else { return if controls_only || self.browser.pen_open() || self.life.bound_to_control() { Surface::Controls(None) } else { Surface::Canvas } };
         let Some(geometry) = self.geometry else { return Surface::Controls(None) };
         if self.life.editing_overlay() && !geometry.canvas.contains(p.x, p.y) { return Surface::Controls(None); }
         let captured = self.life.bound().is_some() && !self.life.bound_to_control();
         let on_canvas_side = geometry.canvas_input(p.x, p.y, captured);
         if on_canvas_side && !controls_only && self.browser.form.is_none() { return Surface::Canvas; }
-        if on_canvas_side || self.browser.action_pending || self.browser.list.awaiting_reply() || self.browser.querying_lists || unsafe { GetFocus() } != hwnd
+        if on_canvas_side && !(pen && self.browser.pen_open()) || self.browser.action_pending || self.browser.list.awaiting_reply() || self.browser.querying_lists || unsafe { GetFocus() } != hwnd
             || self.life.transport().library_version().map(|v| v.revision) != Some(self.browser.revision)
         { return Surface::Controls(None); }
         Surface::Controls(CB.with(|cb| {
@@ -634,6 +664,10 @@ impl<P: DesktopPort> Shell<P> {
             let scene = cb.chrome.try_borrow().ok()?;
             let scene = scene.as_ref()?;
             let down = matches!(msg.message, WM_POINTERDOWN | WM_LBUTTONDOWN).then_some(msg.time);
+            if on_canvas_side {
+                if down.is_some_and(|time| !cb.chrome_painted.editor_ready(time, unsafe { GetTickCount64() })) { return None; }
+                return Some(PaintHit { tag: frame.tag, index: scene.pen_paper(p.x, p.y)?, lost: 0 });
+            }
             let index = cb.chrome_painted.command_hit(scene, p.x, p.y, down, || unsafe { GetTickCount64() })?;
             let lost = match scene.cells[index].action { Some(Act::Acknowledge(n)) => n, _ => 0 };
             Some(PaintHit { tag: frame.tag, index, lost })
@@ -681,7 +715,7 @@ impl<P: DesktopPort> Shell<P> {
                     let point = if self.life.bound_to_control() && p.kind == Kind::Up && p.point.is_none() {
                         pen_control_up(hwnd, *p)
                     } else { p.point };
-                    surface = self.input_surface(hwnd, point, probe, msg);
+                    surface = self.input_surface(hwnd, point, probe, msg, true);
                     if !self.life.bound_to_control() {
                         if matches!(surface, Surface::Controls(_)) && bound { self.life.during_dispatch(false, true); }
                         if let (Some(geometry), Some(q)) = (self.geometry, &mut p.point) {
@@ -730,7 +764,7 @@ impl<P: DesktopPort> Shell<P> {
                 let focused_down = down && unsafe { GetFocus() } == hwnd;
                 let capture_surface = if focused_down {
                     let packet = demo_input::mouse(msg, Kind::Down, true, false);
-                    self.input_surface(hwnd, packet.point, probe, msg)
+                    self.input_surface(hwnd, packet.point, probe, msg, false)
                 } else { Surface::Controls(None) };
                 if crossed && self.life.veto_copy_start(msg.time, capture_surface) { return true; }
                 if focused_down && self.life.idle_for_capture(capture_surface) && self.capture_available(hwnd) {
@@ -749,7 +783,7 @@ impl<P: DesktopPort> Shell<P> {
                 let kind = if down { Kind::Down } else if msg.message == WM_LBUTTONUP { Kind::Up } else { Kind::Move };
                 if down || bound {
                     let mut packet = demo_input::mouse(msg, kind, focused_down, captured);
-                    let surface = self.input_surface(hwnd, packet.point, probe, msg);
+                    let surface = self.input_surface(hwnd, packet.point, probe, msg, false);
                     let control = self.life.bound_to_control();
                     if !control {
                         if matches!(surface, Surface::Controls(_)) && bound { self.life.during_dispatch(false, true); }
@@ -795,6 +829,29 @@ impl<P: DesktopPort> Shell<P> {
         }
         if key == usize::from(VK_ESCAPE.0) {
             if !repeat && self.browser.escape(&mut self.life) { self.redraw_chrome(hwnd); }
+            return true;
+        }
+        let shortcut = interaction::pen_shortcut(key, shift);
+        let editing = self.browser.pen_open();
+        if ctrl && shortcut.is_some() && !CB.with(|cb|
+            cb.chrome_painted.shortcut_ready(editing, msg.time, unsafe { GetTickCount64() }))
+        { return true; }
+        if editing {
+            let Some(action) = shortcut else { return false };
+            if !ctrl || repeat || self.controls_only() || self.life.close() != Close::Open || self.life.lost_strokes() != 0
+                || unsafe { GetFocus() } != hwnd || !self.life.idle_for_library() || !self.browser.can_change(&mut self.life)
+            { return true; }
+            if matches!(action, Act::CopyInk | Act::CutInk) && self.life.selection.is_none() { return true; }
+            if self.allow_pen_action(hwnd, &action, false) {
+                match action {
+                    Act::History(h) => { let _ = self.life.history(h); }
+                    Act::PasteInk => self.paste(hwnd),
+                    _ if self.life.selection.is_some() && self.life.idle_for_library() =>
+                        action.edit_ink(&mut self.life, crate::clipboard_image::sequence),
+                    _ => {}
+                }
+                self.redraw_chrome(hwnd);
+            }
             return true;
         }
         if self.browser.form.is_some() {
@@ -1055,6 +1112,7 @@ impl<P: DesktopPort> Shell<P> {
             return;
         };
         self.client_size = (width, client.bottom - client.top);
+        let returning = if self.browser.pen_open() { None } else { self.pen_view.take() };
         let resized = self.geometry.replace(geometry).is_some_and(|old| old != geometry);
         if resized {
             self.life.resize_or_presentation_lost();
@@ -1073,7 +1131,10 @@ impl<P: DesktopPort> Shell<P> {
             let old = self.life.viewport();
             let scale = dpi.rescale_page(self.page_dpi, old.scale());
             let limits = Limits::new(geometry.canvas.w, geometry.canvas.h, self.normal_scale).with_shelf(geometry.canvas.x);
-            let viewport = self.navigation.reflow(limits, old, scale, start);
+            // A temporary right-edge crop is not a new bookmark. Restore the
+            // exact pan (even past a short right-starting sheet) at like size.
+            let viewport = returning.filter(|(g, _)| *g == geometry && start == self.navigation.start)
+                .map_or_else(|| self.navigation.reflow(limits, old, scale, start), |(_, view)| view);
             if self.life.apply_layout(viewport, geometry.canvas.w as u32, geometry.canvas.h as u32) {
                 self.page_dpi = dpi;
                 if let Some(message) = self.navigation.applied(limits, start) {

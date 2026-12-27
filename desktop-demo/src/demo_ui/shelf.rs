@@ -52,6 +52,18 @@ impl Shelf {
 
 impl Browser {
     pub(crate) fn geometry(&self, m: Metrics, width: i32, height: i32, controls_only: bool) -> Option<Geometry> {
+        let mut g = self.ordinary_geometry(m, width, height, controls_only)?;
+        if self.pen_open() && !controls_only {
+            // Keep the strip (and the paper's top) exactly as it was. Borrow
+            // only the page-list width. A narrow shelf returns on dismissal.
+            if width < m.px(1000) { g.canvas.x = 0; }
+            g.panel.w = m.px(PANEL_W);
+            g.panel.x = width - g.panel.w;
+            g.canvas.w = g.panel.x - g.canvas.x;
+        }
+        Some(g)
+    }
+    pub(super) fn ordinary_geometry(&self, m: Metrics, width: i32, height: i32, controls_only: bool) -> Option<Geometry> {
         let regular = !controls_only && self.normal() && Geometry::fits_lists(m, width, height);
         let listed = !regular
             || self.export_open
@@ -72,6 +84,11 @@ impl Browser {
         }
     }
     pub(crate) fn toggle_list(&mut self, g: Geometry) {
+        if self.export_open {
+            self.close_export();
+            self.listed = Some(true);
+            return;
+        }
         self.shelf.close_row();
         self.shelf.tools = false;
         self.listed = Some(g.panel.w == 0);

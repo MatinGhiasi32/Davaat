@@ -398,3 +398,55 @@ mod interaction;
 
 #[path = "visibility.rs"]
 mod visibility;
+
+#[test]
+fn pen_column_done_is_the_only_owner_write_including_close_and_escape() {
+    use crate::demo_ui::FormKind;
+    for exit in ["Done", "Cancel", "Escape", "Close"] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let original = life.transport().library_version().unwrap().palette.clone();
+        let mut d = Desk::new(&mut life, 1440);
+        let before = d.scene();
+        assert!(before.cells.iter().any(|c| c.action == Some(Act::EditPen)));
+        d.browser.form(FormKind::Pen(original.clone()), "");
+        for name in ["Add", "+", "Marker", "Left", "Fine colour", "-16", "Right"] {
+            let scene = d.scene();
+            let cell = scene.cells.iter().find(|c| c.text == name).unwrap();
+            let hit = scene.hit(cell.rect.x.into(), cell.rect.y.into()).unwrap();
+            let Some(Act::Preset(edit)) = scene.command(hit) else { panic!("{name}") };
+            edit.apply(d.browser.form.as_mut().unwrap());
+            assert_eq!(d.life.transport().library_version().unwrap().palette, original);
+        }
+        let FormKind::Pen(draft) = &d.browser.form.as_ref().unwrap().kind else { panic!() };
+        let expected = draft.clone();
+        assert_ne!(expected, original);
+        match exit {
+            "Done" => {
+                d.browser.shelf.first = Some(0);
+                let mutation = d.tap(|c| c.text == "Done").unwrap();
+                assert_eq!(mutation, A::SetPens { pens: expected.clone() });
+                d.commit(mutation);
+                assert_eq!(d.browser.shelf.first, Some(0));
+                assert!(!d.browser.pen_open());
+            }
+            "Cancel" => {
+                d.choose(Act::Cancel);
+                assert!(before == d.scene());
+            }
+            "Escape" => {
+                assert!(d.browser.escape(d.life));
+                assert!(before == d.scene());
+            }
+            _ => assert!(d.browser.pen_open()),
+        }
+        quit(life, owner);
+        let (mut life, owner, _) = open(&t.path());
+        let saved = &life.transport().library_version().unwrap().palette;
+        assert_eq!(saved, if exit == "Done" { &expected } else { &original });
+        quit(life, owner);
+    }
+}
+
+#[path = "pen_exit.rs"]
+mod pen_exit;

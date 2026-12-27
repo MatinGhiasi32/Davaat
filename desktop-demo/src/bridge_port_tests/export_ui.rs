@@ -665,3 +665,29 @@ fn acknowledged_loss_cannot_turn_a_queued_press_into_an_export() {
     }
     quit(life, owner);
 }
+
+#[test]
+fn chooser_preserves_the_actual_tab_row_instead_of_a_path() {
+    let t = Temp::new();
+    seed(&t.path());
+    let (mut life, owner, _) = open(&t.path());
+    for width in [584, 640, 720, 1440] {
+        let mut d = Desk::new(&mut life, width);
+        let before = d.scene();
+        let row = before.geometry.band.h;
+        let entry = find(&before, "Export").rect;
+        d.choose(Act::OpenExport);
+        let chooser = d.scene();
+        for c in before.cells.iter().filter(|c| c.rect.y == row && c.rect != entry) {
+            assert!(chooser.cells.contains(c), "{width}: changed {} at {:?}", c.text, c.rect);
+        }
+        assert_eq!(find(&chooser, "Export").rect, entry);
+        route(&mut d, &chooser, "Export");
+        assert!(d.scene() == before);
+        d.choose(Act::OpenExport);
+        d.choose(Act::Shelf);
+        assert!(d.browser.shelf.open && d.browser.dismissal().is_none());
+        assert!(!d.scene().cells.iter().any(|c| c.text == PAGE));
+    }
+    quit(life, owner);
+}

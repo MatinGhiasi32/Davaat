@@ -70,6 +70,13 @@ impl Waiting {
 
     pub(crate) fn begin(mut old: Chrome, next: Geometry, scope: LibraryScope) -> Option<Self> {
         let prior = old.targets.scope?;
+        // A clean tap can dismiss the editor and activate a page in the same
+        // turn. Only its unchanged workspace is eligible for the usual hold.
+        if old.targets.clean_pen {
+            old.cells.retain(|c| !matches!(c.nav, Some(Nav::Preset(_))));
+            old.targets.form = None;
+            old.targets.clean_pen = false;
+        }
         if !old.has_bitmap
             || !same_client(old.geometry, next)
             || prior.opening != scope.opening

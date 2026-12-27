@@ -684,3 +684,88 @@ fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
         }
     }
 }
+
+#[test]
+fn pen_column_clean_tab_tap_keeps_the_workspace_not_the_editor_in_a_hold() {
+    use crate::demo_ui::{FormKind, Role};
+    for width in [720, 1440] {
+        let (_t, mut life, owner, _, other) = fixture();
+        let mut d = Desk::new(&mut life, width);
+        let palette = d.life.transport().library_version().unwrap().palette.clone();
+        let before = d.scene();
+        d.browser.form(FormKind::Pen(palette.clone()), "");
+        let editor = d.scene();
+        let visible_editor = d.current_scene();
+        for cell in before.cells.iter().filter(|c| c.rect.y < before.geometry.canvas.y) {
+            if cell.role == Role::Pen {
+                assert!(editor
+                    .cells
+                    .iter()
+                    .any(|e| e.rect == cell.rect && e.selected == cell.selected && e.role == Role::Pen));
+            } else {
+                assert!(editor.cells.contains(cell), "moved or changed {}", cell.text);
+            }
+        }
+        let tab = editor.cells.iter().find(|c| c.text == "Botany").unwrap();
+        let index = editor.hit(tab.rect.x.into(), tab.rect.y.into()).unwrap();
+        let act = editor.command(index).unwrap();
+        assert!(matches!(act,Act::Section(id,_) if id == other));
+        assert!(d.browser.outside_pen(&act, &palette, editor.geometry));
+        let choice = d.browser.route_at(editor.geometry, act, false, None).unwrap();
+        accept(&mut d, choice);
+        let fresh = d.scene();
+        let held = check_hold(visible_editor, fresh.geometry, scope(&mut d), false);
+        assert!(!held.cells.iter().any(|c| matches!(c.text.as_str(), "Done" | "Cancel" | "Marker")));
+        lasting_controls(&editor, &held, &fresh);
+        assert_eq!(d.browser.position.as_ref().unwrap().section.0, other);
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn pen_column_cancel_fences_newly_exposed_paper_without_delaying_fresh_ink() {
+    use crate::demo_ui::FormKind;
+    for eraser in [false, true] {
+        let (_t, mut life, owner, _, _) = fixture();
+        let mut d = Desk::new(&mut life, 720);
+        if eraser {
+            d.choose(Act::Eraser);
+        }
+        let palette = d.life.transport().library_version().unwrap().palette.clone();
+        d.browser.form(FormKind::Pen(palette), "");
+        let editor = d.scene();
+        let proof = PanelPaint::default();
+        proof.presented_commands(&editor, || 100);
+        let r = editor.cells.iter().find(|c| c.action == Some(Act::Cancel)).unwrap().rect;
+        let (x, y) = (f64::from(r.x + 22), f64::from(r.y + 22));
+        let index = proof.command_hit(&editor, x, y, Some(500), || 500).unwrap();
+        d.browser.route(editor.command(index).unwrap(), false, None);
+        let next = d.scene();
+        assert!(next.geometry.canvas_input(x, y, false));
+        d.life.resize_or_presentation_lost();
+        let (_, tag) = ready(&mut d);
+        assert_eq!(proof.painted(whole(next.geometry), Some(tag)), Some(tag));
+        proof.presented_commands(&next, || 1000);
+        let mut receipt = Some(probe(tag, false));
+        for ms in [999, 1000, 1001] {
+            d.life.pump_before(Before::default());
+            if let Some(time) = proof.take_editor_floor() {
+                d.life.retire_unrouted(time);
+            }
+            if let Some(p) = receipt {
+                d.life.presentation_before(p);
+            }
+            let mut sample = mouse(Kind::Down, ms, x);
+            sample.point.as_mut().unwrap().y = y - f64::from(next.geometry.canvas.y);
+            d.life.packet(sample);
+            if let Some(p) = receipt.take() {
+                d.life.presentation_after(p);
+            }
+            d.life.pump_after(After::default());
+            assert_eq!(d.life.bound().is_some(), ms > 1000);
+            assert_eq!(d.life.eraser_path().is_some(), ms > 1000 && eraser);
+        }
+        d.life.acknowledge_cancel();
+        quit(life, owner);
+    }
+}

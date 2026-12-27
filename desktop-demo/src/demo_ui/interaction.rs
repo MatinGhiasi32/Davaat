@@ -1,8 +1,8 @@
 //! The shell and the offline owner tests share these admission decisions.
 //! None of them cancels ink. A browser repaint is never a presentation loss.
-use super::{browser::Browser, Geometry, Metrics, Status};
+use super::{browser::Browser, Act, Geometry, History, Metrics, Status};
 use crate::demo_adapter::DesktopPort;
-use crate::demo_lifecycle::Life;
+use crate::demo_lifecycle::{Hold, Life};
 use crate::demo_view::Viewport;
 use crate::view_navigation::Limits;
 
@@ -14,7 +14,25 @@ pub(crate) fn busy<P: DesktopPort>(life: &mut Life<P>) -> bool {
         || life.transport().has_unverified_ink()
 }
 
+pub(crate) fn pen_shortcut(key: usize, shift: bool) -> Option<Act> {
+    match u8::try_from(key).ok()? {
+        b'Z' => Some(Act::History(History::Undo)),
+        b'Y' => Some(Act::History(History::Redo)),
+        b'V' if !shift => Some(Act::PasteInk),
+        b'C' if !shift => Some(Act::CopyInk),
+        b'X' if !shift => Some(Act::CutInk),
+        _ => None,
+    }
+}
+
 impl Browser {
+    /// A clean exit can stage one edit against the painted page. Only the pump
+    /// may offer it. Retiring that frame before enqueue also cancels a Full retry.
+    pub(crate) fn finish_pen_redraw<P: DesktopPort>(&mut self, life: &Life<P>) -> bool {
+        if life.pending().is_some_and(|p| p.hold == Hold::Retryable) { return false; }
+        std::mem::take(&mut self.pen_redraw)
+    }
+
     pub(crate) fn can_change<P: DesktopPort>(&self, life: &mut Life<P>) -> bool {
         !self.action_pending && !busy(life)
     }
@@ -25,8 +43,9 @@ impl Browser {
             return false;
         }
         if let Some(cancel) = self.dismissal() {
+            let pen = self.pen_open();
             self.route(cancel, false, None);
-            self.status = Status::default();
+            if !pen { self.status = Status::default(); }
             return true;
         }
         let selected = life.selection.is_some() || life.lasso.selected;
@@ -64,7 +83,7 @@ impl Browser {
         if controls_only
             || self.export_open
             || self.shelf.tools
-            || self.form.is_some()
+            || self.form.is_some() && !self.pen_open()
             || self.shelf.editing()
             || self.shelf.open
             || self.shelf.moving.is_some()

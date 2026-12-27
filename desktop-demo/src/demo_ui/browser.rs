@@ -28,6 +28,7 @@ pub(crate) struct Browser {
     pub(crate) section_pending: Option<Id>,
     pub(crate) creating_section: bool,
     restore_strip: bool,
+    pub(crate) pen_redraw: bool, // Wait for a staged outside edit to leave the offer queue.
     pub(crate) action_pending: bool,
     pub(crate) new_page_pending: bool,
     pub(crate) position: Option<nightink::library::PagePosition>,
@@ -84,10 +85,34 @@ impl Browser {
         }
     }
 
+    pub(crate) fn pen_open(&self) -> bool {
+        matches!(self.form.as_ref().map(|f| &f.kind), Some(FormKind::Pen(_)))
+    }
+    /// Called only for a proved occurrence, before History/Paste or any other
+    /// dispatch. Never look up the point again after dismissing the column.
+    pub(crate) fn outside_pen(&mut self, action: &Act, saved: &PenPalette, g: Geometry) -> bool {
+        let Some(Form { kind: FormKind::Pen(draft), column, .. }) = &mut self.form else { return true };
+        if matches!(action, Act::Preset(_) | Act::Confirm | Act::Cancel | Act::Acknowledge(_)) {
+            return true;
+        }
+        if draft != saved {
+            column.hint = true;
+            return false;
+        }
+        self.leave_form();
+        self.pen_redraw = matches!(action, Act::History(_) | Act::PasteInk);
+        if *action == Act::ToggleList {
+            self.listed = Some(true);
+            self.shelf.tools = false;
+            if g.band.w < g.metrics.px(1000) { self.close_shelf(); }
+            return false;
+        }
+        !matches!(action, Act::EditPen)
+    }
     pub(crate) fn normal(&self) -> bool {
         !self.browsing
             && self.position.is_some()
-            && (self.form.is_none() || self.shelf.editing())
+            && (self.form.is_none() || self.pen_open() || self.shelf.editing())
             && self.moving.is_none()
             && (!self.trash || self.shelf.bin)
     }
@@ -156,8 +181,13 @@ impl Browser {
     }
     pub(crate) fn form(&mut self, kind: FormKind, text: &str) {
         self.close_export();
-        self.panel_page = 0;
-        self.restore_strip = std::mem::take(&mut self.strip);
+        if matches!(kind, FormKind::Pen(_)) {
+            // No temporary Show for pens. Do not inherit a prior chooser's restoration.
+            self.restore_strip = false;
+        } else {
+            self.panel_page = 0;
+            self.restore_strip = std::mem::take(&mut self.strip);
+        }
         self.form = Some(Form::new(kind, text));
     }
     pub(crate) fn controls_create(&self, current: Option<Id>) -> Option<(LibraryKind, Id)> {
@@ -285,6 +315,17 @@ impl Browser {
                 panel.browser_scene(geometry, self.panel_page, warning, &self.widths, section)
             }
         };
+        if let Some(Form { kind: FormKind::Pen(draft), .. }) = form {
+            scene.targets.clean_pen = palette == Some(draft);
+            // The temporary column is not a request to show the page list.
+            let g = geometry;
+            if let Some(under) = self.ordinary_geometry(g.metrics, g.client().w, g.client().h, false) {
+                for c in &mut scene.cells {
+                    if c.nav == Some(Nav::List) { c.selected = under.panel.w > 0; }
+                    if matches!(c.nav, Some(Nav::Book(_))) { c.selected = under.canvas.x > 0; }
+                }
+            }
+        }
         if !self.can_open_export(controls_only) || selection.is_some() || lost != 0 {
             for cell in &mut scene.cells {
                 // Loss normally leaves repeatable tools in the command history.
@@ -310,7 +351,10 @@ impl Browser {
         scene.targets.section = self.position.as_ref().map(|p| p.section.0);
         scene.targets.parent = controls_create.map(|(_, parent)| parent).or_else(|| self.parent());
         scene.targets.trash = self.trash;
-        scene.targets.pen = palette.map(|p| p.selected());
+        scene.targets.pen = match form.map(|f| &f.kind) {
+            Some(FormKind::Pen(draft)) => Some(draft.selected()),
+            _ => palette.map(|p| p.selected()),
+        };
         scene
     }
 
@@ -318,6 +362,23 @@ impl Browser {
         self.close_export();
         let follow = changed_scope || self.revision == 0 || self.new_page_pending;
         self.scope = Some(version.scope);
+        if self.pen_open() && !follow {
+            // SetPens changes the owner revision, not the page being browsed.
+            // Re-query the same windows; never carry snapshots to a new key.
+            let windows = [LibraryKind::Notebook, LibraryKind::Section, LibraryKind::Page]
+                .map(|kind| self.lists.rows(kind).map(|r| (kind, r.parent, r.offset)));
+            self.lists.follow(&version);
+            if let Some(book) = self.shelf.book { self.lists.show_notebook(book); }
+            for (kind, parent, offset) in windows.into_iter().flatten() {
+                if let (LibraryKind::Page, Some(section)) = (kind, parent) { self.lists.show_section(section); }
+                self.lists.show_part(kind, offset);
+            }
+            self.measured = None;
+            self.revision = version.revision;
+            self.position = version.position;
+            self.clear_list(self.offset);
+            return;
+        }
         self.lists.follow(&version);
         self.shelf.first = None;
         if self.position.as_ref().map(|p| p.section.0) != version.position.as_ref().map(|p| p.section.0) {
@@ -374,10 +435,10 @@ impl Browser {
 
     fn can_open_export(&self, controls_only: bool) -> bool {
         !controls_only && self.normal() && !self.export_open && !self.action_pending
-            && self.form.is_none() && self.shelf.moving.is_none() && !self.trash
+            && (self.form.is_none() || self.pen_open()) && self.shelf.moving.is_none() && !self.trash
     }
 
-    fn close_export(&mut self) {
+    pub(super) fn close_export(&mut self) {
         if std::mem::take(&mut self.export_open) {
             self.strip = std::mem::take(&mut self.restore_strip);
         }
@@ -396,6 +457,18 @@ impl Browser {
         controls_only: bool,
         controls_create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
+        if self.pen_open() {
+            // Only the explicit Done command can construct a storage mutation.
+            // Outside commands have to pass the clean-draft gate first.
+            return match action {
+                Act::Confirm => self.form.as_ref()?.confirm().ok(),
+                Act::Cancel => { self.leave_form(); None }
+                _ => None,
+            };
+        }
+        if self.export_open && matches!(action, Act::Shelf | Act::Sections(_) | Act::NewSection(_) | Act::Section(..) | Act::Page(_)) {
+            self.close_export();
+        }
         if action == Act::OpenExport {
             if self.can_open_export(controls_only) {
                 self.close_shelf();

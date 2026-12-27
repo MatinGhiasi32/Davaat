@@ -12,6 +12,7 @@ use std::rc::Rc;
 pub(super) struct Targets {
     pub scope: Option<LibraryScope>,
     pub chooser: bool,
+    pub clean_pen: bool,
     pub ink: Option<Rc<[Id]>>,
     pub section: Option<Id>,
     pub parent: Option<Id>,
@@ -28,12 +29,13 @@ pub(super) struct Targets {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Target {
+    Refused, // a draft blocks this outside action, even if its pixels never change
     Bound, // already explicit in Act/Intent, or no context needed
     Page(Option<LibraryScope>, Option<Rc<[Id]>>),
     Item(Option<Id>), List(Option<Id>, bool), Placement(Option<Id>, Option<Id>),
     Pen(Option<usize>), Draft(u64),
     Shelf(Option<Id>, bool), Recover(Option<i64>, bool),
-    Create(super::LibraryKind, Option<Id>), TabSection(Id), Rename(Id), Delete(Id), Palette,
+    Create(super::LibraryKind, Option<Id>), TabSection(Id), Rename(Id), Delete(Id), Palette(u64),
 }
 impl Targets {
     pub(super) fn bin(&mut self, snapshot: Option<&super::LibrarySnapshot>, recovery: bool) {
@@ -43,6 +45,12 @@ impl Targets {
     }
 
     pub(super) fn of(&self, c: &CellPaint) -> Target {
+        if matches!(self.form, Some(Target::Palette(_))) && !self.clean_pen
+            && !matches!(c.action, Some(Act::Preset(_) | Act::Cancel | Act::Confirm | Act::Acknowledge(_)))
+            && !matches!(c.intent, Some(Intent::Width(_) | Intent::Channel(..) | Intent::MovePreset(_)))
+        {
+            return Target::Refused;
+        }
         match (&c.action, c.intent) {
             (_, Some(Intent::PageStep(_))) => Target::Item(self.section),
             (_, Some(Intent::ListStep(_))) | (Some(Act::New | Act::Up), _) => Target::List(self.parent, self.trash),
@@ -72,6 +80,11 @@ pub(crate) struct PanelPaint {
     retried: Cell<Option<PaintTag>>,
     // Last accepted paint only. No ink epochs or receipt IDs.
     commands: RefCell<Vec<Command>>,
+    editor: Cell<Option<bool>>,
+    editor_until: RefCell<Option<u64>>,
+    dirty_pen: Cell<bool>,
+    shortcut_until: RefCell<Option<u64>>,
+    editor_floor: Cell<Option<u32>>,
     chooser: Cell<bool>,
     pager_until: RefCell<Option<u64>>,
 }
@@ -116,9 +129,24 @@ impl PanelPaint {
             .map(|c| (c, scene.targets.of(c)));
         let mut old = self.commands.borrow_mut();
         let chooser = scene.targets.chooser;
-        if self.chooser.get() == chooser && old.len() == cells.clone().count()
+        let editing = matches!(scene.targets.form, Some(Target::Palette(_)))
+            .then(|| scene.cells.first().is_some_and(|c| c.role == super::Role::Loss));
+        let dirty = editing.is_some() && !scene.targets.clean_pen;
+        if self.editor.get() == editing && self.dirty_pen.get() == dirty
+            && self.chooser.get() == chooser && old.len() == cells.clone().count()
             && old.iter().zip(cells.clone()).all(|(p, (c, t))| p.same(c, &t)) { return; }
-        let deadline = clock() + 200;
+        let shown = clock();
+        let deadline = shown + 200;
+        if self.dirty_pen.replace(dirty) != dirty {
+            // Keyboard equivalents have no command cell to carry Refused → Page.
+            self.shortcut_until.replace(Some(deadline));
+        }
+        if self.editor.replace(editing) != editing {
+            // Identical pixels can now have a different meaning. Protect all
+            // controls (including repeatable pagers) and newly exposed paper.
+            self.editor_until.replace(Some(deadline));
+            self.editor_floor.set(Some(shown as u32));
+        }
         // Paging normally repeats immediately, even when its destination changes.
         // Only a chooser boundary or change restarts the pager guard. Carry it
         // across any intervening list replies, including a change of pager.
@@ -137,16 +165,28 @@ impl PanelPaint {
         let index = scene.hit(x, y)?;
         let cell = &scene.cells[index];
         if let Some(down) = down_ms {
-            if matches!(cell.action, Some(Act::PanelPage(_) | Act::PagePart(_))) {
+            let now = clock();
+            if !self.editor_ready(down, now) { return None; }
+            if self.editor.get().is_none() && matches!(cell.action, Some(Act::PanelPage(_) | Act::PagePart(_))) {
                 let mut until = self.pager_until.borrow_mut();
-                return (until.is_none() || ready(&mut until, down, clock())).then_some(index);
+                return (until.is_none() || ready(&mut until, down, now)).then_some(index);
             }
             let mut commands = self.commands.borrow_mut();
             let target = scene.targets.of(cell);
             let command = commands.iter_mut().find(|p| p.same(cell, &target))?;
-            if command.until.is_some() && !ready(&mut command.until, down, clock()) { return None; }
+            if command.until.is_some() && !ready(&mut command.until, down, now) { return None; }
         }
         Some(index)
+    }
+
+    pub(crate) fn shortcut_ready(&self, editing: bool, down: u32, now: u64) -> bool {
+        self.editor.get().is_some() == editing && self.editor_ready(down, now)
+            && ready(&mut self.shortcut_until.borrow_mut(), down, now)
+    }
+
+    pub(crate) fn take_editor_floor(&self) -> Option<u32> { self.editor_floor.take() }
+    pub(crate) fn editor_ready(&self, down: u32, now: u64) -> bool {
+        ready(&mut self.editor_until.borrow_mut(), down, now)
     }
 
     pub fn get(&self) -> Option<PaintTag> { self.tag.get() }

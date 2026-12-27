@@ -6,6 +6,7 @@ use nightink::library::{LibraryLists, ListRows, MAX_LIBRARY_ROWS};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Nav {
+    Preset(preset::Face),
     Shelf(shelf::Tile),
     Menu,
     Export,
@@ -147,7 +148,7 @@ impl Panel<'_> {
     }
 
     pub(super) fn workspace(
-        self,
+        mut self,
         g: Geometry,
         lists: &Lists<'_>,
         widths: &Widths,
@@ -157,6 +158,7 @@ impl Panel<'_> {
     ) -> Chrome {
         let mut out =
             Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
+        let pen = self.take_pen();
         let paper = self.position.expect("normal page scene needs its accepted position");
         let mut shown = paper.clone();
         if let Some(book) = shelf.book.filter(|id| *id != paper.notebook.0) {
@@ -188,6 +190,7 @@ impl Panel<'_> {
             if self.lost == 0 {
                 self.chain(&mut out, position, lists.pages.as_ref(), color, widths.path[1]);
             }
+            if let Some(form) = pen { out.pen_column(form); }
             return out;
         }
         let moving_page = shelf.moving.as_ref().filter(|r| r.kind == LibraryKind::Page);
@@ -208,7 +211,7 @@ impl Panel<'_> {
             let section = lists.pages.as_ref().and_then(|p| p.parent);
             self.shelf(&mut out, lists, shelf, position.notebook.0, section, color);
         }
-        if g.panel.w > 0 {
+        if g.panel.w > 0 && pen.is_none() {
             if let Some(rows) = lists.pages.as_ref() {
                 let listed = sections.and_then(|s| {
                     s.snapshot
@@ -271,6 +274,10 @@ impl Panel<'_> {
                 c.action = None;
                 c.role = Role::Disabled;
             }
+        }
+        if let Some(form) = pen {
+            out.pen_column(form);
+            return out;
         }
         // An unavailable or retired window never strands a modal editor or
         // exposes its confirmation. Only an explicit dismissal survives.

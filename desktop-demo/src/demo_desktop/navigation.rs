@@ -98,7 +98,7 @@ impl<P: DesktopPort> Shell<P> {
     pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe) {
         let mut event = demo_input::touch(hwnd, msg, self.normal_scale * 72.0 / 25.4 * 30.0);
         let point = ViewSample { x: event.point.x, y: event.point.y, pressure: 0.5 };
-        let hit = match self.input_surface(hwnd, Some(point), probe, msg) {
+        let hit = match self.input_surface(hwnd, Some(point), probe, msg, false) {
             Surface::Controls(hit) => hit,
             Surface::Canvas => None,
         };
@@ -110,6 +110,7 @@ impl<P: DesktopPort> Shell<P> {
         let geometry = self.navigation_canvas();
         let limits = geometry.map(|(_, l)| l).unwrap_or_else(|| Limits::new(1, 1, self.normal_scale));
         let page = focused && self.life.can_scroll_page() && !self.browser.action_pending
+            && (!matches!(event.phase, TouchPhase::Down) || CB.with(|cb| cb.chrome_painted.editor_ready(msg.time, unsafe { GetTickCount64() })))
             && self.browser.form.is_none() && geometry.is_some_and(|(c, _)| c.contains(point.x, point.y));
         if let Some((canvas, _)) = geometry {
             event.point.x -= f64::from(canvas.x);

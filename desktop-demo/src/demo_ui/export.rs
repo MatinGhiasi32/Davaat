@@ -79,30 +79,61 @@ impl Browser {
     }
 
     pub(super) fn export_scene(&self, g: Geometry, panel: Panel<'_>, warning: bool) -> Chrome {
-        let mut out =
-            Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
-        out.targets.chooser = true;
         let m = g.metrics;
         let p = self.position.as_ref().unwrap();
         let tall = g.panel.h >= m.px(300);
-        if panel.lost != 0 || tall {
-            panel.context(&mut out, warning, 0, &self.widths);
-        }
-        panel.band(&mut out);
+        let (pdf_mode, ink_selected, lost) = (panel.pdf_mode, panel.ink_selected, panel.lost);
+        let mut out = if Geometry::fits_lists(m, g.band.w, g.client().h) {
+            // Keep the accepted, measured workspace header, including the
+            // active tab, section line and loss gate. Replace only the list.
+            let status = panel.status;
+            let mut frame = panel.workspace(
+                g,
+                &pages::Lists::from_owner(&self.lists),
+                &self.widths,
+                self.first,
+                warning,
+                &self.shelf,
+            );
+            frame.cells.retain(|c| c.rect.y < g.panel.y);
+            // On a narrow client the tabs have no room for an ordinary status.
+            if lost == 0 && !status.is_empty() && !frame.cells.iter().any(|c| c.nav == Some(Nav::Message)) {
+                frame.add(Box2 { y: g.panel.y + m.px(314), h: m.px(28), ..g.panel }, status, Role::Info, None);
+            }
+            frame
+        } else {
+            let mut frame = Chrome {
+                targets: Default::default(),
+                section_line: None,
+                geometry: g,
+                cells: vec![],
+                has_bitmap: true,
+            };
+            if lost != 0 || tall {
+                panel.context(&mut frame, warning, 0, &self.widths);
+            }
+            panel.band(&mut frame);
+            frame
+        };
+        out.targets.chooser = true;
         for c in &mut out.cells {
             if c.action == Some(Act::OpenExport) {
                 c.action = Some(Act::CloseExport);
-                c.text = "Close".into();
+                if c.rect.y == 0 {
+                    c.text = "Close".into();
+                }
+            } else if c.nav == Some(Nav::List) {
+                c.selected = self.listed.unwrap_or(g.band.w >= m.px(1000));
             }
         }
-        let action = |root| self.choice(g, panel.pdf_mode, panel.ink_selected, root).map(Act::ExportCurrent);
-        let (mode, next) = match panel.pdf_mode {
+        let action = |root| self.choice(g, pdf_mode, ink_selected, root).map(Act::ExportCurrent);
+        let (mode, next) = match pdf_mode {
             ExportMode::A4 => ("PDF: A4", ExportMode::Continuous),
             ExportMode::Continuous => ("PDF: long", ExportMode::A4),
         };
         // On very short clients the format and dismissal share the context
         // row instead of paginating either of the primary actions.
-        if tall || panel.lost == 0 {
+        if tall || lost == 0 {
             let row = if tall {
                 Box2 { h: m.px(44), y: g.panel.y + m.px(8), ..g.panel }
             } else {

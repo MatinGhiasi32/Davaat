@@ -527,6 +527,7 @@ fn width_rgb_and_reorder_repeat_on_the_same_preset_only() {
     };
     for label in ["+", "−", "+1", "-1", "+16", "-16", "Left", "Right"] {
         let mut form = Form::new(FormKind::Pen(PenPalette::new(s.pens.presets().to_vec(), 6).unwrap()), "");
+        if ["+1", "-1", "+16", "-16"].contains(&label) { Edit::Fine(true).apply(&mut form); }
         let proof = PanelPaint::default();
         proof.presented_commands(&render(&form), || 100);
         for time in [500, 540, 580] {

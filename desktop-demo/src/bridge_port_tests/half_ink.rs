@@ -497,7 +497,9 @@ fn queued_second_pen_form_cancel_must_not_delete_selected_ink() {
     assert!(visible(&menu, Act::EditPen) == Act::EditPen);
     b.form(FormKind::Pen(life.transport().library_version().unwrap().palette.clone()), "");
     let form = show(&mut life, &b, 1000);
-    let cancel = form.cells[form.hit(694., 32.).unwrap()].action.clone().unwrap();
+    // Cancel moved into the column; also probe the old location, still
+    // occupied by Delete, on exactly the original schedule below.
+    let cancel = form.cells[form.hit(694., 142.).unwrap()].action.clone().unwrap();
     assert!(cancel == Act::Cancel);
     b.route(cancel, false, None);
     let returned = show(&mut life, &b, 1500);
@@ -584,7 +586,8 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
     b.form(FormKind::Pen(life.transport().library_version().unwrap().palette.clone()), "");
     let form = show(&mut life, &b, 320, 1000);
     let x = if done { 235. } else { 260. };
-    let exit = form.cells[form.hit(x, 32.).unwrap()].action.clone().unwrap();
+    let exit_x = if done { 144. } else { 260. };
+    let exit = form.cells[form.hit(exit_x, 142.).unwrap()].action.clone().unwrap();
     assert!(exit == if done { Act::Confirm } else { Act::Cancel });
     if let Some(action) = b.route(exit, false, None) {
         life.transport().try_library_action(b.revision, proof.get().unwrap().generation, action).unwrap();
@@ -596,10 +599,10 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
         }
         b.finish_form_action(&reply.result);
     }
-    // Cancel sits in the rightmost 60 DIP; no pen shares that space at
-    // fixed width. Widen the compact client before the returning paint,
-    // keeping the exact exit point and the original presentation times.
+    // Check both the new physical exit over the list and the old band
+    // coordinates over a pen or disabled Export, at the same times.
     let returned = show(&mut life, &b, width, 1500);
+    assert!(proof.command_hit(&returned, exit_x, 142., Some(1499), || 1800).is_none());
     let overlap = width == 384;
     if overlap {
         assert!(returned.cells[returned.hit(x, 32.).unwrap()].action == Some(Act::Pen(1)));
@@ -648,7 +651,12 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
         // push the last colour group onto a separate page.
         let mut missing = vec![Act::CopyInk, Act::CutInk, Act::DeleteInk, Act::PasteInk];
         missing.extend((1..10).map(Act::Pen));
-        let mut page = returned;
+        // Cancel now returns to the preserved menu page, rather than resetting it.
+        if b.panel_page == 1 {
+            visible(&returned, Act::PanelPage(0));
+            b.panel_page = 0;
+        }
+        let mut page = show(&mut life, &b, 320, 1900);
         for next in 1..=3 {
             missing.retain(|act| {
                 if page.cells.iter().any(|c| c.action.as_ref() == Some(act)) {
@@ -903,4 +911,53 @@ fn preset_remove_cannot_remove_the_next_target_too() {
     apply(&after, &mut b, 1700);
     assert_eq!(count(&b), 8);
     quit(life, owner);
+}
+
+#[test]
+fn pen_column_paper_contact_is_only_a_dismissal_on_a_clean_proved_lift() {
+    use crate::demo_lifecycle::{PenDownVeto, PenMessage, PenRead};
+    use crate::demo_ui::FormKind;
+    for (dirty, stale) in [(false, false), (true, false), (false, true)] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let mut b = Browser::default();
+        let version = life.transport().library_version().unwrap().clone();
+        b.follow(version.clone(), true);
+        b.form(FormKind::Pen(version.palette.clone()), "");
+        if dirty {
+            let scene = toolbar(&b, &mut life, false);
+            let add = scene.cells.iter().find(|c| c.text == "Add").unwrap();
+            let Some(Act::Preset(edit)) = add.action else { panic!() };
+            edit.apply(b.form.as_mut().unwrap());
+        }
+        let scene = toolbar(&b, &mut life, false);
+        let (tag, ink) = present(&mut life);
+        for (kind, time) in [(Kind::Down, 501), (Kind::Move, 511), (Kind::Up, 521)] {
+            let x = f64::from(time - 420);
+            let mut packet = mouse(kind, time, x);
+            packet.device = Device::Pen { id: 7, native_device: 9 };
+            packet.captured_mouse = false;
+            packet.frame = time;
+            packet.counter = u64::from(time);
+            packet.point.as_mut().unwrap().y = 265.;
+            let hit = PaintHit { index: scene.pen_paper(x, 265.).unwrap(), tag, lost: 0 };
+            life.pump_before(Before::default());
+            life.pen_retrieved_surface(
+                PenMessage { id: 7, kind, queued_ms: time }, PenRead::Decoded(packet),
+                PenDownVeto::default(), Surface::Controls(Some(hit)),
+            );
+            assert_eq!(life.bound_to_control(), kind != Kind::Up);
+            let choice = life.finish_control((!stale).then_some(tag));
+            assert_eq!(choice.is_some(), !stale && kind == Kind::Up);
+            if let Some(hit) = choice {
+                assert!(!b.outside_pen(&scene.command(hit.index).unwrap(), &version.palette, scene.geometry));
+            }
+            life.pump_after(After::default());
+            assert_eq!(life.lost_strokes(), 0);
+            assert!(life.pending().is_none());
+        }
+        assert_eq!(b.pen_open(), dirty || stale);
+        assert_eq!(present(&mut life).1, ink);
+        quit(life, owner);
+    }
 }

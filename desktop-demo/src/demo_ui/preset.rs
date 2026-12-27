@@ -1,27 +1,98 @@
 //! All editor taps change a private draft. In particular, picking a slot here must never
 //! dispatch the browser's Pen action, which can recolour a lasso selection.
-use super::{Act, Form, FormKind, Intent, Role, Row, Swatch, BUTTON_H};
-use nightink::defaults::{PAGE, PENS};
+mod draw;
+mod sample;
+use super::painter::Rgb;
+use super::{Act, Box2, CellPaint, Chrome, Form, FormKind, Intent, Nav, Role};
+pub(super) use draw::{Face, Stamp};
+use nightink::defaults::PAGE;
 use nightink::demo_presets::{PenPalette, MAX_PRESETS, MAX_WIDTH_MM, MIN_WIDTH_MM};
 use nightink::model::{hex, Pen, PenKind, HIGHLIGHT_ALPHA};
+pub(super) use sample::Preview;
+use sample::Stroke;
 
+#[rustfmt::skip]
 const WIDTHS: &[f32] = &[
     MIN_WIDTH_MM, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.7, 0.85, 1.0, 1.25, 1.5,
     2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0, MAX_WIDTH_MM,
 ];
-const EXTRA: [[u8; 3]; 15] = [
-    [255, 255, 255], [189, 193, 200], [112, 118, 128],
-    [255, 139, 94], [255, 186, 49], [204, 247, 91], [104, 239, 177], [52, 225, 225], [95, 169, 255],
-    [255, 189, 203], [225, 179, 255], [168, 130, 255], [131, 135, 255], [83, 200, 190], [204, 157, 117],
-];
 
+#[rustfmt::skip]
+const COLORS: [u32;24] = [
+    0xFFFFFF, 0xEDEBE9, 0xBDC1C8, 0x707680, 0x201F1E,
+    0xFFF421, 0xFFBA31, 0xFF8B5E, 0xCC9D75, 0xE71225,
+    0xFE22C4, 0xFF66E3, 0xFFBDCB, 0xE1B3FF, 0xA882FF,
+    0x8387FF, 0x3E78F8, 0x5FA9FF, 0x75BFFF, 0x34E1E1,
+    0x53C8BE, 0x68EFB1, 0x0ED83E, 0xCCF75B,
+];
+fn rgb(v: u32) -> Rgb {
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Part {
+    #[default]
+    Thickness,
+    Colour,
+    Tools,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    part: Part,
+    fine: bool,
+    leaf: Option<usize>,
+    row: usize,
+    pub(super) hint: bool,
+    pub(super) revision: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Edit {
-    Colour([u8; 3]), Width(f32), Kind(PenKind), Select(usize), Add, Remove, Move(usize),
+    Part(Part),
+    Fine(bool),
+    Leaf(usize),
+    Row(usize),
+    Colour([u8; 3]),
+    Width(f32),
+    Kind(PenKind),
+    Select(usize),
+    Add,
+    Remove,
+    Move(usize),
 }
 impl Edit {
     pub(crate) fn apply(self, form: &mut Form) {
         let FormKind::Pen(draft) = &mut form.kind else { return };
+        let state = &mut form.column;
+        state.hint = false;
+        if matches!(self, Self::Part(_) | Self::Fine(_) | Self::Leaf(_) | Self::Row(_)) {
+            // A switch changes the meaning of whole rows, including taps on
+            // identical colours or step labels at their former positions.
+            form.preset_id += 1;
+            state.row = 0;
+        }
+        match self {
+            Self::Row(row) => {
+                state.row = row;
+                return;
+            }
+            Self::Part(part) => {
+                state.part = part;
+                state.fine = false;
+                state.leaf = None;
+                return;
+            }
+            Self::Fine(fine) => {
+                state.fine = fine;
+                state.leaf = None;
+                return;
+            }
+            Self::Leaf(page) => {
+                state.leaf = Some(page);
+                return;
+            }
+            _ => {}
+        }
         let mut pens = draft.presets().to_vec();
         let mut i = draft.selected();
         match self {
@@ -29,102 +100,366 @@ impl Edit {
             Self::Width(mm) => pens[i].width_mm = mm,
             Self::Kind(kind) => pens[i].kind = kind,
             Self::Select(slot) => i = slot,
-            Self::Add if pens.len() < MAX_PRESETS => { pens.insert(i + 1, pens[i].clone()); i += 1; }
-            Self::Remove if pens.len() > 1 => { pens.remove(i); i = i.min(pens.len() - 1); }
-            Self::Move(to) if to < pens.len() => { pens.swap(i, to); i = to; }
+            Self::Add if pens.len() < MAX_PRESETS => {
+                pens.insert(i + 1, pens[i].clone());
+                i += 1;
+            }
+            Self::Remove if pens.len() > 1 => {
+                pens.remove(i);
+                i = i.min(pens.len() - 1);
+            }
+            Self::Move(to) if to < pens.len() => {
+                pens.swap(i, to);
+                i = to;
+            }
             _ => return,
         }
         if let Some(next) = PenPalette::new(pens, i) {
             // Reordering follows the same draft pen. Selecting a different pen
             // (even an identical duplicate), adding or removing starts a new target.
-            if !matches!(self, Self::Move(_)) && (i != draft.selected() || next.presets().len() != draft.presets().len()) {
+            if !matches!(self, Self::Move(_))
+                && (i != draft.selected() || next.presets().len() != draft.presets().len())
+            {
                 form.preset_id += 1;
+                state.leaf = None;
+            }
+            if next != *draft {
+                state.revision += 1;
             }
             *draft = next;
         }
     }
 }
 
-impl Row {
-    fn tile(&mut self, x: i32, width: i32, color: [u8; 3], text: &str, action: Option<Edit>, selected: bool) {
-        let tile = self.label(x, x + width, text, Role::Tile);
-        tile.action = action.map(Act::Preset);
-        tile.selected = selected;
-        tile.swatch = Some(Swatch::Tile(color));
-    }
-}
-
 /// Marker over blank paper, using the same rounding as the CPU page raster.
 pub(super) fn sample_color(pen: &Pen) -> [u8; 3] {
-    if pen.kind == PenKind::Pen { return pen.color; }
+    if pen.kind == PenKind::Pen {
+        return pen.color;
+    }
     let a = (HIGHLIGHT_ALPHA * 100.0).round() as u16;
     std::array::from_fn(|k| ((u16::from(pen.color[k]) * a + u16::from(PAGE[k]) * (100 - a) + 50) / 100) as u8)
 }
 
-pub(super) fn rows(header: &mut Row, draft: &PenPalette) -> Vec<Row> {
-    let pen = draft.active_pen();
-    let i = draft.selected();
-    let n = draft.presets().len();
-    let marker = pen.kind == PenKind::Highlighter;
-
-    // Pin the preview and both exits even when the panel fits only one body row.
-    let preview = sample_color(pen);
-    header.tile(4, 52, preview, &format!("{}{}/{n}", if marker { "H" } else { "P" }, i + 1), None, false);
-    header.label(56, 128, format!("#{}", hex(pen.color)), Role::Info);
-    header.put(128, 178, "Done", Some(Act::Confirm));
-    header.put(180, 236, "Cancel", Some(Act::Cancel));
-
-    let mut kind = Row::new(BUTTON_H);
-    kind.put(8, 118, "Pen", Some(Act::Preset(Edit::Kind(PenKind::Pen)))).selected = !marker;
-    kind.put(122, 232, "Highlighter", Some(Act::Preset(Edit::Kind(PenKind::Highlighter)))).selected = marker;
-    let mut width = Row::new(BUTTON_H);
-    // A custom width from an older build stays exact until a width button is tapped.
-    let smaller = WIDTHS.iter().copied().rev().find(|&v| v < pen.width_mm);
-    let larger = WIDTHS.iter().copied().find(|&v| v > pen.width_mm);
-    width.put(8, 52, "−", smaller.map(|v| Act::Preset(Edit::Width(v))))
-        .intent = Some(Intent::Width(false));
-    width.label(52, 188, format!("Width: {} mm", pen.width_mm), Role::Info);
-    width.put(188, 232, "+", larger.map(|v| Act::Preset(Edit::Width(v))))
-        .intent = Some(Intent::Width(true));
-    let mut rows = vec![kind, width];
-
-    let colours: Vec<_> = PENS.iter().map(|p| p.color).chain(EXTRA).collect();
-    for group in colours.chunks(5) {
-        let mut row = Row::new(BUTTON_H);
-        for (col, &c) in group.iter().enumerate() {
-            row.tile(10 + col as i32 * 44, 44, c, if c == pen.color { "✓" } else { "" }, Some(Edit::Colour(c)), c == pen.color);
-        }
-        rows.push(row);
-    }
-    for (k, name) in ["R", "G", "B"].into_iter().enumerate() {
-        let mut row = Row::new(BUTTON_H);
-        row.label(4, 68, format!("{name} {}", pen.color[k]), Role::Info);
-        for (x, delta) in [(68, -16), (110, -1), (152, 1), (194, 16)] {
-            let mut c = pen.color;
-            c[k] = c[k].saturating_add_signed(delta);
-            row.put(x, x + 42, format!("{delta:+}"), (c != pen.color).then_some(Act::Preset(Edit::Colour(c))))
-                .intent = Some(Intent::Channel(k, delta));
-        }
-        rows.push(row);
-    }
-
-    let mut slots = Row::new(BUTTON_H);
-    slots.put(4, 54, "Add", (n < MAX_PRESETS).then_some(Act::Preset(Edit::Add)));
-    slots.put(54, 128, "Remove", (n > 1).then_some(Act::Preset(Edit::Remove)));
-    slots.put(128, 178, "Left", i.checked_sub(1).map(|j| Act::Preset(Edit::Move(j))))
-        .intent = Some(Intent::MovePreset(false));
-    slots.put(178, 236, "Right", (i + 1 < n).then_some(Act::Preset(Edit::Move(i + 1))))
-        .intent = Some(Intent::MovePreset(true));
-    rows.push(slots);
-    for (group, pens) in draft.presets().chunks(5).enumerate() {
-        let mut row = Row::new(BUTTON_H);
-        for (col, p) in pens.iter().enumerate() {
-            let slot = group * 5 + col;
-            let kind = if p.kind == PenKind::Highlighter { "H" } else { "" };
-            let label = format!("{kind}{}", slot + 1);
-            row.tile(10 + col as i32 * 44, 44, p.color, &label, Some(Edit::Select(slot)), slot == i);
-        }
-        rows.push(row);
-    }
-    rows
+/// All x/y coordinates are relative to the column. Round shared edges, not
+/// individual cell sizes, including the five equal swatch columns.
+struct Column<'a> {
+    out: &'a mut Chrome,
+    draft: &'a PenPalette,
+    state: &'a State,
 }
+impl Column<'_> {
+    fn add(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        text: impl Into<String>,
+        face: Face,
+        edit: Option<Edit>,
+    ) -> &mut CellPaint {
+        let g = self.out.geometry;
+        let m = g.metrics;
+        let rect =
+            Box2 { x: g.panel.x + m.px(x), y: g.panel.y + m.px(y), w: m.px(x + w) - m.px(x), h: m.px(y + h) - m.px(y) };
+        let cell = self.out.add(rect, text, Role::Quiet, edit.map(Act::Preset));
+        cell.nav = Some(Nav::Preset(face));
+        cell
+    }
+
+    fn width(&mut self, y: i32) {
+        let pen = self.draft.active_pen();
+        let mm = pen.width_mm;
+        let smaller = WIDTHS.iter().copied().rev().find(|&v| v < mm);
+        let larger = WIDTHS.iter().copied().find(|&v| v > mm);
+        for (x, label, step, plus) in [(12, "−", smaller, false), (172, "+", larger, true)] {
+            let c = self.add(x, y, 56, 44, label, Face::Step(plus), step.map(Edit::Width));
+            c.intent = Some(Intent::Width(plus));
+            if step.is_none() {
+                c.role = Role::Disabled;
+            }
+        }
+        self.add(68, y, 104, 44, format!("{mm} mm"), Face::Width, None);
+    }
+
+    fn quick(&mut self, y: i32) {
+        let pen = self.draft.active_pen();
+        let values = if pen.kind == PenKind::Pen { [0.25, 0.35, 0.5, 0.7, 1.] } else { [2., 3., 4., 6., 8.] };
+        for (i, width_mm) in values.into_iter().enumerate() {
+            let ink = Stroke::new(&Pen { width_mm, ..*pen });
+            self.add(
+                10 + 44 * i as i32,
+                y,
+                44,
+                44,
+                format!("{width_mm} mm"),
+                Face::Quick(ink),
+                Some(Edit::Width(width_mm)),
+            )
+            .selected = width_mm == pen.width_mm;
+        }
+    }
+
+    fn colours(&mut self, y: i32, room: i32) {
+        let color = self.draft.active_pen().color;
+        if self.state.fine {
+            self.fine(y, room);
+            return;
+        }
+        let rows = (room / 40).min(5) as usize;
+        let per_leaf = if rows == 5 { 25 } else { rows * 5 - 1 };
+        let active = COLORS.iter().position(|&v| rgb(v) == color).unwrap_or(24);
+        let pages = 25usize.div_ceil(per_leaf);
+        let page = self.state.leaf.unwrap_or(active / per_leaf).min(pages - 1);
+        for slot in 0..rows * 5 {
+            let (label, face, edit, selected) = if slot == per_leaf {
+                let next = (page + 1) % pages;
+                (
+                    if next == 0 { "Earlier colours" } else { "More colours" },
+                    Face::Leaf(next == 0),
+                    Edit::Leaf(next),
+                    false,
+                )
+            } else {
+                let i = page * per_leaf + slot;
+                if i > 24 {
+                    continue;
+                }
+                if i == 24 {
+                    ("Fine colour", Face::Fine((active == 24).then_some(color)), Edit::Fine(true), active == 24)
+                } else {
+                    let c = rgb(COLORS[i]);
+                    ("", Face::Disc(c), Edit::Colour(c), i == active)
+                }
+            };
+            let edge = |i: usize| 12 + ((216 * i + 2) / 5) as i32;
+            let x = edge(slot % 5);
+            let cell = self.add(x, y + (slot / 5) as i32 * 40, edge(slot % 5 + 1) - x, 40, label, face, Some(edit));
+            cell.selected = selected;
+        }
+    }
+
+    fn fine(&mut self, y: i32, room: i32) {
+        let color = self.draft.active_pen().color;
+        for (k, name) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+            if room < 132 && k != self.state.row % 3 {
+                continue;
+            }
+            let row = y + if room < 132 { 0 } else { 44 * k as i32 };
+            self.add(100, row, 40, 44, format!("{name} {}", color[k]), Face::Channel(k, color[k]), None);
+            for (x, delta) in [(12, -16), (56, -1), (140, 1), (184, 16)] {
+                let mut c = color;
+                c[k] = c[k].saturating_add_signed(delta);
+                let step = (c != color).then_some(Edit::Colour(c));
+                let cell = self.add(x, row, 44, 44, format!("{delta:+}"), Face::Delta, step);
+                cell.intent = Some(Intent::Channel(k, delta));
+                if step.is_none() {
+                    cell.role = Role::Disabled;
+                }
+            }
+        }
+        if room >= 200 {
+            self.add(12, y + 156, 172, 44, format!("#{}", hex(color)), Face::Hex(color), None);
+            self.add(184, y + 156, 44, 44, "Colours", Face::Grid, Some(Edit::Fine(false)));
+        }
+    }
+
+    fn kind(&mut self, y: i32, h: i32) {
+        let pen = self.draft.active_pen();
+        for (x, kind, name) in [(12, PenKind::Pen, "Pen"), (120, PenKind::Highlighter, "Marker")] {
+            self.add(x, y, 108, h, name, Face::Kind(kind, pen.color), Some(Edit::Kind(kind))).selected =
+                pen.kind == kind;
+        }
+    }
+    fn order(&mut self, y: i32, words: bool) {
+        let i = self.draft.selected();
+        let n = self.draft.presets().len();
+        let actions = [
+            ("Left", i.checked_sub(1).map(Edit::Move), Some(Intent::MovePreset(false))),
+            ("Right", (i + 1 < n).then_some(Edit::Move(i + 1)), Some(Intent::MovePreset(true))),
+            ("Add", (n < MAX_PRESETS).then_some(Edit::Add), None),
+            ("Remove", (n > 1).then_some(Edit::Remove), None),
+        ];
+        for (j, (label, edit, intent)) in actions.into_iter().enumerate() {
+            let cell =
+                self.add(12 + j as i32 * 54, y, 54, if words { 48 } else { 44 }, label, Face::Order(j, words), edit);
+            cell.intent = intent;
+            if edit.is_none() {
+                cell.role = Role::Disabled;
+            }
+        }
+    }
+}
+
+impl<'a> super::Panel<'a> {
+    // Build the ordinary header and shelf with no inline text form. Only the
+    // bank and slot read the new palette. Keep selection/lasso artwork intact.
+    pub(super) fn take_pen(&mut self) -> Option<&'a Form> {
+        let FormKind::Pen(draft) = &self.form?.kind else { return None };
+        self.palette = Some(draft);
+        self.form.take()
+    }
+}
+
+impl Chrome {
+    pub(super) fn pen_column(&mut self, form: &Form) {
+        let FormKind::Pen(draft) = &form.kind else { return };
+        self.targets.form = Some(form.target());
+        self.targets.preset = form.preset_id;
+        let mut visible = 0;
+        for cell in &mut self.cells {
+            if cell.role != Role::Pen {
+                continue;
+            }
+            visible += 1;
+            if let Some(Act::Pen(i)) = cell.action {
+                cell.intent = None; // Never run the lasso's Recolour action.
+                cell.action = Some(if i == draft.selected() { Act::EditPen } else { Act::Preset(Edit::Select(i)) });
+            }
+        }
+        if self.geometry.panel.w == 0 {
+            return;
+        }
+        Column { out: self, draft, state: &form.column }.layout(visible < draft.presets().len());
+    }
+}
+
+impl Column<'_> {
+    fn layout(&mut self, other_pens: bool) {
+        let g = self.out.geometry;
+        let m = g.metrics;
+        // Largest integral DIP whose far edge is inside the actual client.
+        let mut h = (i64::from(g.panel.h) * 96 / i64::from(m.dpi())) as i32;
+        if m.px(h.saturating_add(1)) <= g.panel.h {
+            h = h.saturating_add(1);
+        }
+        let extra = if other_pens { 48 } else { 0 };
+        let full = h >= 600 + extra;
+        let low = h < 250;
+        let header = if full {
+            12
+        } else if low {
+            0
+        } else {
+            4
+        };
+        let fill = self.out.section_line.filter(|c| *c != super::painter::EDGE).unwrap_or(super::painter::RAISED);
+        for (confirm, label, act) in [(true, "Done", Act::Confirm), (false, "Cancel", Act::Cancel)] {
+            let (x, w) = match (full, confirm) {
+                (true, true) => (12, 104),
+                (true, false) => (124, 104),
+                (false, true) => (0, 50),
+                (false, false) => (50, 44),
+            };
+            let face = Face::Exit { confirm, fill, full, hint: self.state.hint };
+            self.add(x, header, w, 44, label, face, None).action = Some(act);
+        }
+        let pen = self.draft.active_pen();
+        if full {
+            if self.state.hint {
+                self.add(0, 62, 240, 18, "Done or Cancel first", Face::Hint, None);
+            }
+            let sample = (h - 524 - extra).min(112);
+            self.add(0, 80, 240, sample, "", Face::Sample(Stroke::new(pen)), None);
+            let end = 80 + sample;
+            self.width(end + 12);
+            self.quick(end + 60);
+            self.colours(end + 116, 200);
+            self.kind(end + 334, 56);
+            self.order(end + 396, true);
+            if other_pens {
+                self.others(end + 448);
+            }
+            return;
+        }
+        let start = if low { 48 } else { 60 };
+        let room = h - start;
+        let cramped = room < 136;
+        for (i, (part, label)) in
+            [(Part::Thickness, "Thickness"), (Part::Colour, "Colour"), (Part::Tools, "Pen or marker")]
+                .into_iter()
+                .enumerate()
+        {
+            let selected = self.state.part == part;
+            // During a resize below the minimum client, even a single 44-DIP
+            // row can still be used. Repeat the active switch to turn rows.
+            let row = self.state.row;
+            let edit = match part {
+                Part::Tools if selected && cramped => Edit::Row((row + 1) % if other_pens { 3 } else { 2 }),
+                Part::Thickness if selected && room < 88 => Edit::Row((row + 1) % 2),
+                Part::Colour if selected && self.state.fine && room < 132 && row < 2 => Edit::Row(row + 1),
+                _ => Edit::Part(part),
+            };
+            self.add(96 + 46 * i as i32, header, 46, 44, label, Face::Switch(part, pen.color), Some(edit)).selected =
+                selected;
+        }
+        match self.state.part {
+            Part::Thickness if room < 88 => {
+                if self.state.row % 2 == 0 {
+                    self.width(start)
+                } else {
+                    self.quick(start)
+                }
+            }
+            Part::Thickness => {
+                let gap = if low { 2 } else { 8 };
+                let sample = (room - 88 - 2 * gap - if low { 4 } else { 0 }).min(112);
+                let y = if sample >= 12 {
+                    self.add(0, start, 240, sample, "", Face::Sample(Stroke::new(pen)), None);
+                    start + sample + gap
+                } else {
+                    start
+                };
+                self.width(y);
+                self.quick(y + 44 + gap.min(room - 88));
+            }
+            Part::Colour => self.colours(start, room),
+            Part::Tools if cramped => match self.state.row % if other_pens { 3 } else { 2 } {
+                0 => self.kind(start, 44),
+                1 => self.order(start, false),
+                _ => self.others(start),
+            },
+            Part::Tools => {
+                self.kind(start + if low { 1 } else { 6 }, if low { 44 } else { 56 });
+                self.order(start + if low { 46 } else { 70 }, !low);
+                if other_pens {
+                    self.others(start + if low { 92 } else { 122 });
+                }
+            }
+        }
+    }
+    fn others(&mut self, y: i32) {
+        let pen = self.draft.active_pen();
+        let (i, n) = (self.draft.selected(), self.draft.presets().len());
+        self.add(56, y, 128, 44, format!("{} of {n}", i + 1), Face::Current(pen.kind, pen.color), None);
+        for (x, label, slot) in
+            [(12, "Previous pen", i.checked_sub(1)), (184, "Next pen", (i + 1 < n).then_some(i + 1))]
+        {
+            let cell = self.add(x, y, 44, 44, label, Face::Other(x == 184), slot.map(Edit::Select));
+            if slot.is_none() {
+                cell.role = Role::Disabled;
+            }
+        }
+    }
+}
+
+impl Chrome {
+    // A real pen contact on the paper while editing binds to the same
+    // dismissal as a tap on the active pen. It is not a painted cell, and
+    // never an ink packet. Finger gestures do not use this binding.
+    pub(crate) fn pen_paper(&self, x: f64, y: f64) -> Option<usize> {
+        (matches!(self.targets.form, Some(super::paint::Target::Palette(_)))
+            && self.geometry.canvas.contains(x, y)
+            && !self.cells.first().is_some_and(|c| c.role == Role::Loss))
+        .then_some(usize::MAX)
+    }
+    pub(crate) fn command(&self, index: usize) -> Option<Act> {
+        if index == usize::MAX && matches!(self.targets.form, Some(super::paint::Target::Palette(_))) {
+            return Some(Act::EditPen);
+        }
+        self.cells.get(index)?.action.clone()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

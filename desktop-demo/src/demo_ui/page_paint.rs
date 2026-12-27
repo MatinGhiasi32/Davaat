@@ -53,6 +53,7 @@ pub(super) enum Glyph {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mark {
+    Stamp(super::preset::Stamp),
     Icon(Glyph, Rgb, Rgb),
     Corner { right: bool, bottom: bool, inside: Rgb, outside: Rgb },
     Foot { right: bool, tab: Rgb, neighbor: Rgb },
@@ -62,6 +63,7 @@ impl Mark {
     pub(super) fn pixel(self, x: f32, y: f32, w: f32, h: f32, s: f32) -> Rgb {
         let blend = |a, b, d| mix(a, b, d * s + 0.5);
         match self {
+            Mark::Stamp(mark) => mark.pixel(x, y - h / 2., s),
             Mark::Corner { right, bottom, inside, outside } => {
                 let a = if right { x + w / 2. } else { w / 2. - x };
                 let b = if bottom { y } else { h - y };
@@ -143,7 +145,7 @@ impl Mark {
 
 pub(super) struct Drawing<'a, S> {
     pub(super) out: &'a mut S,
-    cache: &'a mut Cache,
+    pub(super) cache: &'a mut Cache,
     pub(super) m: Metrics,
 }
 impl<S: Surface> Drawing<'_, S> {
@@ -200,6 +202,7 @@ pub(super) fn draw(
     let fg = if disabled { OFF } else { TEXT };
     let soft = if disabled { OFF } else { SOFT };
     match *nav {
+        Nav::Preset(part) => d.preset(cell, part, disabled)?,
         Nav::Shelf(tile) => d.shelf(g, cell, tile, disabled)?,
         Nav::Export => {
             let h = m.px(32);

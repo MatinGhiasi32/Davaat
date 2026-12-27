@@ -19,7 +19,7 @@ pub(super) const WARNING: Rgb = [255, 201, 163];
 
 // The shell owns the cache across paints. It is not part of scene equality.
 #[derive(Default)]
-pub(crate) struct Cache(VecDeque<(Picture, Vec<u8>)>);
+pub(crate) struct Cache(VecDeque<(Picture, Vec<u8>)>, pub(super) super::preset::Preview);
 impl Cache {
     pub(super) fn get(&mut self, picture: Picture) -> Result<&[u8], ()> {
         if let Some(i) = self.0.iter().position(|(key, _)| *key == picture) {

@@ -304,3 +304,47 @@ fn page_parts_cross_owner_windows_without_reusing_an_old_screen_offset() {
 mod shelf_tests;
 #[path="overlap_tests.rs"]
 mod overlap_tests;
+
+#[test]
+fn pen_column_preserves_workspace_controls() {
+    let a = Sample::new(11, 3, 5);
+    let mut b = browser::Browser::default();
+    b.position = Some(a.position.clone());
+    let scene = |b: &browser::Browser| {
+        let g = b.geometry(Metrics::new(96), 1440, 960, false).unwrap();
+        b.scene(
+            g,
+            Default::default(),
+            Some(&a.pages.pens),
+            Look::default(),
+            Default::default(),
+            Default::default(),
+            None,
+            0,
+            None,
+        )
+    };
+    let before = scene(&b);
+    b.form(FormKind::Pen(a.pages.pens.clone()), "");
+    let during = scene(&b);
+    assert_eq!(before.geometry, during.geometry);
+    assert_eq!(before.repairs(&during, None, None), Some(vec![before.geometry.panel]));
+    for c in &before.cells {
+        if matches!(c.art, Some(Art::Command(band::Icon::Undo | band::Icon::Redo) | Art::Tool(_) | Art::Slot(_)))
+            || matches!(
+                c.nav,
+                Some(Nav::Book(_) | Nav::Tab { .. } | Nav::Plus | Nav::Up | Nav::Down | Nav::List | Nav::Count)
+            )
+        {
+            assert!(
+                during.cells.iter().any(|d| d.rect == c.rect && d.art == c.art && d.nav == c.nav && d.text == c.text),
+                "lost or moved {:?} {:?} {:?}",
+                c.art,
+                c.nav,
+                c.rect
+            );
+        }
+    }
+    b.route(Act::Cancel, false, None);
+    assert!(scene(&b) == before);
+}

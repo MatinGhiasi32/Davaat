@@ -235,7 +235,7 @@ impl Act {
     }
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id) }
-pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, preset_id: u64 }
+pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, preset_id: u64, column: preset::State }
 
 impl Form {
     fn target(&self) -> paint::Target {
@@ -245,14 +245,14 @@ impl Form {
             FormKind::TabSection(book) => Target::TabSection(book),
             FormKind::Rename(id) | FormKind::ReplaceClipped(id) => Target::Rename(id),
             FormKind::Delete(id) => Target::Delete(id),
-            FormKind::Pen(_) => Target::Palette,
+            FormKind::Pen(_) => Target::Palette(self.column.revision),
         }
     }
     pub(super) fn ready(&self) -> bool {
         !matches!(self.kind, FormKind::ReplaceClipped(_)) || !self.text.is_empty()
     }
     pub(crate) fn new(kind: FormKind, text: &str) -> Self {
-        Self { kind, text: text.encode_utf16().take(nightink::library::MAX_LIBRARY_NAME_BYTES).collect(), preset_id: 0 }
+        Self { kind, text: text.encode_utf16().take(nightink::library::MAX_LIBRARY_NAME_BYTES).collect(), preset_id: 0, column: Default::default() }
     }
     pub(crate) fn confirm(&self) -> Result<LibraryAction, &'static str> {
         if !self.ready() {return Err("Type a replacement name first");}
@@ -301,7 +301,10 @@ impl CellPaint {
         self.rect == other.rect && self.role == other.role && self.nav == other.nav && self.art == other.art
             && self.selected == other.selected && self.divider_after == other.divider_after
             && self.swatch == other.swatch && self.text == other.text && self.subtitle == other.subtitle
-            && self.action.as_ref().map(std::mem::discriminant) == other.action.as_ref().map(std::mem::discriminant)
+            // The same band pen can select ink or a draft. Rebind its hit on
+            // the new receipt without repainting the entire unchanged header.
+            && (self.role == Role::Pen && self.art.is_some() && self.action.is_some() && other.action.is_some()
+                || self.action.as_ref().map(std::mem::discriminant) == other.action.as_ref().map(std::mem::discriminant))
     }
     pub(crate) fn swatch_rim(&self) -> bool {
         let color = match self.swatch {
@@ -437,21 +440,35 @@ impl Panel<'_> {
         self.utility_scene(geometry,panel_page,warning,widths,listed_section,false)
     }
 
-    fn utility_scene(self,geometry:Geometry,panel_page:usize,warning:bool,widths:&pages::Widths,listed_section:Option<Id>,tools:bool)->Chrome {
+    fn utility_scene(mut self,geometry:Geometry,panel_page:usize,warning:bool,widths:&pages::Widths,listed_section:Option<Id>,tools:bool)->Chrome {
         let m = geometry.metrics;
         let mut out = Chrome { targets: Default::default(), section_line: None, geometry, cells: Vec::new(), has_bitmap: self.palette.is_some() };
         // The loss acknowledgement must be the first cell, including on a hidden band.
         if self.lost != 0 { self.context(&mut out, warning, 0, widths); }
+        let saved = self.palette;
+        let pen = self.take_pen();
         let menu = self.position.is_some() && self.form.is_none() && self.palette.is_some() && geometry.panel.h >= m.px(730);
-        let body = if let Some(Form { kind: FormKind::Pen(draft), .. }) = self.form {
-            let mut header = Row::new(BUTTON_H);
-            let rows = preset::rows(&mut header, draft);
-            out.push(geometry.panel.x, (geometry.band.h - m.px(BUTTON_H)) / 2, header);
-            rows
-        } else if let Some(form) = self.form {
+        let body = if let Some(form) = self.form {
             Self::form_rows(form)
         } else {
-            let compact = self.band(&mut out);
+            let mut compact = self.band(&mut out);
+            if let Some(form) = pen {
+                // Only wide, visible headers page the underlying menu. Nothing
+                // inside the panel, including an in-panel pager, may survive.
+                if geometry.strip || self.lost != 0 || geometry.band.w < m.px(840) {
+                    if self.lost == 0 { self.context(&mut out, warning, 0, widths); }
+                    out.pen_column(form);
+                    return out;
+                }
+                // Page count describes the saved tools, not unsaved Add/Remove.
+                let draft = self.palette;
+                self.palette = saved;
+                if draft.zip(saved).is_some_and(|(a,b)| a.presets().len() != b.presets().len()) {
+                    let live = std::mem::take(&mut out.cells);
+                    compact = self.band(&mut out);
+                    out.cells = live;
+                }
+            }
             if geometry.strip { return out; }
             let rows = if tools { self.tools_rows(compact, listed_section, m.dpi()) }
                 else { self.browser_rows(compact, listed_section, m.dpi()) };
@@ -485,15 +502,21 @@ impl Panel<'_> {
             pages.iter().position(|rows| rows.iter().any(|(_, row)| row.cells.iter().any(|c|
                 matches!(&c.action, Some(Act::Open(r)) if Some(r.id) == active)))).unwrap_or(0)
         } else { panel_page.min(count - 1) };
-        let mut visible = pages.swap_remove(page);
-        if let Some((_, last)) = visible.last_mut() { last.divider = false; }
-        for (y, row) in visible { out.push(panel.x, y, row); }
+        if pen.is_none() {
+            let mut visible = pages.swap_remove(page);
+            if let Some((_, last)) = visible.last_mut() { last.divider = false; }
+            for (y, row) in visible { out.push(panel.x, y, row); }
+        }
         if paged && !(in_header && self.lost != 0) {
             let mut pager = Row::new(BUTTON_H);
             pager.put(8, 84, "Back", page.checked_sub(1).map(Act::PanelPage));
             pager.label(84, 156, format!("{}/{count}", page + 1), Role::Info);
             pager.put(156, 232, "More", (page + 1 < count).then_some(Act::PanelPage(page + 1)));
             out.push(panel.x, pager_y, pager);
+        }
+        if let Some(form) = pen {
+            out.pen_column(form);
+            return out;
         }
         out.targets.preset = self.form.map_or(0, |f| f.preset_id);
         out.targets.form = self.form.map(Form::target);
@@ -1611,54 +1634,10 @@ mod tests {
     }
 
     #[test]
-    fn dark_editor_tiles_get_a_rim_until_selected() {
-        use nightink::defaults::PAGE;
-        let s = fixture();
-        let mut form = Form::new(FormKind::Pen(PenPalette::default()), "");
-        for selected in [false, true] {
-            let mut p = normal(&s);
-            p.form = Some(&form);
-            let scene = p.scene(Geometry::new(Metrics::new(96), 1440, 960).unwrap(), 0);
-            let tile = scene.cells.iter().find(|c| matches!(c.action, Some(Act::Preset(Edit::Colour(PAGE))))).unwrap();
-            assert!(matches!(tile.swatch, Some(Swatch::Tile(PAGE))));
-            assert_eq!((tile.selected, tile.swatch_rim()), (selected, !selected));
-            assert!(!scene.cells[0].swatch_rim()); // Preview is not an action.
-            Edit::Colour(PAGE).apply(&mut form);
-        }
-    }
-
-    #[test]
     fn preset_grid_and_every_editor_action_are_hittable_even_one_row_at_a_time() {
-        let snap = fixture();
-        let pens = PenPalette::new(snap.pens.presets()[1..].to_vec(), 2).unwrap();
-        let form = Form::new(FormKind::Pen(pens), "");
-        let narrow = [96, 120, 144, 168, 192].map(|dpi| (dpi, Metrics::new(dpi).px(320), Metrics::new(dpi).px(180)));
+        let narrow = [96,120,144,168,192].map(|dpi| (dpi, Metrics::new(dpi).px(320), Metrics::new(dpi).px(180)));
         for &(dpi, width, height) in SCREENS.iter().chain(&narrow) {
-            let m = Metrics::new(dpi);
-            let geometry = Geometry::new(m, width, height).unwrap();
-            let mut edits = Vec::new();
-            actions(|page| {
-                let mut panel = normal(&snap);
-                panel.ink_selected = true;
-                panel.form = Some(&form);
-                let chrome = panel.scene(geometry, page);
-                for name in ["Done", "Cancel"] {
-                    assert!(chrome.cells.iter().any(|c| c.text == name && c.action.is_some()));
-                }
-                for c in &chrome.cells {
-                    if c.action.is_some() { assert!(c.rect.w >= m.px(40)); }
-                    match c.action {
-                        Some(Act::Preset(edit)) => { assert!(!edits.contains(&edit)); edits.push(edit); }
-                        Some(Act::Confirm | Act::Cancel | Act::PanelPage(_)) | None => {}
-                        _ => panic!("a browser action escaped into the modal editor"),
-                    }
-                }
-                chrome
-            });
-            for pen in PENS { assert!(edits.contains(&Edit::Colour(pen.color))); }
-            for i in 0..MAX_PRESETS - 1 { assert!(edits.contains(&Edit::Select(i))); }
-            // Colours, fine/coarse RGB, kind and width, management, and every slot.
-            assert_eq!(edits.len(), 24 + 12 + 4 + 4 + MAX_PRESETS - 1);
+            preset::tests::reachable(Geometry::new(Metrics::new(dpi),width,height).unwrap(), MAX_PRESETS-1);
         }
     }
 
@@ -1676,6 +1655,8 @@ mod tests {
             let chrome = panel.scene(geometry, 0);
             let cell = chrome.cells.iter().find(|c| if label == "Blue" {
                 matches!(c.action, Some(Act::Preset(Edit::Colour(rgb))) if rgb == PENS[2].color)
+            } else if label == "First" {
+                matches!(c.action, Some(Act::Preset(Edit::Select(0))))
             } else { c.text == label }).unwrap();
             let r = cell.rect;
             let hit = chrome.hit((r.x + r.w / 2) as f64, (r.y + r.h / 2) as f64).unwrap();
@@ -1688,21 +1669,20 @@ mod tests {
             None
         };
         let mut form = open();
-        for name in ["Add", "Blue", "+", "Highlighter", "Right", "Cancel"] {
+        for name in ["Add", "Blue", "+", "Marker", "Right", "Cancel"] {
             assert!(tap(&mut form, name).is_none());
         }
         assert!(form.is_none());
         let mut form = open();
-        for name in ["Add", "Blue", "✓", "+16", "+", "Highlighter", "Right", "Left", "Left", "Add", "Remove", "H1"] {
+        for name in ["Add", "Blue", "Blue", "Fine colour", "+16", "+", "Marker", "Right", "Left", "Left", "Add", "Remove", "First"] {
             assert!(tap(&mut form, name).is_none());
         }
         let mut panel = normal(&snap);
         panel.form = form.as_ref();
         let preview = panel.scene(geometry, 0);
-        let sample = preview.cells.iter().find(|c| c.text == "H1/11").unwrap();
-        assert!(preview.cells.iter().any(|c| c.selected && c.text == "H1" && matches!(c.action, Some(Act::Preset(Edit::Select(0))))));
-        assert!(preview.cells.iter().any(|c| c.selected && c.text == "Highlighter"));
-        assert!(matches!(sample.swatch, Some(Swatch::Tile([53, 71, 128]))));
+        assert!(preview.cells.iter().any(|c| c.selected && c.role == Role::Pen && c.action == Some(Act::EditPen)));
+        assert!(preview.cells.iter().any(|c| c.selected && c.text == "Marker"));
+        assert!(preview.cells.iter().any(|c| matches!(c.nav, Some(Nav::Preset(preset::Face::Sample(ink))) if ink.color == [53,71,128])));
         let Some(LibraryAction::SetPens { pens }) = tap(&mut form, "Done") else { panic!() };
         let setting = pens.encode();
         assert!(setting.starts_with("v1:"));

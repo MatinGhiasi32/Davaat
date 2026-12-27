@@ -192,12 +192,17 @@ fn every_overlapping_control_and_every_new_command_uses_the_last_accepted_pictur
             let proof = PanelPaint::default();
             full(&proof, old, 500);
             change(&proof, old, new);
+            let editor = |scene: &Chrome| matches!(scene.targets.form, Some(paint::Target::Palette(_)));
+            let boundary = editor(old) != editor(new);
             for (index, c) in new.cells.iter().enumerate() {
                 let Some(action) = &c.action else { continue };
                 if c.disabled(false) {
                     continue;
                 }
-                let pager = matches!(action, Act::PagePart(_) | Act::PanelPage(_));
+                // The wide compact header can now remain visible in the editor.
+                // Its pager closes a clean draft, so a changed target must age
+                // like any other outside command. Only ordinary pagers repeat.
+                let pager = !editor(new) && matches!(action, Act::PagePart(_) | Act::PanelPage(_));
                 let same = old.cells.iter().any(|a| {
                     a.rect == c.rect
                         && old.targets.of(a) == new.targets.of(c)
@@ -216,7 +221,7 @@ fn every_overlapping_control_and_every_new_command_uses_the_last_accepted_pictur
                         continue;
                     }
                     // Include disabled rows and ink behind a newly opened pane.
-                    hit(&proof, new, x, y, index, pager || same);
+                    hit(&proof, new, x, y, index, !boundary && (pager || same));
                     covered = true;
                     if pager {
                         paging += 1;
@@ -240,7 +245,7 @@ fn every_overlapping_control_and_every_new_command_uses_the_last_accepted_pictur
                     }
                 }
                 if !covered {
-                    hit(&proof, new, r.x, r.y, index, pager || same);
+                    hit(&proof, new, r.x, r.y, index, !boundary && (pager || same));
                 }
             }
         }
