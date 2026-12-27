@@ -1,0 +1,282 @@
+use super::pages::{Lists, Nav, Widths};
+use super::paint::PanelPaint;
+use super::tests::{fixture, normal, repaint, validate};
+use super::*;
+use crate::demo_lifecycle::PaintTag;
+use nightink::library::{name_is_rtl, ListRows};
+
+struct Sample {
+    books: LibrarySnapshot,
+    sections: LibrarySnapshot,
+    pages: LibrarySnapshot,
+    position: PagePosition,
+}
+impl Sample {
+    fn new(total: usize, index: usize, n: usize) -> Self {
+        let make = |count: usize, id, parent, kind| {
+            let mut s = fixture();
+            s.rows = (0..count)
+                .map(|i| LibraryRow {
+                    id: id + i as Id,
+                    parent,
+                    kind,
+                    name: format!("Name {i}"),
+                    name_truncated: false,
+                    color: [47, 167, 181],
+                    level: (i % 3) as i64,
+                    deleted: None,
+                })
+                .collect();
+            s.page = Some(1000 + index as Id);
+            s.next_offset = None;
+            s.pens = PenPalette::default();
+            s
+        };
+        let books = make(1, 10, None, LibraryKind::Notebook);
+        let sections = make(n, 100, Some(10), LibraryKind::Section);
+        let section = sections.rows.last().unwrap();
+        let pages = make(total, 1000, Some(section.id), LibraryKind::Page);
+        let position = PagePosition {
+            notebook: (10, "Studio".into()),
+            section: (section.id, section.name.clone()),
+            index,
+            total,
+            previous: (index > 0).then_some(999 + index as Id),
+            next: (index + 1 < total).then_some(1001 + index as Id),
+        };
+        Self { books, sections, pages, position }
+    }
+    fn lists(&self) -> Lists<'_> {
+        Lists {
+            books: Some(ListRows { snapshot: &self.books, parent: None, offset: 0 }),
+            sections: Some(ListRows { snapshot: &self.sections, parent: Some(10), offset: 0 }),
+            pages: Some(ListRows { snapshot: &self.pages, parent: Some(self.position.section.0), offset: 0 }),
+        }
+    }
+    fn panel(&self) -> Panel<'_> {
+        let mut p = normal(&self.pages);
+        p.selected = None;
+        p.status = "";
+        p.position = Some(&self.position);
+        p
+    }
+    fn scene(&self, g: Geometry, first: Option<usize>) -> Chrome {
+        let lists = self.lists();
+        self.panel().notebook(g, &lists, &Widths::measure(&lists, |_| g.metrics.px(70)), first, false)
+    }
+}
+
+#[test]
+fn accepted_sections_pages_status_and_action_ids_share_one_physical_layout() {
+    for dpi in [96, 120, 144, 192, 240, 288] {
+        let m = Metrics::new(dpi);
+        for (w, h) in [(1440, 880), (720, 880), (584, 320)] {
+            let g = Geometry::new(m, m.px(w), m.px(h)).unwrap();
+            assert!(Geometry::fits_lists(m, g.client().w, g.client().h));
+            for (count, index) in [(1, 0), (12, 4), (12, 10)] {
+                let a = Sample::new(11, index, count);
+                let scene = a.scene(g, None);
+                validate(&scene);
+                assert_eq!(scene.section_line, Some([34, 122, 132]));
+                let has = |act| scene.cells.iter().any(|c| c.action.as_ref() == Some(&act));
+                assert!(has(Act::Section(a.position.section.0)) && has(Act::Books) && has(Act::ToggleList));
+                assert!(has(if count == 1 { Act::NewSection(10) } else { Act::Sections(10) }));
+                assert_eq!(scene.cells.iter().filter(|c| matches!(c.action, Some(Act::OpenPageMenu(_)))).count(), 1);
+                assert!(has(Act::OpenPageMenu(a.pages.rows[index].clone())));
+                assert!(has(Act::Page(LibraryAction::NewPage)));
+                assert!(scene
+                    .cells
+                    .iter()
+                    .any(|c| c.selected && matches!(c.nav, Some(Nav::Page { flag: [47, 167, 181], .. }))));
+                for (id, nav) in [(a.position.previous, Nav::Up), (a.position.next, Nav::Down)] {
+                    let control = scene.cells.iter().find(|c| c.nav.as_ref() == Some(&nav)).unwrap();
+                    assert!(control.action == id.map(|id| Act::Page(LibraryAction::SelectPage { id })));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn page_parts_follow_open_row_and_reach_every_sibling_in_both_directions() {
+    let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
+    let a = Sample::new(30, 16, 5);
+    let active = a.scene(g, None);
+    assert!(active.cells.iter().any(|c| c.selected && c.text == "Name 16"));
+    let mut first = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        let scene = a.scene(g, Some(first));
+        validate(&scene);
+        let mut next = None;
+        for c in scene.cells {
+            match c.action {
+                Some(Act::Page(LibraryAction::SelectPage { id })) if matches!(c.nav, Some(Nav::Page { .. })) => {
+                    seen.insert(id);
+                }
+                Some(Act::PagePart { offset: 0, first: i }) if i > first => next = Some(i),
+                _ => (),
+            }
+        }
+        let Some(n) = next else { break };
+        first = n;
+    }
+    assert_eq!(seen.len(), 30);
+    for _ in 0..5 {
+        let scene = a.scene(g, Some(first));
+        let prev = scene.cells.iter().find_map(|c| match c.action {
+            Some(Act::PagePart { offset: 0, first: i }) if i < first => Some(i),
+            _ => None,
+        });
+        let Some(n) = prev else { break };
+        first = n;
+    }
+    assert_eq!(first, 0);
+}
+
+#[test]
+fn absent_rows_never_authorize_creation_and_empty_section_keeps_the_open_line() {
+    let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
+    let a = Sample::new(10, 4, 2);
+    let mut lists = a.lists();
+    lists.pages = None;
+    let pending = a.panel().notebook(g, &lists, &Widths::default(), None, false);
+    assert!(pending.cells.iter().all(|c| c.rect.y < g.canvas.y));
+    let mut empty = fixture();
+    empty.rows.clear();
+    empty.next_offset = None;
+    lists.pages = Some(ListRows { parent: Some(100), offset: 0, snapshot: &empty });
+    let shown = a.panel().notebook(g, &lists, &Widths::default(), None, false);
+    validate(&shown);
+    assert_eq!(shown.section_line, pending.section_line);
+    assert!(shown.cells.iter().any(|c| c.text == "No pages yet"));
+    assert!(shown.cells.iter().any(|c| matches!(c.action, Some(Act::Page(LibraryAction::NewPageIn { section: 100 })))));
+    assert!(!shown.cells.iter().any(|c| matches!(c.action, Some(Act::Page(LibraryAction::NewPage)))));
+}
+
+#[test]
+fn empty_section_names_the_listed_section_without_a_hit_target() {
+    let mut a = Sample::new(11, 0, 2);
+    let gold = [216, 155, 43];
+    a.sections.rows[0].name = "موسیقی".into();
+    a.sections.rows[0].color = gold;
+    let mut empty = fixture();
+    empty.rows.clear();
+    empty.next_offset = None;
+    let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
+    let mut lists = a.lists();
+    lists.pages = Some(ListRows { parent: Some(100), offset: 0, snapshot: &empty });
+    let shown = a.panel().notebook(g, &lists, &Widths::default(), None, false);
+    validate(&shown);
+    let title = shown.cells.iter().find(|c| c.nav == Some(Nav::EmptySection(gold))).unwrap();
+    assert_eq!(title.text, "موسیقی");
+    assert!(name_is_rtl(&title.text));
+    assert_eq!(title.rect, Box2 { x: 1218, y: 182, w: 210, h: 32 });
+    assert_eq!(shown.hit(1228., 198.), None); // chip
+    assert_eq!(shown.hit(1260., 198.), None); // name
+    assert_eq!(shown.hit(1260., 230.), None); // note
+    // A newly created section can be outside the loaded window.
+    lists.pages.as_mut().unwrap().parent = Some(999);
+    let missing = a.panel().notebook(g, &lists, &Widths::default(), None, false);
+    assert!(missing.cells.iter().all(|c| !matches!(c.nav, Some(Nav::EmptySection(_)))));
+    assert!(missing.cells.iter().any(|c| c.text == "This section has no pages yet" && c.action.is_none()));
+    assert_eq!(shown.section_line, missing.section_line);
+    let new = missing.cells.iter().find(|c| c.nav == Some(Nav::New)).unwrap();
+    assert!(new.action.is_none() && new.disabled(false));
+    assert_eq!(missing.hit(1260., 142.), None);
+
+    lists.pages.as_mut().unwrap().parent = Some(100);
+    lists.sections.as_mut().unwrap().parent = Some(42);
+    let other_book = a.panel().notebook(g, &lists, &Widths::default(), None, false);
+    assert_eq!(other_book.hit(1260., 142.), None);
+}
+
+#[test]
+fn only_the_loss_row_reacts_and_identical_controls_survive_canvas_replacement() {
+    let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
+    let mut a = Sample::new(11, 0, 5);
+    let before = a.scene(g, None);
+    let panel = PanelPaint::default();
+    let tag = PaintTag { generation: 4, raster: 8 };
+    assert_eq!(panel.painted(repaint(g, None), Some(tag)), Some(tag));
+    for _ in 0..10 {
+        assert_eq!(panel.set(Some((&before, &a.scene(g, None)))), Some(g.canvas));
+        assert_eq!(panel.painted(repaint(g, Some(g.canvas)), Some(tag)), Some(tag));
+    }
+    let mut lost = a.panel();
+    lost.lost = 3;
+    let scene = lost.notebook(g, &a.lists(), &Widths::default(), None, false);
+    validate(&scene);
+    assert_eq!(scene.geometry, before.geometry);
+    assert_eq!(scene.hit(1400., 88.), Some(0));
+    assert!(scene.hit(34., 26.).is_none() && scene.hit(1220., 140.).is_none());
+    assert_eq!(panel.set(Some((&before, &scene))), None);
+    assert_eq!(panel.get(), None);
+    panel.painted(repaint(g, None), Some(tag));
+    a.pages.rows[1].id += 500;
+    assert_eq!(panel.set(Some((&before, &a.scene(g, None)))), None);
+    assert_eq!(panel.get(), None);
+}
+
+#[test]
+fn persian_names_preserve_direction_half_spaces_and_logical_ellipsis() {
+    let measure = |s: &str| s.chars().count() as i32;
+    for text in ["طرح ۲ Studio", "برنامه‌ریزی", "نام بسیار طولانی برای یک دفتر تازه"]
+    {
+        assert!(name_is_rtl(text));
+        assert_eq!(painter::fit_name(text, 100, measure), text);
+        let fitted = painter::fit_name(text, 7, measure);
+        assert!(name_is_rtl(&fitted) && fitted.ends_with('…'));
+        assert!(measure(&fitted) <= 7);
+    }
+    assert!(!name_is_rtl("Studio ۲ طرح"));
+    let a = Sample::new(3, 0, 1);
+    let g = Geometry::layout(Metrics::new(96), 1440, 880, true).unwrap();
+    let lists = a.lists();
+    let mut widths = Widths::measure(&lists, |_| 70);
+    widths.path = [80, 42];
+    let scene = a.panel().notebook(g, &lists, &widths, None, false);
+    let arrow = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Separator))).unwrap();
+    assert_eq!(arrow.rect.x, 112 + 28 + 42 + 2);
+}
+
+#[test]
+fn old_menu_keeps_a_measured_path_and_one_action_per_full_height_row() {
+    let a = Sample::new(5, 0, 1);
+    let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
+    let mut width = Widths::default();
+    width.path = [65, 40];
+    for i in [0, 1] {
+        let mut p = a.panel();
+        p.title.clear();
+        p.selected = Some(&a.pages.rows[0]);
+        let chrome = p.browser_scene(g, i, false, &width, None);
+        validate(&chrome);
+        let arrows: Vec<_> =
+            chrome.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Separator))).map(|c| c.rect.x).collect();
+        assert_eq!(arrows, [83, 149]);
+        let items: Vec<_> = chrome.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Menu))).collect();
+        assert!(!items.is_empty());
+        for cell in items {
+            assert_eq!((cell.rect.x, cell.rect.w, cell.rect.h), (1200, 240, 44));
+        }
+    }
+}
+
+#[test]
+fn page_parts_cross_owner_windows_without_reusing_an_old_screen_offset() {
+    let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
+    let mut a = Sample::new(70, 0, 1);
+    let rest = a.pages.rows.split_off(64);
+    a.pages.next_offset = Some(64);
+    let end = a.scene(g, Some(56));
+    assert!(end.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart { offset: 64, first: 64 }))));
+    a.pages.rows = rest;
+    a.pages.next_offset = None;
+    let mut lists = a.lists();
+    lists.pages.as_mut().unwrap().offset = 64;
+    let next = a.panel().notebook(g, &lists, &Widths::default(), Some(64), false);
+    validate(&next);
+    assert!(next.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart { offset: 0, first: 50 }))));
+    assert!(next.cells.iter().any(|c| matches!(c.action, Some(Act::Page(LibraryAction::SelectPage { id: 1069 })))));
+}

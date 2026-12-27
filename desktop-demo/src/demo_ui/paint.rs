@@ -1,17 +1,122 @@
 //! Panel pixels may outlive a generation. Input authority never does.
-use super::{Box2, Chrome};
+use super::{Act, Box2, CellPaint, Chrome, Geometry, Id, Intent, LibraryAction};
 use crate::demo_lifecycle::{PaintProbe, PaintTag};
 use crate::guide_paint::PaintRect;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use nightink::demo_bridge::LibraryScope;
+use std::rc::Rc;
+
+// One snapshot per scene, not a copy of the selection per tool. No raster,
+// revision, ink or save counter: those do not change the command destination.
+#[derive(Default, PartialEq)]
+pub(super) struct Targets {
+    pub scope: Option<LibraryScope>,
+    pub ink: Option<Rc<[Id]>>,
+    pub section: Option<Id>,
+    pub parent: Option<Id>,
+    pub trash: bool,
+    pub selected: Option<Id>,
+    pub moving: Option<Id>,
+    pub pen: Option<usize>,
+    pub preset: u64,
+}
+
+#[derive(PartialEq)]
+enum Target {
+    Bound, // already explicit in Act/Intent, or no context needed
+    Page(Option<LibraryScope>, Option<Rc<[Id]>>),
+    Item(Option<Id>), List(Option<Id>, bool), Placement(Option<Id>, Option<Id>),
+    Pen(Option<usize>), Draft(u64),
+}
+impl Targets {
+    fn of(&self, c: &CellPaint) -> Target {
+        match (&c.action, c.intent) {
+            (_, Some(Intent::PageStep(_))) => Target::Item(self.section),
+            (_, Some(Intent::ListStep(_))) | (Some(Act::New | Act::Up), _) => Target::List(self.parent, self.trash),
+            (_, Some(Intent::Recolour(..))) | (Some(Act::CopyInk | Act::CutInk | Act::DeleteInk), _) => {
+                Target::Page(self.scope, self.ink.clone())
+            }
+            (Some(Act::History(_) | Act::Jump(_) | Act::PasteInk | Act::ExportPdf(None)
+                | Act::Page(LibraryAction::NewPage)), _) => Target::Page(self.scope, None),
+            (Some(Act::Rename | Act::Delete | Act::Move | Act::Indent | Act::Outdent), _) => Target::Item(self.selected),
+            (Some(Act::Place(_)), _) => Target::Placement(self.moving, self.parent),
+            (Some(Act::EditPen), _) => Target::Pen(self.pen),
+            (Some(Act::Preset(_)), _) | (_, Some(Intent::Width(_) | Intent::Channel(..) | Intent::MovePreset(_))) => Target::Draft(self.preset),
+            _ => Target::Bound,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PanelPaint {
     complete: Cell<bool>, // The retained scene, including geometry and actions, is on screen.
     tag: Cell<Option<PaintTag>>,
     retried: Cell<Option<PaintTag>>,
+    // Last accepted paint only. No ink epochs or receipt IDs.
+    commands: RefCell<Vec<Command>>,
+}
+
+struct Command {
+    rect: Box2,
+    target: Target,
+    action: Option<Act>,
+    intent: Option<Intent>,
+    until: Option<u64>,
+}
+
+impl Command {
+    fn same(&self, cell: &CellPaint, target: &Target) -> bool {
+        self.rect == cell.rect && self.target == *target && self.intent == cell.intent
+            && (self.intent.is_some() || self.action == cell.action)
+    }
+}
+
+// Expand MSG.time to the nearest uptime tick, including wrap and small positive
+// clock skew. Once even the oldest representable Down is safe, retire the guard.
+fn ready(until: &mut Option<u64>, down: u32, now: u64) -> bool {
+    let Some(deadline) = *until else { return true };
+    if now < deadline {
+        return false;
+    }
+    if now - deadline >= 1 << 31 {
+        *until = None;
+        return true;
+    }
+    let relative = down.wrapping_sub(now as u32) as i32;
+    now.saturating_add_signed(i64::from(relative)) >= deadline
 }
 
 impl PanelPaint {
+    /// Call only after a successful EndPaint and acceptance of this exact scene.
+    pub(crate) fn presented_commands(&self, scene: &Chrome, clock: impl FnOnce() -> u64) {
+        // A visible disabled command retains its identity but Chrome::hit still
+        // refuses it. An absent control cannot survive a paint of another scene.
+        let cells = scene.cells.iter().filter(|c| c.action.is_some() || c.intent.is_some())
+            .map(|c| (c, scene.targets.of(c)));
+        let mut old = self.commands.borrow_mut();
+        if old.len() == cells.clone().count() && old.iter().zip(cells.clone()).all(|(p, (c, t))| p.same(c, &t)) { return; }
+        let deadline = clock() + 200;
+        *old = cells.map(|(c, target)| Command {
+            until: old.iter().find(|p| p.same(c, &target)).map_or(Some(deadline), |p| p.until),
+            rect: c.rect, target, action: c.action.clone(), intent: c.intent,
+        }).collect();
+    }
+
+    pub(crate) fn command_hit(
+        &self, scene: &Chrome, x: f64, y: f64, down_ms: Option<u32>, clock: impl FnOnce() -> u64,
+    ) -> Option<usize> {
+        let index = scene.hit(x, y)?;
+        let cell = &scene.cells[index];
+        if let Some(down) = down_ms {
+            if matches!(cell.action, Some(Act::PanelPage(_) | Act::PagePart { .. })) { return Some(index); }
+            let mut commands = self.commands.borrow_mut();
+            let target = scene.targets.of(cell);
+            let command = commands.iter_mut().find(|p| p.same(cell, &target))?;
+            if command.until.is_some() && !ready(&mut command.until, down, clock()) { return None; }
+        }
+        Some(index)
+    }
+
     pub fn get(&self) -> Option<PaintTag> { self.tag.get() }
     pub fn permits(&self, probe: PaintProbe, tag: PaintTag, shown: Option<u64>) -> bool {
         !probe.damaged && probe.front == Some(tag) && self.get() == Some(tag) && shown == Some(tag.generation)
@@ -23,7 +128,10 @@ impl PanelPaint {
     /// drops all evidence. Return None for whole-client damage, never reuse mere staging.
     pub fn set(&self, scenes: Option<(&Chrome, &Chrome)>) -> Option<Box2> {
         let Some((old, new)) = scenes else { self.clear(); return None; };
-        if old != new { self.clear(); }
+        // A changed target with identical artwork only needs a new canvas receipt.
+        // presented_commands will still compare the new targets after that paint.
+        if old.geometry != new.geometry || old.section_line != new.section_line
+            || old.has_bitmap != new.has_bitmap || old.cells != new.cells { self.clear(); }
         self.navigation(new.geometry.canvas)
     }
 
@@ -56,17 +164,42 @@ impl PanelPaint {
 #[derive(Default)]
 pub(crate) struct Damage {
     pub panel: bool,
+    pub canvas: bool,
     whole_panel: bool,
     whole_canvas: bool,
 }
 
 impl Damage {
-    pub fn new(area: PaintRect, canvas: Box2, covered: bool) -> Self {
-        let full_height = covered && area.top <= 0 && area.bottom >= canvas.h;
+    pub fn new(area: PaintRect, geometry: Geometry, covered: bool) -> Self {
+        let c = geometry.canvas;
+        let covers = |r: Box2| covered && area.left <= r.x && area.top <= r.y
+            && area.right >= r.x + r.w && area.bottom >= r.y + r.h;
         Self {
-            panel: area.left < canvas.x,
-            whole_panel: full_height && area.left <= 0 && area.right >= canvas.x,
-            whole_canvas: full_height && area.left <= canvas.x && area.right >= canvas.x + canvas.w,
+            canvas: area.left < c.x+c.w && area.right > c.x && area.top < c.y+c.h && area.bottom > c.y,
+            panel: area.top < c.y || area.bottom > c.y+c.h || area.left < c.x || area.right > c.x+c.w,
+            // A bounding box can span both arms of the L without proving either
+            // drawn. Require the simple clip proof for the complete client.
+            whole_panel: covers(geometry.client()),
+            whole_canvas: covers(c),
         }
     }
+}
+
+#[test]
+fn guard_deadline_ages_out_and_handles_wrap_and_small_clock_skew() {
+    let switch = u64::from(u32::MAX) - 100;
+    let deadline = switch + 200;
+    let mut until = Some(deadline);
+    for (offset, allowed) in [(-1, false), (0, false), (199, false), (200, true), (201, true)] {
+        let down = switch.saturating_add_signed(offset) as u32;
+        assert_eq!(ready(&mut until, down, deadline + 300), allowed);
+    }
+    // Slightly future-stamped input is not a message from a previous wrap.
+    assert!(!ready(&mut until, (deadline - 1) as u32, deadline - 3));
+    assert!(!ready(&mut until, (deadline + 2) as u32, deadline - 1));
+    assert!(ready(&mut until, (deadline + 2) as u32, deadline));
+    let later = deadline + (1_u64 << 31) + 10;
+    assert!(ready(&mut until, later as u32, later));
+    assert_eq!(until, None);
+    assert!(ready(&mut until, (switch + 1) as u32, switch + (1_u64 << 32) + 1));
 }

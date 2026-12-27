@@ -97,7 +97,7 @@ impl<P: DesktopPort> Shell<P> {
     pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe) {
         let mut event = demo_input::touch(hwnd, msg, self.normal_scale * 72.0 / 25.4 * 30.0);
         let point = ViewSample { x: event.point.x, y: event.point.y, pressure: 0.5 };
-        let hit = match self.input_surface(hwnd, Some(point), probe) {
+        let hit = match self.input_surface(hwnd, Some(point), probe, msg) {
             Surface::Controls(hit) => hit,
             Surface::Canvas => None,
         };

@@ -46,7 +46,7 @@ pub struct Token { pub scope: Scope, pub serial: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket { pub token: Token, pub attempt: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum History { Undo, Redo, CyclePaper, CycleSpacing }
+pub enum History { Undo, Redo, CyclePaper, CycleSpacing, SetPaper(nightink::page::PaperChoice) }
 
 #[derive(Debug, PartialEq)]
 pub enum Edit { Ink(Stroke), History(History), Paste(std::sync::Arc<nightink::image_asset::Picture>) }
@@ -778,6 +778,11 @@ impl<P: Port> Life<P> {
     }
 
     pub(crate) fn pen_batch(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto, surface: Surface, history: &[Packet]) {
+        self.pen_batch_on(message, outcome, candidate, surface, history, false);
+    }
+
+    pub(crate) fn pen_batch_on(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto,
+        surface: Surface, history: &[Packet], crossed_controls: bool) {
         if !self.dispatching || self.packet_used { return; }
         let bound = self.contact.filter(|b| matches!(b.start.device, Device::Pen { id, .. } if id == message.id));
         let outcome = match outcome {
@@ -795,7 +800,7 @@ impl<P: Port> Life<P> {
         match outcome {
             PenRead::Decoded(p) => {
                 // Proven unbound hover is not an edit or native evidence for a held contact.
-                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() { self.consume_packet(p, surface, history); }
+                if bound.is_some() || p.kind != Kind::Move || p.point.is_some() { self.consume_packet(p, surface, history, crossed_controls); }
             }
             PenRead::KnownNonPen => {
                 if bound.is_some_and(|b| !older(message.queued_ms, b.start.queued_ms)) {
@@ -830,11 +835,11 @@ impl<P: Port> Life<P> {
 
     pub(crate) fn packet_on(&mut self, p: Packet, surface: Surface) {
         if !self.dispatching || self.packet_used { return; }
-        self.consume_packet(p, surface, &[]);
+        self.consume_packet(p, surface, &[], false);
     }
 
     // Both entry points have checked the one-packet-per-dispatch guard.
-    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet]) {
+    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet], crossed_controls: bool) {
         self.packet_used = true;
         let prior_floor = self.fence;
         if self.discard_retrieved {
@@ -899,9 +904,9 @@ impl<P: Port> Life<P> {
         let earlier = if matches!(surface, Surface::Canvas) {
             self.checked_history(bound, p, history)
         } else { None };
-        // Ordinary ink can extend past the window, but crossing left onto the
-        // panel loses the contact. Check even samples that thinning would omit.
-        if earlier.is_some() && history.iter().any(|h| h.point.is_some_and(|q| q.x < 0.0)) {
+        // Invalid optional history cannot cancel authoritative ink. The shell checked
+        // all raw points against the actual control edges, not the thinned path.
+        if earlier.is_some() && crossed_controls {
             self.during_dispatch(false, true);
             return;
         }

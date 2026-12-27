@@ -7,6 +7,11 @@ use crate::editor::EditError;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
+mod navigation;
+mod names;
+pub use navigation::{LibraryLists, ListRows};
+pub use names::name_is_rtl;
+
 pub struct Library {
     pub nodes: HashMap<Id, Node>,
     pub settings: HashMap<String, String>,
@@ -292,6 +297,8 @@ pub enum Placement { End, Before(Id) }
 pub enum LibraryAction {
     /// A blank sibling of the current page; the editor then tries to select it.
     NewPage,
+    /// Append a blank page in the browsed section, then try to open it.
+    NewPageIn { section: Id },
     Create { kind: LibraryKind, parent: Option<Id>, name: String, placement: Placement },
     Rename { id: Id, name: String },
     Move { id: Id, parent: Option<Id>, placement: Placement },
@@ -302,6 +309,8 @@ pub enum LibraryAction {
     /// From the normal browser, also recover the subpages deleted with this page.
     RestoreGroup { id: Id },
     SelectPage { id: Id },
+    /// A tab tap. The session hint is never authority to select a page outside this section.
+    SelectSection { id: Id, preferred: Option<Id> },
     SetPens { pens: PenPalette },
     SelectPen { slot: usize },
 }
@@ -336,7 +345,7 @@ pub struct LibrarySnapshot {
     pub pens: PenPalette,
 }
 
-/// The open page's position, independent of which five rows the browser is showing.
+/// The open page's position, independent of which rows the browser is showing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PagePosition {
     pub notebook: (Id, String),
@@ -781,12 +790,16 @@ impl Library {
         // never allow an action to take the last page away from an opening that has one.
         let recover_without_page = current.is_none() && matches!(action, LibraryAction::Create { .. } | LibraryAction::Restore { .. });
         match action {
-            LibraryAction::NewPage | LibraryAction::Create { .. } => {
+            LibraryAction::NewPage | LibraryAction::NewPageIn { .. } | LibraryAction::Create { .. } => {
                 let (kind, parent, name, placement, template) = if let LibraryAction::Create { kind, parent, name, placement } = action {
                     (kind, parent, name, placement, None)
                 } else {
                     let page = self.checked_node(current.ok_or(LibraryError::InvalidState)?, true)?;
-                    (LibraryKind::Page, page.parent, String::new(), Placement::End, Some(page))
+                    let (parent, template) = match action {
+                        LibraryAction::NewPageIn { section } => (Some(section), None),
+                        _ => (page.parent, Some(page)),
+                    };
+                    (LibraryKind::Page, parent, String::new(), Placement::End, template)
                 };
                 self.parent(kind, parent)?;
                 if !name_ok(&name, kind) { return Err(LibraryError::InvalidName); }
@@ -932,6 +945,10 @@ impl Library {
                 if !self.supports_page(id) { return Err(LibraryError::UnsupportedNode); }
                 explicit_page = Some(id);
             }
+            LibraryAction::SelectSection { id, preferred } => {
+                inputs.push(id);
+                explicit_page = self.section_page(id, preferred)?;
+            }
             LibraryAction::SetPens { pens } => {
                 let encoded = pens.encode();
                 self.plan_setting(&mut settings, PEN_PALETTE_KEY, encoded)?;
@@ -985,6 +1002,8 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod navigation;
+    mod paper;
 
     fn lib() -> Library {
         let c = Contents { nodes: vec![], settings: HashMap::new(), next_id: 1, recovered_stroke: false, kept_draft: None, created: true, old_copy: None };

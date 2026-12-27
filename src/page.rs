@@ -6,6 +6,9 @@ use crate::model::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+mod paper;
+pub use paper::{PaperChoice, Spacing};
+
 /// Height of one index band, in pt.
 pub const BAND: f32 = 400.0;
 /// Items taller than a band live here.

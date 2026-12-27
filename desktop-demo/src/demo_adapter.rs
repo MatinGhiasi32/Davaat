@@ -3,7 +3,7 @@ use crate::demo_bitmap::{MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
 use crate::demo_lifecycle::{Port, Scope};
 use crate::demo_view::{PageGuides, Viewport};
 use crate::ink::Stroke;
-use nightink::demo_bridge::{LibraryUpdate, LibraryVersion, RecoveryProof, TryError};
+use nightink::demo_bridge::{LibraryKey, LibraryUpdate, LibraryVersion, RecoveryProof, TryError};
 use nightink::library::{LibraryAction, LibraryQuery};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -51,7 +51,8 @@ pub trait DesktopPort: Port {
     fn last_writing(&self, _generation: u64) -> Result<Option<(f32, f32)>, TryError> { Err(TryError::NotReady) }
     fn remember_on_close(&mut self, _scope: Scope, _view: Viewport) {}
     fn library_version(&self) -> Option<&LibraryVersion> { None }
-    fn try_library_query(&mut self, _revision: u64, _query: LibraryQuery) -> Result<(), TryError> { Err(TryError::NotReady) }
+    /// Return the exact issued key so independent display lists can retire old replies.
+    fn try_library_query(&mut self, _revision: u64, _query: LibraryQuery) -> Result<LibraryKey, TryError> { Err(TryError::NotReady) }
     fn try_library_action(&mut self, _revision: u64, _generation: u64, _action: LibraryAction) -> Result<(), TryError> {
         Err(TryError::NotReady)
     }

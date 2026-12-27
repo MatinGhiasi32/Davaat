@@ -913,22 +913,39 @@ mod pen_history {
     #[test]
     fn validated_panel_crossing_cancels_but_untrusted_crossing_cannot() {
         use crate::demo_ui::{Geometry, Metrics};
-        let geometry = Geometry::new(Metrics::new(192), 2400, 1700).unwrap();
-        let (down, mut h) = arc();
-        for p in &mut h {
-            let q = p.point.as_mut().unwrap();
-            q.x += f64::from(geometry.canvas.x);
-            if p.frame == 12 { q.x = f64::from(geometry.canvas.x) - 1.; }
-            geometry.to_canvas(q);
+        for (listed, top, cancel) in [(true, true, true), (true, false, true), (false, false, false)] {
+            let g = Geometry::with_list(Metrics::new(192), 2400, 1700, false, listed).unwrap();
+            for invalid in [false, true] {
+                let (mut down, mut h) = arc();
+                // A quarter pixel across the boundary between two nearby points:
+                // the history thinner would otherwise omit the offending sample.
+                let x = f64::from(g.canvas.w) - 0.1;
+                let y = f64::from(g.canvas.y);
+                down = at(down, if top { 0. } else { x }, if top { 0.1 } else { 20. });
+                for p in &mut h {
+                    let q = p.point.as_mut().unwrap();
+                    let delta = if p.frame == 12 { 0.25 } else { 0. };
+                    if top { q.y = y + 0.1 - delta; }
+                    else { q.x = x + delta; q.y += y; }
+                }
+                if invalid { h[1].buttons.barrel = true; }
+                let crossed = g.map_history(&mut h);
+                assert_eq!(crossed, cancel);
+                let mut t = begin(down);
+                t.life.pump_before(Before::default());
+                t.life.pen_batch_on(envelope(Kind::Move, h[0].queued_ms), PenRead::Decoded(h[0]),
+                    PenDownVeto::default(), Surface::Canvas, &h, crossed);
+                t.life.pump_after(After::default());
+                if cancel && !invalid {
+                    assert_eq!(t.life.loss_reason(), Some(Loss::Contact));
+                    assert!(t.life.preview().is_none() && t.life.transport().submitted.is_empty());
+                } else {
+                    assert_eq!(t.life.loss_reason(), None);
+                    assert!(t.life.preview().is_some());
+                    if invalid { assert_eq!(t.life.preview().unwrap().samples.len(), 2); }
+                }
+            }
         }
-        let mut t = begin(down);
-        t.life.pump_before(Before::default());
-        batch(&mut t, h[0], &h);
-        t.life.pump_after(After::default());
-        assert_eq!(t.life.loss_reason(), Some(Loss::Contact));
-        assert!(t.life.preview().is_none() && t.life.transport().submitted.is_empty());
-        h[1].buttons.barrel = true; // Later in time: no partial panel effect either.
-        assert_eq!(result(down, h[0], &h).len(), 2);
     }
 
     #[test]
@@ -998,6 +1015,53 @@ mod pen_history {
         assert_eq!(result(down, h[0], &h).len(), 2);
         h[2].point.as_mut().unwrap().x = 50.;
         assert_eq!(result(down, h[0], &h)[1].x, 50.);
+    }
+}
+
+#[test]
+fn preview_down_over_band_tabs_or_column_never_starts_ink_or_pan() {
+    use crate::demo_ui::{Geometry,Metrics};
+    use crate::view_navigation::{Navigation,Limits,Touch,TouchPhase,Point};
+    let g=Geometry::new(Metrics::new(96),1440,880).unwrap();
+    for (x,y) in [(34.,26.),(202.,90.),(1330.,198.)] {
+        let mut t=Trace::new();
+        t.paint();
+        let tag=PaintTag { generation:t.life.shown().unwrap(),raster:2 };
+        let hit=PaintHit {tag,index:2,lost:0};
+        let surface=if g.canvas_input(x,y,false) {Surface::Canvas} else {Surface::Controls(Some(hit))};
+        let raw=envelope(Kind::Down,10);
+        let mut queued=CopyDowns::queued(Some(raw),Some(12));
+        for device in [PEN,Device::Mouse] {
+            let ms=if device==PEN {10} else {12};
+            assert!(if device==PEN { queued.take_pointer(raw) } else { queued.take_mouse(ms) });
+            t.life.pump_before(Before::default());
+            assert!(!t.life.veto_copy_start(ms,surface));
+            if device==PEN {
+                let mut packet=pen(Kind::Down,ms,ms,ms.into());
+                packet.point=Some(ViewSample{x,y,pressure:0.5});
+                t.life.pen_retrieved_surface(raw,PenRead::Decoded(packet),PenDownVeto::default(),surface);
+            } else {
+                let mut packet=mouse(Kind::Down,ms,x,true);
+                packet.point=Some(ViewSample{x,y,pressure:0.5});
+                t.life.packet_on(packet,surface);
+            }
+            assert!(t.life.bound_to_control());
+            t.life.pump_after(After::default());
+            t.life.pump_before(Before::default());
+            if device==PEN {
+                t.life.pen_retrieved_surface(envelope(Kind::Up,ms+1),PenRead::Decoded(pen(Kind::Up,ms+1,ms+1,(ms+1).into())),PenDownVeto::default(),surface);
+            } else { t.life.packet_on(mouse(Kind::Up,ms+1,x,true),surface); }
+            assert_eq!(t.life.finish_control(Some(tag)),Some(hit));
+            t.life.pump_after(After::default());
+            assert!(t.life.preview().is_none() && t.life.pending().is_none());
+        }
+        let mut nav=Navigation::default();
+        let mut send=|phase|nav.touch(Touch{id:14,phase,point:Point{x,y:y-f64::from(g.canvas.y)},time:40,finger:true},
+            t.life.viewport(),Limits::new(g.canvas.w,g.canvas.h,1.),g.canvas.contains(x,y),Some(hit),false);
+        assert_eq!(send(TouchPhase::Down),None);
+        assert_eq!(send(TouchPhase::Up),Some(hit));
+        assert!(!nav.active() && nav.target.is_none());
+        assert!(t.life.transport().submitted.is_empty());
     }
 }
 

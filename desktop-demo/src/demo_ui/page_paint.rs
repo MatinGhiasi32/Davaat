@@ -1,0 +1,301 @@
+//! The second row and column use flat fills plus small cached corners and icons.
+//! No panel-sized raster or text buffer is part of the retained scene.
+use super::band::Art;
+use super::pages::Nav;
+use super::painter::{Align, Cache, Rgb, Surface, CHROME, OFF, RAISED, SOFT, TEXT, WARNING};
+use super::shapes::{luminance, mix, path_distance, Picture};
+use super::{Act, Box2, CellPaint, Geometry, Metrics, Role};
+use nightink::defaults::PAGE;
+
+const WARN_BG: Rgb = [74, 28, 26];
+const WHITE: Rgb = [255; 3];
+
+pub(super) fn colors(item: Rgb) -> (Rgb, Rgb) {
+    // Item, open, quiet. Keep the approved palette exact, including rounding.
+    const COLORS: [(u32, u32, u32); 8] = [
+        (0x5B8DEF, 0x466DB8, 0x2E426B),
+        (0x2EA06B, 0x247E55, 0x1B4B35),
+        (0xD89B2B, 0x8F661C, 0x553E16),
+        (0xC25BC9, 0xA34CA9, 0x603063),
+        (0xE05A5A, 0xBA4B4B, 0x6C3030),
+        (0x2FA7B5, 0x227A84, 0x1A494F),
+        (0x8B7FE8, 0x6E64B7, 0x433D6A),
+        (0x9A8C7C, 0x786D61, 0x49423C),
+    ];
+    let rgb = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+    for (key, open, quiet) in COLORS {
+        if item == rgb(key) {
+            return (rgb(open), rgb(quiet));
+        }
+    }
+    let open =
+        (0..=100).rev().map(|n| mix([0; 3], item, n as f32 / 100.)).find(|&c| luminance(c) * 5. <= 1.05).unwrap();
+    (open, mix(CHROME, open, 0.54))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Glyph {
+    Up,
+    Down,
+    Right,
+    List,
+    Plus,
+    Dots,
+    Warn,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Mark {
+    Icon(Glyph, Rgb, Rgb),
+    Corner { right: bool, bottom: bool, inside: Rgb, outside: Rgb },
+    Foot { right: bool, tab: Rgb, neighbor: Rgb },
+}
+impl Mark {
+    pub(super) fn pixel(self, x: f32, y: f32, w: f32, h: f32, s: f32) -> Rgb {
+        let blend = |a, b, d| mix(a, b, d * s + 0.5);
+        match self {
+            Mark::Corner { right, bottom, inside, outside } => {
+                let a = if right { x + w / 2. } else { w / 2. - x };
+                let b = if bottom { y } else { h - y };
+                blend(outside, inside, w - a.hypot(b))
+            }
+            Mark::Foot { right, tab, neighbor } => {
+                let a = if right { w / 2. - x } else { x + w / 2. };
+                blend(if a < w - 4. { neighbor } else { CHROME }, tab, a.hypot(y) - w)
+            }
+            Mark::Icon(g, ink, bg) => {
+                let y = y - h / 2.;
+                if matches!(g, Glyph::Dots) {
+                    let dx = x.abs().min((x.abs() - 6.).abs());
+                    return blend(bg, ink, 1.7 - dx.hypot(y));
+                }
+                let p = (12. + x * 24. / w, 12. + y * 24. / h);
+                let paths: &[&[(f32, f32)]] = match g {
+                    Glyph::Up => &[&[(6., 15.), (12., 9.), (18., 15.)]],
+                    Glyph::Down => &[&[(6., 9.), (12., 15.), (18., 9.)]],
+                    Glyph::Right => &[&[(9., 6.), (15., 12.), (9., 18.)]],
+                    Glyph::List => &[&[(4.5, 6.), (19.5, 6.)], &[(9., 12.), (19.5, 12.)], &[(9., 18.), (19.5, 18.)]],
+                    Glyph::Plus => &[&[(12., 5.), (12., 19.)], &[(5., 12.), (19., 12.)]],
+                    Glyph::Warn => &[
+                        &[(12., 4.), (21., 19.5), (3., 19.5), (12., 4.)],
+                        &[(12., 10.), (12., 14.5)],
+                        &[(12., 17.), (12., 17.1)],
+                    ],
+                    Glyph::Dots => unreachable!(),
+                };
+                let d = paths.iter().map(|path| path_distance(p, path)).fold(f32::INFINITY, f32::min);
+                blend(bg, ink, 0.8 - d * w / 24.)
+            }
+        }
+    }
+}
+
+struct Drawing<'a, S> {
+    out: &'a mut S,
+    cache: &'a mut Cache,
+    m: Metrics,
+}
+impl<S: Surface> Drawing<'_, S> {
+    fn mark(&mut self, b: Box2, mark: Mark) -> Result<(), ()> {
+        let picture = Picture {
+            art: Art::Mark(mark),
+            metrics: self.m,
+            w: b.w,
+            h: b.h,
+            selected: false,
+            disabled: false,
+            captions: false,
+        };
+        self.out.patch(b, self.cache.get(picture)?)
+    }
+    fn icon(&mut self, g: Glyph, x: i32, y: i32, dip: i32, ink: Rgb, bg: Rgb) -> Result<(), ()> {
+        let d = self.m.px(dip);
+        self.mark(Box2 { x: x - d / 2, y: y - d / 2, w: d, h: d }, Mark::Icon(g, ink, bg))
+    }
+    fn rounded(&mut self, b: Box2, radius: i32, fill: Rgb, bg: Rgb, top_only: bool) -> Result<(), ()> {
+        self.out.fill(b, fill)?;
+        let d = self.m.px(radius);
+        for right in [false, true] {
+            for bottom in [false, true] {
+                if bottom && top_only {
+                    continue;
+                }
+                let x = if right { b.x + b.w - d } else { b.x };
+                let y = if bottom { b.y + b.h - d } else { b.y };
+                self.mark(Box2 { x, y, w: d, h: d }, Mark::Corner { right, bottom, inside: fill, outside: bg })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn draw(
+    out: &mut impl Surface,
+    cache: &mut Cache,
+    g: Geometry,
+    cell: &CellPaint,
+    nav: &Nav,
+    disabled: bool,
+) -> Result<(), ()> {
+    let m = g.metrics;
+    let mut d = Drawing { out, cache, m };
+    let r = cell.rect;
+    let x = r.x;
+    let y = r.y;
+    let cx = x + r.w / 2;
+    let cy = y + r.h / 2;
+    let active = cell.selected;
+    let text = &cell.text;
+    let fg = if disabled { OFF } else { TEXT };
+    let soft = if disabled { OFF } else { SOFT };
+    match *nav {
+        Nav::Menu => {
+            let back = matches!(cell.action, Some(Act::ReturnToPages));
+            let ink = if disabled {
+                OFF
+            } else if matches!(cell.action, Some(Act::Delete | Act::DeleteInk)) {
+                super::painter::DANGER
+            } else if back {
+                TEXT
+            } else {
+                SOFT
+            };
+            d.out.label(r.inset(m.px(18), 0), text, ink, 15, if back { 600 } else { 400 }, Align::Left)?;
+        }
+        Nav::Book(color) => {
+            let cover = Box2 { x: x + m.px(16), y: y + m.px(8), w: m.px(17), h: m.px(21) };
+            d.rounded(cover, 3, color, CHROME, false)?;
+            let spine = mix([0; 3], color, 0.62);
+            d.out.fill(Box2 { w: m.px(5), ..cover }, spine)?;
+            for bottom in [false, true] {
+                let size = m.px(3);
+                d.mark(
+                    Box2 { x: cover.x, y: if bottom { cover.y + cover.h - size } else { cover.y }, w: size, h: size },
+                    Mark::Corner { right: false, bottom, inside: spine, outside: CHROME },
+                )?;
+            }
+            d.out.fill(
+                Box2 { x: cover.x + m.px(8), y: cover.y + m.px(5), w: m.px(7), h: m.px(2) },
+                mix(color, WHITE, 0.75),
+            )?;
+            d.icon(Glyph::Down, x + r.w - m.px(16), y + m.px(21), 14, SOFT, CHROME)?;
+            d.out.label(Box2 { x: x + m.px(42), w: r.w - m.px(72), ..r }, text, fg, 15, 600, Align::Left)?;
+        }
+        Nav::Tab { color, left, right } => {
+            let (open, quiet) = colors(color);
+            let top = y + m.px(if active { 3 } else { 7 });
+            let bottom = g.canvas.y - m.px(3);
+            let body = Box2 { y: top, h: bottom - top, ..r };
+            d.rounded(body, if active { 9 } else { 8 }, if active { open } else { quiet }, CHROME, true)?;
+            if active {
+                let a = m.px(7);
+                for (right, xx, neighbor) in [(false, x - a, left), (true, x + r.w, right)] {
+                    d.mark(Box2 { x: xx, y: bottom - a, w: a, h: a }, Mark::Foot { right, tab: open, neighbor })?;
+                }
+            }
+            d.out.label(
+                body.inset(m.px(14), 0),
+                text,
+                if active { WHITE } else { [228, 223, 217] },
+                15,
+                if active { 600 } else { 400 },
+                Align::Center,
+            )?;
+        }
+        Nav::Plus => d.icon(Glyph::Plus, cx, y + m.px(21), 18, SOFT, CHROME)?,
+        Nav::Overflow => d.icon(Glyph::Dots, cx, y + m.px(22), 20, SOFT, CHROME)?,
+        Nav::Up | Nav::Down => d.icon(
+            if matches!(nav, Nav::Up) { Glyph::Up } else { Glyph::Down },
+            cx,
+            cy,
+            20,
+            if cell.action.is_none() { OFF } else { fg },
+            CHROME,
+        )?,
+        Nav::Count => d.out.label(r, text, SOFT, 14, 400, Align::Center)?,
+        Nav::List => {
+            if active {
+                d.rounded(Box2 { y: y + m.px(2), h: m.px(33), ..r }, 8, RAISED, CHROME, false)?;
+            }
+            d.icon(Glyph::List, cx, y + m.px(19), 20, fg, if active { RAISED } else { CHROME })?;
+        }
+        Nav::Message => {
+            d.out.label(r, text, if cell.role == Role::Warning { WARNING } else { SOFT }, 14, 400, Align::Right)?
+        }
+        Nav::New => {
+            d.rounded(r, 8, RAISED, CHROME, false)?;
+            d.icon(Glyph::Plus, x + m.px(22), cy, 18, fg, RAISED)?;
+            d.out.label(Box2 { x: x + m.px(40), w: r.w - m.px(48), ..r }, text, fg, 15, 600, Align::Left)?;
+        }
+        Nav::Page { indent, flag } => {
+            if active {
+                let full = Box2 { w: g.panel.w, ..r };
+                d.out.fill(full, PAGE)?;
+                let a = m.px(8);
+                for (yy, bottom) in [(y - a, true), (y + r.h, false)] {
+                    if yy + a <= g.client().h {
+                        d.mark(
+                            Box2 { x, y: yy, w: a, h: a },
+                            Mark::Corner { right: false, bottom, inside: CHROME, outside: PAGE },
+                        )?;
+                    }
+                }
+                d.out.fill(Box2 { x: x + full.w - m.px(4), w: m.px(4), ..r }, flag)?;
+            }
+            let pad = m.px(18 + 18 * indent);
+            if indent != 0 {
+                let stroke = (m.px(12) + 5) / 10;
+                let a = x + pad - m.px(10);
+                d.out.fill(Box2 { x: a, y: y + m.px(14), w: stroke, h: m.px(10) }, OFF)?;
+                d.out.fill(Box2 { x: a, y: y + m.px(24) - stroke, w: m.px(6), h: stroke }, OFF)?;
+            }
+            d.out.label(
+                Box2 { x: x + pad, w: r.w - pad - m.px(6), ..r },
+                text,
+                if active { fg } else { soft },
+                15,
+                if active { 600 } else { 400 },
+                Align::Left,
+            )?;
+        }
+        Nav::Dots => d.icon(Glyph::Dots, cx, cy, 20, soft, PAGE)?,
+        Nav::Earlier | Nav::Later => {
+            let earlier = matches!(nav, Nav::Earlier);
+            let color = if cell.action.is_none() { WARNING } else { soft };
+            if cell.action.is_some() {
+                d.icon(if earlier { Glyph::Up } else { Glyph::Down }, x + m.px(26), cy, 18, color, CHROME)?;
+            }
+            let pad = m.px(if cell.action.is_some() { 44 } else { 18 });
+            d.out.label(Box2 { x: x + pad, w: r.w - pad - m.px(8), ..r }, text, color, 14, 400, Align::Left)?;
+        }
+        Nav::Empty => d.out.label(r, text, SOFT, 15, 400, Align::Left)?,
+        Nav::Chain { chip: None } => d.out.label(r, text, TEXT, 14, 400, Align::Left)?,
+        Nav::Chain { chip: Some(c) } | Nav::EmptySection(c) => {
+            let empty = matches!(nav, Nav::EmptySection(_));
+            let chip = Box2 { x, y: cy - m.px(7), w: m.px(20), h: m.px(14) };
+            d.rounded(chip, 4, colors(c).0, CHROME, !empty)?;
+            let pad = m.px(28);
+            let label = Box2 { x: x + pad, w: r.w - pad, ..r };
+            if empty {
+                d.out.label(label, text, TEXT, 15, 600, Align::Left)?;
+            } else {
+                d.out.label(label, text, SOFT, 14, 400, Align::Left)?;
+            }
+        }
+        Nav::Separator => d.icon(Glyph::Right, cx, cy, 14, OFF, CHROME)?,
+    }
+    Ok(())
+}
+
+pub(super) fn loss(out: &mut impl Surface, cache: &mut Cache, g: Geometry, cell: &CellPaint) -> Result<(), ()> {
+    let m = g.metrics;
+    let mut d = Drawing { out, cache, m };
+    let r = Box2 { h: cell.rect.h - if g.strip { 0 } else { m.px(3) }, ..cell.rect };
+    let cy = r.y + r.h / 2;
+    d.out.fill(r, WARN_BG)?;
+    d.out.fill(Box2 { w: m.px(4), ..r }, [224, 101, 92])?;
+    d.icon(Glyph::Warn, r.x + m.px(26), cy, 22, WHITE, WARN_BG)?;
+    let ok = Box2 { x: r.x + r.w - m.px(84), y: cy - m.px(16), w: m.px(72), h: m.px(32) };
+    d.rounded(ok, 8, [126, 49, 42], WARN_BG, false)?;
+    d.out.label(Box2 { x: r.x + m.px(48), w: r.w - m.px(138), ..r }, &cell.text, WHITE, 15, 600, Align::Left)?;
+    d.out.label(ok, "OK", WHITE, 14, 600, Align::Center)
+}

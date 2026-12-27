@@ -1,4 +1,6 @@
 //! Named, synthetic Linux cases that exercise the production transport against real SQLite.
+mod browser;
+mod half_ink;
 use crate::bridge_port::{BridgePort, FrontCustody};
 use crate::demo_adapter::{DesktopPort, Snapshot, Visible};
 use crate::demo_bitmap::Renderer;
@@ -1229,6 +1231,55 @@ fn read_list(life: &mut Life<BridgePort>, list: &mut crate::demo_lifecycle::cont
     list.proof().unwrap()
 }
 
+#[test]
+fn new_page_in_an_empty_section_opens_there_and_undo_does_not_remove_it() {
+    use nightink::library::{LibraryAction as A, LibraryError, LibraryKind, LibraryLists, Placement};
+    let t = Temp::new();
+    let (mut life, owner, opened) = open(&t.path());
+    let book = life.transport().library_version().unwrap().position.as_ref().unwrap().notebook.0;
+    let act = |life: &mut Life<BridgePort>, action| {
+        let tag = frame(life).0;
+        paint(life, tag, false);
+        let rev = life.transport().library_version().unwrap().revision;
+        life.transport().try_library_action(rev, tag.generation, action).unwrap();
+        let bridge::LibraryResult::Action(result) = owner_list_reply(life).result else { panic!("expected action reply") };
+        result
+    };
+    let make_section = |name: &str| A::Create {
+        kind: LibraryKind::Section, parent: Some(book), name: name.into(), placement: Placement::End,
+    };
+    let gone = act(&mut life, make_section("Removed")).unwrap().created.unwrap();
+    act(&mut life, A::SoftDelete { id: gone }).unwrap();
+    assert_eq!(act(&mut life, A::NewPageIn { section: gone }), Err(LibraryError::InvalidState));
+    assert_eq!(act(&mut life, A::NewPageIn { section: -1 }), Err(LibraryError::StaleNode));
+    let section = act(&mut life, make_section("Empty")).unwrap().created.unwrap();
+    let mut lists = LibraryLists::default();
+    lists.follow(life.transport().library_version().unwrap());
+    let selected = act(&mut life, lists.section_action(section)).unwrap();
+    assert_eq!(selected.page, Some(opened.scope.page));
+    let receipt = act(&mut life, A::NewPageIn { section }).unwrap();
+    let page = receipt.created.unwrap();
+    assert_eq!(receipt.page, Some(page));
+    let scope = life.transport().scope().unwrap();
+    assert!(life.change_scope(scope, life.viewport()));
+    let p = life.transport().library_version().unwrap().position.as_ref().unwrap();
+    assert_eq!((p.section.0, p.total), (section, 1));
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    assert!(life.history(History::Undo));
+    settle(&mut life);
+    assert_eq!(life.transport().save_warning(), Some("Nothing to undo on this page"));
+    assert_eq!(life.transport().library_version().unwrap().scope.page, Some(page));
+    quit(life, owner);
+
+    let (mut life, owner, opened) = open(&t.path());
+    assert_eq!(opened.scope.page, page);
+    let p = life.transport().library_version().unwrap().position.as_ref().unwrap();
+    assert_eq!((p.section.0, p.total), (section, 1));
+    assert!(frame(&mut life).1.is_empty());
+    quit(life, owner);
+}
+
 fn seeded_ink(db: &Db, page: i64, id: i64, stroke: Stroke) {
     use nightink::model::{encode_ink, Item};
     let item = Item::ink(id, id, stroke);
@@ -1898,7 +1949,7 @@ fn new_previous_next_and_list_restore_places_for_the_current_canvas() {
     let full = Geometry::layout(dpi, 1200, 480, false).unwrap().canvas;
     let strip = Geometry::layout(dpi, 1200, 480, true).unwrap().canvas;
     let top = Viewport::new(dpi.page_scale(), 0.).unwrap();
-    let right = Viewport::with_offset(4., 2900., 8000.).unwrap();
+    let right = Viewport::with_offset(4., 2850., 8000.).unwrap();
     let second = Viewport::with_offset(3., 90., 600.).unwrap();
     let mut nav = Navigation::default();
     let mut canvas = full;
@@ -1945,8 +1996,8 @@ fn new_previous_next_and_list_restore_places_for_the_current_canvas() {
         match step {
             0 => { assert_eq!(life.viewport(), top); assert!(life.set_viewport(second)); }
             2 => assert_eq!(life.viewport(), second),
-            // Width increased to 960 px: only x clamps, to 3072 - 960 / 4.
-            _ => assert_eq!(life.viewport(), Viewport::with_offset(4., 2832., 8000.).unwrap()),
+            // Width increased to 1200 px: only x clamps, to 3072 - 1200 / 4.
+            _ => assert_eq!(life.viewport(), Viewport::with_offset(4., 2772., 8000.).unwrap()),
         }
     }
     assert!(life.set_viewport(right));
@@ -1968,7 +2019,7 @@ fn new_previous_next_and_list_restore_places_for_the_current_canvas() {
     let saved = version.resume.unwrap();
     assert_eq!(Limits::new(full.w, full.h, dpi.page_scale()).restore(saved), right);
     let restored = Limits::new(strip.w, strip.h, dpi.page_scale()).restore(saved);
-    assert_eq!(restored, Viewport::with_offset(4., 2832., 8000.).unwrap());
+    assert_eq!(restored, Viewport::with_offset(4., 2772., 8000.).unwrap());
     assert!(life.set_viewport(restored));
     let (tag, ink, _) = frame_for(&mut life, strip.w as u32, strip.h as u32);
     assert_eq!(ink, written[0]);
@@ -2163,6 +2214,33 @@ fn pen_down_uses_last_painted_page_during_and_after_pan_or_pinch() {
             quit(life, supervisor);
         }
     }
+}
+
+#[test]
+fn direct_paper_combines_kind_and_spacing_in_one_undo_redo_and_reopens() {
+    use nightink::model::Lines;
+    use nightink::page::{PaperChoice, Spacing};
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut tag = frame(&mut life).0;
+    let before = life.transport().paper();
+    let choice = PaperChoice { lines: Lines::Grid, spacing: Some(Spacing::Wide) };
+    let expected = choice.preview(before);
+    let set = History::SetPaper(choice);
+    assert!(!life.history(set)); // Must have a presented frame, just like Undo.
+    for (time, action, paper) in [(1000, set, expected), (2000, History::Undo, before), (3000, History::Redo, expected)] {
+        paint(&mut life, tag, false);
+        assert!(life.history(action));
+        life.drive();
+        settle_at(&mut life, time);
+        tag = frame(&mut life).0;
+        assert_eq!(life.transport().paper(), paper);
+    }
+    quit(life, owner);
+    let (mut life, owner, _) = open(&t.path());
+    frame(&mut life);
+    assert_eq!(life.transport().paper(), expected);
+    quit(life, owner);
 }
 
 #[test]
@@ -2607,7 +2685,7 @@ fn panel_toggle_requires_new_paint_and_pen_coordinates_survive_reopen() {
     let view = Viewport::with_offset(4., 80., 150.).unwrap();
     let mut geo = Geometry::new(dpi, 1200, 480).unwrap();
     assert!(life.set_viewport(view));
-    let mut tag = frame_for(&mut life, geo.canvas.w as u32, 480).0;
+    let mut tag = frame_for(&mut life, geo.canvas.w as u32, geo.canvas.h as u32).0;
     paint(&mut life, tag, false);
     for (tick, strip) in [(10, true), (20, false)] {
         let tap = choose_control(&mut life, tag, tick);
@@ -2621,7 +2699,7 @@ fn panel_toggle_requires_new_paint_and_pen_coordinates_survive_reopen() {
         assert_eq!(life.viewport(), view);
         paint(&mut life, tag, false);
         assert!(!life.is_current());
-        tag = frame_for(&mut life, geo.canvas.w as u32, 480).0;
+        tag = frame_for(&mut life, geo.canvas.w as u32, geo.canvas.h as u32).0;
         paint(&mut life, tag, false);
         assert!(!life.can_toggle_panel(tap));
         for (kind, time, x) in [(Kind::Down, tick + 2, 700.), (Kind::Move, tick + 3, 732.), (Kind::Up, tick + 4, 732.)] {
@@ -2630,23 +2708,23 @@ fn panel_toggle_requires_new_paint_and_pen_coordinates_survive_reopen() {
             p.frame = time;
             p.counter = time.into();
             p.captured_mouse = false;
-            if kind == Kind::Up { p.point = None; } else { geo.to_canvas(p.point.as_mut().unwrap()); }
+            if kind == Kind::Up { p.point = None; } else { p.point.as_mut().unwrap().y += 150.; geo.to_canvas(p.point.as_mut().unwrap()); }
             life.begin_dispatch(false, false);
             life.pen_retrieved(PenMessage { id: 7, kind, queued_ms: time }, PenRead::Decoded(p));
             life.pump_after(After::default());
             assert!(!life.can_toggle_panel(tag)); // live contact, then unsaved lift
         }
         settle(&mut life);
-        tag = frame_for(&mut life, geo.canvas.w as u32, 480).0;
+        tag = frame_for(&mut life, geo.canvas.w as u32, geo.canvas.h as u32).0;
         paint(&mut life, tag, false);
     }
     quit(life, owner);
     let (mut life, owner, _) = open(&t.path());
     assert!(life.set_viewport(view));
-    let (_, strokes, _) = frame_for(&mut life, geo.canvas.w as u32, 480);
+    let (_, strokes, _) = frame_for(&mut life, geo.canvas.w as u32, geo.canvas.h as u32);
     let points: Vec<_> = strokes.iter().map(|s| s.samples.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()).collect();
-    // Same physical client points, at 240 and 636 px canvas origins, respectively.
-    assert_eq!(points, [vec![(195., 155.5), (203., 155.5)], vec![(96., 155.5), (104., 155.5)]]);
+    // Same physical client points, at y = 66 and 126 px canvas origins, respectively.
+    assert_eq!(points, [vec![(255., 176.5), (263., 176.5)], vec![(255., 161.5), (263., 161.5)]]);
     quit(life, owner);
 }
 
@@ -2795,8 +2873,8 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             let Some(crate::demo_ui::Act::History(action)) = button.action else { panic!("missing {label} action") };
             action
         });
-        let area = PaintRect { left: 0, top: 0, right: c.x + c.w, bottom: c.h };
-        assert_eq!(panel.painted(Damage::new(area, c, true), Some(first)), Some(first));
+        let area = PaintRect { left: 0, top: 0, right: g.client().w, bottom: g.client().h };
+        assert_eq!(panel.painted(Damage::new(area, g, true), Some(first)), Some(first));
         paint(&mut life, first, false);
         let mut refresh = |life: &mut Life<BridgePort>, receipt| {
             assert!(old.retain_bitmap(false, Some(g)));
@@ -2805,7 +2883,8 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             let request = panel.set(Some((&old, &next)));
             assert_eq!(request, Some(c), "no panel invalidation");
             assert!(panel.get().is_none());
-            let damage = Damage::new(PaintRect { left: request.unwrap().x, ..area }, c, true);
+            let r = request.unwrap();
+            let damage = Damage::new(PaintRect { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }, g, true);
             assert!(!damage.panel, "no panel paint");
             assert_eq!(panel.painted(damage, receipt), receipt);
             old = next;
@@ -3143,7 +3222,7 @@ fn empty_undo_does_not_hide_pdf_success_or_write_failure() {
 #[test]
 fn navigation_wakes_after_reply_then_paints_inflight_and_newest_targets() {
     use crate::bridge_port::NavigationReplies;
-    use crate::demo_ui::{Box2, paint::{Damage, PanelPaint}};
+    use crate::demo_ui::{Geometry, Metrics, paint::{Damage, PanelPaint}};
     use crate::guide_paint::PaintRect;
     let tmp = Temp::new();
     let (mut life, supervisor, _) = open(&tmp.path());
@@ -3154,10 +3233,12 @@ fn navigation_wakes_after_reply_then_paints_inflight_and_newest_targets() {
     let mut bitmap = Renderer::default();
     bitmap.paper = life.transport().paper();
     bitmap.render(96, 96, life.viewport(), &ink.iter().collect::<Vec<_>>(), None).unwrap();
-    let canvas = Box2 { x: 80, y: 0, w: 96, h: 96 };
+    let g = Geometry::new(Metrics::new(96), 336, 180).unwrap();
+    let canvas = g.canvas;
+    assert_eq!((canvas.w,canvas.h),(96,96));
     let panel = PanelPaint::default();
-    let all = PaintRect { left: 0, top: 0, right: 176, bottom: 96 };
-    panel.painted(Damage::new(all, canvas, true), Some(tag));
+    let all = PaintRect { left: 0, top: 0, right: 336, bottom: 180 };
+    panel.painted(Damage::new(all, g, true), Some(tag));
     let mut nav = crate::view_navigation::Navigation::default();
     let mut tag = tag;
     let start = Instant::now();
@@ -3198,7 +3279,7 @@ fn navigation_wakes_after_reply_then_paints_inflight_and_newest_targets() {
         let next = PaintTag { generation: new.generation, raster: tag.raster + 1 };
         assert_eq!(panel.navigation(canvas), Some(canvas));
         assert!(!panel.permits(probe(tag, false), tag, Some(tag.generation)));
-        let damage = Damage::new(PaintRect { left: canvas.x, ..all }, canvas, true);
+        let damage = Damage::new(PaintRect { top: canvas.y, right: canvas.w, ..all }, g, true);
         assert!(!damage.panel);
         assert_eq!(panel.painted(damage, Some(next)), Some(next));
         assert!(!life.settle_navigation_paint(next, probe(tag, false)));
@@ -3440,4 +3521,63 @@ fn saved_base_is_prefetched_under_the_next_pen_without_packet_rate_rasters() {
         assert_eq!(frame(&mut life).1.len(), 2);
         quit(life, owner);
     }
+}
+
+#[test]
+fn three_lists_through_the_port_keep_tab_memory_but_not_stale_replies_or_proofs() {
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::library::{LibraryAction as A, LibraryKind::{Notebook, Section, Page}, LibraryLists, Placement};
+    let tmp = Temp::new();
+    let mut editor = Editor::open(&tmp.path(), 0).unwrap();
+    let first = editor.page_id().unwrap();
+    let parent = |id| editor.nodes().find(|n| n.id == id).unwrap().parent.unwrap();
+    let section = parent(first);
+    let book = parent(section);
+    let mut create = |kind, parent, name: &str| editor.apply_library_action(A::Create {
+        kind, parent: Some(parent), name: name.into(), placement: Placement::End,
+    }, 1).unwrap().created.unwrap();
+    let second = create(Page, section, "Second");
+    let tab = create(Section, book, "Tab");
+    let other = create(Page, tab, "Other");
+    editor.select_page(second, 2).unwrap();
+    assert!(matches!(editor.close(3), CloseOutcome::Closed(r) if r.clean()));
+
+    let (mut life, owner, _) = open(&tmp.path());
+    let mut lists = LibraryLists::default();
+    lists.follow(life.transport().library_version().unwrap());
+    let ask = |life: &mut Life<BridgePort>, lists: &mut LibraryLists| {
+        assert!(lists.send_next(|revision, query| life.transport().try_library_query(revision, query)).unwrap());
+        owner_list_reply(life)
+    };
+    for (kind, count) in [(Notebook, 1), (Section, 2), (Page, 2)] {
+        let reply = ask(&mut life, &mut lists);
+        assert!(lists.receive(reply).unwrap());
+        assert_eq!(lists.rows(kind).unwrap().snapshot.rows.len(), count);
+    }
+    lists.show_part(Page, 0);
+    let old = ask(&mut life, &mut lists);
+    let proof = old.recovery.unwrap();
+    lists.show_section(tab);
+    let current = ask(&mut life, &mut lists);
+    assert!(!lists.receive(old).unwrap());
+    assert!(lists.receive(current).unwrap());
+    assert_eq!(lists.rows(Page).unwrap().snapshot.rows[0].id, other);
+    // The superseded list cannot grant controls-only authority, even after presentation.
+    let tag = PaintTag { generation: life.desired().unwrap(), raster: 30 };
+    assert!(life.transport().stage_recovery_presentation(tag, proof));
+    paint(&mut life, tag, false);
+    assert!(!life.is_current());
+    assert_eq!(life.transport().try_recovery_action(tag, proof, A::SelectPage { id: first }), Err(TryError::Stale));
+
+    for (target, expected) in [(tab, other), (section, second)] {
+        let tag = frame(&mut life).0;
+        paint(&mut life, tag, false);
+        let revision = life.transport().library_version().unwrap().revision;
+        life.transport().try_library_action(revision, tag.generation, lists.section_action(target)).unwrap();
+        assert!(matches!(owner_list_reply(&mut life).result, bridge::LibraryResult::Action(Ok(r)) if r.page == Some(expected)));
+        let scope = life.transport().scope().unwrap();
+        assert!(life.change_scope(scope, life.viewport()));
+        assert!(lists.follow(life.transport().library_version().unwrap()));
+    }
+    quit(life, owner);
 }

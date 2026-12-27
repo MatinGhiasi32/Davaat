@@ -146,6 +146,13 @@ impl Span {
 pub(crate) struct Preview { pub x: Span, pub y: Span, pub zoom: bool }
 
 impl Preview {
+    // Both the sharp source and the destination (including the four exposed
+    // paper strips) are canvas-local. No client-sized stretch is permitted.
+    pub(crate) fn fits(self, width:i32, height:i32) -> bool {
+        let fits = |span:Span, n:i32| span.src>=0 && span.dst>=0 && span.count>0 && span.size>0
+            && span.src<=n-span.count && span.dst<=n-span.size;
+        fits(self.x,width) && fits(self.y,height)
+    }
     fn project(old: Viewport, next: Viewport, w: i32, h: i32) -> Option<Self> {
         let ratio = next.scale() / old.scale();
         let x = Span::project(w, (old.scroll_x_pt() - next.scroll_x_pt()) * next.scale(), ratio);
@@ -217,8 +224,8 @@ impl Navigation {
     pub(crate) fn pen_near(&mut self, id: u32, time: u32) {
         self.pen = Some(id);
         self.last_pen = Some(time);
-        // Hover blocks navigation but not an intentional tap on a panel button.
-        if self.active() || self.target.is_some() || self.request.is_some() { self.cancel(); }
+        // A resting hand can start on a control before the pen enters range.
+        self.cancel();
     }
     pub(crate) fn pen_left(&mut self, id: u32, time: u32) {
         if self.pen == Some(id) {
@@ -305,7 +312,7 @@ impl Navigation {
         if pen_contact { self.cancel(); return None; }
         let pen_near = self.pen.is_some()
             || self.last_pen.is_some_and(|last| time.wrapping_sub(last) < AFTER_PEN_MS);
-        if pen_near && (page || slot.is_some()) { self.cancel(); return None; }
+        if pen_near { self.cancel(); return None; }
         if matches!(phase, TouchPhase::Cancel) || !finger {
             self.capture_lost(id);
             return None;
@@ -364,6 +371,42 @@ mod tests {
     use super::*;
     use crate::demo_lifecycle::PaintTag;
     use TouchPhase::*;
+
+    #[test]
+    fn pan_and_pinch_copy_only_inside_the_verified_page() {
+        use crate::demo_ui::{Geometry,Metrics,Box2,paint::{Damage,PanelPaint}};
+        use crate::guide_paint::PaintRect;
+        let old=Viewport::with_offset(2.,80.,120.).unwrap();
+        let g=Geometry::new(Metrics::new(192),2880,1760).unwrap();
+        let c=g.canvas;
+        let damage=|b:Box2| Damage::new(PaintRect{left:b.x,top:b.y,right:b.x+b.w,bottom:b.y+b.h},g,true);
+        let panel=PanelPaint::default();
+        let tag=PaintTag{generation:3,raster:6};
+        assert_eq!(panel.painted(damage(g.client()),Some(tag)),Some(tag));
+        for (scale,x,y) in [(2.,92.,114.),(2.,68.,127.),(3.,120.,150.),(1.5,80.,120.)] {
+            let next=Viewport::with_offset(scale,x,y).unwrap();
+            let p=Preview::project(old,next,c.w,c.h).unwrap();
+            assert!(p.fits(c.w,c.h));
+            let dst=Box2{x:c.x+p.x.dst,y:c.y+p.y.dst,w:p.x.size,h:p.y.size};
+            assert!(dst.y>=g.band.h+g.metrics.px(40) && dst.x+dst.w<=g.panel.x);
+            let copy=damage(dst);
+            assert!(copy.canvas && !copy.panel);
+            let moving=damage(c);
+            assert!(!moving.panel && moving.canvas);
+            assert_eq!(panel.painted(moving,None),None); // projected ink never qualifies
+            let sharp=panel.navigation(c).unwrap();
+            assert_eq!(sharp,c);
+            assert!(!damage(sharp).panel);
+            assert_eq!(panel.painted(damage(sharp),Some(tag)),Some(tag));
+        }
+        // Missing any edge of the final sharp copy cannot re-authorize the controls.
+        for (dx,dy,dw,dh) in [(1,0,1,0),(0,1,0,1),(0,0,1,0),(0,0,0,1)] {
+            panel.withdraw();
+            let partial=Box2{x:c.x+dx,y:c.y+dy,w:c.w-dw,h:c.h-dh};
+            assert_eq!(panel.painted(damage(partial),Some(tag)),None);
+            assert_eq!(panel.get(),None);
+        }
+    }
 
     #[test]
     fn project_exact_overlap_for_diagonal_pan_and_centered_pinch() {
@@ -620,6 +663,32 @@ mod tests {
         assert!(!n.active());
         page(&mut n, Touch { time: 1400, ..event(5, Down, 80.0, 70.0) });
         assert!(n.active());
+    }
+
+    #[test]
+    fn hovering_pen_and_grace_period_block_controls_on_both_edges() {
+        for (x,y) in [(1350., 280.), (86., 22.)] {
+            let mut n = Navigation::default();
+            let hit = PaintHit { tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
+            let send = |n: &mut Navigation, phase, time, contact| n.touch(
+                Touch { time, ..event(5, phase, x, y) }, Viewport::new(2.,0.).unwrap(),
+                Limits::new(1200,772,2.), false, Some(hit), contact);
+            send(&mut n, Down, 950, false);
+            n.pen_near(7, 1000);
+            assert!(!n.knows(5));
+            assert_eq!(send(&mut n, Up, 1010, false), None);
+            send(&mut n, Down, 1020, false);
+            assert!(!n.knows(5));
+            assert_eq!(send(&mut n, Up, 1030, false), None);
+            n.pen_left(7, 1100);
+            send(&mut n, Down, 1110, false);
+            let later = 1100 + AFTER_PEN_MS;
+            assert_eq!(send(&mut n, Up, later, false), None);
+            send(&mut n, Down, later+1, true);
+            assert_eq!(send(&mut n, Up, later+2, false), None);
+            send(&mut n, Down, later+3, false);
+            assert_eq!(send(&mut n, Up, later+4, false), Some(hit));
+        }
     }
 
     #[test]

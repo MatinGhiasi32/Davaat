@@ -24,7 +24,7 @@ use crate::image_asset::{Picture, PlacedImage};
 use crate::library::{LibraryAction, LibraryError, LibraryKind, LibraryQuery, LibraryReceipt, LibrarySnapshot, Placement};
 use crate::model::{ink_bounds, quantize, Change, Id, Item, Kind as NodeKind, Lines, Look, Rect};
 use crate::page_edit::PageEdit;
-use crate::page::{band_of, bands_for, Page, TALL_BAND};
+use crate::page::{band_of, bands_for, Page, PaperChoice, TALL_BAND};
 use crate::sqlite;
 use crate::tool::PenButtons;
 use std::collections::BTreeMap;
@@ -79,6 +79,7 @@ pub enum Direction {
     Redo,
     CyclePaper,
     CycleSpacing,
+    SetPaper(PaperChoice),
     Paste,
     PageEdit,
 }
@@ -2119,6 +2120,13 @@ impl Live {
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         self.begin_history(key, now)?;
         let applied = match key.direction {
+            Direction::SetPaper(choice) => {
+                let check = admit.ok_or(Reject::Protocol)?;
+                let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                frame.paper = choice.preview(frame.paper);
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.set_paper(choice, now)
+            }
             Direction::CyclePaper => {
                 // A new edit, not a replay of whatever is on the redo stack.
                 let check = admit.ok_or(Reject::Protocol)?;
@@ -2473,6 +2481,33 @@ mod tests {
         b.mark_presented(tag).unwrap();
         tag
     }
+    #[test]
+    fn direct_paper_refusal_and_no_change_do_not_enter_history() {
+        use crate::page::Spacing;
+        let t = Temp::new();
+        let (mut bridge, owner) = launch(t.file(), 0).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+        present(&mut bridge);
+        let original = bridge.frame().unwrap().paper;
+        let grid = Direction::SetPaper(PaperChoice { lines: Lines::Grid, spacing: Some(Spacing::Narrow) });
+        let key = bridge.try_history_checked(grid, 1, |preview| {
+            assert_eq!(preview.paper.lines, Lines::Grid);
+            assert_eq!(preview.paper.spacing, Spacing::Narrow.points());
+            false
+        }).unwrap();
+        assert!(matches!(event(&mut bridge), Update::History(k, Err(Reject::HistoryNotDrawable)) if k == key));
+        present(&mut bridge);
+        assert_eq!(bridge.frame().unwrap().paper, original);
+        let same = Direction::SetPaper(PaperChoice { lines: original.lines, spacing: None });
+        let key = bridge.try_history_checked(same, 2, |_| true).unwrap();
+        assert!(matches!(event(&mut bridge), Update::History(k, Ok(false)) if k == key));
+        bridge.try_status(3).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Status(s) if !s.can_undo && s.history.is_none()));
+        bridge.try_close(4).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, contact: None, .. } if recovery.clean()));
+    }
+
     #[test]
     fn a4_guides_use_offscreen_committed_ink_without_changing_proof_or_store() {
         use crate::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};

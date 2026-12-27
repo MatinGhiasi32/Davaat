@@ -465,7 +465,7 @@ impl Editor {
         }
         let current = self.page_id();
         let loaded = self.loaded_current_page().is_some();
-        let open_created = matches!(action, LibraryAction::NewPage);
+        let open_created = matches!(action, LibraryAction::NewPage | LibraryAction::NewPageIn { .. });
         let plan = Arc::new(self.library.plan(action, current, loaded)?);
         self.pending_library = Some(LibraryHold { plan: plan.clone(), proof: None, why: "library action did not return a disposition".into() });
         let outcome = self.call_store(|store| store.apply_library(plan)).unwrap_or_else(|| LibraryWriteResult::Uncertain {
@@ -582,6 +582,11 @@ impl Editor {
         self.contact = Some(ContactSlot { status: ContactStatus { token, phase: ContactPhase::Held }, whole: Some(whole) });
         self.queue_held();
         Ok(self.contact_status().expect("accepted contact"))
+    }
+
+    /// One node change and one history entry, even when both tile choices changed.
+    pub fn set_paper(&mut self, choice: crate::page::PaperChoice, now: i64) -> Result<bool, EditError> {
+        self.change_paper(now, |style| choice.apply(style))
     }
 
     /// Change just the guide-line kind, preserving all other paper keys (including unknown ones).

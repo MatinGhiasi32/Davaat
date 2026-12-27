@@ -665,6 +665,7 @@ impl Port for BridgePort {
                             History::Redo => Direction::Redo,
                             History::CyclePaper => Direction::CyclePaper,
                             History::CycleSpacing => Direction::CycleSpacing,
+                            History::SetPaper(choice) => Direction::SetPaper(*choice),
                         };
                         self.bridge.try_history_checked(dir, self.now(), admit_history_frame)
                     }
@@ -837,12 +838,12 @@ impl DesktopPort for BridgePort {
         if self.scope == Some(scope) { self.bridge.remember_on_close(view); }
     }
     fn library_version(&self) -> Option<&LibraryVersion> { self.bridge.library_version() }
-    fn try_library_query(&mut self, revision: u64, query: LibraryQuery) -> Result<(), TryError> {
+    fn try_library_query(&mut self, revision: u64, query: LibraryQuery) -> Result<LibraryKey, TryError> {
         if self.failed || !matches!(self.work, Work::Idle) || self.library_reply.is_some() { return Err(TryError::Busy); }
         let key = self.bridge.try_library_query(revision, query, self.now())?;
         if self.recovery_scene.is_some() || self.scope.is_none() { self.forget_frame(); }
         self.work = Work::Library { key, action: false };
-        Ok(())
+        Ok(key)
     }
     fn try_library_action(&mut self, revision: u64, generation: u64, action: LibraryAction) -> Result<(), TryError> {
         if self.library_reply.is_some() { return Err(TryError::Busy); }
