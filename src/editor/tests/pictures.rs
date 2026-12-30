@@ -178,7 +178,8 @@ fn picture_lasso_moves_resizes_copies_and_deletes_alone_or_with_ink() {
         assert!(e.page_edit(PageEdit::Transform { ids: ids.clone(), by }, 8, |_| true).unwrap().0);
         states.push(rows(&mut e));
         assert_eq!(states[2][0].bounds, by.rect(states[1][0].bounds));
-        let (_, copies) = e.page_edit(PageEdit::Duplicate { ids: ids.clone(), dx: 12., dy: 13. }, 9, |_| true).unwrap();
+        e.page_edit(PageEdit::Remember { ids: ids.clone() }, 9, |_| unreachable!()).unwrap();
+        let (_, copies) = e.page_edit(PageEdit::Paste { dx: 12., dy: 13. }, 9, |_| true).unwrap();
         states.push(rows(&mut e));
         assert_eq!(copies.len(), ids.len());
         assert_eq!(states[3][ids.len()].bounds, Xform::shift(12., 13.).rect(states[2][0].bounds));

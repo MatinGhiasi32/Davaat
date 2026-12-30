@@ -26,6 +26,7 @@ const MAX_KEEP_PER_PAGE: usize = 10_000;
 const MAX_HINTS_TOTAL: usize = 16_384;
 const MAX_KEEP_TOTAL: usize = 65_536;
 const CLEARANCE_PT: f64 = 0.5;
+const MIN_PAGE_SCALE: f64 = 0.4;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ExportMode {
@@ -768,6 +769,41 @@ fn safe_hints(page: &Page, warnings: &mut Vec<ExportWarning>) -> Vec<f64> {
     safe
 }
 
+// Keep the nominal sheet and as many whole blocks as possible. A block that
+// cannot fit even at the scale floor must not shrink the rest of the writing.
+fn a4_frame(page: &Page, w: f64, h: f64) -> (f64, f64) {
+    let sheet = page.look.start.sheet(w);
+    let width = w / MIN_PAGE_SCALE;
+    let height = h / MIN_PAGE_SCALE;
+    let eligible = page.protected.iter().filter(|b| {
+        b.y1 - b.y0 <= height && sheet.1.max(b.x1) - sheet.0.min(b.x0) <= width
+    });
+    let include = |(left, right): (f64, f64), b: &Bounds| (left.min(b.x0), right.max(b.x1));
+    let all = eligible.clone().fold(sheet, include);
+    if all.1 - all.0 <= width { return all; }
+
+    // Each block permits a closed interval of frame-left positions. Sweep
+    // starts before ends at a tie, preferring the writing-start edge among
+    // equally good positions (leftmost frame for RTL, rightmost for LTR).
+    let mut events = Vec::new();
+    for b in eligible.clone() {
+        events.push((sheet.1.max(b.x1) - width, false));
+        events.push((sheet.0.min(b.x0), true));
+    }
+    events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let (mut count, mut best, mut left) = (0, 0, sheet.0);
+    for (x, end) in events {
+        if !end { count += 1; }
+        if count > best || (count == best && !page.look.start.right()) {
+            best = count;
+            left = x;
+        }
+        if end { count -= 1; }
+    }
+    // Trim unused width instead of forcing the winning frame down to 40%.
+    eligible.filter(|b| b.x0 >= left && b.x1 - width <= left).fold(sheet, include)
+}
+
 fn paginate(
     out: &mut ExportPlan,
     page: &Page,
@@ -781,12 +817,20 @@ fn paginate(
     let mut i = 0;
     let mut hint_index = 0;
     let (sheet_left, sheet_right) = page.look.start.sheet(w);
-    let oversized = |b: Bounds| b.y1 - b.y0 > h || b.x0 < sheet_left || b.x1 > sheet_right;
+    let (page_left, page_right) = a4_frame(page, w, h);
+    // Keep an exact 1 for an unexpanded sheet even at a nonzero origin.
+    let page_scale = if (page_left, page_right) == (sheet_left, sheet_right) {
+        1.0
+    } else {
+        (w / (page_right - page_left)).clamp(MIN_PAGE_SCALE, 1.0)
+    };
+    let height = h / page_scale;
+    let oversized = |b: Bounds| b.y1 - b.y0 > height || b.x0 < page_left || b.x1 > page_right;
     loop {
-        let nominal = top + h;
+        let nominal = top + height;
         let mut bottom = nominal;
         // If the last possible cut is occupied, retreat to the end of the last clear gap.
-        // A horizontally/vertically oversize block is isolated so no unrelated ink shrinks.
+        // Isolate only blocks that still cannot fit at the common page scale.
         // Only local blocks up to the nominal boundary may affect this decision.
         let mut special = None;
         for (j, b) in blocks
@@ -810,17 +854,17 @@ fn paginate(
         while hints.get(hint_index).is_some_and(|&y| y <= top) {
             hint_index += 1;
         }
-        let (mut left, mut right, mut source_top, mut scale) = (sheet_left, sheet_right, top, 1.0_f64);
+        let (mut left, mut right, mut source_top, mut scale) = (page_left, page_right, top, page_scale);
         // An existing safe hint in the current interval also governs a final sheet with no
         // subsequent writing yet; appending non-intersecting ink must not activate it retroactively.
         if let Some(y) = hints.get(hint_index).copied().filter(|&y| y <= bottom) {
             bottom = y;
             hint_index += 1;
         } else if let Some(b) = special {
-            left = left.min(b.x0);
-            right = right.max(b.x1);
+            left = sheet_left.min(b.x0);
+            right = sheet_right.max(b.x1);
             bottom = b.y1;
-            scale = scale.min(w / (right - left)).min(h / (bottom - b.y0));
+            scale = 1.0_f64.min(w / (right - left)).min(h / (bottom - b.y0));
             source_top = (bottom - h / scale).clamp(top, b.y0);
         }
         if bottom <= top {
@@ -870,6 +914,9 @@ fn b33_png_single_complete_sheet_only_including_signed_pictures() {
     let doc = build(Some(&pictures));
     let a4 = plan(&doc, ExportMode::A4).unwrap();
     assert!(a4.picture_sheet().is_none());
+    let sheet = a4.sheets().next().unwrap();
+    assert_eq!((sheet.source_left_pt, sheet.source_right_pt), (-330., 450.));
+    assert_eq!(sheet.scale, 595.28 / 780.);
     let area = a4.picture_area().unwrap();
     assert!(area.left <= -330. && area.top <= -40. && area.right >= 450. && area.bottom >= 159.);
     let long = a4.replan(ExportMode::Continuous).unwrap();
@@ -902,4 +949,58 @@ fn b33_png_overview_prefix_has_no_preflight_area() {
     assert!(captured.matches(&overview.document().clone()));
     let replacement = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &items }]).unwrap();
     assert!(!captured.matches(&replacement));
+}
+
+#[cfg(test)]
+#[test]
+fn a4_outliers_do_not_move_or_shrink_ordinary_rows() {
+    use crate::ink::Sample;
+    let stroke = |id, x0, x1, y0, y1| Item::ink(id, id, Stroke {
+        samples: vec![Sample { x: x0, y: y0, p: 0.5 }, Sample { x: x1, y: y1, p: 0.5 }],
+        width_pt: 2., color: [0; 3], highlighter: false,
+    });
+    let mark = |id, x, y| stroke(id, x, x, y, y);
+    let check = |text, items: &[Item], expected| {
+        let style = PageStyle::decode(text);
+        let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items }]).unwrap();
+        let out = plan(&doc, ExportMode::A4).unwrap();
+        assert_eq!(out.sheets.len(), expected);
+        let mut indices: Vec<_> = out.sheets.iter().flat_map(|s| s.ink.iter().copied()).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..items.len()).collect::<Vec<_>>());
+        out
+    };
+    let ltr = "dir=ltr;edge=900";
+    for (style, mut items) in [
+        (ltr, vec![mark(41, 90., 10.)]),
+        ("dir=rtl", vec![mark(41, 90., 10.)]),
+        (ltr, vec![stroke(41, 90., 90., 1400., 3600.)]),
+        (ltr, vec![mark(41, 90., 10.), mark(42, 2500., 1400.)]),
+    ] {
+        let count = items.len() + 2;
+        let (x0, x1) = if style == ltr { (910., 1630.) } else { (2510., 3000.) };
+        items.extend((1..=40).map(|i| {
+            let y = i as f32 * 33.12;
+            stroke(i, x0, x1, y, y)
+        }));
+        let out = check(style, &items, count);
+        let rows: Vec<_> = out.sheets.iter().filter(|s| s.ink.len() > 1).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().map(|s| s.ink.len()).sum::<usize>(), 40);
+        for row in rows {
+            if style == ltr {
+                assert_eq!(row.layout.source_left_pt, 900.);
+                assert!((0.8..0.82).contains(&row.layout.scale));
+            } else {
+                assert_eq!(row.layout.source_right_pt, 3072.);
+                assert_eq!(row.layout.scale, 1.);
+            }
+        }
+    }
+    // Equal coverage: keep the writing start at the corresponding sheet edge.
+    let marks = [mark(1, 90., 10.), mark(2, 1200., 50.), mark(3, 1630., 100.)];
+    let left = check(ltr, &marks, 2);
+    let right = check("dir=rtl;edge=1500", &marks, 2);
+    assert_eq!(left.sheets[1].ink, [1, 2]);
+    assert_eq!(right.sheets[0].ink, [0, 1]);
 }

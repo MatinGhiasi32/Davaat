@@ -172,10 +172,12 @@ fn same_edits(right: bool, at_far_end: bool) -> Vec<Vec<Stroke>> {
     gesture(&mut life, 10, LOOP);
     record(&mut life, 1);
     assert_eq!(life.selection.as_ref().unwrap().ids.len(), 1);
-    life.selection_action(SelectionAction::Copy(11));
+    Act::CopyInk.edit_ink(&mut life, || 11);
+    assert_eq!(show(&mut life).1.len(), 1);
+    life.paste_selection();
     record(&mut life, 2);
     assert!(life.paste_internal(11));
-    gesture(&mut life, 20, &[(30., 34.), (40., 54.)]);
+    gesture(&mut life, 20, &[(48., 48.), (58., 68.)]);
     record(&mut life, 2);
     assert!(life.selection.is_none());
     gesture(&mut life, 30, LOOP);
@@ -204,7 +206,7 @@ fn same_edits(right: bool, at_far_end: bool) -> Vec<Vec<Stroke>> {
     record(&mut life, 3);
     assert!(life.history(History::Redo));
     record(&mut life, 2);
-    assert_eq!(stages[2][1].samples[0].x, stages[0][0].samples[0].x + 12.);
+    assert_eq!(stages[2][0], stages[0][0]);
     assert_eq!(stages[3][1].samples[0].y, stages[2][1].samples[0].y + 20.);
     assert!(stages[4][0].width_pt > stages[3][0].width_pt);
     assert_eq!(stages[5][0].color, [17, 91, 225]);

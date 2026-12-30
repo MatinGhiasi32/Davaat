@@ -92,12 +92,6 @@ impl Selection {
         let dy = shift(bounds.y0, bounds.y1, view.y0, view.y1, crate::editor::MAX_COORD)?;
         Some(Xform::shift(dx, dy))
     }
-
-    /// Where a copy lands, relative to the original: left of it at the page's right edge.
-    pub fn copy_offset(&self) -> (f32, f32) {
-        let fits = self.bounds.x1 + 12.0 <= super::PAGE_WIDTH_PT as f32;
-        (if fits { 12.0 } else if self.bounds.x0 >= 12.0 { -12.0 } else { 0.0 }, 12.0)
-    }
 }
 
 #[cfg(test)]
@@ -141,12 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn copying_near_both_edges_moves_only_down() {
-        let wide = Selection { ids: vec![1], bounds: Rect::new((4., 30.), (3068., 60.)), has_picture: false };
-        assert_eq!(wide.copy_offset(), (0., 12.));
-    }
-
-    #[test]
     fn move_tap_and_proportional_resize_use_the_visible_handle() {
         let s = Selection { ids: vec![1], bounds: Rect::new((20., 30.), (60., 50.)), has_picture: false };
         assert_eq!(s.drag(&[(20., 30.), (22., 26.)], 0.5), Some(Xform::shift(2., -4.)));
@@ -156,13 +144,10 @@ mod tests {
         assert_eq!(s.drag(&[(60., 50.), (1., 2.)], 0.5), Some(Xform::shift(-20., -30.)));
         let edge = Selection { ids: vec![1], bounds: Rect::new((-1., -1.), (30., 30.)), has_picture: false };
         assert_eq!(edge.drag(&[(20., 20.), (5., 25.)], 0.5), Some(Xform::shift(0., 5.)));
-        // Nor past the right edge, by moving, enlarging or copying.
+        // Nor past the right edge, by moving or enlarging.
         let right = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3060., 60.)), has_picture: false };
         assert_eq!(right.drag(&[(3000., 40.), (3070., 50.)], 0.5), Some(Xform::shift(12., 10.)));
         assert!(right.drag(&[(3066., 66.), (3200., 200.)], 0.5).unwrap().rect(right.bounds).x1 <= 3072.01);
-        assert_eq!((right.copy_offset(), s.copy_offset()), ((12., 12.), (12., 12.)));
-        let full = Selection { ids: vec![1], bounds: Rect::new((3000., 30.), (3072., 60.)), has_picture: false };
-        assert_eq!(full.copy_offset(), (-12., 12.));
         let t = s.drag(&[(66., 56.), (106., 76.)], 0.5).unwrap();
         assert_eq!(t.rect(s.bounds), Rect::new((20., 30.), (100., 70.)));
         assert_eq!(s.drag(&[(66., 56.), (-20., -30.)], 0.5).unwrap().sx, 0.1);

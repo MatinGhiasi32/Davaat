@@ -16,6 +16,7 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
         let radius = (DOT_RADIUS_PT * scale).max(MIN_PIXEL_RADIUS);
         let left = view.scroll_x_pt() * scale;
         let origin = RowOrigin::new(view);
+        let phase = origin.phase - self.paper.rule_offset_pt() * scale;
         // As with Grid, drop even the thinned pattern below four physical pixels.
         // At most one distance test per column, then only candidate columns in
         // candidate rows. The same absolute phases work for entering scroll strips.
@@ -32,7 +33,7 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
             let y = self.rows.start + i;
             let pixels = row.as_chunks_mut::<4>().0;
             pixels.fill(bgrx(self.paper.paper));
-            let dy = distance(origin.phase + (origin.row + y) as f64 + 0.5, step);
+            let dy = distance(phase + (origin.row + y) as f64 + 0.5, step);
             if dy <= radius {
                 candidates += columns.len();
                 let limit = radius * radius - dy * dy;

@@ -19,7 +19,7 @@ The standalone package keeps the demo separate from Davaat’s legacy pen/graphi
 
 Tap a preset to select it. Tap **Edit preset** to choose **Pen** or **Highlighter**, change width with **−** and **+**, and pick a colour or adjust red, green and blue. You can also add, remove and reorder presets. Tap **Done** to save in this library or **Cancel** to discard changes. Existing ink keeps its original style. Use the keyboard to type names.
 
-The panel starts on the open page’s section, with the notebook, section and page number above the list; **Previous page** and **Next page** step through that section, including subpages. **New page** opens a blank sibling with the same paper and spacing just after the current page and its subpages.
+The panel starts on the open page’s section, with the notebook, section and page number above the list; **Previous page** and **Next page** step through that section, including subpages. **New page** opens a blank sibling just after the current page and its subpages. It keeps the ruling and spacing on dark gray paper.
 
 Open a notebook, then a section, then a page. **New** creates a child at the current level; open a newly made page to write on it. Use **Manage** to rename, move or delete an item. For a move, browse to the destination and choose **Before** or **Move here at end**; choosing a position in the same list reorders it. Delete is recoverable from the **Recycle bin**, not permanent. Empty notebooks or sections are allowed, but the demo will not delete the last usable page. If the active page is deleted, the first remaining usable page becomes active. Only a verified original-owner save changes page or preset, and a switch needs a new displayed frame before drawing.
 
@@ -51,7 +51,7 @@ Tap **Lasso** to select visible ink or pictures. Repeated taps on the active too
 
 **Room** clears the selection. With the pen tip or mouse, pull down to make space or up to close empty space. On guided paper the distance snaps to whole lines. On Blank it follows the tip. Lift to move all strokes and pictures whose middle is below the starting line, even outside the window. Escape cancels before lift. One Undo reverses the whole move. A finger can choose a control, including Room, but on the canvas fingers only pan or pinch; they never edit the page.
 
-With a selection, **Ctrl+C** remembers the ink and pictures; **Copy** also makes a duplicate beside the original. Tap **Paste** or press **Ctrl+V** on any page to place the remembered selection in view, ready to drag; if the Windows clipboard has changed since or no selection was copied, both read a picture instead. Davaat never writes to the Windows clipboard. The selection is remembered until you close the app.
+With a selection, **Copy** and **Ctrl+C** remember the ink and pictures without changing the page. Tap **Paste** or press **Ctrl+V** on any page to place the remembered selection in view, ready to drag; if the Windows clipboard has changed since or no selection was copied, both read a picture instead. Davaat never writes to the Windows clipboard. The selection is remembered until you close the app.
 
 Use **Cut** or **Ctrl+X**, then **Paste** on the same or another page to move the selection. The originals stay saved until the paste is saved. Closing the app or making another copy or cut cancels the pending move. If the originals changed or their page is gone, the paste makes a copy instead. Further pastes make copies too. A move is one Undo step: for ink, open the source page to undo and the destination page to redo.
 

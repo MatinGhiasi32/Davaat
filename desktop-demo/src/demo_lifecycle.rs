@@ -13,7 +13,7 @@ use nightink::demo_bridge::{Frame, FrameTag, VisibleInk};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-pub(crate) enum SelectionAction { Copy(u32), Remember(u32), Cut(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
+pub(crate) enum SelectionAction { Remember(u32), Cut(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
 
 // Only geometry and the Windows sequence live here. The Editor owns the originals.
 #[derive(Clone, Copy)]
@@ -1945,10 +1945,6 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         let ids = selected.ids.clone();
         let clip = |sequence| Clipboard { sequence, bounds: selected.bounds, has_picture: selected.has_picture };
         let (edit, effect) = match action {
-            SelectionAction::Copy(seq) => {
-                let (dx, dy) = selected.copy_offset();
-                (PageEdit::Duplicate { ids, dx, dy }, AfterEdit::SelectCopies(clip(seq), Xform::shift(dx, dy)))
-            }
             SelectionAction::Remember(seq) => (PageEdit::Remember { ids }, AfterEdit::Remember(clip(seq))),
             SelectionAction::Cut(seq) => (PageEdit::Cut { ids }, AfterEdit::Cut(clip(seq))),
             SelectionAction::Delete => (PageEdit::Delete { ids }, AfterEdit::Clear),

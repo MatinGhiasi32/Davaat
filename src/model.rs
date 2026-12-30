@@ -161,6 +161,8 @@ pub struct Look {
     pub paper: [u8; 3],
     pub lines: Lines,
     pub spacing: f32,
+    /// Vertical position of the ruling within one line, in written points.
+    pub rule_offset: f32,
     pub line_color: [u8; 3],
     pub margin: bool,
     pub margin_color: [u8; 3],
@@ -173,6 +175,7 @@ impl Default for Look {
             paper: defaults::PAGE,
             lines: Lines::Ruled,
             spacing: defaults::RULE_SPACING_PT,
+            rule_offset: 0.,
             line_color: defaults::RULE,
             margin: true,
             margin_color: defaults::MARGIN,
@@ -186,7 +189,14 @@ impl Look {
         if good_spacing(&self.spacing) { self.spacing } else { defaults::RULE_SPACING_PT }
     }
 
-    /// The keys this version knows, with the values as they are stored.
+    /// Spacing previews can be narrower than the saved offset.
+    pub fn rule_offset_pt(&self) -> f64 {
+        if self.rule_offset.is_finite() && self.rule_offset >= 0. {
+            f64::from(self.rule_offset % self.rule_spacing_pt())
+        } else { 0. }
+    }
+
+    /// The keys always written, including on pages without optional settings.
     fn known(&self) -> [(&'static str, String); 6] {
         let lines = match self.lines {
             Lines::Blank => "blank",
@@ -271,7 +281,7 @@ impl Size {
 }
 
 /// Keys about what is on a page, which no other page and no default may get.
-const FOR_ONE_PAGE: [&str; 3] = ["breaks", "keep", "edge"];
+const FOR_ONE_PAGE: [&str; 4] = ["breaks", "keep", "edge", "rule_offset"];
 const MAX_BREAKS: usize = 1000;
 /// In all groups of a page together.
 const MAX_KEPT: usize = 10_000;
@@ -309,6 +319,8 @@ impl PageStyle {
             p.look.read(key, value);
         }
         p.look.start = WritingStart::read(s).unwrap_or_default();
+        // Optional, like the writing start. Resolve only after reading spacing.
+        p.look.rule_offset = p.read_rule_offset();
         for (key, value) in Look::default().known() {
             if s.split(';').all(|part| key_of(part) != key) {
                 p.put(key, Some(&value));
@@ -348,10 +360,19 @@ impl PageStyle {
     pub fn set_lines(&mut self, v: Lines) {
         self.choose("lines", |l| l.lines = v);
     }
+    fn read_rule_offset(&self) -> f32 {
+        self.values("rule_offset").last().and_then(|v| v.parse().ok())
+            .filter(|v| (0.0..self.look.spacing).contains(v)).unwrap_or(0.)
+    }
     /// Ignores a distance that could not be read again.
     pub fn set_spacing(&mut self, v: f32) {
         if good_spacing(&v) {
             self.choose("spacing", |l| l.spacing = v);
+            // Persist even an exact wrap to zero, not the now-invalid old offset.
+            if self.look.rule_offset >= v || self.read_rule_offset() != self.look.rule_offset {
+                self.look.rule_offset %= v;
+                self.put("rule_offset", Some(&self.look.rule_offset.to_string()));
+            }
         }
     }
     pub fn set_line_color(&mut self, v: [u8; 3]) {
@@ -453,6 +474,7 @@ impl PageStyle {
         let parts: Vec<&str> = self.text.split(';').filter(|p| key_of(p) == "size" || known.iter().any(|k| k.0 == key_of(p))).collect();
         let mut next = PageStyle { text: parts.join(";"), look: self.look };
         next.look.start = WritingStart::LEFT;
+        next.look.rule_offset = 0.;
         if self.look.start.right() {
             next.set_start(WritingStart::RIGHT);
         } else if self.values("dir").any(|d| d == "ltr") {
@@ -789,7 +811,7 @@ mod tests {
         s.set_paper([1, 2, 3]);
         s.set_line_color([4, 5, 6]);
         s.set_margin_color([7, 8, 9]);
-        let look = Look { start: WritingStart::LEFT, paper: [1, 2, 3], lines: Lines::Grid, spacing: 14.17, line_color: [4, 5, 6], margin: false, margin_color: [7, 8, 9] };
+        let look = Look { start: WritingStart::LEFT, paper: [1, 2, 3], lines: Lines::Grid, spacing: 14.17, rule_offset: 0., line_color: [4, 5, 6], margin: false, margin_color: [7, 8, 9] };
         assert_eq!((s.look(), s.encode().split(';').count()), (&look, 6));
         assert_eq!(PageStyle::decode(&s.encode()), s);
         let odd = PageStyle::decode("future=1;spacing=junk");
@@ -797,6 +819,35 @@ mod tests {
         assert!(odd.encode().starts_with("future=1;spacing=junk;paper="));
         assert_eq!(PageStyle::decode(&odd.encode()), odd);
         assert_eq!(decode_pens(&encode_pens(&default_pens())), default_pens());
+    }
+
+    #[test]
+    fn rule_offset_is_optional_and_belongs_to_one_page() {
+        let old = "paper=201F1E;lines=ruled;spacing=33.12;line=133B57;margin=1;margin_color=910000";
+        assert_eq!(PageStyle::decode(old).encode(), old);
+        for bad in ["-1", "NaN", "inf", "33.12", "44", "", "bad"] {
+            let raw = format!("rule_offset={bad};{old}");
+            let style = PageStyle::decode(&raw);
+            assert_eq!(style.look().rule_offset, 0.);
+            assert_eq!(style.encode(), raw);
+        }
+        let mut style = PageStyle::decode(&format!("rule_offset=13.0;{old}"));
+        style.set_lines(Lines::Grid);
+        style.set_margin(false);
+        style.set_spacing(24.);
+        assert_eq!(style.look().rule_offset_pt(), 13.);
+        assert!(style.encode().starts_with("rule_offset=13.0;"));
+        let child = style.for_new_page();
+        assert_eq!(child.look().rule_offset_pt(), 0.);
+        assert!(!child.encode().contains("rule_offset"));
+        style.set_spacing(6.);
+        assert_eq!(style.look().rule_offset_pt(), 1.);
+        assert_eq!(PageStyle::decode(&style.encode()), style);
+
+        let mut exact = PageStyle::decode("spacing=33.12;rule_offset=24");
+        exact.set_spacing(24.);
+        assert!(exact.encode().starts_with("spacing=24;rule_offset=0;"));
+        assert_eq!(PageStyle::decode(&exact.encode()), exact);
     }
 
     #[test]

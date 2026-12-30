@@ -1603,7 +1603,6 @@ mod admission_tests {
         show(&mut port, 1, right, 1);
         let selected = circle(&port, 1);
         assert_eq!(selected.bounds.x1, PAGE_WIDTH_PT as f32);
-        assert_eq!(selected.copy_offset(), (-12., 12.));
         drag(&mut port, 1, selected, [(2980., 333.), (25., 1.)]);
         let left = limits.bound(0., 0., 0.);
         show(&mut port, 2, left, 1);

@@ -330,3 +330,53 @@ fn writing_start_frames_both_pdf_modes_and_extends_for_marks_on_either_side() {
         }
     }
 }
+
+#[test]
+fn wide_handwriting_uses_one_scale_per_logical_page() {
+    use nightink::export_layout::ExportWarning;
+
+    for (direction, x) in [("ltr", 10.), ("rtl", 2342.)] {
+        let style = PageStyle::decode(&format!("dir={direction};spacing=33.12"));
+        let items: Vec<_> = (1..=40).map(|i| {
+            let y = i as f32 * 33.12;
+            ink(i, false, vec![sample(x, y, 0.5), sample(x + 720., y, 0.5)])
+        }).collect();
+        let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 7, style: &style, items: &items }]).unwrap();
+        let output = plan(&doc, ExportMode::A4).unwrap();
+        let sheets: Vec<_> = output.sheets().collect();
+        assert_eq!(sheets.len(), 2);
+        let first = sheets[0];
+        assert!((0.8..0.82).contains(&first.scale));
+        assert_eq!(first.end_y_pt, 841.89 / first.scale);
+        assert_eq!(output.warnings().len(), sheets.len());
+        for (s, warning) in sheets.iter().zip(output.warnings()) {
+            assert_eq!(s.scale, first.scale);
+            assert_eq!(s.source_left_pt, first.source_left_pt);
+            assert_eq!(s.source_right_pt, first.source_right_pt);
+            assert!((s.source_right_pt - s.source_left_pt - 595.28 / s.scale).abs() < 1e-9);
+            assert_eq!(*warning, ExportWarning::ScaledSheet { page_id: 7, sheet_number: s.sheet_number, scale: s.scale });
+        }
+        let pdf = encode_pdf(&output).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/Count 2 "));
+        let long = output.replan(ExportMode::Continuous).unwrap();
+        assert_eq!(long.sheets().len(), 1);
+        assert_eq!(long.sheets().next().unwrap().scale, 1.);
+    }
+}
+
+#[test]
+fn a4_isolates_only_the_outlier_and_respects_breaks_and_groups() {
+    let style = PageStyle::decode("breaks=100,350;keep=3+4");
+    let items = [(1, 50.), (2, 200.), (3, 300.), (4, 400.), (5, 500.), (6, 600.), (7, 700.)]
+        .map(|(id, y)| ink(id, false, vec![sample(10., y, 0.5), sample(if id == 5 { 3000. } else { 730. }, y, 0.5)]));
+    let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 7, style: &style, items: &items }]).unwrap();
+    let output = plan(&doc, ExportMode::A4).unwrap();
+    let sheets: Vec<_> = output.sheets().collect();
+    assert_eq!(sheets.len(), 4);
+    assert_eq!(sheets[0].end_y_pt, 100.);
+    assert!(sheets[1].end_y_pt > 400. && sheets[1].end_y_pt < 500.);
+    assert!(sheets[2].scale < 0.4 && sheets[2].end_y_pt < 600.);
+    assert!((0.8..0.82).contains(&sheets[0].scale));
+    for i in [1, 3] { assert_eq!(sheets[i].scale, sheets[0].scale); }
+    assert!(encode_pdf(&output).is_ok());
+}

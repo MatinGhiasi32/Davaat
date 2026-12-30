@@ -294,19 +294,20 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
             (0..w as usize).filter(|&x| on_rule(view.scroll_x_pt(), x)).collect()
         } else { Vec::new() };
         let origin = RowOrigin::new(view);
+        let offset = self.paper.rule_offset_pt();
         for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + y;
             let ruled = self.paper.lines != Lines::Blank && if SCREEN {
-                on_rule(origin.phase / scale, origin.row + y)
+                on_rule(origin.phase / scale - offset, origin.row + y)
             } else {
-                on_rule(view.scroll_y_pt(), y)
+                on_rule(view.scroll_y_pt() - offset, y)
             };
             let line_color = if ruled { rule } else { paper };
             let pixels = row.as_chunks_mut::<4>().0;
             pixels.fill(line_color);
             for margin in &margins { pixels[margin.clone()].fill(margin_color); }
             if let Some(check) = &check {
-                check.paint(pixels, origin.phase + (origin.row + y) as f64 + 0.5);
+                check.paint(pixels, origin.phase - offset * scale + (origin.row + y) as f64 + 0.5);
             }
             for &x in &columns { pixels[x] = rule; }
             if SCREEN && rows.contains(y) { dash_row(row); }

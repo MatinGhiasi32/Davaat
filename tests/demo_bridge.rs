@@ -176,7 +176,7 @@ fn actual_ink_autosave_undo_redo_and_reopen_use_the_original_editor() {
     let (mut bridge, owner, opened) = start(&path);
     assert!(opened.created);
     let first = frame(&mut bridge, 0.0, 0);
-    assert_eq!(bridge.frame().unwrap().paper.paper, nightink::defaults::PAGE);
+    assert_eq!(bridge.frame().unwrap().paper.paper, [32, 31, 30]);
     let key = reserve(&mut bridge, first, 1);
     let whole = lift(&mut bridge, key, 18.5);
     assert_eq!(count(&path, "item"), 0);
@@ -1495,10 +1495,13 @@ fn page_edit_needs_settled_paint_and_admits_the_result_before_writing() {
     assert_eq!(b.try_page_edit(erase(), 607, |_| true), Err(TryError::Stale));
     frame(&mut b, 0., 608);
     let id = b.frame().unwrap().ink[0].id();
-    let k = b.try_page_edit(PageEdit::Duplicate { ids: vec![id], dx: 2., dy: 3. }, 609, |f| f.ink.len() == 2).unwrap();
+    let copy = b.try_page_edit(PageEdit::Remember { ids: vec![id] }, 608, |_| unreachable!()).unwrap();
+    assert!(matches!(next(&mut b), Update::History(reply, Ok(false)) if reply == copy));
+    frame(&mut b, 0., 609);
+    let k = b.try_page_edit(PageEdit::Paste { dx: 2., dy: 3. }, 609, |f| f.ink.len() == 2).unwrap();
     assert!(matches!(next(&mut b), Update::History(reply, Ok(true)) if reply == k));
     assert_eq!(status(&mut b, 610).history, Some(HistoryReceipt { key: k, phase: SavePhase::Durable }));
-    let ids = b.take_duplicate_ids();
+    let ids = b.take_page_edit_result().ids;
     frame(&mut b, 0., 611);
     assert_eq!(ids, [b.frame().unwrap().ink[1].id()]);
     clean_close(b, owner, 612);

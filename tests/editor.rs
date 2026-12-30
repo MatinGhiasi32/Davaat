@@ -91,9 +91,12 @@ fn lasso_edits_are_atomic_undoable_and_leave_other_ink_byte_identical() {
     let resize = selected.drag(&[(r.x1, r.y1), (r.x1 + 10., r.y1 + 5.)], 1.).unwrap();
     for (n, edit) in [color, PageEdit::Transform { ids: ids.clone(), by },
         PageEdit::Transform { ids: ids.clone(), by: resize },
-        PageEdit::Duplicate { ids: ids.clone(), dx: 12., dy: 12. }, PageEdit::Delete { ids }].into_iter().enumerate()
+        PageEdit::Paste { dx: 12., dy: 12. }, PageEdit::Delete { ids: ids.clone() }].into_iter().enumerate()
     {
         let now = 10 + n as i64 * 10;
+        if matches!(edit, PageEdit::Paste { .. }) {
+            e.page_edit(PageEdit::Remember { ids: ids.clone() }, now, |_| unreachable!()).unwrap();
+        }
         let old = snapshot(&e);
         assert!(e.page_edit(edit, now, |_| true).unwrap().0);
         let new = snapshot(&e);
@@ -1939,14 +1942,15 @@ fn erasing_right_after_a_paper_change_saves_both() {
 }
 
 #[test]
-fn selection_edits_preserve_ids_and_duplicate_in_original_stacking_order() {
+fn selection_edits_preserve_ids_and_paste_in_original_stacking_order() {
     use nightink::page_edit::PageEdit::*;
     let t = Temp::new();
     let mut e = Editor::open(&t.path(), 0).unwrap();
     let a = stroke(&mut e, 10., 1);
     let b = stroke(&mut e, 50., 2);
-    let (_, ids) = e.page_edit(Duplicate { ids: vec![b, a], dx: 4., dy: 5. }, 3, |_| true).unwrap();
-    assert_eq!(e.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [a, b, ids[1], ids[0]]);
+    assert!(!e.page_edit(Remember { ids: vec![b, a] }, 3, |_| unreachable!()).unwrap().0);
+    let (_, ids) = e.page_edit(Paste { dx: 4., dy: 5. }, 3, |_| true).unwrap();
+    assert_eq!(e.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [a, b, ids[0], ids[1]]);
     assert_eq!(e.ink()[2].stroke.samples[0].x, 14.);
     e.page_edit(Transform { ids: ids.clone(), by: nightink::model::Xform::shift(2., 1.) }, 4, |_| true).unwrap();
     e.page_edit(Recolor { ids: ids.clone(), color: [3, 5, 7] }, 5, |_| true).unwrap();
@@ -2000,7 +2004,7 @@ fn rejected_selection_preview_keeps_the_cut_and_does_not_consume_ids_or_z() {
     assert!(!e.page_edit(Cut { ids: vec![a] }, 4, |_| unreachable!()).unwrap().0);
     assert_eq!(e.page_edit(Remember { ids: vec![b, b] }, 5, |_| unreachable!()), Err(EditError::InvalidInk));
     let mut proposed = None;
-    let refused = e.page_edit(Duplicate { ids: vec![b], dx: 4., dy: 400. }, 6, |preview| {
+    let refused = e.page_edit(Paste { dx: 4., dy: 400. }, 6, |preview| {
         assert_eq!(preview.items.len(), 3);
         assert!(preview.items.contains_key(&a) && preview.items.contains_key(&b));
         let copy = preview.items.values().find(|i| i.z == 3).unwrap();

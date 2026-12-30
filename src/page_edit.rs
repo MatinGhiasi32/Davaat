@@ -17,7 +17,6 @@ pub enum PageEdit {
     Delete { ids: Vec<Id> },
     Transform { ids: Vec<Id>, by: Xform },
     Recolor { ids: Vec<Id>, color: [u8; 3] },
-    Duplicate { ids: Vec<Id>, dx: f32, dy: f32 },
 }
 
 // Every segment and its radius fit inside this box. Index nearby ink once so
@@ -92,15 +91,15 @@ impl PageEdit {
             Self::Paste { .. } => {
                 if clipboard.is_empty() { return Err(EditError::InvalidInk); }
                 if clipboard.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
-                selected.extend(clipboard.iter().enumerate());
+                selected.extend(clipboard);
                 &[] // The original IDs need not exist on the destination page.
             }
             Self::Remember { ids } | Self::Cut { ids } | Self::Delete { ids }
-                | Self::Transform { ids, .. } | Self::Recolor { ids, .. } | Self::Duplicate { ids, .. } => ids,
+                | Self::Transform { ids, .. } | Self::Recolor { ids, .. } => ids,
         };
         if ids.len() > limit { return Err(EditError::QueueFull); }
         selected.try_reserve_exact(ids.len()).map_err(|_| EditError::QueueFull)?;
-        for (index, id) in ids.iter().enumerate() {
+        for id in ids {
             let item = page.items.get(id).ok_or(EditError::InvalidInk)?;
             match &item.body {
                 Body::Ink(_) => {}
@@ -111,23 +110,23 @@ impl PageEdit {
                 }
                 _ => return Err(EditError::InvalidInk),
             }
-            selected.push((index, item));
+            selected.push(item);
         }
-        selected.sort_by_key(|(_, i)| (i.z, i.id));
-        if selected.windows(2).any(|p| p[0].1.id == p[1].1.id) { return Err(EditError::InvalidInk); }
-        if matches!(self, Self::Remember { .. } | Self::Cut { .. } | Self::Duplicate { .. }) {
+        selected.sort_by_key(|i| (i.z, i.id));
+        if selected.windows(2).any(|p| p[0].id == p[1].id) { return Err(EditError::InvalidInk); }
+        if matches!(self, Self::Remember { .. } | Self::Cut { .. }) {
             if selected.is_empty() { return Err(EditError::InvalidInk); }
             remembered.try_reserve_exact(ids.len()).map_err(|_| EditError::QueueFull)?;
-            remembered.extend(selected.iter().map(|(_, item)| Arc::clone(item)));
+            remembered.extend(selected.into_iter().cloned());
+            return Ok((vec![], copies, remembered));
         }
-        if matches!(self, Self::Remember { .. } | Self::Cut { .. }) { return Ok((vec![], copies, remembered)); }
         let mut z = 0;
-        if matches!(self, Self::Duplicate { .. } | Self::Paste { .. }) {
-            copies.resize(selected.len(), 0);
+        if matches!(self, Self::Paste { .. }) {
+            copies.reserve_exact(selected.len());
             z = page.stacking_base();
         }
         let mut edit = Vec::with_capacity(selected.len());
-        for (index, item) in selected {
+        for item in selected {
             let after = match self {
                 Self::Delete { .. } => { edit.push(page.change(item.id, None)); continue; }
                 Self::Transform { by, .. } => item.transformed(by),
@@ -137,12 +136,12 @@ impl PageEdit {
                     if let Body::Ink(s) = &mut out.body { s.color = color; }
                     out
                 }
-                Self::Duplicate { dx, dy, .. } | Self::Paste { dx, dy } => {
+                Self::Paste { dx, dy } => {
                     z = z.checked_add(1).ok_or(EditError::ZOrderExhausted)?;
                     let mut out = item.transformed(Xform::shift(dx, dy));
                     out.z = z;
                     out.id = new_id();
-                    copies[index] = out.id;
+                    copies.push(out.id);
                     out
                 }
                 Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::Room(_) => unreachable!(),

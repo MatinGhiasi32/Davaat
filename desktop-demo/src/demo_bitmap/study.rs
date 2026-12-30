@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct Study {
     divider: f64,
     spacing: f64,
+    offset: f64,
     pub(crate) right: bool,
     pub(crate) keywords_right: Option<bool>,
     opened: std::collections::BTreeSet<i32>,
@@ -16,6 +17,7 @@ impl Study {
         Some(Self {
             divider: guides.divider_x_pt?,
             spacing: guides.spacing_pt?,
+            offset: paper.rule_offset_pt(),
             // Start with the prompt visible, including the narrow Keywords column.
             right: !paper.start.right(),
             keywords_right: (paper.lines == Lines::Keywords).then_some(paper.start.right()),
@@ -35,7 +37,7 @@ impl Study {
         if !self.opened.remove(&line) { self.opened.insert(line); }
     }
 
-    fn row(&self, pt: f64) -> i32 { (pt / self.spacing).floor() as i32 }
+    fn row(&self, pt: f64) -> i32 { ((pt - self.offset) / self.spacing).floor() as i32 }
 
     // Pixel centres and half-open bands, including the partial line above zero.
     pub(crate) fn line(&self, view: Viewport, y: f64) -> i32 {
@@ -49,7 +51,7 @@ impl Study {
         let right = f64::from(x) >= self.divider;
         let visible = right != self.right || if f64::from(r.h()) > 2. * self.spacing {
             let first = self.row(f64::from(r.y0));
-            let end = (f64::from(r.y1) / self.spacing).ceil() as i32;
+            let end = ((f64::from(r.y1) - self.offset) / self.spacing).ceil() as i32;
             self.opened.range(first..end).next().is_some()
         } else { self.opened.contains(&self.row(y.into())) };
         visible.then_some(right)
@@ -167,6 +169,17 @@ mod tests {
                 assert_eq!(pixel(&r, 50, 3), bgrx(ROOM_GROUND));
             }
         }
+    }
+
+    #[test]
+    fn shifted_study_rows_include_the_partial_row_above_the_first_line() {
+        let mut study = Study::new(Look { lines: Lines::Columns, spacing: 24., rule_offset: 13., ..Look::default() }).unwrap();
+        let view = Viewport::new(1., 0.).unwrap();
+        assert_eq!(study.line(view, 12.), -1);
+        assert_eq!(study.line(view, 13.), 0);
+        study.toggle(1);
+        assert_eq!(study.visible_side(Rect::new((400., -20.), (410., 37.))), None);
+        assert_eq!(study.visible_side(Rect::new((400., -20.), (410., 38.))), Some(true));
     }
 
     #[test]

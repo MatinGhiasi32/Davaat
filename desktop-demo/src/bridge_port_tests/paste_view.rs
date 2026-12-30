@@ -94,10 +94,10 @@ fn stage(life: &mut Life<BridgePort>, copy: bool) -> Rect {
     let selection = life.selection.as_ref().unwrap();
     assert_eq!(selection.ids.len(), 2);
     let bounds = selection.bounds;
-    life.selection_action(if copy { SelectionAction::Copy(SEQUENCE) } else { SelectionAction::Cut(SEQUENCE) });
+    life.selection_action(if copy { SelectionAction::Remember(SEQUENCE) } else { SelectionAction::Cut(SEQUENCE) });
     present(life);
     assert!(life.paste_internal(SEQUENCE));
-    assert_eq!(life.viewport(), view, "staging or Duplicate must not move the view");
+    assert_eq!(life.viewport(), view, "staging must not move the view");
     bounds
 }
 
@@ -123,7 +123,7 @@ fn sparse(source_right: bool, dest_right: bool, copy: bool) {
     let top = life.viewport();
     assert_eq!(top.scroll_x_pt(), if dest_right { 2847. } else { 0. });
     let by = paste(&mut life, bounds);
-    assert_eq!(count(&t.path(), src), if copy { 4 } else { 0 });
+    assert_eq!(count(&t.path(), src), if copy { 2 } else { 0 });
     assert_eq!(count(&t.path(), dst), 2);
     let mut expected = marks.clone();
     for mark in &mut expected {

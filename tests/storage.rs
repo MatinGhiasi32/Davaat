@@ -2879,11 +2879,11 @@ fn what_a_newer_version_wrote_in_a_page_survives() {
     let (first, e3) = l.create(Kind::Page, Some(empty), "first", 0);
     e.extend(e3);
     let reopened = run(e);
-    assert_eq!(reopened.nodes[&after].style.look().paper, [0; 3]);
-    assert_eq!(reopened.nodes[&first].style.look().paper, [0; 3]);
+    assert_eq!(reopened.nodes[&after].style.look().paper, [32, 31, 30]);
+    assert_eq!(reopened.nodes[&first].style.look().paper, [32, 31, 30]);
     assert_eq!(style()[0], grid.replace("lines=grid", "lines=ruled"));
     assert_eq!(setting(), newer);
-    let known = "paper=000000;lines=ruled;spacing=12mm;line=133B57;margin=left;margin_color=910000";
+    let known = "paper=201F1E;lines=ruled;spacing=12mm;line=133B57;margin=left;margin_color=910000";
     assert_eq!(style()[1..], [known.to_string(), known.replace("lines=ruled", "lines=grid;lines=dots")]);
 }
 

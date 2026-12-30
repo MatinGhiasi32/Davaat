@@ -252,6 +252,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn screen_and_png_shift_only_the_horizontal_guide_origin() {
+        let mut screen = Renderer::default();
+        for lines in [Lines::Ruled, Lines::Grid, Lines::Dotted, Lines::Checklist, Lines::Keywords, Lines::Columns] {
+            let mut style = PageStyle::decode("spacing=24;rule_offset=13");
+            style.set_lines(lines);
+            screen.paper = *style.look();
+            let plan = snapshot(&[dot(1, 100., 100., [255; 3], false)], &style);
+            let long = plan.replan(ExportMode::Continuous).unwrap();
+            let page = long.picture_sheet().unwrap();
+            let grid = Grid::new(plan.picture_area().unwrap(), Size { width: 48, height: 48, scale: 1. }).unwrap();
+            let rows = draw_rows(&grid, &page, 0..48);
+            screen.render(48, 48, grid.view, &[], None).unwrap();
+            assert_eq!(screen.front().unwrap().bytes(), rows);
+            let pixel = |x: usize, y: usize| rows.as_chunks::<4>().0[y * 48 + x];
+            if lines == Lines::Dotted {
+                assert_eq!(pixel(24, 13), bgrx(crate::defaults::SCREEN_DOT));
+                assert_eq!(pixel(24, 24), bgrx(screen.paper.paper));
+            } else {
+                assert_eq!(pixel(5, 13), bgrx(SCREEN_RULE));
+                assert_eq!(pixel(5, 24), bgrx(screen.paper.paper));
+            }
+            if lines == Lines::Grid { assert_eq!(pixel(24, 5), bgrx(SCREEN_RULE)); }
+            if lines == Lines::Checklist { assert_eq!(pixel(18, 31), bgrx(crate::defaults::SCREEN_CHECK)); }
+        }
+    }
+
     // A synthetic top-down 18×18 picture. Exactly one source row or column
     // is coloured, so skipping a single texel at a seam cannot go unnoticed.
     fn stripe_picture(x: f32, y: f32, column: bool) -> PlacedImage {

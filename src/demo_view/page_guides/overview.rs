@@ -245,7 +245,8 @@ mod tests {
         let mut dib = vec![0u8; 44];
         dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
         page.pictures.insert(2, crate::image_asset::parse_dib(&dib).unwrap().into());
-        page.load(vec![Item::image(2, 2, 2, Rect::new((-7800., 970000.), (-7760., 970100.)))]);
+        // Keep the picture inside A4 width so it tests the unscaled sheet limit.
+        page.load(vec![Item::image(2, 2, 2, Rect::new((20., 970000.), (60., 970100.)))]);
         let ticket = complete(&page, style.clone());
         let map = ticket.overview().unwrap().unwrap();
         assert!(map.truncated());

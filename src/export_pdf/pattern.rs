@@ -12,10 +12,10 @@ pub(super) fn tile(out: &mut Buffer, offsets: &mut Vec<usize>, s: &SheetLayout, 
     let scale = s.scale;
     let (x_step, x, y, mark) = if look.lines == Lines::Dotted {
         // A zero-length segment with round caps paints a disk (PDF 1.4 §4.3.2).
-        let (x, y) = xy(s, 0., 0.);
+        let (x, y) = xy(s, 0., look.rule_offset_pt());
         (step, x.rem_euclid(step * scale), y, format!("1 J {} w 0 0 m 0 0 l S", 2. * DOT_RADIUS_PT))
     } else {
-        let (x, y) = xy(s, look.check_center_x(), -CHECK_GAP_PT - CHECK_SIZE_PT / 2.);
+        let (x, y) = xy(s, look.check_center_x(), look.rule_offset_pt() - CHECK_GAP_PT - CHECK_SIZE_PT / 2.);
         let side = CHECK_SIZE_PT - f64::from(RULE_WIDTH_PT);
         let a = -side / 2.;
         (CHECK_SIZE_PT + 2., x, y, format!("{RULE_WIDTH_PT} w {a} {a} {side} {side} re S"))
@@ -84,6 +84,21 @@ mod tests {
         assert_eq!(bodies[0].matches(" re f").count(), 2);
         assert!(bodies[1].contains("1 J 1.8 w 0 0 m 0 0 l S"));
         assert!(bodies[2].find("/Paper scn").unwrap() < bodies[2].find(" m\n").unwrap());
+    }
+
+    #[test]
+    fn shifted_guides_follow_the_written_origin_across_a_cut() {
+        let items = [dot(175., 2900.)];
+        let (_, ruled) = pdf("ruled;rule_offset=13", &items, ExportMode::A4);
+        for (page, y) in ruled.iter().zip([13., 9.]) {
+            assert!(page.contains(&format!("0.000000000 {:.9} 595.280000000 0.750000000 re f", 841.89 - y - 0.375)));
+        }
+        let (dots, _) = pdf("dotted;rule_offset=13", &items, ExportMode::A4);
+        for y in ["12.890000000", "16.890000000"] {
+            assert!(dots.contains(&format!("19.280000000 {y}]")));
+        }
+        let (checks, _) = pdf("checklist;rule_offset=13", &[], ExportMode::Continuous);
+        assert!(checks.contains("576.530000000 0.390000000]"));
     }
 
     #[test]

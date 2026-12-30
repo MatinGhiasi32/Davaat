@@ -30,6 +30,7 @@ pub const PENS: [PenDef; 9] = [
 ];
 
 pub const PAGE: [u8; 3] = crate::ink_display::CURRENT.canvas();
+pub const NEW_PAGE_PAPER: [u8; 3] = rgb(0x201F1E);
 pub const RULE: [u8; 3] = rgb(0x133B57);
 pub const MARGIN: [u8; 3] = rgb(0x910000);
 

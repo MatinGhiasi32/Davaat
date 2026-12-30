@@ -335,7 +335,7 @@ fn xy(sheet: &SheetLayout, x: f64, y: f64) -> (f64, f64) {
 }
 
 // Cover the entire sheet with its page's paper, without the dashed end-guide overlay.
-// Keep the ruling aligned with written y=0 after an early cut.
+// Keep the ruling aligned with its written origin after an early cut.
 fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
     color(out, look.paper)?;
     rect(out, 0.0, 0.0, s.width_pt, s.height_pt)?;
@@ -350,7 +350,8 @@ fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
     let half = f64::from(RULE_WIDTH_PT) * 0.5;
     let width = (s.source_right_pt - left) * s.scale;
     color(out, SCREEN_RULE)?;
-    let mut y = ((top - half) / spacing).ceil() * spacing;
+    let offset = look.rule_offset_pt();
+    let mut y = offset + ((top - half - offset) / spacing).ceil() * spacing;
     while y - half < bottom {
         let y0 = (y - half).max(top);
         let y1 = (y + half).min(bottom);

@@ -136,7 +136,7 @@ fn half_screen_real_selection_commands_and_undo_after_delete() {
         tag = fresh;
         match expected {
             Act::CopyInk => {
-                assert_eq!(ink.len(), 2);
+                assert_eq!(ink, original);
                 assert!(selected && life.paste_internal(tick));
             }
             Act::CutInk => {
@@ -146,10 +146,13 @@ fn half_screen_real_selection_commands_and_undo_after_delete() {
                 assert!(selected && life.paste_internal(tick));
             }
             Act::DeleteInk => {
-                assert_eq!(ink, original); // only the selected copy was removed
+                assert!(ink.is_empty());
                 assert!(!selected && after == plain);
                 assert!(life.history(History::Undo));
                 assert_eq!(present(&mut life).1, previous);
+                // Copy and staged Cut must not sit between Delete and the original stroke.
+                assert!(life.history(History::Undo));
+                assert!(present(&mut life).1.is_empty());
             }
             _ => unreachable!(),
         }

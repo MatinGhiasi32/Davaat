@@ -771,7 +771,6 @@ impl Editor {
             self.commit_ink(ops, vec![])?;
             self.apply_changes(&edit);
         }
-        if !remembered.is_empty() { self.clipboard = remembered; self.cut_source = None; }
         self.remaining_ids -= used;
         for _ in 0..used { self.library.item_id(); }
         if pasting { self.cut_source = None; }
@@ -1528,7 +1527,10 @@ mod tests {
                         let action = if op == 6 {
                             editor.page_edit(Cut { ids: vec![id] }, now, |_| unreachable!()).unwrap();
                             Paste { dx: 3., dy: 20. }
-                        } else { Duplicate { ids: vec![id], dx: 4., dy: 32. } };
+                        } else {
+                            editor.page_edit(Remember { ids: vec![id] }, now, |_| unreachable!()).unwrap();
+                            Paste { dx: 4., dy: 32. }
+                        };
                         let (_, copies) = editor.page_edit(action, now, |_| true).unwrap();
                         assert_eq!(editor.loaded_current_page().unwrap().items[&copies[0]].z, z);
                     }

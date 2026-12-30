@@ -85,7 +85,7 @@ impl Chrome {
                 self.add(button, "Test yourself", Role::Button, Some(Act::Study(study::Command::Start)));
             }
         } else if bottom >= col.y + m.px(358) {
-            for (y, label) in [(318, "New pages keep the ruling"), (338, "on black paper.")] {
+            for (y, label) in [(318, "New pages keep the ruling"), (338, "on dark gray paper.")] {
                 self.add(tile(8, 224, col.y + m.px(y), m.px(20)), label, Role::Info, None);
             }
         }

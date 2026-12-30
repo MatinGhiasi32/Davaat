@@ -239,7 +239,7 @@ impl Act {
     ) {
         use crate::demo_lifecycle::SelectionAction;
         life.selection_action(match self {
-            Act::CopyInk => SelectionAction::Copy(sequence()),
+            Act::CopyInk => SelectionAction::Remember(sequence()),
             Act::CutInk => SelectionAction::Cut(sequence()),
             Act::DeleteInk => SelectionAction::Delete,
             _ => unreachable!("not a selection command"),

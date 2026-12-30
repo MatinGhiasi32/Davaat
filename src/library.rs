@@ -153,7 +153,7 @@ impl Library {
     fn creation_style(&self, kind: Kind, like: Option<&Node>) -> PageStyle {
         let mut style = like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page());
         if kind == Kind::Page {
-            style.set_paper(crate::defaults::PAGE);
+            style.set_paper(crate::defaults::NEW_PAGE_PAPER);
         }
         style
     }
@@ -1183,7 +1183,7 @@ mod tests {
         assert_eq!(names(&l, s), "bcd");
     }
     #[test]
-    fn new_blank_pages_store_black_even_from_white_templates_and_settings() {
+    fn new_blank_pages_store_dark_gray_even_from_white_templates_and_settings() {
         let (mut l, _, section) = setup();
         let parent = page(&l, "d");
         let white = PageStyle::decode("paper=FFFFFF;lines=dotted;spacing=24;future=x");
@@ -1200,8 +1200,8 @@ mod tests {
             let plan = l.plan(action, Some(parent), true).unwrap();
             l.apply(&plan.edit);
             let style = &l.nodes[&plan.receipt.created.unwrap()].style;
-            assert_eq!(style.look().paper, [0; 3]);
-            assert_eq!(style.encode().split(';').filter(|p| p.starts_with("paper=")).collect::<Vec<_>>(), ["paper=000000"]);
+            assert_eq!(style.look().paper, [32, 31, 30]);
+            assert_eq!(style.encode().split(';').filter(|p| p.starts_with("paper=")).collect::<Vec<_>>(), ["paper=201F1E"]);
             assert_eq!((style.look().lines, style.look().spacing), (Lines::Dotted, 24.));
         }
         assert_eq!(l.nodes[&parent].style, white);

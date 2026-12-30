@@ -1108,8 +1108,7 @@ impl Bridge {
         self.send_history(Direction::PageEdit, now, Some(Payload::PageEdit(edit, admit)))
     }
 
-    /// In input order, after the matching durable history receipt and before another edit.
-    pub fn take_duplicate_ids(&mut self) -> Vec<Id> { self.take_page_edit_result().ids }
+    /// Read the result after the matching reply and before another edit.
     pub fn take_page_edit_result(&mut self) -> PageEditResult { std::mem::take(&mut self.page_edit_result) }
 
     fn send_history(&mut self, direction: Direction, now: i64, payload: Option<Payload>) -> Result<HistoryKey, TryError> {
