@@ -430,6 +430,37 @@ fn external_picture_fits_the_visible_sheet_or_visible_page_and_exports_after_reo
 }
 
 #[test]
+fn return_keeps_the_saved_edge_across_a_writing_side_switch_undo_and_redo() {
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut nav = Navigation::default();
+    let mut browser = Browser::default();
+    let limits = Limits::new(96, 96, 1.);
+    // Away from either edge, clamping cannot hide a full-width error.
+    let here = limits.bound(2., 810., 4250.);
+    assert!(life.set_viewport(here));
+    nav.applied(limits, start(&mut life));
+    for (action, right) in [(History::SwitchStart(72), true), (History::Undo, false), (History::Redo, true)] {
+        let top = limits.for_start(nav.start).page_jump(here, Jump::Top, None, nav.start);
+        nav.set_jump(top, here, limits.normal);
+        assert!(life.set_viewport(top));
+        browser.previous_view = nav.settled(top);
+        show(&mut life);
+        assert!(life.history(action));
+        settle(&mut life);
+        let side = start(&mut life);
+        assert_eq!(side.right(), right);
+        let moved = nav.reflow(limits, top, top.scale(), side);
+        assert!(life.set_viewport(moved));
+        assert!(nav.applied(limits, side).is_some());
+        let restored = limits.for_start(side).return_view(browser.previous_view.unwrap());
+        assert_eq!(restored, here);
+        assert!(life.set_viewport(restored));
+    }
+    quit(life, owner);
+}
+
+#[test]
 fn switches_see_offscreen_ink_at_both_paper_ends_and_keep_the_same_height() {
     use nightink::editor::{CloseOutcome, Editor};
     use nightink::ink::Sample;

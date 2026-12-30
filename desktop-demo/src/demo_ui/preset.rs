@@ -5,7 +5,6 @@ mod sample;
 use super::painter::Rgb;
 use super::{Act, Box2, CellPaint, Chrome, Form, FormKind, Intent, Nav, Role};
 pub(super) use draw::{Face, Stamp};
-use nightink::defaults::PAGE;
 use nightink::demo_presets::{PenPalette, MAX_PRESETS, MAX_WIDTH_MM, MIN_WIDTH_MM};
 use nightink::model::{hex, Pen, PenKind, HIGHLIGHT_ALPHA};
 pub(super) use sample::Preview;
@@ -67,9 +66,15 @@ pub(crate) enum Edit {
     Kind(PenKind),
     Select(usize),
     Add,
+    AddWhite,
     Remove,
     Move(usize),
 }
+fn white_slot(palette: &PenPalette) -> Option<usize> {
+    let white = |p: &Pen| p.kind == PenKind::Pen && p.color == [255; 3];
+    if white(palette.active_pen()) { Some(palette.selected()) } else { palette.presets().iter().position(white) }
+}
+
 impl Edit {
     pub(crate) fn apply(self, form: &mut Form) {
         let FormKind::Pen(draft) = &mut form.kind else { return };
@@ -114,6 +119,10 @@ impl Edit {
                 pens.insert(i + 1, pens[i].clone());
                 i += 1;
             }
+            Self::AddWhite if pens.len() < MAX_PRESETS && white_slot(draft).is_none() => {
+                pens.insert(i + 1, Pen { kind: PenKind::Pen, color: [255; 3], width_mm: pens[i].width_mm });
+                i += 1;
+            }
             Self::Remove if pens.len() > 1 => {
                 pens.remove(i);
                 i = i.min(pens.len() - 1);
@@ -143,14 +152,14 @@ impl Edit {
 
 /// Compute the sample and its UI rim once. The existing marker rim uses the
 /// unblended color; only the sample itself includes the blank paper beneath it.
-pub(super) fn sample_ink(pen: &Pen) -> (Rgb, bool) {
+pub(super) fn sample_ink(pen: &Pen, paper: Rgb) -> (Rgb, bool) {
     let color = pen.color;
-    let rim = super::shapes::dim(color);
+    let rim = super::shapes::low_contrast(color, paper);
     if pen.kind == PenKind::Pen {
         return (color, rim);
     }
     let a = (HIGHLIGHT_ALPHA * 100.0).round() as u16;
-    let mixed = std::array::from_fn(|k| ((u16::from(color[k]) * a + u16::from(PAGE[k]) * (100 - a) + 50) / 100) as u8);
+    let mixed = std::array::from_fn(|k| ((u16::from(color[k]) * a + u16::from(paper[k]) * (100 - a) + 50) / 100) as u8);
     (mixed, rim)
 }
 
@@ -159,6 +168,7 @@ pub(super) fn sample_ink(pen: &Pen) -> (Rgb, bool) {
 struct Column<'a> {
     out: &'a mut Chrome,
     draft: &'a PenPalette,
+    paper: Rgb,
     state: &'a State,
 }
 impl Column<'_> {
@@ -200,7 +210,7 @@ impl Column<'_> {
         let pen = self.draft.active_pen();
         let values = if pen.kind == PenKind::Pen { [0.25, 0.35, 0.5, 0.7, 1.] } else { [2., 3., 4., 6., 8.] };
         for (i, width_mm) in values.into_iter().enumerate() {
-            let ink = Stroke::new(&Pen { width_mm, ..*pen });
+            let ink = Stroke::new(&Pen { width_mm, ..*pen }, self.paper);
             self.add(
                 10 + 44 * i as i32,
                 y,
@@ -319,7 +329,7 @@ impl<'a> super::Panel<'a> {
 }
 
 impl Chrome {
-    pub(super) fn pen_column(&mut self, form: &Form) {
+    pub(super) fn pen_column(&mut self, form: &Form, paper: Rgb) {
         let FormKind::Pen(draft) = &form.kind else { return };
         self.targets.form = Some(form.target());
         self.targets.preset = form.preset_id;
@@ -337,7 +347,7 @@ impl Chrome {
         if self.geometry.panel.w == 0 {
             return;
         }
-        Column { out: self, draft, state: &form.column }.layout(visible < draft.presets().len());
+        Column { out: self, draft, paper, state: &form.column }.layout(visible < draft.presets().len());
     }
 }
 
@@ -350,7 +360,9 @@ impl Column<'_> {
         if m.px(h.saturating_add(1)) <= g.panel.h {
             h = h.saturating_add(1);
         }
-        let extra = if other_pens { 48 } else { 0 };
+        // Dark paper: white ink contrasts more strongly than black.
+        let white = super::shapes::luminance(self.paper) < (0.05_f32 * 1.05).sqrt();
+        let extra = 48 * (i32::from(other_pens) + i32::from(white));
         let full = h >= 600 + extra;
         let low = h < 250;
         let header = if full {
@@ -372,24 +384,32 @@ impl Column<'_> {
             self.add(x, header, w, 44, label, face, None).action = Some(act);
         }
         let pen = self.draft.active_pen();
+        let ink = Stroke::new(pen, self.paper);
+        let faint = ink.color.iter().zip(self.paper).all(|(&c, p)| c.abs_diff(p) <= 32);
         if full {
             if self.state.hint {
                 self.add(0, 62, 240, 18, "Done or Cancel first", Face::Hint, None);
+            } else if faint {
+                self.add(0, 62, 240, 18, "Ink may blend into paper", Face::Hint, None);
             }
             let sample = (h - 524 - extra).min(112);
-            self.add(0, 80, 240, sample, "", Face::Sample(Stroke::new(pen)), None);
+            self.add(0, 80, 240, sample, "", Face::Sample(ink), None);
             let end = 80 + sample;
             self.width(end + 12);
             self.quick(end + 60);
             self.colours(end + 116, 200);
             self.kind(end + 334, 56);
             self.order(end + 396, true);
-            if other_pens {
-                self.others(end + 448);
-            }
+            if white { self.white(end + 448, false); }
+            if other_pens { self.others(end + 448 + if white { 48 } else { 0 }, false); }
             return;
         }
-        let start = if low { 48 } else { 60 };
+        let mut start = if low { 48 } else { 60 };
+        // Reserve stable space while adjusting a colour, including with repeated taps.
+        if h - start >= 64 && (self.state.part != Part::Tools || h - start >= 156) {
+            if faint { self.add(0, start, 240, 18, "Ink may blend into paper", Face::Hint, None); }
+            start += 20;
+        }
         let room = h - start;
         let cramped = room < 136;
         let swatch = pen.color;
@@ -403,7 +423,7 @@ impl Column<'_> {
             // row can still be used. Repeat the active switch to turn rows.
             let row = self.state.row;
             let edit = match part {
-                Part::Tools if selected && cramped => Edit::Row((row + 1) % if other_pens { 3 } else { 2 }),
+                Part::Tools if selected && cramped => Edit::Row((row + 1) % if other_pens || white { 3 } else { 2 }),
                 Part::Thickness if selected && room < 88 => Edit::Row((row + 1) % 2),
                 Part::Colour if selected && self.state.fine && room < 132 && row < 2 => Edit::Row(row + 1),
                 _ => Edit::Part(part),
@@ -423,7 +443,7 @@ impl Column<'_> {
                 let gap = if low { 2 } else { 8 };
                 let sample = (room - 88 - 2 * gap - if low { 4 } else { 0 }).min(112);
                 let y = if sample >= 12 {
-                    self.add(0, start, 240, sample, "", Face::Sample(Stroke::new(pen)), None);
+                    self.add(0, start, 240, sample, "", Face::Sample(ink), None);
                     start + sample + gap
                 } else {
                     start
@@ -432,24 +452,45 @@ impl Column<'_> {
                 self.quick(y + 44 + gap.min(room - 88));
             }
             Part::Colour => self.colours(start, room),
-            Part::Tools if cramped => match self.state.row % if other_pens { 3 } else { 2 } {
+            Part::Tools if cramped => match self.state.row % if other_pens || white { 3 } else { 2 } {
                 0 => self.kind(start, 44),
                 1 => self.order(start, false),
-                _ => self.others(start),
+                _ if other_pens => self.others(start, white),
+                _ => self.white(start, false),
             },
             Part::Tools => {
-                self.kind(start + if low { 1 } else { 6 }, if low { 44 } else { 56 });
-                self.order(start + if low { 46 } else { 70 }, !low);
-                if other_pens {
-                    self.others(start + if low { 92 } else { 122 });
+                let tight = room < 166 || (white && other_pens && room < 214);
+                self.kind(start + if tight { 1 } else { 6 }, if tight { 44 } else { 56 });
+                self.order(start + if tight { 46 } else { 70 }, !tight);
+                let mut y = start + if tight { 92 } else { 122 };
+                let shared = white && other_pens && room < 184;
+                if white && !shared {
+                    self.white(y, false);
+                    y += 48;
                 }
+                if other_pens { self.others(y, shared); }
             }
         }
     }
-    fn others(&mut self, y: i32) {
+    fn white(&mut self, y: i32, between_arrows: bool) {
+        let (label, edit) = match white_slot(self.draft) {
+            Some(i) => ("Use white pen", (i != self.draft.selected()).then_some(Edit::Select(i))),
+            None => ("Add white pen", (self.draft.presets().len() < MAX_PRESETS).then_some(Edit::AddWhite)),
+        };
+        let (x, w) = if between_arrows { (56, 128) } else { (12, 216) };
+        let cell = self.add(x, y, w, 44, label, Face::White, edit);
+        if edit.is_none() { cell.role = Role::Disabled; }
+    }
+
+    fn others(&mut self, y: i32, white: bool) {
         let pen = self.draft.active_pen();
         let (i, n) = (self.draft.selected(), self.draft.presets().len());
-        self.add(56, y, 128, 44, format!("{} of {n}", i + 1), Face::Current(pen.kind, pen.color), None);
+        // In a short panel keep the arrows, sharing their row instead of shrinking the targets.
+        if white {
+            self.white(y, true);
+        } else {
+            self.add(56, y, 128, 44, format!("{} of {n}", i + 1), Face::Current(pen.kind, pen.color), None);
+        }
         for (x, label, slot) in
             [(12, "Previous pen", i.checked_sub(1)), (184, "Next pen", (i + 1 < n).then_some(i + 1))]
         {
@@ -476,19 +517,6 @@ impl Chrome {
             return Some(Act::EditPen);
         }
         self.cells.get(index)?.action.clone()
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn quick_marker_rim_follows_the_actual_background() {
-    use super::painter::{CHROME, PRESS, RIM};
-    let ink = Stroke::new(&Pen { kind: PenKind::Highlighter, color: [129, 122, 118], width_mm: 4. });
-    assert_eq!((ink.color, ink.rim), (PRESS, false));
-    for (bg, edge) in [(PRESS, RIM), (CHROME, CHROME)] {
-        let line = Stamp::Line(ink, bg);
-        assert_eq!(line.pixel(0., 0., 2.), PRESS);
-        assert_eq!(line.pixel(12.5, 0., 2.), edge);
     }
 }
 

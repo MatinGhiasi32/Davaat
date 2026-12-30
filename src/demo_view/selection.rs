@@ -34,6 +34,10 @@ impl Selection {
             Body::Image { asset, rect, .. } => page.pictures.contains_key(&asset) && circled(&polygon, rect),
             _ => true, // Page::lasso already excludes unknown items.
         });
+        Self::from_ids(page, ids)
+    }
+
+    pub(crate) fn from_ids(page: &Page, ids: Vec<Id>) -> Option<Self> {
         if ids.is_empty() { return None; }
         let has_picture = ids.iter().any(|id| matches!(page.items[id].body, Body::Image { .. }));
         let bounds = page.bounds_of(&ids.iter().copied().collect());

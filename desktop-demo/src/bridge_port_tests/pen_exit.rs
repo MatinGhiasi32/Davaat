@@ -156,7 +156,7 @@ fn dispatch(width: i32, key: bool, full: bool) {
 }
 #[test]
 fn changed_geometry_commands() {
-    dispatch(800, false, false);
+    dispatch(888, false, false); // First width with a painted Paste command.
 }
 #[test]
 fn unchanged_geometry_commands() {

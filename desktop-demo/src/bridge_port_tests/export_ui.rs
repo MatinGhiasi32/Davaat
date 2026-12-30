@@ -11,14 +11,15 @@ const RAISED: Rgb = [41, 39, 38];
 const PRESS: Rgb = [58, 55, 53];
 
 #[derive(Default)]
-struct Labels(Vec<(String, Box2, Align, Rgb)>, Vec<(Box2, Rgb)>, Vec<(Box2, i32, i32)>, Vec<Box2>);
+struct Labels(Vec<(String, Box2, Align, Rgb)>, Vec<(Box2, Rgb)>, Vec<(Box2, i32, i32)>, Vec<Box2>, Vec<(Box2, u8)>);
 impl Surface for Labels {
     fn fill(&mut self, bounds: Box2, color: Rgb) -> Result<(), ()> {
         self.1.push((bounds, color));
         Ok(())
     }
-    fn patch(&mut self, bounds: Box2, _: &[u8]) -> Result<(), ()> {
+    fn patch(&mut self, bounds: Box2, bytes: &[u8]) -> Result<(), ()> {
         self.3.push(bounds);
+        self.4.push((bounds, bytes.chunks_exact(4).map(|p| p[2]).max().unwrap()));
         Ok(())
     }
     fn label(&mut self, b: Box2, text: &str, color: Rgb, size: i32, weight: i32, align: Align) -> Result<(), ()> {
@@ -30,6 +31,16 @@ impl Surface for Labels {
 
 fn find<'a>(scene: &'a Chrome, name: &str) -> &'a CellPaint {
     scene.cells.iter().find(|c| c.text == name).unwrap_or_else(|| panic!("missing {name} in {:?}", scene.geometry))
+}
+
+// A compact command has a centred glyph rather than a caption. Check the
+// actual raster (including disabled contrast), not only the action label.
+fn export_glyph(labels: &Labels, m: Metrics, r: Box2, disabled: bool) {
+    let size = m.px(20);
+    let icon = Box2 { x: r.x + r.w / 2 - size / 2, y: r.y + r.h / 2 - size / 2, w: size, h: size };
+    let (_, red) = labels.4.iter().find(|(b, _)| *b == icon).unwrap();
+    if disabled { assert!((70..=106).contains(red)); } else { assert!(*red > 150); }
+    assert!(!labels.0.iter().any(|(s, b, _, _)| s == "Export" && b.x == r.x && b.y < r.h));
 }
 
 fn visible(scene: &Chrome, cache: &mut Cache, names: &[&str]) -> Labels {
@@ -64,6 +75,10 @@ fn visible(scene: &Chrome, cache: &mut Cache, names: &[&str]) -> Labels {
         let cell = find(scene, name);
         let r = cell.rect;
         assert!(cell.action.is_some() && r.h + 1 >= g.metrics.px(40) && r.w + 1 >= g.metrics.px(40));
+        if name == "Export" && r.w < g.metrics.px(50) {
+            export_glyph(&labels, g.metrics, r, false);
+            continue;
+        }
         assert!(
             labels.0.iter().any(|(s, b, _, _)| s == name
                 && b.x >= r.x
@@ -477,7 +492,7 @@ fn half_screen_reserves_the_second_tab_but_not_tools() {
                 }
                 let more = scene.cells.iter().find(|c| c.action == Some(Act::Sections(book))).unwrap();
                 assert_eq!(more.rect, Box2 { x: 444, y: 68, w: 44, h: 40 });
-                assert_eq!(find(&scene, "Export").rect, Box2 { x: 640, y: 0, w: 40, h: 68 });
+                assert_eq!(find(&scene, "Export").rect, Box2 { x: 628, y: 0, w: 44, h: 68 });
             }
         }
     }
@@ -501,9 +516,9 @@ fn hidden_and_shown_export_share_one_slot_and_the_same_pen_bank() {
         let m = Metrics::new(dpi);
         for n in [1, 5, 6, 7, 8, 10, 16] {
             let palette = PenPalette::new(vec![pen.clone(); n], n - 1).unwrap();
-            let bank = (5 + n as i32) * m.px(40);
-            let full = bank + 3 * m.px(40);
-            let extra = bank + 4 * m.px(40);
+            let bank = (7 + n as i32) * m.px(44);
+            let full = (bank + 6 * m.px(44) + m.px(8)).max(m.px(1020));
+            let extra = full + m.px(44);
             for w in [full - m.px(4), full - 1, full, bank + m.px(96), full + m.px(64), extra - 1, extra] {
                 let h = m.px(880);
                 d.browser.fit_client(m, w, h, true, false);
@@ -530,7 +545,7 @@ fn hidden_and_shown_export_share_one_slot_and_the_same_pen_bank() {
                 assert_eq!(entry.rect.y, 0);
                 assert_eq!(hidden.cells.iter().filter(|c| c.text == "Export").count(), 1);
                 assert_eq!(pens(&hidden), pens(&scene(&d, true)));
-                if w >= full { assert_eq!(pens(&hidden).len(), n); }
+                if w >= full && w >= m.px(8 + (13 + n as i32) * 44) { assert_eq!(pens(&hidden).len(), n); }
                 assert!(find(&hidden, "Show").action == Some(Act::TogglePanel));
                 d.browser.toggle_strip();
                 let shown = scene(&d, false);
@@ -596,20 +611,14 @@ fn selected_compact_export_is_either_dim_or_a_guarded_edit_without_moving_pens()
             );
             let labels = visible(&ink, &mut cache, &[]);
             let r = find(&plain, "Export").rect;
-            let swap = matches!(w, 560 | 720 | 800);
+            let swap = matches!(w, 720 | 800);
             if swap {
-                // At 110 DPI, 720 DIP rounds to 825 px, three pixels short
-                // of eighteen rounded minimum cells. Overflow keeps Show.
-                let three = w == 720 && m.px(w) >= 18 * m.px(40);
-                let edit = if three { Act::CutInk } else { Act::DeleteInk };
-                assert!(ink.cells.iter().any(|c| c.rect == r && c.action.as_ref() == Some(&edit)));
+                assert!(ink.cells.iter().any(|c| c.rect == r && c.action == Some(Act::DeleteInk)));
             } else {
                 let disabled = find(&ink, "Export");
                 assert_eq!(r, disabled.rect);
                 assert!(disabled.role == Role::Disabled && disabled.action.is_none());
-                assert!(labels.0.iter().any(|(s, b, _, color)| {
-                    s == "Export" && b.x == r.x && b.w == r.w && *color == [0x6a, 0x65, 0x60]
-                }));
+                export_glyph(&labels, m, r, true);
             }
             if (dpi, w, h) == (96, 320, 880) {
                 assert!(!ink.geometry.strip);
@@ -619,7 +628,7 @@ fn selected_compact_export_is_either_dim_or_a_guarded_edit_without_moving_pens()
             }
             assert_eq!(pens(&plain), pens(&ink));
             if w == 800 {
-                assert_eq!(pens(&ink).len(), 10);
+                assert_eq!(pens(&ink).len(), 9);
                 for act in [Act::CopyInk, Act::CutInk, Act::DeleteInk] {
                     assert!(ink.cells.iter().any(|c| c.rect.y == 0 && c.action.as_ref() == Some(&act)));
                 }
@@ -729,6 +738,10 @@ fn changed_chooser_then_page_part_guards_only_the_transition() {
 pub(super) fn assert_dimmed(scene: &Chrome, cell: &CellPaint) {
     let mut labels = Labels::default();
     scene.draw(&mut labels, &mut Cache::default()).unwrap();
+    if cell.text == "Export" && cell.rect.w < scene.geometry.metrics.px(50) {
+        export_glyph(&labels, scene.geometry.metrics, cell.rect, true);
+        return;
+    }
     assert!(labels.0.iter().any(|(s, b, _, color)| {
         *s == cell.text && cell.rect.contains(b.x.into(), b.y.into()) && *color == [0x6a, 0x65, 0x60]
     }));
@@ -938,9 +951,11 @@ fn row_export_menu_refuses_lost_or_replaced_rows_and_fits_between_pagers() {
         let Some(Act::ExportRow(choice)) = export.action else { panic!("section export") };
         let mut labels = Labels::default();
         menu.draw(&mut labels, &mut Cache::default()).unwrap();
-        assert!(labels.0.iter().any(|(s, b, a, _)| s == "Export section" && b.x == m.px(56)
+        assert!(labels.0.iter().any(|(s, b, a, _)| s == "Export section" && b.x == export.rect.x + m.px(9)
             && b.x + b.w == export.rect.x + export.rect.w && *a == Align::Left));
-        assert!(!menu.cells.iter().any(|c| matches!(c.action, Some(Act::Delete | Act::Move | Act::Rename))));
+        for action in [Act::Delete, Act::Move, Act::Rename] {
+            assert!(menu.cells.iter().any(|c| c.action.as_ref() == Some(&action)));
+        }
         for (ink, lost) in [(None, 1), (Some(&[1][..]), 0)] {
             let blocked = d.browser.scene(menu.geometry, A4, Some(&version.palette), Look::default(),
                 Default::default(), Default::default(), ink, lost, None);
@@ -972,15 +987,17 @@ fn one_fixed_export_button_with_or_without_tabs_and_exact_restoration() {
     let mut cache = Cache::default();
     for (w, h, paper, paste, x, toggle) in [
         (1440, 880, Some(1208), Some(1264), 1320, 1376),
-        (808, 400, Some(628), Some(672), 716, 760),
-        (800, 400, Some(640), Some(680), 720, 760),
-        (760, 880, Some(600), Some(640), 680, 720),
-        (759, 880, None, Some(639), 679, 719),
-        (720, 880, None, Some(600), 640, 680),
-        (480, 530, Some(320), Some(360), 400, 440),
-        (464, 232, Some(280), Some(320), 360, 424),
-        (463, 232, None, None, 359, 423),
-        (320, 232, None, None, 212, 276),
+        (976, 400, Some(796), Some(840), 884, 928),
+        (888, 400, None, Some(752), 796, 840),
+        (808, 400, None, None, 716, 760),
+        (800, 400, None, None, 708, 752),
+        (760, 880, None, None, 668, 712),
+        (759, 880, None, None, 667, 711),
+        (720, 880, None, None, 628, 672),
+        (480, 530, None, None, 388, 432),
+        (464, 232, None, None, 380, 420),
+        (463, 232, None, None, 379, 419),
+        (320, 232, None, None, 236, 276),
     ] {
         let regular = Geometry::fits_lists(Metrics::new(96), w, h);
         let mut d = Desk::new(&mut life, if regular { 1440 } else { 320 });
@@ -999,13 +1016,12 @@ fn one_fixed_export_button_with_or_without_tabs_and_exact_restoration() {
             let field = match entry.rect.w {
                 56 => Box2 { x: x + 2, y: 8, w: 52, h: 52 },
                 44 => Box2 { x: x + 1, y: 8, w: 42, h: 52 },
-                40 => Box2 { x, y: 8, w: 40, h: 52 },
-                64 => Box2 { x: x + 2, y: 6, w: 60, h: 32 },
+                40 => Box2 { x, y: 6, w: 40, h: 32 },
                 _ => unreachable!(),
             };
             let labels = visible(&before, &mut cache, &["Export"]);
             assert!(labels.1.contains(&(field, RAISED)));
-            if h >= 360 {
+            if entry.rect.w == 56 {
                 let caption = Box2 { y: 40, h: 20, ..entry.rect };
                 assert!(labels.0.contains(&("Export".into(), caption, Align::Center, TEXT)));
                 assert!(labels.2.contains(&(caption, 12, 600)));
@@ -1014,7 +1030,7 @@ fn one_fixed_export_button_with_or_without_tabs_and_exact_restoration() {
                 assert_eq!(find(&before, "Tools").rect, Box2 { x: 1156, y: 68, w: 60, h: 40 });
             }
             if matches!(w, 720 | 800) {
-                assert_eq!(pens(&before), (0..10).map(|i| Box2 { x: 200 + 40*i, y: 0, w: 40, h: 68 }).collect::<Vec<_>>());
+                assert_eq!(pens(&before), (0..if w == 720 { 7 } else { 9 }).map(|i| Box2 { x: 268 + 44*i, y: 0, w: 44, h: 68 }).collect::<Vec<_>>());
             }
             for close in ["Back", "Export"] {
                 route(&mut d, &before, "Export");
@@ -1075,7 +1091,7 @@ fn export_preserves_shelf_and_guards_actual_cut_and_delete_overlaps() {
                 assert_dimmed(&ink, find(&ink, "Export"));
             }
             if w != 720 { continue; }
-            for (name, action) in [("Export", Act::CutInk), (if strip { "Show" } else { "Hide" }, Act::DeleteInk)] {
+            for (name, action) in [("Page cuts", Act::CutInk), ("Export", Act::DeleteInk)] {
                 let r = find(&main, name).rect;
                 assert!(ink.cells.iter().any(|c| c.rect == r && c.action.as_ref() == Some(&action)));
                 let proof = PanelPaint::default();
@@ -1185,7 +1201,7 @@ fn chooser_warnings_survive_back_escape_and_late_arrival_on_short_strips() {
                     let proof = PanelPaint::default();
                     proof.presented_commands(&plain, || 100);
                     proof.presented_commands(&warning, || 500);
-                    let names: &[&str] = if shapes { &["Line", "Arrow", "Rectangle", "Ellipse", "Triangle"] }
+                    let names: &[&str] = if shapes { &["Line", "Dashed line", "Arrow", "Double arrow", "Back"] }
                         else if h == 180 { &[PAGE, TAB, "Back", "Tools", "PDF: A4"] }
                         else { &[PAGE, TAB, BOOK, "Back", "Tools", "PDF: A4"] };
                     for &name in names {

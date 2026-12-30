@@ -99,7 +99,7 @@ impl<'a> Desk<'a> {
             Act::TogglePanel => self.browser.toggle_strip(),
             Act::ToggleList => self.browser.toggle_list(scene.geometry),
             Act::PanelPage(page) => self.browser.panel_page = page,
-            Act::Eraser | Act::Lasso => action.select_tool(self.life),
+            Act::Eraser | Act::Lasso | Act::InsertSpace => action.select_tool(self.life),
             other => return self.browser.route_at(scene.geometry, other, false, None),
         }
         None
@@ -198,7 +198,17 @@ fn manage_section(next: bool) {
     // window. Use the actual More hit, not Next (which would change the list).
     let menu = desk.scene();
     assert!(menu.cells.iter().any(|c| c.action == Some(Act::Find)));
-    assert!(menu.cells.iter().any(|c| c.action == Some(Act::Shapes)));
+    // Below 480 the chooser lives on a Tools page, not in the strip.
+    assert!(!menu.cells.iter().any(|c| c.action == Some(Act::Shapes)));
+    let mut tools = desk.current_scene();
+    while !tools.cells.iter().any(|c| c.action == Some(Act::OpenShapes)) {
+        let next = tools.cells.iter().find(|c| c.text == "More").unwrap().action.clone().unwrap();
+        desk.choose(next);
+        tools = desk.scene();
+    }
+    while desk.browser.panel_page > 0 {
+        desk.choose(Act::PanelPage(desk.browser.panel_page - 1));
+    }
     assert_eq!(menu.cells.iter().any(|c| c.action == Some(Act::Trash)), next);
     let proof = desk.browser.list.proof().unwrap();
     if !next {
@@ -244,11 +254,12 @@ fn repeated_lasso_taps_toggle_only_when_in_hand() {
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
     for (tool, slot) in
-        [("Lasso", "Free"), ("Free", "Rectangle"), ("Eraser", "Whole"), ("Lasso", "Rectangle"), ("Lasso", "Room"), ("Room", "Free")]
+        [("Lasso", "Free"), ("Free", "Rectangle"), ("Eraser", "Whole"), ("Lasso", "Rectangle"), ("Insert space", "Space"), ("Lasso", "Rectangle"), ("Lasso", "Free")]
     {
         d.tap(|c| c.text == tool);
         assert!(d.scene().cells.iter().any(|c| c.text == slot));
         assert_eq!(d.life.lasso.selected, slot != "Whole");
+        assert_eq!(d.life.lasso.in_room(), slot == "Space");
         assert_eq!(d.life.lasso.rectangle, slot != "Free");
     }
     quit(life, owner);
@@ -484,9 +495,8 @@ fn compact_refused_child_switch_keeps_active_window_but_named_create_seeks_new_r
     let (mut life, owner, _) = open(&path);
     let mut desk = Desk::new(&mut life, 420);
     desk.browser.strip = false;
-    let action = desk.tap(|c| c.text == "Subpage").unwrap();
-    assert_eq!(action, A::NewSubpage { parent });
-    let refused = desk.commit(action);
+    assert!(!desk.scene().cells.iter().any(|c| c.text == "Subpage"));
+    let refused = desk.commit(A::NewSubpage { parent });
     assert!(refused.created.is_some() && refused.created != refused.page);
     assert_eq!(refused.page, Some(parent));
     let scene = desk.scene();
@@ -687,7 +697,7 @@ fn shortcuts_use_the_proved_menu_and_keep_wide_results_still_until_reopened() {
         let star = Act::Star { id: second, starred };
         let scene = d.scene();
         let r = scene.cells.iter().find(|c| c.action.as_ref() == Some(&star)).unwrap().rect;
-        assert_eq!((r.x - scene.geometry.panel.x, r.w, r.h), (142, 40, 44));
+        assert_eq!((r.x - scene.geometry.panel.x, r.w, r.h), (138, 44, 44));
         let action = d.tap(|c| c.action.as_ref() == Some(&star)).unwrap();
         assert_eq!(action, A::SetStarred { id: second, starred });
         assert!(d.commit(action).changed);

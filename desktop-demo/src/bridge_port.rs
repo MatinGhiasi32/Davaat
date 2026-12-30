@@ -32,7 +32,7 @@ enum Work {
     // or a pure list read. The keyed read still owns the mailbox until drained.
     InkWaiting { token: Token, frame: FrameTag, read: Option<LibraryKey> },
     Library { key: LibraryKey, action: bool },
-    PageEdit { key: HistoryKey, adopted: bool, room: bool },
+    PageEdit { key: HistoryKey, adopted: bool, room: bool, select_all: bool },
     Ink {
         token: Token,
         key: ContactKey,
@@ -208,14 +208,20 @@ impl BridgePort {
     fn settle_reply(&mut self, reply: Update) -> Option<Ack> {
         match (self.work, reply) {
             (_, Update::Idle | Update::StaleFrame(_)) => None,
-            (Work::PageEdit { key, adopted: false, room }, Update::History(reply, result)) if key == reply => {
+            (Work::PageEdit { key, adopted: false, room, select_all }, Update::History(reply, result)) if key == reply => {
                 if result == Ok(true) {
                     self.save_warning = None;
-                    self.work = Work::PageEdit { key, adopted: true, room };
+                    self.work = Work::PageEdit { key, adopted: true, room, select_all };
                     return None;
                 }
+                let reply = self.bridge.take_page_edit_result();
                 self.save_warning = match result {
+                    Ok(_) if select_all && reply.selection.is_none() => Some("No ink or pictures to select"),
                     Ok(_) => None,
+                    Err(Reject::Editor(nightink::editor::EditError::QueueFull)) if select_all => Some("Selection too large (4,096 items or 8 MiB)"),
+                    Err(Reject::Editor(nightink::editor::EditError::StrokeFull)) if select_all => Some("Too many ink samples to select all"),
+                    Err(Reject::HistoryNotDrawable) if select_all => Some("Cannot select all: unsupported ink or picture"),
+                    Err(Reject::Editor(nightink::editor::EditError::PictureLimit)) if select_all => Some("Cannot select all: picture unavailable"),
                     Err(Reject::Editor(nightink::editor::EditError::StoreUnavailable)) => {
                         self.failed = true;
                         Some(crate::demo_lifecycle::SAVE_UNCONFIRMED)
@@ -224,11 +230,11 @@ impl BridgePort {
                     Err(Reject::Editor(nightink::editor::EditError::PageTooLong)) => Some(crate::demo_lifecycle::PAGE_FULL),
                     Err(Reject::Editor(nightink::editor::EditError::QueueFull)) => Some("Edit too large (4,096 items or 8 MiB)"),
                     Err(Reject::Editor(nightink::editor::EditError::PictureLimit)) => Some("Check pictures: 64 or 32 megapixels per page"),
-                    Err(Reject::HistoryNotDrawable) if room => Some(crate::demo_lifecycle::ROOM_UNSAFE),
+                    Err(_) if room => Some(crate::demo_lifecycle::ROOM_UNSAFE),
                     Err(Reject::HistoryNotDrawable) => Some("Page edit exceeds drawing limits; nothing changed"),
                     Err(_) => Some("Could not apply page edit; nothing changed"),
                 };
-                self.page_edit_reply = Some(result.map(|_| Default::default()));
+                self.page_edit_reply = Some(result.map(|_| reply));
                 self.work = Work::Idle;
                 Some(Ack::FrameRetired)
             }
@@ -524,10 +530,7 @@ impl Port for BridgePort {
         (port_scope(frame.tag.scope)? == self.scope?).then_some(frame)
     }
     fn ink_basis(&self) -> Option<InkBasis> {
-        // This is mapping evidence only, not a reservation. The page edit
-        // must retire and a fresh frame be presented before try_begin_contact.
-        if self.failed || !matches!(self.work, Work::Ink { .. } | Work::InkWaiting { .. }
-            | Work::PageEdit { room: true, .. } | Work::Idle) { return None; }
+        if self.failed || !matches!(self.work, Work::Ink { .. } | Work::InkWaiting { .. } | Work::Idle) { return None; }
         let tag = self.bridge.frame()?.tag;
         let scope = self.scope?;
         if port_scope(tag.scope) != Some(scope) { return None; }
@@ -873,9 +876,10 @@ impl DesktopPort for BridgePort {
         self.available(generation).ok_or(TryError::NotReady)?;
         if self.history_offer.is_some() || self.library_reply.is_some() { return Err(TryError::Busy); }
         let room = matches!(edit, nightink::page_edit::PageEdit::Room(_));
+        let select_all = matches!(edit, nightink::page_edit::PageEdit::SelectAll);
         let key = self.bridge.try_page_edit(edit, self.now(), admit_history_frame)?;
         self.page_edit_reply = None;
-        self.work = Work::PageEdit { key, adopted: false, room };
+        self.work = Work::PageEdit { key, adopted: false, room, select_all };
         self.forget_frame();
         Ok(())
     }

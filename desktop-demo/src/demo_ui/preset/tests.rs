@@ -5,7 +5,7 @@ use crate::demo_ui::{
     tests::{fixture, normal, validate},
     Geometry, Metrics,
 };
-use nightink::defaults::PENS;
+use nightink::defaults::{NEW_PAGE_PAPER, PAGE, PENS};
 use nightink::library::LibraryAction;
 
 fn pens(n: usize, i: usize) -> PenPalette {
@@ -97,6 +97,7 @@ pub(in crate::demo_ui) fn reachable(g: Geometry, n: usize) {
         assert!(edits.contains(&Edit::Kind(k)));
     }
     assert_eq!(edits.contains(&Edit::Add), n < MAX_PRESETS);
+    assert_eq!(edits.contains(&Edit::AddWhite), n < MAX_PRESETS);
     assert_eq!(edits.contains(&Edit::Remove), n > 1);
     if n == 1 {
         assert!(!edits.iter().any(|e| matches!(e, Edit::Move(_))));
@@ -137,6 +138,97 @@ fn column_reaches_every_action_at_every_supported_size() {
 }
 
 #[test]
+fn white_pen_is_an_explicit_draft_edit_not_a_recolour_or_a_marker() {
+    let mut snap = fixture();
+    let marker = Pen { kind: PenKind::Highlighter, color: [255; 3], width_mm: 3.75 };
+    let black = Pen { kind: PenKind::Pen, color: PAGE, width_mm: 0.39 };
+    snap.pens = PenPalette::new(vec![marker.clone(), black.clone()], 0).unwrap();
+    let render = |form: &Form, paper| {
+        let mut panel = normal(&snap);
+        panel.paper.paper = paper;
+        panel.paper.start = nightink::model::WritingStart::RIGHT;
+        panel.form = Some(form);
+        panel.ink_selected = true;
+        let page = panel.scene(Geometry::new(Metrics::new(96), 1440, 960).unwrap(), 0);
+        validate(&page);
+        page
+    };
+    let mut form = Form::new(FormKind::Pen(snap.pens.clone()), "");
+    let light = render(&form, [255; 3]);
+    assert!(!light.cells.iter().any(|c| c.text.ends_with("white pen")));
+    assert!(light.cells.iter().any(|c| c.text == "Ink may blend into paper"));
+    let before = render(&form, NEW_PAGE_PAPER);
+    let add = before.cells.iter().find(|c| c.text == "Add white pen").unwrap();
+    assert_eq!(add.rect.h, 44);
+    assert!(add.rect.y > before.cells.iter().find(|c| c.text == "Remove").unwrap().rect.y);
+    let Some(Act::Preset(Edit::AddWhite)) = add.action else { panic!() };
+    Edit::AddWhite.apply(&mut form);
+    Edit::AddWhite.apply(&mut form); // Even a duplicate request cannot add another white.
+    let active = render(&form, NEW_PAGE_PAPER);
+    assert!(active.cells.iter().any(|c| c.text == "Use white pen" && c.disabled(false) && c.action.is_none()));
+    Edit::Select(2).apply(&mut form);
+    let page = render(&form, NEW_PAGE_PAPER);
+    assert!(page.cells.iter().any(|c| c.text == "Ink may blend into paper"));
+    let use_white = page.cells.iter().find(|c| c.text == "Use white pen").unwrap();
+    let Some(Act::Preset(Edit::Select(slot))) = use_white.action else { panic!() };
+    Edit::Select(slot).apply(&mut form);
+    assert_eq!(snap.pens.presets(), &[marker.clone(), black.clone()]);
+    let LibraryAction::SetPens { pens: saved } = form.confirm().unwrap() else { panic!() };
+    assert_eq!(saved.selected(), 1);
+    assert_eq!(saved.presets(), &[marker, Pen { kind: PenKind::Pen, color: [255; 3], width_mm: 3.75 }, black]);
+    let mut full = Form::new(FormKind::Pen(pens(MAX_PRESETS, 0)), "");
+    let page = render(&full, PAGE);
+    assert!(page.cells.iter().any(|c| c.text == "Add white pen" && c.disabled(false) && c.action.is_none()));
+    Edit::AddWhite.apply(&mut full);
+    assert_eq!(full.column.revision, 0);
+}
+
+#[test]
+fn cached_samples_follow_paper_and_keep_the_original_marker_rgb() {
+    use crate::demo_ui::{band::{Art, Tool}, painter::{Cache, RIM}, shapes::Picture};
+    let m = Metrics::new(96);
+    let mut snap = fixture();
+    let mut cache = Cache::default();
+    let mut preview = Preview::default();
+    for kind in [PenKind::Pen, PenKind::Highlighter] {
+        let pen = Pen { kind, color: [255; 3], width_mm: 4. };
+        snap.pens = PenPalette::new(vec![pen.clone()], 0).unwrap();
+        let form = Form::new(FormKind::Pen(snap.pens.clone()), "");
+        for (paper, mixed) in [(PAGE, [115; 3]), (NEW_PAGE_PAPER, [132, 132, 131]), (PAGE, [115; 3])] {
+            let expected = if kind == PenKind::Pen { pen.color } else { mixed };
+            let mut panel = normal(&snap);
+            panel.form = Some(&form);
+            panel.paper.paper = paper;
+            let scene = panel.scene(Geometry::new(m, 1440, 960).unwrap(), 0);
+            assert!(!scene.cells.iter().any(|c| c.text == "Ink may blend into paper"));
+            let slot = scene.cells.iter().find(|c| matches!(c.art, Some(Art::Slot(..)))).unwrap();
+            let art = slot.art.clone().unwrap();
+            assert_eq!(art, Art::Slot(Tool::Pen(pen.clone()), paper));
+            let pixels = cache.get(Picture { art, metrics: m, w: 84, h: 68, selected: false,
+                disabled: false, captions: true }).unwrap();
+            let has = |bytes: &[u8], [r, g, b]: Rgb| bytes.chunks_exact(4).any(|p| p == [b, g, r, 0]);
+            assert!(has(pixels, expected) && has(pixels, paper));
+            let (ink, rect) = scene.cells.iter().find_map(|c| match c.nav {
+                Some(Nav::Preset(Face::Sample(ink))) => Some((ink, c.rect)),
+                _ => None,
+            }).unwrap();
+            let bytes = preview.pixels(ink, m, rect).unwrap();
+            assert!(has(bytes, expected) && has(bytes, paper));
+            let quick = scene.cells.iter().find_map(|c| match c.nav {
+                Some(Nav::Preset(Face::Quick(ink))) => Some(Stamp::Line(ink)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(quick.pixel(0., 0., 2.), expected);
+            assert_eq!(quick.pixel(16., 0., 2.), paper);
+        }
+    }
+    let marker = Pen { kind: PenKind::Highlighter, color: NEW_PAGE_PAPER, width_mm: 4. };
+    let line = Stamp::Line(Stroke::new(&marker, NEW_PAGE_PAPER));
+    assert_eq!(line.pixel(0., 0., 2.), NEW_PAGE_PAPER);
+    assert_eq!(line.pixel(12.5, 0., 2.), RIM);
+}
+
+#[test]
 fn pen_discs_and_previews_show_the_exact_edit_targets() {
     let saved = PenPalette::default();
     let mut b = Browser::default();
@@ -149,7 +241,7 @@ fn pen_discs_and_previews_show_the_exact_edit_targets() {
         Edit::Colour(def.color).apply(b.form.as_mut().unwrap());
         let FormKind::Pen(draft) = &b.form.as_ref().unwrap().kind else { panic!() };
         assert_eq!(draft.active_pen().color, def.color);
-        assert_eq!(Stroke::new(draft.active_pen()).color, shown);
+        assert_eq!(Stroke::new(draft.active_pen(), PAGE).color, shown);
     }
     // The final edit selected black; neither white nor dark gray is selected.
     let page = scene(&b, &saved, 1440, 960, 0);
@@ -329,7 +421,7 @@ fn sample_width_colour_and_rim_are_physical_not_rounded_dips() {
             [(PenKind::Pen, 2., [255, 50, 80]), (PenKind::Highlighter, 5., [255, 244, 33]), (PenKind::Pen, 50., PAGE)]
         {
             let pen = Pen { kind, width_mm, color };
-            let ink = Stroke::new(&pen);
+            let ink = Stroke::new(&pen, PAGE);
             let pixels = preview.pixels(ink, m, b).unwrap();
             let pixel = |x: i32, y: i32| {
                 let i = ((y * b.w + x) * 4) as usize;

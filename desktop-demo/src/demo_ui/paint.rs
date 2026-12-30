@@ -61,10 +61,10 @@ impl Targets {
             (Some(Act::Acknowledge(_)), _) => Target::Loss(self.ok),
             (_, Some(Intent::PageStep(_))) => Target::Item(self.section),
             (_, Some(Intent::ListStep(_))) | (Some(Act::New | Act::Up), _) => Target::List(self.parent, self.trash),
-            (_, Some(Intent::Recolour(..))) | (Some(Act::CopyInk | Act::CutInk | Act::DeleteInk), _) => {
+            (_, Some(Intent::Recolour(..))) | (Some(Act::CopyInk | Act::CutInk | Act::DeleteInk | Act::DuplicateInk | Act::SelectAllInk), _) => {
                 Target::Page(self.scope, self.ink.clone())
             }
-            (Some(Act::History(_) | Act::Jump(_) | Act::Overview | Act::CloseOverview | Act::Sheet(..) | Act::TurnSheets(..)
+            (Some(Act::History(_) | Act::Jump(_) | Act::PageCuts | Act::Overview | Act::CloseOverview | Act::Sheet(..) | Act::TurnSheets(..)
                 | Act::PasteInk | Act::OpenExport | Act::Paper | Act::Study(_)
                 | Act::Page(LibraryAction::NewPage | LibraryAction::NewSubpage { .. })), _) => Target::Page(self.scope, None),
             (Some(Act::ExportPdf(_) | Act::SavePicture { .. }), _) => Target::Pdf(self.scope, self.pdf_mode),

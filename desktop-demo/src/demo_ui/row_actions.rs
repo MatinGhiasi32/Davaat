@@ -73,17 +73,34 @@ impl Chrome {
     pub(super) fn actions(&mut self, area: Box2, row: &LibraryRow, rows: &ListRows<'_>, allowed: bool,
                           mode: ExportMode, current: bool) {
         let m = self.geometry.metrics;
-        let mut r = Box2 { y: area.y + m.px(if row.kind == Notebook { 48 } else { 44 }), h: m.px(40), ..area };
+        let head = m.px(if row.kind == Notebook { 48 } else { 44 });
+        let w = m.px(216);
+        let card = Box2 { x: area.x + (area.w - w) / 2, w, y: area.y + head, h: area.h - head };
+        self.nav(card, "", Nav::RowMenu, None, false);
+        let mut r = Box2 { h: m.px(44), ..card.inset(m.px(1), m.px(1)) };
+        if row.kind == Notebook && current {
+            self.nav(r, "Export notebook", Nav::Menu, allowed.then_some(Act::OpenExport), false);
+            r.y += r.h;
+        }
+        if row.kind == Page {
+            let (indent, outdent) = subpages::levels(rows.snapshot, row.id);
+            for (show, label, tile, act) in [
+                (indent, "Make subpage", Tile::Indent, Act::Indent),
+                (outdent, "Promote subpage", Tile::Outdent, Act::Outdent),
+            ] {
+                if show {
+                    self.tile(r, label, tile, allowed.then_some(act), false);
+                    r.y += r.h;
+                }
+            }
+        }
         if row.kind != Notebook {
-            // Siblings expose export only. Pages share Rename and Move;
-            // the wider section indent needs a full row for each.
             let (label, next) = export::format_choice(mode);
-            let w = r.w - m.px(100);
+            let w = r.w - m.px(94);
             let title = if row.kind == Page { "Export page" } else { "Export section" };
             self.tile(Box2 { w, ..r }, title, Tile::Export { compact: false }, None, false);
             self.tile(Box2 { x: r.x + w, w: r.w - w, ..r }, label, Tile::Format { compact: false },
                       allowed.then_some(Act::SetPdfMode(next)), false);
-            if !current { return; }
             r.y += r.h;
             if row.kind == Page {
                 let w = r.w / 2;
@@ -92,25 +109,24 @@ impl Chrome {
                 r.y += r.h;
             }
         }
-        let mut add = |title, tile, action, enabled| {
-            self.tile(r, title, tile, (allowed && enabled).then_some(action), false);
+        let mut add = |title, tile, action| {
+            self.tile(r, title, tile, allowed.then_some(action), false);
             r.y += r.h;
         };
         if row.kind != Page {
-            add("Rename", Tile::Rename(row.kind), Act::Rename, true);
-            add("Move", Tile::Move(row.kind), Act::Move, true);
+            add("Rename", Tile::Rename(row.kind), Act::Rename);
+            add("Move", Tile::Move(row.kind), Act::Move);
         }
         if row.kind == Page {
-            let (indent, outdent) = subpages::levels(rows.snapshot, row.id);
-            add("Make subpage", Tile::Indent, Act::Indent, indent);
-            add(subpages::outdent_label(row), Tile::Outdent, Act::Outdent, outdent);
-            let w = r.w / 2;
-            self.tile(Box2 { w, ..r }, "Duplicate", Tile::Duplicate,
-                allowed.then_some(Act::Page(LibraryAction::Duplicate { id: row.id })), false);
+            let w = if current { r.w / 2 } else { 0 };
+            if current {
+                self.tile(Box2 { w, ..r }, "Duplicate", Tile::Duplicate,
+                    allowed.then_some(Act::Page(LibraryAction::Duplicate { id: row.id })), false);
+            }
             self.tile(Box2 { x: r.x + w, w: r.w - w, ..r }, "Delete", Tile::Delete(Page), allowed.then_some(Act::Delete), false);
             return;
         }
-        add("Delete", Tile::Delete(row.kind), Act::Delete, true);
+        add("Delete", Tile::Delete(row.kind), Act::Delete);
     }
     pub(super) fn note(&mut self, area: Box2, source: &LibraryRow, empty: bool) {
         let m = self.geometry.metrics;
@@ -138,7 +154,7 @@ pub(super) fn extent(m: Metrics, kind: LibraryKind, picked: bool, form: Option<&
     match form {
         Some(Form { kind: FormKind::Delete(_), .. }) => m.px(152),
         Some(_) => m.px(104),
-        None => m.px(h + 8) + m.px(40) * match kind { Page => 5, Section => 4, Notebook => 3 },
+        None => m.px(h) + 2 * m.px(1) + m.px(44) * if kind == Page { 5 } else { 4 },
     }
 }
 
@@ -206,7 +222,10 @@ impl Panel<'_> {
                 false,
             );
         }
-        let top = m.px(if source.is_some() { 112 } else { 68 });
+        // Preserve both pagers and the full menu on short, fractional-DPI clients.
+        let top = if source.is_some() { m.px(112) } else {
+            m.px(68).min(col.h - extent(m, Page, true, None) - 2 * m.px(44))
+        };
         let mut row = Box2 { y: col.y + top, h: m.px(44), ..col };
         let s = pages.snapshot;
         let mut entries = Vec::new();
@@ -221,7 +240,13 @@ impl Panel<'_> {
                 focus = entries.len();
             }
             entries.push(Some(r));
-            heights.push(if active && s.page != Some(r.id) { m.px(if self.receipt_row == Some(r.id) { 172 } else { 92 }) } else { extent(m, Page, active, self.form) });
+            let mut height = extent(m, Page, active, self.form);
+            if active && self.form.is_none() {
+                let (indent, outdent) = subpages::levels(s, r.id);
+                height -= (i32::from(!indent) + i32::from(!outdent)) * m.px(44);
+                if self.receipt_row == Some(r.id) { height = height.max(m.px(172)); }
+            }
+            heights.push(height);
         }
         let empty = entries.is_empty() && pages.offset == 0 && s.next_offset.is_none() && !s.truncated;
         if let Some(src) = source {
@@ -270,9 +295,9 @@ impl Panel<'_> {
                     out.row_back(area, open.then_some(color));
                 }
                 let w = row.w - m.px(58);
-                let star = open && Some(r) == picked && self.form.is_none();
+                let star = Some(r) == picked && self.form.is_none();
                 let title = if star {
-                    let x = w - m.px(40);
+                    let x = w - m.px(44);
                     let toggle = Act::Star { id: r.id, starred: !r.starred };
                     out.tile(Box2 { x: row.x + x, w: w - x, ..row }, "", Tile::Star(r.starred),
                         (!self.ink_selected).then_some(toggle), false);

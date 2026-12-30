@@ -1504,6 +1504,57 @@ mod library_action {
     }
 
     #[test]
+    fn literal_ink_survives_copy_to_another_notebook_switch_and_reopen() {
+        use nightink::page_edit::PageEdit::{Paste, Remember};
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let original = e.page_id().unwrap();
+        let book = create(&mut e, K::Notebook, None, "Other book", P::End);
+        let section = create(&mut e, K::Section, Some(book), "Section", P::End);
+        let copy = create(&mut e, K::Page, Some(section), "Copy", P::End);
+        e.select_page(original, 6).unwrap();
+        let colors = [[255; 3], [0; 3], [18, 52, 86]];
+        let pens = colors.map(|color| Pen { kind: PenKind::Pen, color, width_mm: 0.35 });
+        e.apply_library_action(A::SetPens { pens: PenPalette::new(pens.to_vec(), 0).unwrap() }, 7).unwrap();
+        let mut ids = Vec::new();
+        for (slot, expected) in colors.into_iter().enumerate() {
+            let now = 8 + slot as i64;
+            e.apply_library_action(A::SelectPen { slot }, now).unwrap();
+            let palette = e.library_snapshot(ROOT).unwrap().pens;
+            let pen = palette.active_pen();
+            assert_eq!(pen.color, expected);
+            let token = e.reserve_contact(7, now).unwrap();
+            let stroke = Stroke { color: pen.color, width_pt: nightink::ink::mm_to_pt(pen.width_mm),
+                ..payload(50. + slot as f32 * 15.) };
+            e.accept_stroke(token, stroke, now).unwrap();
+            assert_eq!(e.flush(now).contact.unwrap().phase, ContactPhase::Durable);
+            ids.push(token.id());
+        }
+        let verify = |e: &Editor| {
+            let bytes: Vec<_> = e.ink().iter().map(|ink| nightink::model::encode_ink(ink.stroke)).collect();
+            assert_eq!(bytes.len(), colors.len());
+            for (raw, [r, g, b]) in bytes.iter().zip(colors) { assert_eq!(raw[..5], [1, 0, r, g, b]); }
+        };
+        verify(&e);
+        assert!(!e.page_edit(Remember { ids }, 11, |_| unreachable!()).unwrap().0);
+        e.select_page(copy, 12).unwrap();
+        assert!(e.ink().is_empty());
+        assert!(e.page_edit(Paste { dx: 4., dy: 8. }, 13, |_| true).unwrap().0);
+        verify(&e);
+        e.select_page(original, 14).unwrap();
+        verify(&e);
+        assert!(close(e, 15).clean());
+        let mut e = Editor::open(&path, 16).unwrap();
+        assert_eq!(e.library_snapshot(ROOT).unwrap().pens, PenPalette::new(pens.to_vec(), 2).unwrap());
+        assert_eq!(e.page_id(), Some(original));
+        verify(&e);
+        e.select_page(copy, 17).unwrap();
+        verify(&e);
+        assert!(close(e, 18).clean());
+    }
+
+    #[test]
     fn palette_only_uses_the_same_proved_lane_and_reopens_exactly() {
         let t = Temp::new();
         let path = t.path();
@@ -1559,8 +1610,8 @@ mod library_action {
         assert!(!e.apply_library_action(A::SelectPage { id: first }, 7).unwrap().changed);
         let lost = stroke(&mut e, 70.0, 7);
         let gone = e.apply_library_action(A::SoftDelete { id: first }, 8).unwrap();
-        assert_eq!((gone.affected, gone.page, e.page_id()), (vec![first], Some(third), Some(third)));
-        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{ACTIVE}'")), third.to_string());
+        assert_eq!((gone.affected, gone.page, e.page_id()), (vec![first], Some(second), Some(second)));
+        assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{ACTIVE}'")), second.to_string());
         assert_eq!(e.library_snapshot(TRASH).unwrap().rows[0].id, first);
         assert_eq!(val(&path, &format!("SELECT page FROM item WHERE id={lost}")), first);
         assert!(e.apply_library_action(A::SoftDelete { id: new_book }, 9).unwrap().changed);
@@ -1579,6 +1630,48 @@ mod library_action {
         assert_eq!(text(&path, &format!("SELECT value FROM setting WHERE key='{ACTIVE}'")), "not a page");
         assert!(e.apply_library_action(A::SelectPage { id: third }, 16).unwrap().changed);
         assert!(close(e, 17).clean());
+    }
+
+    #[test]
+    fn deletion_follows_the_open_group_then_sections_in_the_same_book() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (_, _, elsewhere) = starter(&e);
+        let book = create(&mut e, K::Notebook, None, "Current", P::End);
+        let [left, middle, _empty, right] = ["Left", "Middle", "Empty", "Right"].map(|name|
+            create(&mut e, K::Section, Some(book), name, P::End));
+        let previous = create(&mut e, K::Page, Some(left), "Previous section", P::End);
+        let [first, group, child, next, other] = ["First", "Group", "Child", "Next", "Other"].map(|name|
+            create(&mut e, K::Page, Some(middle), name, P::End));
+        let after = create(&mut e, K::Page, Some(right), "Next section", P::End);
+        e.apply_library_action(A::Indent { id: child }, 6).unwrap();
+        e.select_page(child, 7).unwrap();
+        for (remove, expected) in [(other, child), (group, next), (next, first), (first, after),
+                                   (middle, after), (right, previous), (left, elsewhere)] {
+            assert_eq!(e.apply_library_action(A::SoftDelete { id: remove }, 8).unwrap().page, Some(expected));
+            assert!(close(e, 9).clean());
+            e = Editor::open(&path, 10).unwrap();
+            assert_eq!(e.page_id(), Some(expected));
+        }
+        assert!(close(e, 11).clean());
+    }
+
+    #[test]
+    fn deletion_rejects_an_unseen_better_section_before_committing() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let (book, section, first) = starter(&e);
+        let a = create(&mut e, K::Section, Some(book), "Next", P::End);
+        let b = create(&mut e, K::Section, Some(book), "Last", P::End);
+        create(&mut e, K::Page, Some(a), "A", P::End);
+        create(&mut e, K::Page, Some(b), "B", P::End);
+        exec(&path, &format!("UPDATE node SET pos=(SELECT (x.pos+y.pos)/2 FROM node x,node y WHERE x.id={section} AND y.id={a}) WHERE id={b}"));
+        assert!(matches!(e.apply_library_action(A::SoftDelete { id: section }, 6), Err(E::Rejected(_))));
+        assert_eq!(e.page_id(), Some(first));
+        assert_eq!(val(&path, &format!("SELECT deleted IS NULL FROM node WHERE id={section}")), 1);
+        assert!(close(e, 7).clean());
     }
 
     #[test]

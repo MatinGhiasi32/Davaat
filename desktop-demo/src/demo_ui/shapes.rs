@@ -19,7 +19,11 @@ pub(super) fn luminance(c: Rgb) -> f32 {
 }
 
 pub(super) fn dim(color: Rgb) -> bool {
-    let (a, b) = (luminance(color), luminance(PAGE));
+    low_contrast(color, PAGE)
+}
+
+pub(super) fn low_contrast(color: Rgb, paper: Rgb) -> bool {
+    let (a, b) = (luminance(color), luminance(paper));
     a.max(b) < 2. * a.min(b)
 }
 
@@ -70,6 +74,12 @@ fn icon(mark: Icon) -> &'static [&'static [Point]] {
         Icon::Undo | Icon::Redo => &[
             &[(9.,5.),(4.5,9.5),(9.,14.)],
             &[(4.5,9.5),(14.2,9.5),(16.4,9.9),(18.,11.),(19.1,12.5),(19.5,14.5),(19.1,16.5),(18.,18.),(16.4,19.1),(14.2,19.5),(10.,19.5)]],
+        Icon::PageCuts => &[
+            &[(4.,10.),(4.,2.),(15.,2.),(20.,7.),(20.,10.),(4.,10.)],
+            &[(15.,2.),(15.,7.),(20.,7.)], &[(4.,14.),(20.,14.),(20.,22.),(4.,22.),(4.,14.)]],
+        Icon::Ruler => &[
+            &[(2.,16.),(16.,2.),(22.,8.),(8.,22.),(2.,16.)],
+            &[(5.,13.),(7.,15.)], &[(8.,10.),(11.,13.)], &[(11.,7.),(13.,9.)], &[(14.,4.),(17.,7.)]],
         Icon::Paper => &[
             &[(6.5,3.5),(17.5,3.5),(19.,5.),(19.,19.),(17.5,20.5),(6.5,20.5),(5.,19.),(5.,5.),(6.5,3.5)],
             &[(8.,8.5),(16.,8.5)],&[(8.,12.),(16.,12.)],&[(8.,15.5),(16.,15.5)]],
@@ -104,7 +114,7 @@ pub(super) fn path_distance(p: Point, path: &[Point]) -> f32 {
 
 fn room(x: f32, y: f32) -> f32 {
     let p = (x.abs(), y.abs());
-    distance(p, (0., 8.), (10., 8.))
+    distance(p, (0., 8.), (9., 8.))
         .min(distance(p, (0., 0.), (0., 4.5)))
         .min(distance(p, (0., 4.5), (2.8, 1.7)))
 }
@@ -148,26 +158,103 @@ fn rect_edge(x: f32, y: f32, w: f32, h: f32) -> f32 {
     if a > 0. && b > 0. { a.hypot(b) } else { a.max(b).abs() }
 }
 
-// Distances to the same five marks in the band, pen sample and picker.
+// Distances in a 22-DIP square, shared by the picker, tool band and pen
+// sample. Simplify the dashes and graph ticks so they stay distinct at 1x.
+#[rustfmt::skip]
 fn shape_mark(shape: Option<Shape>, x: f32, y: f32) -> f32 {
-    let line = || distance((x, y), (-8., 8.), (8., -8.));
+    use Shape::*;
+    let Some(shape) = shape else {
+        return rect_edge(x + 5., y + 4., 5., 5.).min(((x - 6.).hypot(y - 5.5) - 5.).abs());
+    };
+    let p = (x, y);
+    let line = |a,b| distance(p,a,b);
+    let path = |v: &[Point]| path_distance(p,v);
+    let oval = |x: f32, y: f32, w: f32, h: f32| {
+        let (a,b) = (x / w, y / h);
+        let r = a.hypot(b);
+        if r < 0.1 { h } else { (r - 1.).abs() * r / (a / w).hypot(b / h) }
+    };
+    let axis = |x: f32, y: f32, start| {
+        let pt = (x,y);
+        distance(pt,(start,0.),(10.,0.)).min(path_distance(pt,&[(6.5,-3.),(10.,0.),(6.5,3.)]))
+    };
     match shape {
-        None => rect_edge(x + 5., y + 4., 5., 5.).min(((x - 6.).hypot(y - 5.5) - 5.).abs()),
-        Some(Shape::Line) => line(),
-        Some(Shape::Arrow) => line().min(path_distance((x, y), &[(0., -8.), (8., -8.), (8., 0.)])),
-        Some(Shape::Rectangle) => rect_edge(x, y, 10., 7.5),
-        Some(Shape::Ellipse) => {
-            let (a, b) = (x / 10., y / 7.5);
-            let r = a.hypot(b);
-            if r < 0.1 { 7.5 } else { (r - 1.).abs() * r / (a / 10.).hypot(b / 7.5) }
+        Line => line((-8.,8.),(8.,-8.)),
+        Dashed => line((-9.,9.),(-5.,5.)).min(line((-2.,2.),(2.,-2.))).min(line((5.,-5.),(9.,-9.))),
+        Arrow | DoubleArrow => {
+            let head = |p| path_distance(p,&[(0.,-8.),(8.,-8.),(8.,0.)]);
+            let d = line((-8.,8.),(8.,-8.)).min(head(p));
+            if shape == DoubleArrow { d.min(head((-x,-y))) } else { d }
         }
-        Some(Shape::Triangle) => path_distance((x.abs(), y), &[(0., -8.5), (9.5, 7.5), (0., 7.5)]),
+        Elbow | ElbowArrow => {
+            let d = path(&[(-9.,-8.),(6.,-8.),(6.,8.)]);
+            if shape == ElbowArrow { d.min(path(&[(2.,4.),(6.,8.),(10.,4.)])) } else { d }
+        }
+        Rectangle => rect_edge(x, y, 10., 7.5),
+        Rounded => corner(10. - x.abs(), 7.5 - y.abs(), 4.).abs(),
+        Ellipse => oval(x,y,10.,7.5),
+        Triangle => path_distance((x.abs(), y), &[(0.,-8.5),(9.5,7.5),(0.,7.5)]),
+        RightTriangle => path(&[(-9.,-8.),(-9.,8.),(9.,8.),(-9.,-8.)]),
+        Diamond => distance((x.abs(),y.abs()),(0.,9.5),(9.5,0.)),
+        Parallelogram => path(&[(-5.,-7.),(10.,-7.),(5.,7.),(-10.,7.),(-5.,-7.)]),
+        Trapezoid => path_distance((x.abs(),y), &[(0.,-7.),(5.,-7.),(10.,7.),(0.,7.)]),
+        Pentagon => path_distance((x.abs(),y), &[(0.,-10.),(9.5,-3.),(6.,8.),(0.,8.)]),
+        Hexagon => path_distance((x.abs(),y.abs()), &[(0.,8.),(5.,8.),(10.,0.)]),
+        Star => path_distance((x.abs(),y), &[(0.,-10.),(3.,-3.5),(10.,-3.),(4.5,1.5),(6.5,9.),(0.,5.)]),
+        Axes => axis(x,y,-10.).min(axis(-y,x,-10.)),
+        CornerAxes => axis(x,y-7.,-7.).min(axis(-y,x+7.,-7.)),
+        Axes3D => axis(x,y-2.,-2.).min(axis(-y,x+2.,-2.))
+            .min(path(&[(-2.,2.),(-9.,9.),(-4.,9.)])).min(line((-9.,9.),(-9.,4.))),
+        NumberLine => axis(x.abs(),y,0.).min(distance((x.abs(),y),(3.,-3.),(3.,3.)))
+            .min(line((0.,-4.),(0.,4.))),
+        Grid => {
+            let grid = |x: f32, y| distance((x.abs(),y),(4.5,-9.),(4.5,9.)).min(distance((x,y),(0.,-9.),(0.,9.)));
+            rect_edge(x,y,9.,9.).min(grid(x,y)).min(grid(y,x))
+        }
+        LeftBrace | RightBrace => {
+            let u = if shape == LeftBrace { x } else { -x };
+            path_distance((u,y.abs()), &[(-5.,0.),(-2.,0.8),(-0.5,2.),(0.,4.),(0.,7.),(1.,9.),(3.,10.),(5.,10.)])
+        }
+        LeftBracket | RightBracket => {
+            let u = if shape == LeftBracket { x } else { -x };
+            path_distance((u,y.abs()), &[(-4.,0.),(-4.,10.),(4.,10.)])
+        }
+        Cube => rect_edge(x + 2.5,y - 2.5,6.5,6.5)
+            .min(path(&[(-9.,-4.),(-4.,-9.),(9.,-9.),(9.,4.),(4.,9.)])).min(line((4.,-4.),(9.,-9.))),
+        Cylinder => oval(x,y+6.,8.,3.).min(distance((x.abs(),y),(8.,-6.),(8.,6.)))
+            .min(oval(x,(y-6.).max(0.),8.,3.) + (6.-y).max(0.)),
+        Cone => oval(x,y-6.,9.,3.).min(distance((x.abs(),y),(0.,-10.),(9.,6.))),
+        Sphere => (x.hypot(y) - 9.5).abs().min(oval(x,y,9.5,3.)),
     }
 }
 
-fn slot_pixel(tool: &Tool, x: f32, y: f32, s: f32, color: Rgb, rim: bool) -> Rgb {
+#[test]
+fn shape_marks_are_distinct_at_one_pixel_per_dip() {
+    let mut marks = std::collections::BTreeSet::new();
+    for &(_, group) in &super::shape_picker::GROUPS {
+        for &shape in group {
+            let mut glyph = Vec::new();
+            for y in -12..12 {
+                for x in -12..12 {
+                    let d = shape_mark(Some(shape), x as f32 + 0.5, y as f32 + 0.5);
+                    assert!(d.is_finite() && d >= 0.);
+                    glyph.push(d < 0.8);
+                }
+            }
+            assert!(glyph.iter().filter(|&&b| b).count() >= 16, "empty mark for {shape:?}");
+            assert!(marks.insert(glyph), "duplicate mark for {shape:?}");
+        }
+    }
+}
+
+fn slot_pixel(tool: &Tool, paper: Rgb, x: f32, y: f32, s: f32, color: Rgb, rim: bool) -> Rgb {
     let d = (x.abs() - 34.).max(0.).hypot(((y - 34.).abs() - 18.).max(0.));
     let bg = mix(CHROME, RAISED, (8. - d) * s + 0.5);
+    // Only the sample sits on paper. Keep the caption on its dark button.
+    let bg = if matches!(tool, Tool::Pen(_) | Tool::Shape(..)) {
+        let d = corner(36. - x.abs(), 12. - (y - 27.).abs(), 5.);
+        mix(bg, paper, d * s + 0.5)
+    } else { bg };
     if x.abs() > 33. || !(16. ..40.).contains(&y) {
         return bg;
     }
@@ -227,16 +314,15 @@ impl Picture {
         let write = matches!(&self.art, Art::Write(..));
         let (ink, rim) = match &self.art {
             Art::Tool(Tool::Pen(p)) => (p.color, false),
-            Art::Slot(Tool::Pen(p) | Tool::Shape(_, p)) => {
-                let (color, rim) = super::preset::sample_ink(p);
+            Art::Slot(Tool::Pen(p) | Tool::Shape(_, p), paper) => {
+                let (color, rim) = super::preset::sample_ink(p, *paper);
                 // A marker can become dim only after blending. Protect the shape cue, not the pen preview.
-                let marker_shape = p.kind == PenKind::Highlighter && matches!(&self.art, Art::Slot(Tool::Shape(..)));
-                (color, rim || (marker_shape && luminance(color) < 2. * luminance(RAISED)))
+                let marker_shape = p.kind == PenKind::Highlighter && matches!(&self.art, Art::Slot(Tool::Shape(..), _));
+                (color, rim || (marker_shape && low_contrast(color, *paper)))
             }
-            Art::Write(_, p) => {
-                let (color, rim) = super::preset::sample_ink(p);
-                // The compact mode cue sits on PRESS, not paper. Outline dim blends too.
-                (color, rim || luminance(color) < 2. * luminance(PRESS))
+            Art::Write(_, p, paper) => {
+                let (color, rim) = super::preset::sample_ink(p, *paper);
+                (color, rim || low_contrast(color, *paper))
             }
             _ => (TEXT, false),
         };
@@ -266,7 +352,7 @@ impl Picture {
                 } else {
                     32.
                 };
-                let bg = if self.selected && *mark == Icon::Paper {
+                let bg = if self.selected && matches!(*mark, Icon::Paper | Icon::PageCuts | Icon::Ruler) {
                     let d = corner(self.w as f32 / (2. * s) - 2. - x.abs(), 18. - (y - cy).abs(), 8.);
                     mix(CHROME, PRESS, d * s + 0.5)
                 } else { CHROME };
@@ -276,14 +362,20 @@ impl Picture {
                 let d = icon(*mark).iter().map(|p| path_distance(pt, p)).fold(f32::INFINITY, f32::min);
                 mix(bg, if *mark == Icon::Delete { DANGER } else { TEXT }, (0.8 - d * 22. / 24.) * s + 0.5)
             }
-            Art::ShapeTile(shape) | Art::Write(shape, _) => {
+            Art::ShapeTile(shape) | Art::Write(shape, ..) => {
                 let half = self.h as f32 / (2. * s);
                 let d = corner(self.w as f32 / (2. * s) - x.abs(), half - (y - half).abs(), 8.);
                 let bg = mix(CHROME, if self.selected { PRESS } else { RAISED }, d * s + 0.5);
                 // Leave the caption clear when a warning needs the last line.
-                let (cy, zoom) = if slim && write { (12.5, 0.95) }
+                let (cy, zoom) = if !write { (half, 1.25) }
+                    else if slim { (12.5, 0.95) }
                     else if half < 22. { (half - 9., 0.9) } else if half < 27. { (half - 8., 1.) }
                     else if half < 30. { (21., 1.2) } else { (25., 1.2) };
+                let bg = if let Art::Write(_, _, paper) = &self.art {
+                    let d = corner(16. - x.abs(), 11. - (y - cy).abs(), 4.);
+                    mix(bg, *paper, d * s + 0.5)
+                } else { bg };
+                if x.abs().max((y - cy).abs()) > 14. * zoom { return bg; }
                 let icon = shape_mark(Some(*shape), x / zoom, (y - cy) / zoom);
                 let d = if write { 1.1 - icon * zoom } else { (0.8 - icon) * zoom };
                 let bg = if rim { mix(bg, RIM, (d + 1.3) * s + 0.5) } else { bg };
@@ -291,10 +383,13 @@ impl Picture {
             }
             Art::Tool(tool @ (Tool::Lasso(_) | Tool::Room | Tool::Shape(..))) => {
                 let cy = if slim { 21. } else { 32. };
-                let d = (x.abs() - self.w as f32 / (2. * s) + 10.)
-                    .max(0.)
-                    .hypot(((y - cy - 1.).abs() - if slim { 10. } else { 15. }).max(0.));
+                let captioned_room = self.captions && matches!(tool, Tool::Room);
+                let dy = if captioned_room { (y - 36.).abs() - 19. }
+                    else { (y - cy - 1.).abs() - if slim { 10. } else { 15. } };
+                let d = (x.abs() - self.w as f32 / (2. * s) + 10.).max(0.).hypot(dy.max(0.));
                 let bg = if self.selected { mix(CHROME, PRESS, (8. - d) * s + 0.5) } else { CHROME };
+                // Make room for the wide band's two-line caption.
+                let cy = if captioned_room { 20. } else { cy };
                 if x.abs() > 13. || (y - cy).abs() > 13. {
                     return bg;
                 }
@@ -356,7 +451,7 @@ impl Picture {
                 };
                 body(corner(half - x.abs(), y - nib, 2.), y, cut, [100, 97, 94], neck)
             }
-            Art::Slot(tool) => slot_pixel(tool, x, y, s, ink, rim),
+            Art::Slot(tool, paper) => slot_pixel(tool, *paper, x, y, s, ink, rim),
         };
         for y in 0..self.h {
             for x in 0..self.w {

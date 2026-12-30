@@ -7,10 +7,20 @@ impl<P: DesktopPort> Shell<P> {
     // The caller already cancelled a possible touch tap; a held mouse/pen
     // control also rules this out. No dispatch or input pump inside this path.
     pub(super) fn repair_controls(&mut self, hwnd: HWND, pdf_only: bool) -> bool {
+        self.repair(hwnd, pdf_only, false)
+    }
+
+    // Only the admitted row gesture may repair a column during its own
+    // binding. Keep the same page, owner revision, geometry and frame tag.
+    pub(super) fn repair_rows(&mut self, hwnd: HWND) -> bool {
+        self.repair(hwnd, false, true)
+    }
+
+    fn repair(&mut self, hwnd: HWND, pdf_only: bool, rows: bool) -> bool {
         if self.dirty
             || self.browser.action_pending
             || self.controls_only()
-            || self.life.bound().is_some()
+            || self.life.bound().is_some() && !(rows && self.life.bound_to_control())
             || navigation::preview_visible()
             || unsafe { GetUpdateRect(hwnd, None, false) }.as_bool()
         {
@@ -24,7 +34,7 @@ impl<P: DesktopPort> Shell<P> {
         // A read-only owner query must not hide a waiting PDF notice. This
         // only permits same-layout control pixels on an already-proved base;
         // never settle ink here, grant an edit, or mint a new page receipt.
-        let notice = pdf_only && self.life.is_current() && self.life.shown() == Some(frame.tag.generation)
+        let notice = (pdf_only || rows) && self.life.is_current() && self.life.shown() == Some(frame.tag.generation)
             && self.life.lost_strokes() == 0 && self.life.close() == Close::Open
             && !self.life.has_local_overlay() && !self.life.transport().has_unverified_ink();
         if frame.preview || frame.controls_only || !frame.authoritative || !notice && !self.life.can_toggle_panel(frame.tag) {
@@ -59,6 +69,7 @@ impl<P: DesktopPort> Shell<P> {
             0,
             None,
         );
+        next.mark_ruler(self.life.ruler.is_some());
         // Equal bounds do not prove equal selected IDs (or a resting vs. moving box).
         if frame.outline.is_some() || self.life.selection.is_some() { return false; }
         CB.with(|cb| {
@@ -75,6 +86,7 @@ impl<P: DesktopPort> Shell<P> {
                 return false;
             }
             self.browser.stabilize(&mut next, cb.chrome.borrow().as_ref());
+            if rows { self.row_hold.decorate(&self.browser, &mut next, frame.tag); }
             let Some(regions) = cb.chrome.borrow().as_ref().and_then(|old| old.repairs(&next, None, None))
             else {
                 return false;

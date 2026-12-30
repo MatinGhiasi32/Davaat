@@ -11,7 +11,7 @@ fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
     ink
 }
 fn select(life: &mut Life<BridgePort>) {
-    for _ in 0..3 { life.select_lasso(); }
+    Act::InsertSpace.select_tool(life);
     assert!(life.lasso.in_room());
 }
 fn send(life: &mut Life<BridgePort>, kind: Kind, tick: u32, y: f64, lost: bool) {
@@ -24,34 +24,44 @@ fn send(life: &mut Life<BridgePort>, kind: Kind, tick: u32, y: f64, lost: bool) 
 }
 
 #[test]
-fn room_changes_only_at_lift_returns_pen_and_replays_in_one_step() {
+fn room_changes_only_at_lift_stays_selected_and_replays_in_one_step() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     display(&mut life);
     genuine_lift(&mut life, 10);
     let before = display(&mut life);
+    let cuts = |life: &mut Life<BridgePort>| {
+        let q = query(life);
+        let guides = await_result(|| life.transport().page_guides(q).cloned());
+        let (_, document) = life.transport().pdf_document(q.generation).unwrap();
+        let export = nightink::export_layout::plan(&document, nightink::export_layout::ExportMode::A4).unwrap();
+        assert_eq!(guides.sheets(), export.sheets().cloned().collect::<Vec<_>>());
+        guides
+    };
+    let original_cuts = cuts(&mut life);
     let viewport = life.viewport();
     let mut browser = Browser::default();
-    for _ in 0..3 { browser.take_tool(&mut life, Act::Lasso); }
-    assert_eq!(browser.status.text(), "Pull down to make room, up to close it");
+    browser.take_tool(&mut life, Act::InsertSpace);
+    assert_eq!(browser.status.text(), "Drag down to add space, up to remove it");
     browser.status = Status::default();
-    for _ in 0..3 { browser.take_tool(&mut life, Act::Lasso); }
+    browser.take_tool(&mut life, Act::InsertSpace);
     assert!(browser.status.text().is_empty());
     let cut = life.edit_cut();
     let paper = life.transport().paper();
     for (kind, tick, y, n) in [(Kind::Down, 20, 10., 0), (Kind::Move, 21, 44., 1)] {
         send(&mut life, kind, tick, y, false);
-        assert_eq!(life.room_preview(paper, 1.).unwrap().lines(), Some(n));
+        assert_eq!(life.room_preview(query(&life), paper, 1.).unwrap().band.lines(), Some(n));
+        if n == 1 { assert!(!browser.page_cuts && life.room_preview(query(&life), paper, 1.).unwrap().live); }
         assert!(life.selection_box(1.).is_none());
         assert_eq!(life.edit_cut(), cut);
         assert!(!life.transport().owner_needs_settlement());
     }
     send(&mut life, Kind::Up, 22, 44., false);
     assert_eq!(life.edit_cut(), cut + 1);
-    assert!(life.room_preview(paper, 1.).is_none());
+    assert!(life.room_preview(query(&life), paper, 1.).is_none());
     let after = display(&mut life);
     assert!(life.take_room_reply());
-    assert!(!life.lasso.selected && !life.eraser.selected && life.selection.is_none());
+    assert!(life.lasso.in_room() && !life.eraser.selected && life.selection.is_none());
     assert_eq!(life.viewport(), viewport);
     let mut expected = before.clone();
     for sample in &mut expected[0].samples {
@@ -59,11 +69,21 @@ fn room_changes_only_at_lift_returns_pen_and_replays_in_one_step() {
         nightink::model::quantize(sample);
     }
     assert_eq!(after, expected);
+    assert!(!cuts(&mut life).same_plan(&original_cuts));
+    assert!(life.transport().ink_basis().is_some());
     assert!(life.history(History::Undo));
     assert_eq!(display(&mut life), before);
     assert!(life.history(History::Redo));
     assert_eq!(display(&mut life), after);
-    genuine_lift(&mut life, 30);
+    assert!(life.lasso.in_room());
+    send(&mut life, Kind::Down, 30, 40., false);
+    send(&mut life, Kind::Move, 31, 6., false);
+    assert_eq!(life.room_preview(query(&life), paper, 1.).unwrap().band.lines(), Some(-1));
+    send(&mut life, Kind::Up, 32, 6., false);
+    assert_eq!(display(&mut life), before);
+    assert!(life.lasso.in_room());
+    life.cancel_without_ack();
+    genuine_lift(&mut life, 40);
     let final_ink = display(&mut life);
     assert_eq!(final_ink.len(), 2);
     quit(life, owner);
@@ -109,6 +129,8 @@ fn room_never_uses_the_barrel_even_if_pressed_late_or_released_early() {
         display(&mut life);
         genuine_lift(&mut life, 10);
         let before = display(&mut life);
+        life.select_lasso();
+        life.select_lasso(); // Remember Rectangle for the barrel.
         select(&mut life);
         let cut = life.edit_cut();
         for (tick, kind, x, y) in [(21, Kind::Down, 2., 8.), (22, Kind::Move, 45., 48.), (23, Kind::Up, 45., 48.)] {
@@ -134,7 +156,7 @@ fn room_never_uses_the_barrel_even_if_pressed_late_or_released_early() {
 }
 
 #[test]
-fn same_pen_can_write_while_the_owner_is_still_making_room() {
+fn room_never_turns_a_following_pull_into_a_queued_stroke() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     display(&mut life);
@@ -155,31 +177,87 @@ fn same_pen_can_write_while_the_owner_is_still_making_room() {
         life.finish_lasso(1.);
     }
     assert!(life.transport().owner_needs_settlement());
-    assert!(!life.lasso.selected);
-    // Deliberately leave the Room reply unread until both whole lifts arrive.
-    quick_lift(&mut life, 30, 12., false);
-    quick_lift(&mut life, 40, 35., true);
-    life.snapshot(|_, first, rest| assert!(first.is_none() && rest.len() == 2));
-    for n in 1..=3 {
-        quick_durable(&mut life);
-        life.finish_lasso(1.);
-        let (tag, ink, _) = frame(&mut life);
-        assert_eq!(ink.len(), n);
-        assert!(ink[0].samples[0].y > before[0].samples[0].y);
-        for s in &ink[1..] { assert_eq!(s.samples[0].y, 22.); }
-        if n < 3 {
-            paint(&mut life, tag, true);
-            assert!(!life.transport().owner_needs_settlement());
-        }
-        paint(&mut life, tag, false);
+    assert!(life.lasso.in_room());
+    // Even the same pen can't queue handwriting in the gap before the reply.
+    for (kind, tick) in [(Kind::Down, 30), (Kind::Up, 31)] {
+        life.begin_dispatch(false, false);
+        quick_packet(&mut life, kind, tick, 12.);
+        life.pump_after(After::default());
     }
-    assert_eq!(life.missed(), None);
-    for _ in 0..3 {
-        assert!(life.history(History::Undo));
-        display(&mut life);
-    }
+    life.snapshot(|_, first, rest| assert!(first.is_none() && rest.is_empty()));
+    let ink = display(&mut life);
+    assert_eq!(ink.len(), 1);
+    assert!(ink[0].samples[0].y > before[0].samples[0].y);
+    assert!(life.lasso.in_room());
+    assert!(life.history(History::Undo));
     assert_eq!(display(&mut life), before);
     quit(life, owner);
+}
+
+#[test]
+fn room_preview_stops_at_the_hidden_column_or_shows_only_the_band() {
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::ink::Sample;
+    use nightink::model::{Body, Item, Lines, Xform};
+    use nightink::store::{Op, Store};
+    // A hidden column limits travel. An unseen mark entering the canvas
+    // requires a band alone; a mark that stays below it does not.
+    for (unknown, hidden_x, hidden_y, live) in [
+        (false, 600., 188., true), (true, 600., 188., false),
+        (false, 20., 450., false), (false, 20., 550., true),
+    ] {
+        let t = Temp::new();
+        let mut e = Editor::open(&t.path(), 0).unwrap();
+        let page = e.page_id().unwrap();
+        e.set_lines(Lines::Blank, 1).unwrap();
+        assert!(matches!(e.close(2), CloseOutcome::Closed(r) if r.clean()));
+        let dot = |id, x, y| Item::ink(id, id, Stroke { color: [15, 123, 32], highlighter: false,
+            width_pt: 4., samples: vec![Sample { x, y, p: 0.5 }] });
+        let column = hidden_y < 200.;
+        let mut items = [dot(1, 20., if column { 220. } else { 250. }), dot(2, hidden_x, hidden_y)];
+        if column { assert_eq!(items[1].bounds.y1, 190.); }
+        if unknown { items[1].body = Body::Unknown { kind: 77, asset: None, data: vec![1] }; }
+        let (store, _) = Store::open(&t.path(), || {}).unwrap();
+        store.save(items.iter().map(|i| Op::PutItem { page, item: i.clone().into() }).collect());
+        assert!(store.close().is_ok());
+
+        let (mut life, owner, _) = open(&t.path());
+        let view = Visible { height: 400, ..query(&life) };
+        let (tag, ink, _) = frame_for(&mut life, view.width, view.height);
+        assert_eq!(ink.len(), 1);
+        paint(&mut life, tag, false);
+        let paper = life.transport().paper();
+        assert_eq!(await_result(|| life.transport().visible_frame(view)?.overview()).is_err(), unknown);
+        select(&mut life);
+        send(&mut life, Kind::Down, 10, 200., false);
+        send(&mut life, Kind::Move, 11, 100., false);
+        let stale = Visible { generation: view.generation + 1, ..view };
+        assert!(!life.room_preview(stale, paper, 1.).unwrap().live);
+        let preview = life.room_preview(view, paper, 1.).unwrap();
+        assert_eq!(preview.live, live);
+        let dy = preview.band.distance();
+        if column && !unknown { assert!(dy > -28. && dy < -27.99); }
+        else { assert_eq!(dy, -100.); }
+        let y = ink[0].samples[0].y + if live { dy } else { 0. };
+        if !unknown {
+            for i in items.iter_mut().filter(|i| preview.band.moves(i.bounds)) {
+                *i = i.transformed(Xform::shift(0., dy));
+            }
+        }
+        let mut r = Renderer::default();
+        r.paper = paper;
+        r.render_room(view.width, view.height, view.viewport, &[&ink[0]], &Default::default(), preview, 1.).unwrap();
+        let b = r.front().unwrap();
+        let at = y as usize * b.stride() + 20 * 4;
+        assert_eq!(&b.bytes()[at..at + 3], &[32, 123, 15]);
+        send(&mut life, Kind::Up, 12, 100., false);
+        settle(&mut life);
+        life.finish_lasso(1.);
+        quit(life, owner);
+        let (store, _) = Store::open(&t.path(), || {}).unwrap();
+        assert_eq!(store.read_page(page).unwrap(), items);
+        assert!(store.close().is_ok());
+    }
 }
 
 #[test]

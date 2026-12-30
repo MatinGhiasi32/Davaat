@@ -2,15 +2,6 @@
 use super::*;
 use nightink::library::PageGroup;
 
-pub(super) fn new_subpage(s: &LibrarySnapshot) -> Option<Act> {
-    let parent = s.page_list.as_ref()?.new_subpage?;
-    (s.page == Some(parent)).then_some(Act::Page(LibraryAction::NewSubpage { parent }))
-}
-
-pub(super) fn outdent_label(row: &LibraryRow) -> &'static str {
-    if row.level == 2 { "Move out" } else { "Make page" }
-}
-
 pub(super) fn levels(s: &LibrarySnapshot, id: Id) -> (bool, bool) {
     s.page_list
         .as_ref()
@@ -53,23 +44,11 @@ impl Chrome {
         let button = Box2 {
             x: col.x + m.px(12),
             y: col.y + m.px(12),
-            w: m.px(116),
+            w: col.w - 2 * m.px(12),
             h: m.px(44),
         };
         let new = new.filter(|_| s.page_list.as_ref().is_none_or(|l| l.complete));
-        let child = new.as_ref().and_then(|_| new_subpage(s));
         self.nav(button, "New page", Nav::New, new, false);
-        self.nav(
-            Box2 {
-                x: col.x + m.px(132),
-                w: m.px(96),
-                ..button
-            },
-            "Subpage",
-            Nav::Subpage,
-            child,
-            false,
-        );
     }
 
     pub(super) fn fold_arrow(

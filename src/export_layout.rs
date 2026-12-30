@@ -140,6 +140,24 @@ pub struct PictureCapture {
 }
 
 impl ExportDocument {
+    /// Individual marks on a single page, before any PDF cuts, keep-together groups
+    /// or clearance. Borrow the stroke so a jump can inspect only its landing line.
+    pub fn item_bounds(&self) -> Option<impl Iterator<Item = (crate::model::Rect, Option<&Stroke>)> + '_> {
+        let [page] = self.pages.as_ref() else { return None };
+        let ink = page.ink.iter().map(|item| {
+            let b = item.bounds;
+            let rect = crate::model::Rect { x0: b.x0 as f32, y0: b.y0 as f32, x1: b.x1 as f32, y1: b.y1 as f32 };
+            (rect, Some(&item.stroke))
+        });
+        Some(ink.chain(page.images.iter().map(|image| (image.rect, None))))
+    }
+
+    /// A preview must not use a neighbouring page's geometry.
+    pub fn item_bounds_for(&self, id: Id) -> Option<impl Iterator<Item = crate::model::Rect> + '_> {
+        if self.pages.first()?.id != id { return None; }
+        Some(self.item_bounds()?.map(|(rect, _)| rect))
+    }
+
     pub fn picture_capture(&self) -> PictureCapture {
         PictureCapture { pages: Arc::downgrade(&self.pages), area: self.picture_area }
     }
@@ -912,6 +930,7 @@ fn b33_png_single_complete_sheet_only_including_signed_pictures() {
     let pixels = Arc::new(Picture::decode(&tga, 1).unwrap());
     let pictures = HashMap::from([(9, pixels.clone())]);
     let doc = build(Some(&pictures));
+    assert!(doc.item_bounds().unwrap().eq([(items[0].bounds, None)]));
     let a4 = plan(&doc, ExportMode::A4).unwrap();
     assert!(a4.picture_sheet().is_none());
     let sheet = a4.sheets().next().unwrap();
@@ -929,6 +948,7 @@ fn b33_png_single_complete_sheet_only_including_signed_pictures() {
         ExportPageInput { page_id: 1, style: &style, items: &[] },
         ExportPageInput { page_id: 2, style: &style, items: &[] },
     ]).unwrap();
+    assert!(multi.item_bounds().is_none());
     let many = plan(&multi, ExportMode::Continuous).unwrap();
     assert!(many.picture_sheet().is_none() && many.picture_area().is_none());
 }

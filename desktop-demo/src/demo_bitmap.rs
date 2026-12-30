@@ -18,6 +18,11 @@ mod paper;
 pub(crate) mod page_png;
 mod room;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod cuts;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod ruler;
+use crate::ruler::Ruler;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
 pub(crate) mod study;
 pub(crate) const ROOM_GROUND: [u8; 3] = [47, 44, 42];
 
@@ -79,10 +84,16 @@ const LATE_GUIDE_ROW_LIMIT: usize = 16;
 pub(crate) struct GuideRows {
     bits: [u64; ROW_WORDS],
     room: Option<room::Ground>,
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    cuts: Option<Arc<cuts::Layer>>,
 }
 
 impl Default for GuideRows {
-    fn default() -> Self { Self { bits: [0; ROW_WORDS], room: None } }
+    fn default() -> Self { Self {
+        bits: [0; ROW_WORDS], room: None,
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        cuts: None,
+    } }
 }
 
 impl GuideRows {
@@ -165,6 +176,8 @@ impl Bitmap {
         rows: &GuideRows,
     ) -> Option<Range<usize>> {
         let (base, look, ends) = self.scroll.as_ref()?;
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        if !cuts::same_source(ends, rows) { return None; }
         if self.layout != layout || *base != old || *look != paper || old.scale() != view.scale()
             || old.scroll_x_pt() != view.scroll_x_pt() { return None; }
         let (a, b) = (RowOrigin::new(old), RowOrigin::new(view));
@@ -347,12 +360,14 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
 impl PageBand<'_, true> {
     fn background(&mut self, view: Viewport, rows: &GuideRows, images: &[PlacedImage]) {
         self.guides(view, rows);
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        if let Some(cuts) = &rows.cuts { cuts.paint(self); }
         if let Some(room) = &rows.room { room.paint(self); }
         for image in images { self.image(view, image, 0..self.layout.w as usize); }
     }
 
     fn draw<'a>(&mut self, view: Viewport, images: &[PlacedImage], strokes: impl Iterator<Item = &'a Stroke> + Clone,
-        coverage: &mut [CoverageWord], budget: usize, rows: &GuideRows, cached: Option<&Bitmap>,
+        coverage: &mut [CoverageWord], budget: usize, rows: &GuideRows, cached: Option<&Bitmap>, ruler: Option<&Ruler>,
     ) -> Result<usize, Error> {
         if let Some(base) = cached {
             let start = self.rows.start * self.layout.stride;
@@ -360,6 +375,9 @@ impl PageBand<'_, true> {
         } else {
             self.background(view, rows, images);
         }
+        // Screen-only, after copying pictures and before painting any ink.
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        if let Some(r) = ruler { self.paint_ruler(r, view.scale()); }
         self.ink(view, strokes, coverage, budget)
     }
 }
@@ -832,6 +850,7 @@ pub struct Renderer {
     // Same page while navigating. Refresh from the bridge before each new scene or draft.
     pub(crate) paper: Look,
     pub(crate) px_per_dip: f64,
+    pub(crate) ruler: Option<Ruler>,
     pub(crate) images: Vec<PlacedImage>,
     background: Option<PictureLayer>,
     front: Option<Bitmap>,
@@ -977,7 +996,7 @@ impl Renderer {
         target.stroke_count = committed.len();
         match plan {
             RasterPlan::Native { budget, used } => {
-                let plain = !mark_ink && overlay.is_none() && self.images.is_empty();
+                let plain = !mark_ink && overlay.is_none() && self.images.is_empty() && self.ruler.is_none();
                 // Admission above is for the entire target, never just the revealed strip.
                 if plain {
                     if let (Some(old), Some(source)) = (previous, self.front.as_ref()) {
@@ -987,7 +1006,7 @@ impl Renderer {
                             source.copy_overlap(target, strip.clone());
                             let mut band = Band { layout, paper: self.paper, rows: strip,
                                 bytes: &mut target.bytes[range], ink_rows: &mut target.ink_rows };
-                            let work = band.draw(view, &[], strokes(), mask, budget, rows, None)?;
+                            let work = band.draw(view, &[], strokes(), mask, budget, rows, None, None)?;
                             target.scroll = Some((view, self.paper, rows.clone()));
                             return Ok(work);
                         }
@@ -999,7 +1018,7 @@ impl Renderer {
                     thread::available_parallelism().map_or(1, |n| n.get().min(MAX_BANDS))
                 } else { 1 };
                 let cached = PictureLayer::prepare(&mut self.background, layout, view, self.paper, rows, &self.images);
-                let work = Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper, &self.images, cached)?;
+                let work = Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper, &self.images, cached, self.ruler.as_ref())?;
                 if plain { target.scroll = Some((view, self.paper, rows.clone())); }
                 Ok(work)
             }
@@ -1010,7 +1029,13 @@ impl Renderer {
                 let ratio = view.scale() / BASE_PAGE_SCALE;
                 let mut low_rows = GuideRows::default();
                 low_rows.room = rows.room.as_ref().map(|room| room.scaled(ratio, legacy.h));
-                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &low_rows, 1, self.paper, &self.images, None)?;
+                #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+                if let Some(cuts) = &rows.cuts { low_rows = cuts.scaled(legacy_view, legacy, ratio, low_rows); }
+                let ruler = self.ruler.map(|mut r| {
+                    r.fit(f64::from(width) / ratio, f64::from(height) / ratio, r.px / ratio);
+                    r
+                });
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &low_rows, 1, self.paper, &self.images, None, ruler.as_ref())?;
                 target.expand_legacy(&low, ratio);
                 // Keep guide rows in client pixels even when the ink needed a lower-resolution
                 // pass. As with late updates, never paint over an occupied row.
@@ -1042,7 +1067,7 @@ impl Renderer {
 
     fn draw<'a>(target: &mut Bitmap, coverage: &mut Vec<CoverageWord>, view: Viewport,
         strokes: impl Iterator<Item = &'a Stroke> + Clone + Send, budget: usize, rows: &GuideRows, bands: usize, paper: Look, images: &[PlacedImage],
-        cached: Option<&Bitmap>,
+        cached: Option<&Bitmap>, ruler: Option<&Ruler>,
     ) -> Result<usize, Error> {
         let layout = target.layout;
         target.ink_rows = cached.map_or_else(GuideRows::default, |b| b.ink_rows.clone());
@@ -1063,7 +1088,7 @@ impl Renderer {
                     let strokes = strokes.clone();
                     let paint = move || {
                         let mut band = Band { layout, paper, rows: first..end, bytes, ink_rows };
-                        *result = band.draw(view, images, strokes, coverage, budget, rows, cached);
+                        *result = band.draw(view, images, strokes, coverage, budget, rows, cached, ruler);
                     };
                     if end == layout.h as usize {
                         paint();
@@ -1085,7 +1110,7 @@ impl Renderer {
             // background and mask before replaying on the caller, including partial bands.
         }
         Band { layout, paper, rows: 0..layout.h as usize, bytes: &mut target.bytes, ink_rows: &mut target.ink_rows }
-            .draw(view, images, strokes, mask, budget, rows, cached)
+            .draw(view, images, strokes, mask, budget, rows, cached, ruler)
     }
 
     pub(crate) fn publish_prepared(&mut self) { std::mem::swap(&mut self.front, &mut self.scratch); }
@@ -1368,7 +1393,7 @@ mod tests {
                 3,
                 r.paper,
                 &r.images,
-                None,
+                None, None,
             )
             .unwrap();
             r.render(133, 247, v, &[&mark, &line], None).unwrap();
@@ -1404,7 +1429,7 @@ mod tests {
             for overlay in [Some(&draft), None] {
                 r.render_with_rows(width, height, v, &[&mark], overlay, rows).unwrap();
                 Renderer::draw(&mut full, &mut vec![], v, [&mark].into_iter().chain(overlay),
-                    MAX_INK_WORK, rows, 1, r.paper, &r.images, None).unwrap();
+                    MAX_INK_WORK, rows, 1, r.paper, &r.images, None, None).unwrap();
                 let front = r.front().unwrap();
                 assert_eq!(front.bytes(), full.bytes());
                 assert_eq!(front.ink_rows, full.ink_rows);
@@ -1455,7 +1480,7 @@ mod tests {
         let cached = &r.background.as_ref().unwrap().bitmap;
         let mut parallel = Bitmap::new(cached.layout).unwrap();
         Renderer::draw(&mut parallel, &mut vec![], v, [&mark].into_iter(),
-            MAX_INK_WORK, &rows, 3, r.paper, &r.images, Some(cached)).unwrap();
+            MAX_INK_WORK, &rows, 3, r.paper, &r.images, Some(cached), None).unwrap();
         assert_eq!(parallel.bytes(), r.front().unwrap().bytes());
         assert_eq!(parallel.ink_rows, r.front().unwrap().ink_rows);
         r.images.clear();
@@ -1523,7 +1548,7 @@ mod tests {
                 for (lines, bands) in [Lines::Ruled, Lines::Grid, Lines::Blank].into_iter().flat_map(|l| [1, 3, MAX_BANDS].map(|b| (l, b))) {
                     let paper = Look { lines, ..Look::default() };
                     let expected = scalar(layout, v, ink, &rows, paper);
-                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, paper, &[], None).unwrap();
+                    let used = Renderer::draw(&mut frame, &mut mask, v, ink.iter().copied(), MAX_INK_WORK, &rows, bands, paper, &[], None, None).unwrap();
                     assert_eq!(used, candidate_work(layout, v, ink));
                     assert_eq!(frame.ink_rows, expected.ink_rows);
                     assert!(frame.bytes == expected.bytes, "{w}x{h}, {bands} bands, {} strokes", ink.len());
@@ -2273,7 +2298,7 @@ mod tests {
                 let mut band = Band { layout, rows: 0..16, paper: Look::default(),
                     bytes: &mut buf, ink_rows: &mut GuideRows::default() };
                 band.draw(view(0.), &[], std::iter::once(stroke), &mut mask,
-                    MAX_INK_WORK, &GuideRows::default(), None).unwrap();
+                    MAX_INK_WORK, &GuideRows::default(), None, None).unwrap();
                 // #004F8B at 45% over black, or opaque #004F8B, in BGRX order.
                 let expected = if highlighter { [63, 36, 0, 0] } else { [139, 79, 0, 0] };
                 let i = 9 * layout.stride + 9 * 4;

@@ -140,7 +140,9 @@ fn op_of(change: &Change, undo: bool) -> Op {
 
 enum Request {
     Save(Vec<Op>),
-    ImageEdit { ops: Vec<Op>, reply: Sender<Result<()>> },
+    ImageEdit { ops: Vec<Op>, reply: Sender<Result<bool>> },
+    #[cfg(test)]
+    NextImageFault(ImageFault),
     Picture { id: Id, remaining: usize, reply: Sender<Option<Arc<Picture>>> },
     AtomicInk { ops: Vec<Op>, required: Vec<Op>, reply: Sender<Result<bool>> },
     Open { page: Id, ticket: u64, top: f32, bottom: f32 },
@@ -830,6 +832,46 @@ fn save_atomic_ink(db: &Db, ops: &[Op], required: &[Op]) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageFault { LostReply, LostCommit, Drift, ReadFailure }
+
+/// Same disposition as atomic ink: false only before writing or after a proved rollback.
+/// Keep the picture row count check, including the asset on an initial paste.
+fn save_image_edit(db: &Db, mut ops: Vec<Op>, #[cfg(test)] fault: Option<ImageFault>) -> Result<bool> {
+    if db.exec("BEGIN IMMEDIATE").is_err() { return Ok(false); }
+    let mut write = || -> Result<()> {
+        let changes = || db.int("SELECT total_changes()", &[])?.ok_or_else(|| library_db_error("missing write count"));
+        let before = changes()?;
+        for op in &ops { save_one(db, op)?; }
+        if changes()? - before != ops.len() as i64 { return Err(library_db_error("unexpected picture edits")); }
+        // Both the staged and the committed snapshot must match every ink and picture row.
+        ops.retain(|op| matches!(op, Op::DeleteItem { .. } | Op::PutItem { .. }));
+        for op in &ops {
+            if let Some(why) = check_item_intent(db, op)? { return Err(library_db_error(why)); }
+        }
+        // Simulate a commit that took effect without a usable acknowledgement:
+        // the normal COMMIT and subsequent ROLLBACK will both fail.
+        #[cfg(test)]
+        if fault == Some(ImageFault::LostCommit) { db.exec("COMMIT")?; }
+        db.exec("COMMIT")
+    };
+    if write().is_err() {
+        db.exec("ROLLBACK")?;
+        return Ok(false);
+    }
+    #[cfg(test)]
+    match fault {
+        Some(ImageFault::Drift) => db.exec("UPDATE item SET z=z+1 WHERE asset IS NOT NULL")?,
+        Some(ImageFault::ReadFailure) => db.exec("BEGIN")?, // the proof cannot start its snapshot
+        _ => {}
+    }
+    if confirm_ink_intents(db, &ops)?.iter().any(Option::is_some) {
+        return Err(library_db_error("could not verify the committed picture edit"));
+    }
+    Ok(true)
+}
+
 fn save_one(db: &Db, op: &Op) -> Result<()> {
     match op {
         Op::PutItem { page, item } => {
@@ -981,7 +1023,7 @@ fn prepared_library_proof(db: &Db, plan: &LibraryPlan) -> Result<LibraryProof> {
     }).collect::<Result<_>>()?;
     // An in-memory None is not authority that the disk is page-less. Check it on the writer
     // before allowing even a recovery step that leaves the opening page-less.
-    verify_library_page(db, plan.before_page, plan.before_page.is_none())?;
+    verify_library_page(db, plan.before_page, false, None)?;
     if let Some(growth) = plan.growth {
         if !library_growth_matches(db, growth, false)? {
             return Err(library_db_error("stored sibling group disagrees with the action precondition"));
@@ -1058,23 +1100,41 @@ fn library_growth_matches(db: &Db, growth: SiblingGrowth, committed: bool) -> Re
     Ok(have == Some(want as i64))
 }
 
-const LIVING_PAGE_JOIN: &str = "SELECT p.id FROM node p JOIN node s ON s.id=p.parent JOIN node b ON b.id=s.parent
-    WHERE (p.kind,s.kind,b.kind)=(3,2,1) AND b.parent IS NULL AND p.deleted IS NULL AND s.deleted IS NULL AND b.deleted IS NULL
+const PAGE_PATH: &str = "FROM node p JOIN node s ON s.id=p.parent JOIN node b ON b.id=s.parent";
+const LIVING_PAGE: &str = "WHERE (p.kind,s.kind,b.kind)=(3,2,1) AND b.parent IS NULL AND p.deleted IS NULL AND s.deleted IS NULL AND b.deleted IS NULL
     AND min(p.id,s.id,b.id)>0 AND abs(p.pos)<=1.7976931348623157e308 AND abs(s.pos)<=1.7976931348623157e308
     AND abs(b.pos)<=1.7976931348623157e308";
 
-fn verify_library_page(db: &Db, expected: Option<Id>, ordered: bool) -> Result<()> {
-    let selected = match expected {
-        Some(id) if !ordered => db.int(&format!("{LIVING_PAGE_JOIN} AND p.id=?"), &[id.into()])?,
-        Some(_) => db.int(&format!("{LIVING_PAGE_JOIN} ORDER BY b.pos,b.id,s.pos,s.id,p.pos,p.id LIMIT 1"), &[])?,
-        None => db.int(&format!("{LIVING_PAGE_JOIN} LIMIT 1"), &[])?,
+// Soft deletion retains the old path, including its exact order keys. Prove the
+// neighbour from the writer's rows, not just the existence of the proposed page.
+fn deletion_fallback(db: &Db, old: Id) -> Result<Option<Id>> {
+    let paths = format!("SELECT b.pos,b.id,s.pos,s.id,p.pos,p.id {PAGE_PATH}");
+    let mut origin = db.prepare(&format!("{paths} WHERE p.id=?"))?;
+    origin.bind(&[old.into()])?;
+    if !origin.next()? { return Err(library_db_error("the deleted page's path is missing")); }
+    let mut choice = crate::library::fallback::Choice::new(Some([
+        (origin.real(0), origin.int(1)), (origin.real(2), origin.int(3)), (origin.real(4), origin.int(5)),
+    ]));
+    let mut q = db.prepare(&format!("{paths} {LIVING_PAGE}"))?;
+    while q.next()? {
+        choice.consider([(q.real(0), q.int(1)), (q.real(2), q.int(3)), (q.real(4), q.int(5))]);
+    }
+    Ok(choice.page())
+}
+
+fn verify_library_page(db: &Db, expected: Option<Id>, ordered: bool, from: Option<Id>) -> Result<()> {
+    let selected = match (expected, ordered, from) {
+        (Some(id), false, _) => db.int(&format!("SELECT p.id {PAGE_PATH} {LIVING_PAGE} AND p.id=?"), &[id.into()])?,
+        (Some(_), true, Some(old)) => deletion_fallback(db, old)?,
+        (Some(_), true, None) => db.int(&format!("SELECT p.id {PAGE_PATH} {LIVING_PAGE} ORDER BY b.pos,b.id,s.pos,s.id,p.pos,p.id LIMIT 1"), &[])?,
+        (None, _, _) => db.int(&format!("SELECT p.id {PAGE_PATH} {LIVING_PAGE} LIMIT 1"), &[])?,
     };
     if selected != expected { return Err(library_db_error("the active page or its ordered fallback could not be verified")); }
     Ok(())
 }
 
 fn preload_library_page(db: &Db, proof: &LibraryProof) -> Result<Option<Vec<Item>>> {
-    verify_library_page(db, proof.page, proof.fallback)?;
+    verify_library_page(db, proof.page, proof.fallback, proof.before_page)?;
     if !proof.preload { return Ok(None); }
     let page = proof.page.ok_or_else(|| library_db_error("a missing page cannot be preloaded"))?;
     read_full_page(db, page).map(Some)
@@ -1106,7 +1166,7 @@ fn read_library_proof(db: &Db, proof: Arc<LibraryProof>) -> LibraryWriteResult {
                 return Ok(Some(LibraryWriteResult::Committed(preload_library_page(db, &proof)?)));
             }
             if !matches!(proof.stage, ProofStage::Committed) && library_images_match(db, &proof, false)? {
-                verify_library_page(db, proof.before_page, proof.before_page.is_none())?;
+                verify_library_page(db, proof.before_page, false, None)?;
                 return Ok(Some(LibraryWriteResult::NotCommitted { busy: false, why: "the original action did not commit".into() }));
             }
             Ok(None)
@@ -1398,7 +1458,10 @@ impl Store {
         self.send(Request::ConfirmInk { intents, reply });
         r.recv().unwrap_or_else(|_| Err(Error { code: -5, message: "the saving thread stopped".into() }))
     }
-    pub(crate) fn image_edit(&self, ops: Vec<Op>) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn next_image_fault(&self, fault: ImageFault) { self.send(Request::NextImageFault(fault)); }
+
+    pub(crate) fn image_edit(&self, ops: Vec<Op>) -> Result<bool> {
         let (reply, result) = channel();
         self.send(Request::ImageEdit { ops, reply });
         result.recv().unwrap_or_else(|_| Err(library_db_error("image save interrupted")))
@@ -1523,6 +1586,8 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
     let mut refused: Vec<IndexedRefusal> = vec![];
     let mut first_waiting = 0u64;
     let mut any_refused = false;
+    #[cfg(test)]
+    let mut next_image_fault = None;
     let mut why = String::new();
     let mut failing = false;
     let mut last_try = Instant::now();
@@ -1599,24 +1664,24 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
             Ok(Request::Picture { id, remaining, reply }) => {
                 let _ = reply.send(read_picture(&db, id, remaining));
             }
+            #[cfg(test)]
+            Ok(Request::NextImageFault(fault)) => next_image_fault = Some(fault),
             Ok(Request::ImageEdit { ops, reply }) => {
                 // Unlike the streaming saver, never split a failed paste into individual ops.
+                #[cfg(test)]
+                let fault = next_image_fault.take();
                 let result = if unsaved.is_empty() && refused.is_empty() {
-                    db.transaction(|db| {
-                        let changes = || db.int("SELECT total_changes()", &[])?.ok_or_else(|| library_db_error("missing write count"));
-                        let before = changes()?;
-                        for op in &ops { save_one(db, op)?; }
-                        if changes()? - before != ops.len() as i64 { return Err(library_db_error("unexpected picture edits")); }
-                        // A single lasso edit can include both pictures and writing.
-                        for op in &ops {
-                            if matches!(op, Op::DeleteItem { .. } | Op::PutItem { .. }) {
-                                if let Some(why) = check_item_intent(db, op)? { return Err(library_db_error(why)); }
-                            }
-                        }
-                        Ok(())
-                    })
-                } else { Err(library_db_error("earlier writes not drained")) };
-                let _ = reply.send(result);
+                    save_image_edit(&db, ops, #[cfg(test)] fault)
+                } else { Ok(false) };
+                // Do not collect unreferenced assets on close after an uncertain edit.
+                any_refused |= result.is_err();
+                #[cfg(test)]
+                if fault == Some(ImageFault::LostReply) {
+                    assert!(matches!(result, Ok(true)));
+                    any_refused = true;
+                    continue;
+                }
+                any_refused |= reply.send(result).is_err();
             }
             Ok(Request::Asset { id, reply }) => {
                 let data = (|| {

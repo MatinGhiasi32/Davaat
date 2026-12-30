@@ -1,4 +1,5 @@
 use super::*;
+use crate::view_navigation::{Jump, Navigation};
 use crate::demo_ui::{
     browser::Browser,
     painter::{Cache, Rgb},
@@ -89,9 +90,12 @@ fn title_button_tools_and_dismissal_preserve_the_page() {
     assert!(scene(&b, g, false, 0) == before);
     b.route_at(g, Act::Utilities, false, None);
     let tools = scene(&b, g, false, 0);
-    let top = tools.cells.iter().find(|c| c.text == "Last writing").unwrap();
+    let normal = tools.cells.iter().find(|c| c.text == "100%").unwrap();
+    let fit = tools.cells.iter().find(|c| c.text == "Fit width").unwrap();
+    assert_eq!((fit.rect.w, fit.rect.h), (110, 44));
+    assert!(fit.rect.y >= normal.rect.y + normal.rect.h && fit.action == Some(Act::Jump(Jump::FitWidth)));
     let button = tools.cells.iter().find(|c| c.text == "Overview").unwrap();
-    assert!(button.rect.y >= top.rect.y + top.rect.h && button.action == Some(Act::Overview));
+    assert!(button.rect.y >= fit.rect.y + fit.rect.h && button.action == Some(Act::Overview));
     b.route_at(g, Act::Overview, false, None);
     b.route_at(g, Act::OpenExport, false, None);
     assert!(b.export_open && !b.overview.open);
@@ -122,6 +126,10 @@ fn full_narrow_low_rtl_paging_and_exact_painted_hits_at_both_scales() {
                         let mut paint = Paint::default();
                         out.draw(&mut paint, &mut cache).unwrap();
                         let small = g.panel.h < m.px(300);
+                        let back = out.cells.iter().find(|c| c.text == "Return").unwrap();
+                        assert_eq!(back.rect.w, m.px(if small { 52 } else { 80 }));
+                        assert_eq!(back.rect.h, m.px(if small { 40 } else { 44 }));
+                        assert!(back.action.is_none() && back.role == Role::Disabled);
                         let tiles: Vec<_> =
                             out.cells.iter().filter(|c| matches!(c.action, Some(Act::Sheet(..)))).collect();
                         assert!(!tiles.is_empty());
@@ -144,7 +152,7 @@ fn full_narrow_low_rtl_paging_and_exact_painted_hits_at_both_scales() {
                                 assert_eq!(tiles.len(), 3);
                             } else {
                                 assert_eq!(tiles[0].rect.h, m.px(167));
-                                assert!(paint.labels.contains(&("7 sheets".into(), SOFT, 14, 400)));
+                                assert!(paint.labels.contains(&("7 sheets".into(), SOFT, 12, 400)));
                             }
                         }
                         for c in tiles {
@@ -476,5 +484,55 @@ fn compact_strip_thumbnail_keeps_a_dot_near_the_bottom_of_the_sheet() {
     let bottom = &tile.bytes()[4 * window.w * (window.h - 4)..];
     for expected in [[255, 255, 255, 0], [139, 79, 0, 0], [138, 79, 0, 0]] {
         assert!(bottom.chunks_exact(4).any(|p| p == expected));
+    }
+}
+
+#[test]
+fn return_swaps_sheet_six_and_fitted_sheet_two_until_a_page_switch() {
+    use nightink::demo_bridge::{LibraryScope, LibraryVersion};
+    let (_plan, map) = page(1, &[stroke(1, 980.), stroke(2, 5100.)]);
+    for (width, height) in [(480, 232), (720, 880), (1440, 880)] {
+        for start in [WritingStart::LEFT, WritingStart::RIGHT] {
+            let mut b = browser();
+            b.overview.open = true;
+            let m = Metrics::new(96);
+            let g = b.geometry(m, width, height, false).unwrap();
+            let l = Limits::new(g.canvas.w, g.canvas.h, m.page_scale()).for_start(start);
+            let mut nav = Navigation::default();
+            nav.open(start, None);
+            nav.applied(l, start);
+            let six = l.bound(2. * l.normal, 100., map.top(5).unwrap() + 50.);
+            b.overview.install(scope(1), map.clone(), 5, 0, None);
+            let two = b.overview.jump(scope(1), Some(&map), 1, b.overview.serial, g, l, six).unwrap();
+            nav.set_jump(two, six, l.normal);
+            b.previous_view = nav.settled(two);
+            assert!(b.previous_view.is_some());
+            assert_eq!(b.sheet_landed(two), width < 1000);
+            let normal = l.reset(two);
+            nav.set_target(normal, two);
+            assert!(nav.settled(normal).is_none());
+            let fit = l.fit_width(two, Some((50., 1150.)));
+            nav.set_target(fit, two);
+            assert!(nav.settled(fit).is_none());
+            for (here, expected) in [(fit, six), (six, fit)] {
+                b.overview.open = true;
+                let out = scene(&b, g, start.right(), 0);
+                validate(&out);
+                assert!(out.cells.iter().any(|c| c.text == "Return" && c.action == Some(Act::Jump(Jump::Return))));
+                let target = l.return_view(b.previous_view.unwrap());
+                assert!((target.scroll_x_pt() - expected.scroll_x_pt()).abs() < 1e-8);
+                assert_eq!(target.scroll_y_pt(), expected.scroll_y_pt());
+                assert!((target.scale() - expected.scale()).abs() < 1e-8);
+                b.overview.land_on(g, target);
+                nav.set_jump(target, here, l.normal);
+                b.previous_view = nav.settled(target);
+                assert_eq!(b.sheet_landed(target), width < 1000);
+            }
+            b.follow(LibraryVersion {
+                scope: LibraryScope { opening: 8, activation: 4, page: Some(2) }, revision: 3,
+                palette: Default::default(), position: None, section_color: None, resume: None, start, whole_eraser: false,
+            }, true);
+            assert!(b.previous_view.is_none());
+        }
     }
 }

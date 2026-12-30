@@ -50,15 +50,30 @@ fn exact_full_layout_and_cached_patches_at_each_scale() {
         let hit = |x| &scene.cells[scene.hit(m.px(x).into(), m.px(26).into()).unwrap()];
         assert!(matches!(hit(34).art, Some(Art::Command(Icon::Undo))));
         assert!(matches!(hit(86).art, Some(Art::Command(Icon::Redo))));
-        assert!(matches!(hit(402).action, Some(Act::Lasso)));
-        assert!(matches!(hit(450).action, Some(Act::Eraser)));
-        assert!(matches!(hit(498).action, Some(Act::Shapes)));
-        assert!(matches!(hit(996).action, Some(Act::EditPen)));
-        assert_eq!(hit(996).rect.x, m.px(978));
-        assert_eq!(hit(996).text, "0.35 mm");
+        let lasso = scene.cells.iter().find(|c| c.action == Some(Act::Lasso)).unwrap().rect;
+        let x = (lasso.x * 96 + dpi as i32 / 2) / dpi as i32;
+        assert!(matches!(hit(x + 24).action, Some(Act::Lasso)));
+        assert!(matches!(hit(x + 72).action, Some(Act::InsertSpace)));
+        assert_eq!(hit(x + 72).rect, Box2 { x: lasso.x + lasso.w, w: m.px(48), ..lasso });
+        assert_eq!(hit(x + 72).text, "Insert space");
+        assert!(matches!(hit(x + 120).action, Some(Act::Eraser)));
+        assert!(matches!(hit(x + 168).action, Some(Act::Shapes)));
+        assert!(matches!(hit(x + 216).action, Some(Act::Ruler)));
+        assert_eq!(hit(x + 216).text, "Ruler");
+        assert_eq!(hit(x + 216).rect.w, m.px(48));
+        let mut active = normal(&s).scene(g, 0);
+        active.mark_ruler(true);
+        assert!(active.cells.iter().any(|c| c.action == Some(Act::Ruler) && c.selected));
+        active.mark_ruler(false);
+        assert!(active == scene);
+        let pen_x = x + 248;
+        let readout = pen_x + 10 * 44 + 8;
+        assert!(matches!(hit(readout + 18).action, Some(Act::EditPen)));
+        assert_eq!(hit(readout + 18).rect.x, m.px(readout));
+        assert_eq!(hit(readout + 18).text, "0.35 mm");
         for i in 0..10 {
-            let cell = hit(552 + i * 44);
-            assert_eq!(cell.rect, Box2 { x: m.px(530 + i * 44), y: 0, w: m.px(44), h: m.px(68) });
+            let cell = hit(pen_x + 22 + i * 44);
+            assert_eq!(cell.rect, Box2 { x: m.px(pen_x + i * 44), y: 0, w: m.px(44), h: m.px(68) });
             assert_eq!(cell.selected, i == 3);
             assert_eq!(cell.art, Some(Art::Tool(Tool::Pen(s.pens.presets()[i as usize].clone()))));
             if i == 3 {
@@ -74,18 +89,54 @@ fn exact_full_layout_and_cached_patches_at_each_scale() {
             out.patches
         };
         let first = draw(&scene);
-        assert_eq!(first.len(), 28); // including the export field, arrow and managed mode field
+        assert_eq!(first.len(), 30); // including the export field, arrow and managed mode field
         assert_eq!(draw(&scene), first);
         let mut changed = normal(&s);
         changed.ink_selected = true;
         let selection = changed.scene(g, 0);
         validate(&selection);
         let after = draw(&selection);
-        assert_eq!(after.len(), 30); // Copy and Cut added; Delete replaces Paper
+        assert_eq!(after.len(), 32); // Copy and Cut added; Delete replaces Paper
         for (r, address) in first {
             assert!(after.iter().any(|(rect, _)| *rect == r));
-            if ![378, 662, 978, 1208].iter().any(|&x| r.x == m.px(x)) {
+            if ![x, pen_x + 3 * 44, readout, 1208].iter().any(|&x| r.x == m.px(x)) {
                 assert!(after.contains(&(r, address)), "unchanged patch recomputed: {r:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn toolbar_widths_keep_the_active_pen_and_all_wide_commands() {
+    let mut s = fixture();
+    let pens = s.pens.clone();
+    let pos = PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
+        index: 0, total: 1, previous: None, next: None };
+    for count in [10, 14, 15, 16] {
+        s.pens = PenPalette::new(pens.presets()[..count].to_vec(), count - 1).unwrap();
+        for (width, capacity) in [(480, 2), (584, 4), (720, 7), (976, 10), (1244, 16), (1440, 16), (1600, 16)] {
+            for dpi in [96, 144, 192] {
+                let m = Metrics::new(dpi);
+                let g = Geometry::new(m, m.px(width), m.px(880)).unwrap();
+                let mut p = normal(&s);
+                p.position = Some(&pos);
+                let scene = p.scene(g, 0);
+                validate(&scene);
+                let mut cells = scene.cells.iter().filter(|c| c.rect.y == 0).collect::<Vec<_>>();
+                cells.sort_by_key(|c| c.rect.x);
+                assert!(cells.iter().all(|c| c.rect.w >= m.px(44)));
+                assert_eq!(cells.iter().filter(|c| c.role == Role::Pen).count(), count.min(capacity));
+                assert!(cells.iter().any(|c| c.selected && c.action == Some(Act::EditPen)));
+                let labels: Vec<_> = cells.iter().filter(|c| c.role != Role::Pen && !matches!(c.art, Some(Art::Slot(..))))
+                    .map(|c| c.text.as_str()).collect();
+                let mut expected = vec!["Undo", "Redo", "Lasso", "Insert space", "Eraser", "Shapes"];
+                if width >= 976 { expected.push("Ruler"); }
+                if width >= 584 { expected.push("Page cuts"); }
+                if width >= 976 { expected.extend(["Paper", "Paste"]); }
+                expected.extend(["Export", "Hide"]);
+                assert_eq!(labels, expected);
+                let readout = width >= 804 + count as i32 * 44;
+                assert_eq!(cells.iter().any(|c| matches!(c.art, Some(Art::Slot(..)))), readout);
             }
         }
     }
@@ -221,76 +272,68 @@ fn every_build_15_action_keeps_its_destination_on_both_sides_of_more() {
 #[test]
 fn half_screen_ink_replaces_only_the_three_command_cells() {
     let mut s = fixture();
-    let pens = PenPalette::default();
-    for (count, minimum, four, six) in [(10, 720, 760, 840), (8, 640, 680, 760)] {
-        s.pens = PenPalette::new(pens.presets()[..count].to_vec(), 3).unwrap();
-        for (height, extra) in [(880, 0), (232, 24)] {
-            for width in [439, 440, minimum - 4, minimum - 3, minimum - 2, minimum - 1,
-                minimum, minimum + 3, minimum + 4, four - 1, four, six - 1, six] {
-                let slots: usize = if width < 440 { 2 } else if (minimum..four).contains(&width) { 3 }
-                    else if width < six { 4 } else { 6 };
-                for (dpi, listed) in [(96, false), (96, true), (192, false), (192, true)] {
-                    let m = Metrics::new(dpi);
-                    let w = m.px(width + extra);
-                    let g = Geometry::with_list(m, w, m.px(height), false, listed).unwrap();
-                    let position = PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
-                        index: 0, total: 1, previous: None, next: None };
-                    let scene = |selected| {
-                        let mut p = normal(&s);
-                        p.position = Some(&position);
-                        p.lasso.selected = true;
-                        p.ink_selected = selected;
-                        let mut out = Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
-                        p.band(&mut out);
-                        validate(&out);
-                        out
-                    };
-                    let before = scene(false);
-                    let mut after = scene(true);
-                    for c in [&before, &after] {
-                        let visible = c.cells.iter().filter(|c| c.role == Role::Pen).count();
-                        let expected = if width >= minimum { count } else { (width as usize - 200) / 40 - slots };
-                        assert_eq!(visible, expected, "{count} pens at {width} + {extra} DIP");
-                        assert!(!c.cells.iter().any(|c| matches!(c.art, Some(Art::Slot(_)))));
-                    }
-                    // Read the actual slots from the right, including the 64-DIP
-                    // Export target on the short band and any wider spacing.
-                    let normal = [Act::TogglePanel, Act::OpenExport, Act::PasteInk, Act::Paper];
-                    let mut editing = normal[..slots.min(4)].to_vec();
-                    if slots >= 3 {
-                        editing.truncate(slots - 3);
-                        editing.extend([Act::DeleteInk, Act::CutInk, Act::CopyInk]);
-                    }
-                    for (scene, commands, selected) in [(&before, &normal[..slots.min(4)], false), (&after, &editing[..], true)] {
-                        let mut edge = w;
-                        for (i, act) in commands.iter().enumerate() {
-                            let cell = &scene.cells[i];
-                            let r = cell.rect;
-                            assert_eq!((r.y, r.h), (0, g.band.h));
-                            if i == 0 { assert!(w - r.x - r.w <= m.px(4)); }
-                            else { assert_eq!(r.x + r.w, edge); }
-                            edge = r.x;
-                            if i == 1 && extra != 0 { assert_eq!(r.w, m.px(64)); }
-                            let hit = scene.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into());
-                            if *act == Act::OpenExport && selected {
-                                assert!(cell.nav == Some(Nav::Export) && cell.action.is_none() && hit.is_none());
-                            } else {
-                                assert!(cell.action.as_ref() == Some(act) && hit == Some(i));
-                            }
+    let pens = s.pens.clone();
+    let position = PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
+        index: 0, total: 1, previous: None, next: None };
+    for count in [8, 10, 16] {
+        s.pens = PenPalette::new(pens.presets()[..count].to_vec(), count - 1).unwrap();
+        for (width, slots, capacity) in [(439, 2, 4), (440, 2, 4), (479, 2, 5), (480, 2, 2), (583, 2, 5),
+            (584, 3, 4), (719, 3, 7), (720, 3, 7), (887, 3, 10), (888, 4, 10), (931, 4, 10),
+            (932, 5, 10), (975, 5, 10), (976, 5, 10), (1019, 5, 10), (1020, if count == 16 { 5 } else { 6 }, if count == 16 { 11 } else { 10 })] {
+            for (height, dpi, listed) in [(880, 96, false), (232, 96, true), (880, 192, true), (232, 192, false)] {
+                let m = Metrics::new(dpi);
+                let g = Geometry::with_list(m, m.px(width), m.px(height), false, listed).unwrap();
+                let scene = |selected| {
+                    let mut p = normal(&s);
+                    p.position = Some(&position);
+                    p.lasso.selected = true;
+                    p.ink_selected = selected;
+                    let mut out = Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
+                    p.band(&mut out);
+                    validate(&out);
+                    out
+                };
+                let before = scene(false);
+                let mut after = scene(true);
+                let mut plain = vec![Act::TogglePanel, Act::OpenExport];
+                if slots >= 4 { plain.push(Act::PasteInk); }
+                if slots >= 5 { plain.push(Act::Paper); }
+                if slots >= 3 { plain.push(Act::PageCuts); }
+                let mut editing = plain.clone();
+                if slots >= 3 {
+                    editing.truncate((slots - 3).max(1));
+                    editing.extend([Act::DeleteInk, Act::CutInk]);
+                    if slots != 3 { editing.push(Act::CopyInk); }
+                }
+                for (scene, commands, selected) in [(&before, plain, false), (&after, editing, true)] {
+                    assert_eq!(scene.cells.iter().filter(|c| c.role == Role::Pen).count(), count.min(capacity));
+                    assert!(scene.cells.iter().any(|c| c.action == Some(Act::Pen(count - 1))));
+                    assert!(!scene.cells.iter().any(|c| matches!(c.art, Some(Art::Slot(..)))));
+                    let mut edge = g.band.w - m.px(4);
+                    for (i, act) in commands.iter().enumerate() {
+                        let cell = &scene.cells[i];
+                        let r = cell.rect;
+                        assert_eq!((r.y, r.h, r.w), (0, g.band.h, m.px(if width < 480 { 40 } else { 44 })));
+                        assert_eq!(r.x + r.w, edge);
+                        edge = r.x;
+                        let hit = scene.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into());
+                        if *act == Act::OpenExport && selected {
+                            assert!(cell.nav == Some(Nav::Export) && cell.action.is_none() && hit.is_none());
+                        } else {
+                            assert!(cell.action.as_ref() == Some(act) && hit == Some(i));
                         }
-                        assert!(scene.cells[commands.len()].action == Some(Act::History(History::Undo)));
                     }
-                    // Six slots leave Copy and Cut vacant until selection.
-                    assert_eq!(after.cells.len(), before.cells.len() + if slots == 6 { 2 } else { 0 });
-                    for old in &before.cells {
-                        let new = after.cells.iter_mut().find(|c| c.rect == old.rect).unwrap();
-                        if let Some(Act::Pen(slot)) = old.action {
-                            assert!(new.intent == Some(Intent::Recolour(slot, s.pens.presets()[slot].color)));
-                            new.intent = old.intent;
-                        }
-                        let changed = matches!(new.action, Some(Act::CopyInk | Act::CutInk | Act::DeleteInk));
-                        assert_eq!(old != new, changed || old.action == Some(Act::OpenExport));
+                    assert!(scene.cells[commands.len()].action == Some(Act::History(History::Undo)));
+                }
+                assert_eq!(after.cells.len(), before.cells.len() + usize::from(slots == 6));
+                for old in &before.cells {
+                    let new = after.cells.iter_mut().find(|c| c.rect == old.rect).unwrap();
+                    if let Some(Act::Pen(slot)) = old.action {
+                        assert!(new.intent == Some(Intent::Recolour(slot, s.pens.presets()[slot].color)));
+                        new.intent = old.intent;
                     }
+                    let changed = matches!(new.action, Some(Act::CopyInk | Act::CutInk | Act::DeleteInk));
+                    assert_eq!(old != new, changed || old.action == Some(Act::OpenExport));
                 }
             }
         }
@@ -587,7 +630,8 @@ fn shape_picker_keeps_the_ink_pen_and_the_paper_top_at_every_size() {
                 let open = scene(0);
                 validate(&open);
                 let tiles: Vec<_> = open.cells.iter().filter(|c| matches!(c.action, Some(Act::PickShape(_)))).collect();
-                assert_eq!(tiles.len(), 5);
+                assert!(matches!(tiles.len(), 4 | 8 | 11 | 30));
+                assert_eq!(tiles.iter().filter(|c| c.selected).count(), 1);
                 assert!(tiles.iter().all(|c| c.selected == (c.action == Some(Act::PickShape(Shape::Ellipse)))));
                 assert!(open.cells.iter().any(|c| c.action == Some(Act::CloseShapes)));
                 assert!(open.cells.iter().any(|c| c.selected && c.action == Some(Act::Pen(palette.selected()))));
@@ -702,7 +746,7 @@ fn tiny_shape_mode_is_visible_and_write_is_a_guarded_pen_hit() {
             assert!(pen.action == Some(Act::Pen(pens.selected())));
             assert_eq!(pen.rect, ink.cells.iter().find(|c| c.action == Some(Act::EditPen)).unwrap().rect);
             if active.geometry.overflow_shapes() {
-                assert_eq!(pen.art, Some(Art::Write(Shape::Triangle, pens.active_pen().clone())));
+                assert_eq!(pen.art, Some(Art::Write(Shape::Triangle, pens.active_pen().clone(), [0; 3])));
                 assert_eq!(pen.text, "Write");
                 assert!(!active.cells.iter().any(|c| c.action == Some(Act::Shapes)));
             } else {
@@ -751,18 +795,36 @@ fn room_sign_and_centered_readout_at_both_scales_including_the_hidden_band() {
             Ok(())
         }
     }
-    let s = fixture();
+    let mut s = fixture();
+    s.pens = PenPalette::default(); // Keep the wide readout; 16 pens no longer fit beside it.
     for dpi in [96, 192] {
         let m = Metrics::new(dpi);
         for (width, height) in [(320, 800), (480, 250), (720, 800), (1440, 800)] {
             let g = Geometry::new(m, m.px(width), m.px(height)).unwrap();
             let mut p = normal(&s);
             p.paper.start = nightink::model::WritingStart::RIGHT;
-            for _ in 0..3 { p.lasso.select(); }
+            p.lasso = Lasso { selected: true, room: true, rectangle: false };
             let scene = p.scene(g, 0);
             validate(&scene);
-            assert!(scene.cells.iter().any(|c| c.selected && c.action == Some(Act::Lasso) && c.art == Some(Art::Tool(Tool::Room))));
-            assert_eq!(scene.cells.iter().any(|c| c.text == "Room"), width == 1440);
+            assert!(scene.cells.iter().any(|c| !c.selected && c.action == Some(Act::Lasso)));
+            if width == 1440 {
+                assert!(scene.cells.iter().any(|c| c.selected && c.action == Some(Act::InsertSpace) && c.art == Some(Art::Tool(Tool::Room))));
+                assert!(scene.cells.iter().any(|c| c.text == "Space" && c.action == Some(Act::InsertSpace)));
+            }
+            if width == 320 {
+                let strip = Geometry::layout(m, m.px(width), m.px(height), true).unwrap();
+                let writing = normal(&s).scene(strip, 0);
+                let mut room = normal(&s);
+                room.lasso = Lasso { selected: true, room: true, rectangle: false };
+                let active = room.scene(strip, 0);
+                validate(&active);
+                let pen = active.cells.iter().find(|c| c.role == Role::Pen && c.selected).unwrap();
+                assert_eq!(pen.art, Some(Art::Tool(Tool::Room)));
+                assert_eq!(pen.rect, writing.cells.iter().find(|c| c.action == Some(Act::EditPen)).unwrap().rect);
+                let proof = PanelPaint::default();
+                proof.presented_commands(&active, || 500);
+                assert!(timed_hit(&active, pen, &proof, 700) == Some(Act::Pen(s.pens.selected())));
+            }
             let mut cache = Cache::default();
             scene.draw(&mut Drawing { page: g.canvas, patches: vec![] }, &mut cache).unwrap();
             for (lines, full, compact) in [

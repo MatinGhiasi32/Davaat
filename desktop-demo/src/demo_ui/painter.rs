@@ -112,7 +112,7 @@ impl Chrome {
             out.fill(Box2 { y: g.canvas.y - m.px(3), h: m.px(3), ..g.band }, self.section_line.unwrap_or(EDGE))?;
         }
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
-        let captions = self.cells.iter().any(|c| matches!(c.art, Some(Art::Slot(_))));
+        let captions = self.cells.iter().any(|c| matches!(c.art, Some(Art::Command(Icon::Undo))) && c.rect.w >= m.px(50));
         for cell in &self.cells {
             let r = cell.rect;
             let disabled = cell.disabled(loss);
@@ -135,10 +135,16 @@ impl Chrome {
                     captions,
                 };
                 out.patch(r, cache.get(pic)?)?;
-                if matches!(art, Art::PaperField) {
+                if matches!(art, Art::ShapeTile(_)) { continue; }
+                if captions && matches!(art, Art::Tool(super::band::Tool::Room)) {
+                    for (y, word) in [(30, "Insert"), (45, "space")] {
+                        let label = Box2 { y: r.y + m.px(y), h: m.px(16), ..r };
+                        out.label(label, word, if disabled { OFF } else { TEXT }, 12, 400, Align::Center)?;
+                    }
+                } else if matches!(art, Art::PaperField) {
                     out.label(r, &cell.text, if disabled { OFF } else { TEXT }, 14,
                         if cell.selected { 600 } else { 400 }, Align::Center)?;
-                } else if matches!(art, Art::ShapeTile(_) | Art::Write(..) | Art::PaperTile(..) | Art::PaperSpacing) {
+                } else if matches!(art, Art::Write(..) | Art::PaperTile(..) | Art::PaperSpacing) {
                     let y = if r.h >= m.px(64) { m.px(40) } else { r.h - m.px(21) };
                     if let (Art::PaperSpacing, Some(value)) = (art, &cell.subtitle) {
                         out.label(Box2 { h: y, ..r }, value, if disabled { OFF } else { TEXT }, 12, 400, Align::Center)?;
@@ -147,7 +153,7 @@ impl Chrome {
                     out.label(label, &cell.text, if disabled { OFF } else { TEXT }, 12,
                         if cell.selected { 600 } else { 400 }, Align::Center)?;
                 } else if captions && !cell.text.is_empty() && !matches!(art, Art::Tool(_)) {
-                    let y = if matches!(art, Art::Slot(_)) { 38 } else { 40 };
+                    let y = if matches!(art, Art::Slot(..)) { 38 } else { 40 };
                     let color = if disabled {
                         OFF
                     } else if matches!(art, Art::Command(Icon::Delete)) {
@@ -157,6 +163,8 @@ impl Chrome {
                     };
                     out.label(Box2 { y: m.px(y), h: m.px(20), ..r }, &cell.text, color, 12, 400, Align::Center)?;
                 }
+            } else if cell.role == Role::ShapeHeading {
+                out.label(r, &cell.text, SOFT, 12, 400, Align::Left)?;
             } else if cell.role == Role::Loss {
                 super::page_paint::loss(out, cache, g, cell)?;
             } else {
@@ -223,7 +231,8 @@ fn draw_cell(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &CellP
     };
     let weight = if selected || matches!(cell.role, Role::Page)
         || matches!(cell.action, Some(Act::Study(super::study::Command::Done))) { 600 } else { 400 };
-    out.label(bounds, &cell.text, color, cell.role.size(), weight, if centered { Align::Center } else { Align::Left })
+    let size = if matches!(cell.action, Some(Act::BrowseShapes(_))) { 12 } else { cell.role.size() };
+    out.label(bounds, &cell.text, color, size, weight, if centered { Align::Center } else { Align::Left })
 }
 
 #[cfg(test)]
@@ -385,13 +394,13 @@ mod tests {
                 let command = shown(Art::Tool(shape.clone()), 40, 44);
                 if let Some(previous) = &neutral { assert_eq!(previous, &command); }
                 neutral = Some(command);
-                let slot = shown(Art::Slot(shape), 84, 68);
+                let slot = shown(Art::Slot(shape, PAGE), 84, 68);
                 if color == [112, 118, 128] {
-                    let ordinary = shown(Art::Slot(Tool::Pen(pen.clone())), 84, 68);
+                    let ordinary = shown(Art::Slot(Tool::Pen(pen.clone()), PAGE), 84, 68);
                     assert!(ordinary.contains(&expected));
                     assert!(ordinary.iter().all(|p| p[0] <= expected[0]), "unexpected ordinary marker rim");
                 }
-                let write = shown(Art::Write(Rectangle, pen), 40, 44);
+                let write = shown(Art::Write(Rectangle, pen, PAGE), 40, 44);
                 assert_ne!(write, picker);
                 for pixels in [&write, &slot] {
                     assert!(pixels.contains(&expected));
@@ -414,7 +423,7 @@ mod tests {
                 kind: if marker { PenKind::Highlighter } else { PenKind::Pen },
             };
             let pic = Picture {
-                art: Art::Slot(Tool::Pen(pen.clone())),
+                art: Art::Slot(Tool::Pen(pen.clone()), PAGE),
                 metrics: m,
                 w: m.px(84),
                 h: m.px(68),
@@ -425,7 +434,7 @@ mod tests {
             let pixels = cache.get(pic.clone()).unwrap();
             let sample = |y| pixel(pixels, pic.w, pic.w / 2, y);
             assert_eq!(sample(m.px(28)), if marker { [115, 110, 15] } else { [0, 79, 139] });
-            let span = (m.px(12)..m.px(42)).filter(|&y| sample(y) != RAISED).count() as i32;
+            let span = (m.px(16)..m.px(39)).filter(|&y| sample(y) != PAGE).count() as i32;
             let expected = if marker { m.px(14) } else { m.px(8) };
             assert!((span - expected).abs() <= 2);
             let address = pixels.as_ptr();
@@ -433,10 +442,10 @@ mod tests {
         }
         assert_eq!(cache.0.len(), 2);
 
-        // A 45% marker can match the slot background exactly. Only its edge should stand out.
-        let pen = Pen { kind: PenKind::Highlighter, color: [91, 87, 84], width_mm: 4. };
-        assert_eq!(crate::demo_ui::preset::sample_ink(&pen), (RAISED, false));
-        let pic = Picture { art: Art::Slot(Tool::Pen(pen)), metrics: m, w: m.px(84), h: m.px(68),
+        // A marker can match the paper exactly. Only its edge should stand out.
+        let pen = Pen { kind: PenKind::Highlighter, color: RAISED, width_mm: 4. };
+        assert_eq!(crate::demo_ui::preset::sample_ink(&pen, RAISED), (RAISED, true));
+        let pic = Picture { art: Art::Slot(Tool::Pen(pen), RAISED), metrics: m, w: m.px(84), h: m.px(68),
             selected: false, disabled: false, captions: true };
         let bytes = cache.get(pic.clone()).unwrap();
         let center = |y| pixel(bytes, pic.w, pic.w / 2, y);
@@ -511,6 +520,12 @@ impl super::paint::PanelPaint {
 }
 
 /// The badge belongs to the canvas, not the toolbar or its command map.
+pub(crate) fn room_colors(paper: Rgb) -> (Rgb, Rgb) {
+    use super::shapes::{luminance, mix};
+    if luminance(paper) > 0.25 { (mix(paper, CHROME, 0.08), CHROME) }
+    else { (crate::demo_bitmap::ROOM_GROUND, TEXT) }
+}
+
 pub(crate) fn room_label(out: &mut impl Surface, cache: &mut Cache, g: super::Geometry, (y, lines): (i32, i32)) -> Result<(), ()> {
     let n = lines.unsigned_abs();
     let unit = if n == 1 { "line" } else { "lines" };

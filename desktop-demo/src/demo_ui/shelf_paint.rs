@@ -257,19 +257,18 @@ impl<S: Surface> Drawing<'_, S> {
             }
             Tile::More => self.out.label(r.inset(m.px(18), 0), text, soft, 14, 400, Align::Right)?,
             Tile::Export { compact } => {
-                // Compact Manage starts eight DIP inside its column. The full
-                // inline page action needs all 84 DIP after the icon gutter.
-                let left = if compact { g.panel.x + m.px(18) } else { x + m.px(56) };
+                // The inline export and format share the 216-DIP card.
+                let left = if compact { g.panel.x + m.px(18) } else { x + m.px(9) };
                 let label = Box2 { x: left, w: x + r.w - left, ..r };
                 self.out.label(label, text, if cell.action.is_none() { OFF } else { fg }, 14, 600, Align::Left)?;
             }
             Tile::Format { compact } => {
-                // A smaller field inside the unchanged 100 x 40 menu target.
+                // Keep the field inside the format button on both menus.
                 let h = m.px(32);
                 // Leave an extra DIP below the field in the shared path row.
                 let y = if compact && !g.strip && r.y == g.band.h { r.y + m.px(3) } else { cy - h / 2 };
                 let field = Box2 { x: x + m.px(4), y, w: r.w - m.px(if compact { 8 } else { 16 }), h };
-                self.rounded(field, 8, RAISED, if compact { CHROME } else { PAGE }, false)?;
+                self.rounded(field, 8, RAISED, if compact { CHROME } else { RAISED }, false)?;
                 self.out.label(field, text, if cell.action.is_none() { OFF } else { fg }, 14, 400, Align::Center)?;
             }
             Tile::Duplicate | Tile::Rename(_) | Tile::Move(_) | Tile::Indent | Tile::Outdent | Tile::Delete(_) => {
@@ -290,15 +289,16 @@ impl<S: Surface> Drawing<'_, S> {
                 } else {
                     TEXT
                 };
-                let tight = tile == Tile::Duplicate || tile == Tile::Delete(LibraryKind::Page);
+                let tight = matches!(tile, Tile::Indent | Tile::Outdent | Tile::Duplicate | Tile::Delete(LibraryKind::Page)
+                    | Tile::Rename(LibraryKind::Page) | Tile::Move(LibraryKind::Page));
                 let (label, icon) = if tight {
                     // Measure the actual face at this DPI. Keep at least 4 DIP
                     // from the hit boundary even with wider font substitution.
                     let width = self.out.advance_at(text, m, 14)?;
-                    let offset = (r.w - width - m.px(4)).clamp(m.px(36), m.px(52));
-                    (Box2 { x: x + offset, w: r.w - offset - m.px(4), ..r }, offset - m.px(18))
+                    let offset = (r.w - width - m.px(4)).clamp(m.px(30), m.px(34));
+                    (Box2 { x: x + offset, w: r.w - offset - m.px(4), ..r }, offset - m.px(15))
                 } else { (pad(56 + indent), m.px(34 + indent)) };
-                self.icon(glyph, x + icon, cy, 20, c, PAGE)?;
+                self.icon(glyph, x + icon, cy, 20, c, RAISED)?;
                 self.out.label(label, text, c, 14, 400, Align::Left)?;
             }
             Tile::Question => self.out.label(r, text, soft, 14, 400, Align::Left)?,

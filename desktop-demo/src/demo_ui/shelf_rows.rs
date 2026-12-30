@@ -40,7 +40,10 @@ impl Panel<'_> {
         let g = out.geometry;
         let m = g.metrics;
         let area = Box2 { x: 0, w: g.canvas.x, ..g.canvas };
-        let head = Box2 { h: m.px(60), ..area };
+        // Only give up header/footer padding if a full row menu and both
+        // 44-DIP pagers would otherwise exceed the available shelf height.
+        let room = area.h - extent(m, Notebook, true, None) - 2 * m.px(44);
+        let head = Box2 { h: if shelf.picked.is_some() { m.px(60).min(room / 2) } else { m.px(60) }, ..area };
         if let Some(backups) = &shelf.backups {
             backups.paint(out, area, false);
             return;
@@ -75,7 +78,7 @@ impl Panel<'_> {
             let find = moving.is_none() && self.form.is_none() && self.lost == 0;
             out.tile(Box2 {x:m.px(228), y:head.y+m.px(8), w:m.px(44), h:m.px(44)}, "", Tile::FindIcon, find.then_some(Act::Find), false);
         }
-        let bottom = area.y + area.h - m.px(60);
+        let bottom = area.y + area.h - head.h;
         let footer = Box2 { y: bottom, w: m.px(166), ..head };
         if moving.is_none() {
             out.tile(footer, "Recycle bin", Tile::Bin, Some(Act::ShelfBin), false);
@@ -92,7 +95,7 @@ impl Panel<'_> {
         let mut focus = 0;
         window(&mut entries, books, Notebook, true);
         for b in &books.snapshot.rows {
-            if b.id == book {
+            if shelf.picked.as_ref().filter(|r| r.kind == Notebook).map_or(b.id == book, |r| r == b) {
                 focus = entries.len();
             }
             if !moving.is_some_and(|r| r.id == b.id) {
@@ -137,19 +140,19 @@ impl Panel<'_> {
         let heights: Vec<_> = entries
             .iter()
             .map(|e| match e {
-                Entry::Item(row) if row.kind == Section && Some(row.id) != section && shelf.picked.as_ref() == Some(row) =>
-                    m.px(if self.receipt_row == Some(row.id) { 172 } else { 92 }),
-                // At the minimum height fractional DPI can round the two
-                // pagers up. Give up a pixel of trailing padding, not a row.
-                Entry::Item(row) => extent(m, row.kind, shelf.picked.as_ref() == Some(row), self.form)
-                    .min(area.h - 2 * head.h - 2 * m.px(44)),
+                Entry::Item(row) => {
+                    let picked = shelf.picked.as_ref() == Some(row);
+                    let h = extent(m, row.kind, picked, self.form);
+                    if picked && self.form.is_none() && row.kind == Notebook
+                        && self.position.is_none_or(|p| p.notebook.0 != row.id) { h - m.px(44) } else { h }
+                }
                 Entry::Add(kind) if shelf.creating == Some(*kind) => m.px(104),
                 Entry::Add(Section) => m.px(56),
                 Entry::Add(Notebook) => m.px(48),
                 _ => m.px(44),
             })
             .collect();
-        let mut row = Box2 { y: area.y + m.px(if note.is_some() { 80 } else { 60 }), h: m.px(44), ..area };
+        let mut row = Box2 { y: area.y + if note.is_some() { m.px(80) } else { head.h }, h: m.px(44), ..area };
         let range = visible(&heights, bottom - row.y, row.h, shelf.first, focus, false, false);
         if range.start > 0 {
             let previous = range.start.saturating_sub(range.len().max(1));
@@ -183,13 +186,13 @@ impl Panel<'_> {
                             r,
                             open,
                             form.is_none().then_some(action),
-                            ((open || r.kind == Section) && moving.is_none() && form.is_none()).then_some(picked),
+                            (moving.is_none() && form.is_none()).then_some(picked),
                         );
                     }
                     if let Some(form) = form {
                         out.editor(block, form, r.color, None);
                     } else if picked {
-                        out.actions(block, r, books, !self.ink_selected, self.pdf_mode, open);
+                        out.actions(block, r, books, !self.ink_selected, self.pdf_mode, self.position.is_some_and(|p| p.notebook.0 == r.id));
                     }
                 }
                 Entry::Add(k) if shelf.creating == Some(k) => {

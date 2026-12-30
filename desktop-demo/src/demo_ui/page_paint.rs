@@ -240,7 +240,12 @@ pub(super) fn draw(
     let soft = if disabled { OFF } else { SOFT };
     match *nav {
         Nav::Preset(part) => d.preset(cell, part, disabled)?,
-        Nav::Shelf(tile) => d.shelf(g, cell, tile, disabled)?,
+        Nav::Shelf(tile) => {
+            if matches!(tile, super::shelf::Tile::Delete(_)) {
+                d.out.fill(Box2 { h: m.px(1), ..r.inset(m.px(12), 0) }, super::painter::EDGE)?;
+            }
+            d.shelf(g, cell, tile, disabled)?;
+        }
         Nav::Receipt(phase, format) => d.receipt(cell, phase, format)?,
         Nav::SavePicture => {
             d.rounded(r, 8, RAISED, CHROME, false)?;
@@ -257,7 +262,9 @@ pub(super) fn draw(
             let h = m.px(if short { 32 } else { 52 });
             let field = Box2 { x: x + (r.w - w) / 2, y: y + (r.h - h) / 2, w, h };
             d.rounded(field, 8, fill, CHROME, false)?;
-            if short {
+            if r.w < m.px(50) && matches!(nav, Nav::Export) {
+                d.icon(glyph, cx, y + r.h / 2, 20, fg, fill)?;
+            } else if short {
                 d.out.label(r, text, fg, 14, 600, Align::Center)?;
             } else {
                 d.icon(glyph, cx, y + m.px(26), 20, fg, fill)?;
@@ -356,7 +363,7 @@ pub(super) fn draw(
             CHROME,
         )?,
         Nav::Count => d.out.label(r, text, if active {fg} else {soft}, 14, if active {600} else {400}, Align::Center)?,
-        Nav::SheetCount => d.out.label(r, text, soft, 14, 400, Align::Right)?,
+        Nav::SheetCount => d.out.label(r, text, soft, 12, 400, Align::Center)?,
         Nav::Sheet { small, right, paper } => d.sheet(cell, small, right, paper)?,
         Nav::List => {
             if active {
@@ -367,12 +374,31 @@ pub(super) fn draw(
         Nav::Message => {
             d.out.label(r, text, if cell.role == Role::Warning { WARNING } else { SOFT }, 14, 400, Align::Right)?
         }
-        Nav::New | Nav::Subpage => {
-            let child = *nav == Nav::Subpage;
-            let wide = !child && r.w > m.px(110);
+        Nav::RowGap => d.out.fill(r, super::painter::EDGE)?,
+        Nav::Lifted(count) => {
+            d.rounded(r, 6, super::painter::RIM, CHROME, false)?;
+            d.rounded(r.inset(m.px(1), m.px(1)), 5, PRESS, super::painter::RIM, false)?;
+            let mut label = r.inset(m.px(12), 0);
+            if count > 0 {
+                let n = m.px(48);
+                d.out.label(Box2 { x: label.x + label.w - n, w: n, ..label }, &format!("+{count}"), SOFT, 14, 600, Align::Right)?;
+                label.w -= n;
+            }
+            d.out.label(label, text, TEXT, 15, 600, Align::Left)?;
+        }
+        Nav::Insertion(color, _) => {
+            d.out.fill(Box2 { y: cy - m.px(1), h: m.px(2), ..r }, color)?;
+            d.rounded(Box2 { w: r.h, ..r }, 4, color, CHROME, false)?;
+        }
+        Nav::RowMenu => {
+            d.rounded(r, 6, super::painter::EDGE, PAGE, false)?;
+            d.rounded(r.inset(m.px(1), m.px(1)), 5, RAISED, super::painter::EDGE, false)?;
+        }
+        Nav::New => {
+            let wide = r.w > m.px(110);
             let inset = m.px(if wide { 34 } else { 30 });
             d.rounded(r, 8, RAISED, CHROME, false)?;
-            d.icon(if child { Glyph::Indent } else { Glyph::Plus }, x + m.px(if wide { 18 } else { 16 }), cy, 18, fg, RAISED)?;
+            d.icon(Glyph::Plus, x + m.px(if wide { 18 } else { 16 }), cy, 18, fg, RAISED)?;
             d.out.label(Box2 { x: x + inset, w: r.w - inset - m.px(2), ..r }, text, fg, 14, 600, Align::Left)?;
         }
         Nav::Fold { folded, raised } => {

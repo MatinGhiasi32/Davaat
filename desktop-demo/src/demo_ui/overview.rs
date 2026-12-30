@@ -114,10 +114,11 @@ impl Overview {
         let top = shown.top(index)?;
         let left = if current.is_some_and(|m| shown.same(m)) { shown.read(index)?.content_left() } else { None };
         let target = limits.sheet_jump(view, top, left);
-        if g.band.w < g.metrics.px(1000) {
-            self.landing = Some(target);
-        }
+        self.land_on(g, target);
         Some(target)
+    }
+    pub fn land_on(&mut self, g: Geometry, target: Viewport) {
+        self.landing = (g.band.w < g.metrics.px(1000)).then_some(target);
     }
     // Do not change geometry while the ordinary sharp navigation request is in flight.
     pub fn landed(&mut self, view: Viewport) -> bool {
@@ -201,7 +202,7 @@ impl Overview {
         self.batch = batch;
     }
 
-    pub(super) fn column(&self, out: &mut Chrome, rtl: bool) {
+    pub(super) fn column(&self, out: &mut Chrome, rtl: bool, can_return: bool) {
         let g = out.geometry;
         let (m, c) = (g.metrics, g.panel);
         let count = self.map.as_ref().map_or(0, SheetMap::count);
@@ -215,12 +216,16 @@ impl Overview {
         } else {
             (g.band.h, c.y - g.band.h)
         };
-        let header = Box2 { x: c.x + m.px(8), y, w: m.px(76), h };
+        let header = Box2 { x: c.x + m.px(8), y, w: m.px(if grid.small { 76 } else { 56 }), h };
         out.add(header, "Back", Role::Quiet, Some(Act::CloseOverview));
         if !grid.small && count > 0 {
             let label = if count == 1 { "1 sheet".into() } else { format!("{count} sheets") };
-            out.nav(Box2 { x: c.x + m.px(100), w: m.px(128), ..header }, label, Nav::SheetCount, None, false);
+            out.nav(Box2 { x: c.x + m.px(68), w: m.px(80), ..header }, label, Nav::SheetCount, None, false);
         }
+        let (x, width) = if grid.small { (88, 52) } else { (152, 80) };
+        let button = Box2 { x: c.x + m.px(x), w: m.px(width), ..header };
+        let role = if can_return { Role::Quiet } else { Role::Disabled };
+        out.add(button, "Return", role, can_return.then_some(Act::Jump(super::Jump::Return)));
         if limited {
             let text = if self.failed { "Overview cannot be shown" } else { "More cannot be shown" };
             out.add(Box2 { y: grid.footer, h: m.px(20), ..c }, text, Role::Quiet, None);

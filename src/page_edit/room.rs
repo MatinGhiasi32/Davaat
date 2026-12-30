@@ -1,8 +1,8 @@
-//! The preview knows just two ordinates and the paper. Resolve the actual
-//! selection only on the editor owner, after draining preceding ink.
+//! Preview from a whole-page snapshot. Resolve the actual selection on
+//! the editor owner, after draining preceding ink.
 use super::{Page, PageEdit, Xform};
 use crate::editor::{checked_bytes, display_ink, EditError, MAX_COORD, MAX_ROOM_ITEMS, MAX_STROKE_SAMPLES};
-use crate::model::{ink_bounds, Body, Change, Edit, Look, GRID};
+use crate::model::{ink_bounds, Body, Change, Edit, Look, Rect, GRID};
 use crate::store::Op;
 
 fn spacing(paper: Look) -> Option<f64> {
@@ -89,6 +89,58 @@ impl Room {
     pub fn distance(self) -> f32 { self.dy }
     pub fn lines(self) -> Option<i32> { self.step.map(|s| (f64::from(self.dy) / s).round() as i32) }
 
+    /// Never split a stroke or picture that crosses the line.
+    pub fn moves(self, b: Rect) -> bool {
+        f64::from(b.y0).midpoint(f64::from(b.y1)) > f64::from(self.at)
+    }
+
+    /// Only call with complete, same-revision bounds. None means show the band alone.
+    pub fn preview(self, bounds: impl Iterator<Item = Rect>, edge: f32) -> Option<Self> {
+        if self.dy == 0. { return Some(self); }
+        let mut stationary = f32::NEG_INFINITY;
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        let mut count = 0;
+        for b in bounds {
+            if self.moves(b) {
+                count += 1;
+                if count > MAX_ROOM_ITEMS { return None; }
+                top = top.min(b.y0);
+                bottom = bottom.max(b.y1);
+            } else {
+                stationary = stationary.max(b.y1);
+            }
+        }
+        if count == 0 { return None; }
+        let dy = self.shift(stationary, top, edge).0;
+        if dy > 0. && bottom + dy > MAX_COORD { return None; }
+        // On very long ruled pages guided_shift may need individual samples
+        // to decide whether to shift by a coarser pitch. Don't guess.
+        let extent = (top + dy).abs().max((bottom + dy).abs());
+        if self.step.is_some() && extent.next_up() - extent > 1. / GRID { return None; }
+        Some(Self { dy, ..self })
+    }
+
+    fn shift(self, stationary: f32, top: f32, edge: f32) -> (f32, f32) {
+        let on_grid = |d: f32| (d * GRID).round() / GRID;
+        let mut dy = on_grid(self.dy);
+        let mut safe_up = f32::INFINITY;
+        if dy < 0. {
+            // Subtract a rounding guard: translated f32 samples have bounds
+            // recomputed from their radii. Even a tangent is not empty room.
+            let guard = 2. * f32::EPSILON * top.abs().max(1.);
+            let gap = (top - (stationary + guard).max(edge)).max(0.);
+            safe_up = (gap * GRID).floor() / GRID;
+            let limit = self.step.map_or(safe_up, |s| {
+                let lines = (f64::from(gap) / s).floor();
+                let delta = on_grid((lines * s) as f32);
+                if delta <= safe_up { delta } else { on_grid(((lines - 1.) * s) as f32) }
+            });
+            dy = dy.max(-limit);
+        }
+        (dy, safe_up)
+    }
+
     pub(super) fn plan(self, page: &Page) -> Result<Edit, EditError> {
         if !page.loaded { return Err(EditError::NoPage); }
         if !self.at.is_finite() || !self.dy.is_finite() { return Err(EditError::InvalidInk); }
@@ -117,7 +169,7 @@ impl Room {
                     && [rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD) => *rect,
                 _ => return Err(EditError::InvalidInk),
             };
-            if f64::from(b.y0).midpoint(f64::from(b.y1)) <= f64::from(self.at) {
+            if !self.moves(b) {
                 stationary = stationary.max(b.y1);
             } else {
                 // Transform rebuilds an ink index. Do not silently tighten a
@@ -135,25 +187,11 @@ impl Room {
         if ids.is_empty() { return Ok(vec![]); }
         // Like paste_shift, round the translation once, not the individual
         // marks. In particular a picture and its annotations stay together.
-        let on_grid = |d: f32| (d * GRID).round() / GRID;
         // Use the same signed paper edge as a selection drag. On ordinary
         // pages this is zero; existing writing above zero stays reachable.
         let edge = page.scroll_min().1 as f32;
-        let mut dy = on_grid(self.dy);
-        let mut safe_up = f32::INFINITY;
-        if dy < 0. {
-            // Subtract a rounding guard: translated f32 samples have bounds
-            // recomputed from their radii. Even a tangent is not empty room.
-            let guard = 2. * f32::EPSILON * top.abs().max(1.);
-            let gap = (top - (stationary + guard).max(edge)).max(0.);
-            safe_up = (gap * GRID).floor() / GRID;
-            let limit = self.step.map_or(safe_up, |s| {
-                let lines = (f64::from(gap) / s).floor();
-                let delta = on_grid((lines * s) as f32);
-                if delta <= safe_up { delta } else { on_grid(((lines - 1.) * s) as f32) }
-            });
-            dy = dy.max(-limit);
-        } else if bottom + dy > MAX_COORD {
+        let (mut dy, safe_up) = self.shift(stationary, top, edge);
+        if dy > 0. && bottom + dy > MAX_COORD {
             return Err(EditError::PageTooLong);
         }
         if dy == 0. { return Ok(vec![]); }

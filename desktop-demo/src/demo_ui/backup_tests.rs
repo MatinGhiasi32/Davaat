@@ -20,7 +20,7 @@ fn duplicate_and_delete_are_distinct_and_leave_room_at_both_scales() {
         let delete = rect("Delete");
         assert_eq!(
             (duplicate.w, delete.w, duplicate.h),
-            (m.px(120), m.px(120), m.px(40))
+            (m.px(107), m.px(107), m.px(44))
         );
         assert_eq!(duplicate.x + duplicate.w, delete.x);
         for (r, label) in [(duplicate, "Duplicate"), (delete, "Delete")] {

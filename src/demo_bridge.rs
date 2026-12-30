@@ -45,6 +45,7 @@ pub struct PageEditResult {
     pub changed: bool,
     pub ids: Vec<Id>,
     pub reveal: Option<PasteLanding>,
+    pub selection: Option<crate::demo_view::Selection>,
 }
 
 /// Only this exact submitted canvas was preflighted for the checked view.
@@ -161,6 +162,8 @@ pub struct Frame {
     lowest: Option<Arc<Item>>,
     pub scroll_min: (f64, f64),
     outside: Option<Arc<Item>>,
+    /// Horizontal bounds of writing and pictures in the unpadded vertical viewport.
+    pub width_span: Option<(f32, f32)>,
 }
 impl Frame {
     /// Top should find an actual mark, not a potentially empty corner formed by
@@ -1642,6 +1645,9 @@ fn run_owner(
         }
     };
     let status = editor.flush(now); // Starter and an absent page both require a settled original owner.
+    if verified_save(&status) && editor.loaded_current_page().is_some() {
+        editor.rename_imported_notebooks(now);
+    }
     let scope = LibraryScope { opening: editor.opening_session(), page: editor.page_id(), activation: 1 };
     let snapshot = match editor.library_snapshot(root_library_query()) {
         Ok(s) if s.page == scope.page && (scope.page.is_some() || verified_save(&status)) => s,
@@ -2232,12 +2238,15 @@ impl Live {
     {
         self.begin_history(key, now)?;
         let paper = *self.editor.paper().ok_or(Reject::Stale)?.look();
-        let paste = matches!(edit, PageEdit::Paste { .. });
+        let duplicate = matches!(edit, PageEdit::Duplicate { .. });
+        let select = duplicate || matches!(edit, PageEdit::SelectAll);
+        let inserting = duplicate || matches!(edit, PageEdit::Paste { .. });
         let mut reveal = None;
         let (applied, ids) = self.editor.page_edit_with_ids(edit, now, |preview, copies| {
             let fits = |tag| query_indexed_frame(preview, paper, tag, &ItemDelta::new()).is_ok_and(|f| admit(&f));
             if !fits(key.frame) { return false; }
-            if paste {
+            if duplicate && !duplicate_samples_fit(preview, copies, key.frame.spec) { return false; }
+            if inserting {
                 reveal = paste_view::reveal(preview, copies, key.frame.spec, paper.start);
                 if let Some(PasteLanding { checked: viewport, .. }) = reveal {
                     // Price the full target, including unrelated ink there, before either write.
@@ -2249,7 +2258,14 @@ impl Live {
         }).map_err(|e| if e == EditError::InvalidInk { Reject::HistoryNotDrawable } else { Reject::Editor(e) })?;
         self.lease = None;
         self.history = applied.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
-        Ok((applied, PageEditResult { changed: applied, ids, reveal }))
+        let mut reply = PageEditResult { changed: applied, reveal, ..Default::default() };
+        if select {
+            let page = self.editor.loaded_current_page().ok_or(Reject::Stale)?;
+            reply.selection = crate::demo_view::Selection::from_ids(page, ids);
+        } else {
+            reply.ids = ids;
+        }
+        Ok((applied, reply))
     }
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         self.begin_history(key, now)?;
@@ -2394,6 +2410,25 @@ fn visible_rect(spec: ViewSpec) -> Result<Rect, FrameIssue> {
     Ok(Rect::new(a, b).grow(1.0))
 }
 
+// A visible copy suppresses the landing jump, but other copies can be far off-screen.
+// A pan can newly exceed the sample budget only in a frame touching copied ink.
+// Count a conservative envelope of those frames, not unrelated ink on a long page.
+fn duplicate_samples_fit(page: &Page, copies: &[Id], spec: ViewSpec) -> bool {
+    let ink = copies.iter().map(|id| &page.items[id]).filter(|i| i.stroke().is_some())
+        .fold(Rect::EMPTY, |r, i| r.union(&i.bounds));
+    if ink.is_empty() { return true; }
+    let Ok(frame) = visible_rect(spec) else { return false };
+    // One extra point covers f32 rounding at a different scroll offset.
+    let (w, h) = (frame.w() + 1., frame.h() + 1.);
+    let area = Rect::new((ink.x0 - w, ink.y0 - h), (ink.x1 + w, ink.y1 + h));
+    let mut samples = 0;
+    for stroke in page.near(area).filter_map(|item| item.stroke()) {
+        samples += stroke.samples.len();
+        if samples > MAX_VISIBLE_SAMPLES { return false; }
+    }
+    true
+}
+
 fn indexed_in(rect: Rect, bounds: Rect) -> bool {
     let band = band_of(&bounds);
     bands_for(rect.y0, rect.y1).any(|b| b == band)
@@ -2432,7 +2467,9 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
     let mut out = Frame { tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(),
-        lowest: None, scroll_min: page.scroll_min(), outside: None };
+        lowest: None, scroll_min: page.scroll_min(), outside: None, width_span: None };
+    let top = tag.spec.viewport.scroll_y_pt();
+    let bottom = top + f64::from(tag.spec.height) / tag.spec.viewport.scale();
     // Overlay only the history entry's touched IDs, not the page. Unchanged items use the
     // original index; additions join its candidate stream according to their stored bounds.
     let base = page.view_candidates(rect).ok_or(FrameIssue::Unlocatable)?
@@ -2444,6 +2481,13 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
     for item in base.chain(added.filter(|item| indexed_in(rect, item.bounds))) {
         if out.index_visits == MAX_INDEX_VISITS { return Err(FrameIssue::Density); }
         out.index_visits += 1;
+        // The existing bounded band walk sees both sides before the horizontal cull.
+        let b = item.bounds;
+        if f64::from(b.y1) >= top && f64::from(b.y0) <= bottom && !matches!(item.body, crate::model::Body::Unknown { .. }) {
+            let (left, right) = out.width_span.get_or_insert((b.x0, b.x1));
+            *left = left.min(b.x0);
+            *right = right.max(b.x1);
+        }
         if !item.bounds.intersects(&rect) {
             continue;
         }
@@ -2616,6 +2660,23 @@ mod tests {
                 assert!(commands.contains(&format!("{x:.9} 0.000000000 0.750000000 841.890000000 re f")));
             }
         }
+    }
+
+    #[test]
+    fn fit_width_uses_the_vertical_slice_before_horizontal_culling_and_without_frame_padding() {
+        let mut page = Page::new(1);
+        let tag = FrameTag { scope: Scope { opening: 1, page: 1, activation: 1 }, generation: 1,
+            spec: ViewSpec { viewport: Viewport::with_offset(2., 300., 200.).unwrap(), width: 100, height: 100 } };
+        let frame = |page: &Page| query_indexed_frame(page, Look::default(), tag, &ItemDelta::new()).unwrap();
+        assert_eq!(frame(&page).width_span, None);
+        let mark = Item::ink(1, 1, Stroke { samples: vec![crate::ink::Sample { x: -40., y: 200., p: 0.5 }],
+            color: [0; 3], width_pt: 2., highlighter: false });
+        let left = mark.bounds.x0;
+        let picture = |id, x, y| Item::image(id, id, id, Rect::new((x, y), (x + 80., y + 100.)));
+        page.load(vec![mark, picture(2, 900., 244.), picture(3, 1700., 251.), picture(4, -500., 99.)]);
+        let f = frame(&page);
+        assert!(f.ink.is_empty() && f.images.is_empty());
+        assert_eq!(f.width_span, Some((left, 980.)));
     }
 
     #[test]

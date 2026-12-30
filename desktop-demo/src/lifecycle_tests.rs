@@ -309,6 +309,9 @@ fn changing_lasso_shape_preserves_the_selection_only_while_active() {
     assert!(life.lasso.rectangle);
     assert_eq!(life.selection.as_ref().unwrap().ids, [27]);
     life.select_lasso();
+    assert!(!life.lasso.in_room() && !life.lasso.rectangle);
+    assert_eq!(life.selection.as_ref().unwrap().ids, [27]);
+    crate::demo_ui::Act::InsertSpace.select_tool(&mut life);
     assert!(life.lasso.in_room() && life.selection.is_none());
     life.select_lasso();
     assert!(!life.lasso.in_room() && !life.lasso.rectangle);

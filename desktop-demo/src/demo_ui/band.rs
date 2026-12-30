@@ -11,7 +11,9 @@ pub(super) enum Icon {
     Cut,
     Delete,
     Paste,
+    PageCuts,
     Paper,
+    Ruler,
     Hide,
     Show,
 }
@@ -30,24 +32,40 @@ pub(super) enum Art {
     Mark(super::page_paint::Mark),
     Command(Icon),
     Tool(Tool),
-    Slot(Tool),
+    Slot(Tool, painter::Rgb),
     ShapeTile(Shape),
     PaperTile(Lines, bool),
     PaperField,
     PaperSpacing,
-    Write(Shape, Pen),
+    Write(Shape, Pen, painter::Rgb),
 }
 
 impl Geometry {
     pub(super) fn overflow_shapes(self) -> bool {
-        let m = self.metrics;
-        // Rounding eight minimum targets separately may cost a few pixels.
-        if self.band.h == m.px(44) { self.band.w < m.px(348) }
-        else { self.band.w < 8 * m.px(40) }
+        self.band.w < self.metrics.px(480)
+    }
+
+    pub(super) fn show_ruler(self) -> bool { self.band.w >= self.metrics.px(976) }
+
+    // Reserve room for ten pens before restoring Paste, Paper and Ruler,
+    // in that order. The sixth slot is only occupied during a selection.
+    fn commands(self, wide: bool, count: i32) -> i32 {
+        let at = |width| self.band.w >= self.metrics.px(width);
+        if wide || at(1020.max(8 + (13 + count) * 44)) { 6 }
+        else if at(932) { 5 }
+        else if at(888) { 4 }
+        else if at(584) { 3 }
+        else { 2 }
     }
 }
 
 impl Chrome {
+    pub(crate) fn mark_ruler(&mut self, visible: bool) {
+        for cell in &mut self.cells {
+            if cell.action == Some(Act::Ruler) { cell.selected = visible; }
+        }
+    }
+
     pub(super) fn add(
         &mut self,
         rect: Box2,
@@ -147,77 +165,71 @@ impl Panel<'_> {
         }
         let m = g.metrics;
         let count = self.palette.map_or(0, |p| p.presets().len()) as i32;
-        let tray = 152 + 44 * count + 92;
-        // A single, stable Export slot next to Show/Hide. Reserve the same
-        // right edge with tabs, on a strip, and while the chooser is open.
-        let short = g.band.h == m.px(44);
-        let full = !short && g.band.w >= m.px(tray + 464);
+        // 5 tools, an 8-DIP gap, the pen bank, then a gap and 84-DIP readout.
+        // At 1440 a 15/16-pen bank keeps its wide buttons but loses the readout.
+        let bank = 248 + 44 * count;
+        let tall = g.band.h > m.px(44);
+        let readout = tall && g.show_ruler() && g.band.w >= m.px(bank + 92 + 464);
+        let full = readout || tall && g.band.w >= m.px(1244.max(bank + 464));
+        let tray = bank + if readout { 92 } else { 0 };
         let tiny = g.overflow_shapes();
-        let min = m.px(40);
-        // Start compact. Only widen cells when the same commands and the
-        // whole pen bank still fit. Keep the 44-high Export field at 64.
-        let compact_start = if tiny { m.px(4) + 4 * min } else { 5 * min };
-        let compact_edge = |n| g.band.w - min * n - if short { m.px(64) - min } else { 0 }
-            - if tiny { m.px(4) } else { 0 };
-        let bank = compact_start + count * min;
-        // Three commands replace Show during selection, so use them only
-        // with every pen in view. On overflow keep Show and reserve the
-        // three edits only if at least two pens still fit beside them.
-        let right_count = if tiny { 2 }
-            else if full || bank <= compact_edge(6) { 6 }
-            else if bank <= compact_edge(4) { 4 }
-            else if bank <= compact_edge(3) { 3 }
-            else if compact_start + 2 * min <= compact_edge(4) { 4 }
-            else { 2 };
-        let roomy = !tiny && right_count >= 3 && m.px(228) + count * min
-            <= g.band.w - m.px(4) - m.px(right_count * 44 + if short { 20 } else { 0 });
-        let room = if full { 48 } else if roomy { 44 } else { 40 };
-        let command = if full { 56 } else { room };
-        let margin = if full { 8 } else if roomy || tiny { 4 } else { 0 };
-        let right = g.band.w - m.px(margin);
-        let export_width = if short { 64 } else { command };
-        // Numbered slots start at one on the right. Share rounded edges so
-        // an odd DPI never puts a one-pixel overlap under a neighbouring hit.
-        let edge = |n: i32| if command == 40 {
-            if n < 2 { right - n * min } else { compact_edge(n) }
-        } else { right - m.px(n * command + if n >= 2 { export_width - command } else { 0 }) };
+        let ruler = g.show_ruler();
+        let command = if full { 56 } else if tiny { 40 } else { 44 };
+        let margin = if full { 8 } else { 4 };
+        let right_count = g.commands(full, count);
+        // Use the very same rounded edges for painting and hit testing.
+        let edge = |n: i32| g.band.w - m.px(margin) - if tiny { n * m.px(40) } else { m.px(n * command) };
         let slot = |n| Box2 { x: edge(n), w: edge(n - 1) - edge(n), ..g.band };
         let tray_x = if full {
             ((g.band.w - m.px(tray) + 1) / 2).min(edge(6) - m.px(tray))
-        } else if roomy { m.px(96) } else { m.px(margin) + 2 * min };
-        let pair = if room == 40 { 2 * min } else { m.px(2 * room) };
-        let tools = if full { tray_x + m.px(152) } else if roomy { m.px(228) } else { compact_start };
-        let pen_limit = edge(right_count);
-        let pen_x = |n| if full || roomy && tools + m.px(count * 44) <= pen_limit { m.px(n * 44) } else { n * min };
+        } else { m.px(margin) + 2 * m.px(command) };
+        let room = if full { 48 } else { command };
+        let tool_edge = |n| if full { tray_x + m.px(n * room) } else if tiny { tray_x + n * m.px(40) } else { m.px(margin + (n + 2) * room) };
+        let tools = if full { tray_x + m.px(248) } else { tool_edge(if tiny { 2 } else if ruler { 5 } else { 4 }) };
+        // A single DIP budget avoids losing the last pen when separately
+        // rounded left and right groups cost an extra pixel at odd DPIs.
         let mut visible = count;
-        while visible > 0 && tools + pen_x(visible) > pen_limit {
-            visible -= 1;
-        }
+        let left_count = if ruler { 7 } else { 6 };
+        let fits = |n| if tiny {
+            tools + n * m.px(40) <= edge(right_count)
+        } else {
+            m.px(8 + (left_count + right_count + n) * 44) <= g.band.w
+        };
+        while visible > 0 && !full && !fits(visible) { visible -= 1; }
+        let pen_x = |n| {
+            let x = if tiny { n * m.px(40) } else { m.px(n * 44) };
+            x.min(edge(right_count) - tools)
+        };
         let edit = self.ink_selected && self.palette.is_some() && right_count >= 3;
         let button = |out: &mut Chrome, n, label: &str, action, icon| {
             let cell = out.add(slot(n), label, Role::Button, Some(action));
             cell.art = Some(Art::Command(icon));
         };
-        if !(edit && right_count == 3) && (self.palette.is_some() || g.strip) {
+        if self.palette.is_some() || g.strip {
             let (name, icon) = if g.strip { ("Show", Icon::Show) } else { ("Hide", Icon::Hide) };
             button(out, 1, name, Act::TogglePanel, icon);
         }
-        if !edit || right_count == 6 {
+        if !edit || right_count >= 5 {
             let enabled = self.position.is_some() && self.palette.is_some() && !self.ink_selected;
             out.nav(slot(2), "Export", Nav::Export, enabled.then_some(Act::OpenExport), false);
-            if self.palette.is_some() && right_count >= 3 {
-                button(out, 3, "Paste", Act::PasteInk, Icon::Paste);
-            }
         }
         let Some(palette) = self.palette else { return false };
-        // Replace the leftmost three commands at their painted indices.
-        if edit {
-            let n = right_count - 2;
-            button(out, n, "Delete", Act::DeleteInk, Icon::Delete);
-            button(out, n + 1, "Cut", Act::CutInk, Icon::Cut);
-            button(out, n + 2, "Copy", Act::CopyInk, Icon::Copy);
-        } else if right_count >= 4 {
-            button(out, 4, "Paper", Act::Paper, Icon::Paper);
+        let spare = if edit { right_count - 3 } else { right_count.min(5) };
+        if spare >= 4 || (edit && spare == 3) { button(out, 3, "Paste", Act::PasteInk, Icon::Paste); }
+        if edit && right_count == 3 {
+            // Never strand an overflow bank by hiding Show. Copy borrows the
+            // shape slot; destructive actions stay in the right-hand group.
+            button(out, 2, "Delete", Act::DeleteInk, Icon::Delete);
+            button(out, 3, "Cut", Act::CutInk, Icon::Cut);
+        } else if edit {
+            button(out, spare + 1, "Delete", Act::DeleteInk, Icon::Delete);
+            button(out, spare + 2, "Cut", Act::CutInk, Icon::Cut);
+            button(out, spare + 3, "Copy", Act::CopyInk, Icon::Copy);
+        } else {
+            if spare == 5 { button(out, 4, "Paper", Act::Paper, Icon::Paper); }
+            if spare >= 3 && self.position.is_some() {
+                button(out, spare, "Page cuts", Act::PageCuts, Icon::PageCuts);
+            }
         }
         // Keep a visible pen under the tip. Move only far enough to reveal a
         // hidden selection or to fill space after widening/removing pens.
@@ -229,7 +241,7 @@ impl Panel<'_> {
             let cell = out.add(
                 Box2 { x, w, ..g.band },
                 name,
-                if matches!(art, Art::Tool(Tool::Pen(_)) | Art::Write(..)) { Role::Pen } else { Role::Button },
+                if matches!(action, Act::Pen(_)) || matches!(art, Art::Tool(Tool::Pen(_))) { Role::Pen } else { Role::Button },
                 Some(action),
             );
             if let (true, Some(Act::Pen(i)), Art::Tool(Tool::Pen(pen))) = (self.ink_selected, &cell.action, &art) {
@@ -243,49 +255,53 @@ impl Panel<'_> {
         {
             let (left, width) = if full { (8, 52) } else { (margin, command) };
             let x = left + i * width;
-            let (x, w) = if command == 40 { (m.px(left) + i * m.px(width), m.px(width)) }
+            let (x, w) = if tiny { (m.px(left) + i * m.px(width), m.px(width)) }
                 else { (m.px(x), m.px(x + width) - m.px(x)) };
             add(x, w, label, Act::History(direction), false, Art::Command(icon));
         }
         // A barrel lasso can leave a selection without changing the persistent tool.
         let selecting = self.lasso.selected || self.ink_selected;
         let erasing = self.eraser.selected && !selecting;
-        let lasso = if self.lasso.in_room() { Tool::Room } else { Tool::Lasso(self.lasso.rectangle) };
+        let inserting = self.lasso.in_room() && !self.ink_selected;
+        let lasso = Tool::Lasso(self.lasso.rectangle);
         let eraser = Tool::Eraser(self.eraser.whole);
-        add(tray_x, m.px(room), "Lasso", Act::Lasso, selecting, Art::Tool(lasso.clone()));
-        add(
-            tray_x + m.px(room),
-            pair - m.px(room),
-            "Eraser",
-            Act::Eraser,
-            erasing,
-            Art::Tool(eraser.clone()),
-        );
         let shape = self.shape.filter(|_| !selecting && !erasing);
-        if !tiny {
+        let mut tool = |i, name, action, selected, art| {
+            add(tool_edge(i), tool_edge(i + 1) - tool_edge(i), name, action, selected, art);
+        };
+        tool(0, "Lasso", Act::Lasso, selecting && !inserting, Art::Tool(lasso.clone()));
+        if !tiny { tool(1, "Insert space", Act::InsertSpace, inserting, Art::Tool(Tool::Room)); }
+        tool(if tiny { 1 } else { 2 }, "Eraser", Act::Eraser, erasing, Art::Tool(eraser.clone()));
+        if edit && right_count == 3 {
+            tool(3, "Copy", Act::CopyInk, false, Art::Command(Icon::Copy));
+        } else if !tiny {
             let icon = Tool::Shape(shape, palette.active_pen().clone());
-            let x = tray_x + pair;
-            let end = if full { tray_x + m.px(144) } else { tools };
-            add(x, end - x, "Shapes", Act::Shapes, shape.is_some(), Art::Tool(icon));
+            tool(3, "Shapes", Act::Shapes, shape.is_some(), Art::Tool(icon));
         }
+        if ruler { tool(4, "Ruler", Act::Ruler, false, Art::Command(Icon::Ruler)); }
         for i in 0..visible {
             let slot = first + i as usize;
             let selected = !erasing && !selecting && slot == palette.selected();
             let action = if selected && shape.is_none() { Act::EditPen } else { Act::Pen(slot) };
-            // Without a Shapes button this is the only persistent mode
-            // indicator, even on a hidden strip. Keep the same Pen(slot) hit.
-            let (label, art) = if let Some(active) = shape.filter(|_| tiny && selected) {
-                ("Write", Art::Write(active, palette.active_pen().clone()))
+            // Tiny strips borrow the active pen slot for the mode cue.
+            // Its Pen(slot) hit still returns to writing, not the editor.
+            let room_slot = tiny && inserting && slot == palette.selected();
+            let (label, art) = if room_slot {
+                ("Insert space", Art::Tool(Tool::Room))
+            } else if let Some(active) = shape.filter(|_| tiny && selected) {
+                ("Write", Art::Write(active, palette.active_pen().clone(), self.paper.paper))
             } else {
                 ("", Art::Tool(Tool::Pen(palette.presets()[slot].clone())))
             };
-            add(tools + pen_x(i), pen_x(i + 1) - pen_x(i), label, action, selected, art);
+            add(tools + pen_x(i), pen_x(i + 1) - pen_x(i), label, action, selected || room_slot, art);
         }
-        if full {
+        if readout {
             let (tool, label, action) = if erasing {
                 (eraser, if self.eraser.whole { "Whole" } else { "Part" }.into(), Act::Eraser)
+            } else if inserting {
+                (Tool::Room, "Space".into(), Act::InsertSpace)
             } else if selecting {
-                (lasso, if self.lasso.in_room() { "Room" } else if self.lasso.rectangle { "Rectangle" } else { "Free" }.into(), Act::Lasso)
+                (lasso, if self.lasso.rectangle { "Rectangle" } else { "Free" }.into(), Act::Lasso)
             } else if let Some(shape) = shape {
                 (Tool::Shape(Some(shape), palette.active_pen().clone()), shape.label().into(), Act::OpenShapes)
             } else {
@@ -293,8 +309,8 @@ impl Panel<'_> {
                 (Tool::Pen(pen.clone()), format!("{} mm", pen.width_mm), Act::EditPen)
             };
             let slot_x = tray_x + m.px(tray - 84);
-            add(slot_x, tray_x + m.px(tray) - slot_x, &label, action, false, Art::Slot(tool));
+            add(slot_x, tray_x + m.px(tray) - slot_x, &label, action, false, Art::Slot(tool, self.paper.paper));
         }
-        visible < count || right_count < 6
+        visible < count || !full
     }
 }

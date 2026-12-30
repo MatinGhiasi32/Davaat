@@ -8,6 +8,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
 mod navigation;
+pub(crate) mod fallback;
 mod copy;
 mod subpages;
 mod shortcuts;
@@ -299,6 +300,8 @@ pub(crate) const MAX_LIBRARY_WRITES: usize = 64;
 pub(crate) const MAX_LIBRARY_ROW_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_ORDERED_SIBLINGS: usize = 4096;
 pub(crate) const ACTIVE_PAGE_KEY: &str = "nightink.active_page.v1";
+const IMPORT_PREFIX: &str = "OneNote: ";
+fn import_title_key(id: Id) -> String { format!("nightink.import_title.v1.{id}") }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryKind { Notebook, Section, Page }
@@ -651,23 +654,38 @@ impl Library {
         })
     }
 
+    pub(crate) fn import_renames(&self) -> Vec<LibraryAction> {
+        self.nodes.values().filter(|n| n.kind == Kind::Notebook && n.parent.is_none() && n.deleted.is_none())
+            .filter_map(|n| {
+                let name = n.name.strip_prefix(IMPORT_PREFIX)?;
+                if !name_ok(name, LibraryKind::Notebook) || self.settings.contains_key(&import_title_key(n.id)) {
+                    return None;
+                }
+                Some(LibraryAction::Rename { id: n.id, name: name.to_owned() })
+            }).collect()
+    }
+
     pub(crate) fn opening_page(&self) -> Option<Id> {
         self.settings.get(ACTIVE_PAGE_KEY).filter(|s| s.len() <= 19)
             .and_then(|s| s.parse::<Id>().ok().filter(|id| id.to_string() == *s))
             .filter(|&id| self.supports_page(id))
-            .or_else(|| self.first_after(&[]))
+            .or_else(|| self.first_after(&[], None))
     }
 
-    fn first_after(&self, edit: &[Change]) -> Option<Id> {
+    fn first_after(&self, edit: &[Change], current: Option<Id>) -> Option<Id> {
         let replacements: HashMap<_, _> = edit.iter().filter_map(|c| match c {
             Change::Node { id, after: Some(n), .. } => Some((*id, n.as_ref())), _ => None,
         }).collect();
         let get = |id| replacements.get(&id).copied().or_else(|| self.node(id));
-        self.nodes.values().filter(|n| !replacements.contains_key(&n.id)).chain(replacements.values().copied())
-            .filter(|n| n.kind == Kind::Page)
-            .filter_map(|n| in_order_path(get, n.id, true).and_then(|p| Some([p[0]?, p[1]?, p[2]?])))
-            .min_by(|a, b| child_order(a[0], b[0]).then_with(|| child_order(a[1], b[1])).then_with(|| child_order(a[2], b[2])))
-            .map(|p| p[2].id)
+        let slots = |[b, s, p]: [Option<&Node>; 3]| Some([b?, s?, p?].map(|n| (n.pos, n.id)));
+        let from = current.and_then(|id| in_order_path(|i| self.node(i), id, true)).and_then(slots);
+        let mut choice = fallback::Choice::new(from);
+        for n in self.nodes.values().filter(|n| !replacements.contains_key(&n.id)).chain(replacements.values().copied()) {
+            if n.kind == Kind::Page {
+                if let Some(path) = in_order_path(get, n.id, true).and_then(slots) { choice.consider(path); }
+            }
+        }
+        choice.page()
     }
 
     fn checked_node(&self, id: Id, living: bool) -> Result<&Node, LibraryError> {
@@ -878,6 +896,10 @@ impl Library {
                     page_orders.push(PageOrder::insert(parent, &siblings, &siblings, at, &[&n])?);
                 }
                 inputs.extend([parent, at.checked_sub(1).map(|i| siblings[i].id), siblings.get(at).map(|n| n.id)].into_iter().flatten());
+                // An owner-entered prefix is intentional, unlike an unmarked import.
+                if kind == LibraryKind::Notebook && n.name.starts_with(IMPORT_PREFIX) {
+                    self.plan_setting(&mut settings, &import_title_key(id), "1".into())?;
+                }
                 edit = self.placement_edit(parent, &siblings, at, vec![n])?;
                 created = Some(id);
             }
@@ -887,6 +909,13 @@ impl Library {
                 let n = self.checked_node(id, true)?;
                 if !name_ok(&name, LibraryKind::from_kind(n.kind).unwrap()) { return Err(LibraryError::InvalidName); }
                 if !bounded_node(n) { return Err(LibraryError::Budget); }
+                // Record this once per notebook in the rename transaction itself. A
+                // second prefix, or one deliberately restored later, is user text.
+                if n.kind == Kind::Notebook && (name.starts_with(IMPORT_PREFIX)
+                    || n.name.starts_with(IMPORT_PREFIX) && n.name != name) {
+                    let key = import_title_key(id);
+                    if !self.settings.contains_key(&key) { self.plan_setting(&mut settings, &key, "1".into())?; }
+                }
                 inputs.push(id);
                 edit = self.change(id, |n| n.name = name);
             }
@@ -1025,7 +1054,7 @@ impl Library {
         }).or_else(|| self.node(id));
         let have_page = current.filter(|&id| in_order_path(after, id, true).is_some_and(|p| p[2].is_some()));
         let fallback = explicit_page.is_none() && have_page.is_none();
-        let page = explicit_page.or(have_page).or_else(|| self.first_after(&edit));
+        let page = explicit_page.or(have_page).or_else(|| self.first_after(&edit, current));
         if page.is_none() && !recover_without_page { return Err(LibraryError::LastPage); }
         if let Some(page) = page {
             if explicit_page.is_some() || current != Some(page) {
@@ -1050,7 +1079,7 @@ impl Library {
         if let Some(id) = created { self.next_node = id + 1; }
         Ok(LibraryPlan { copies: None, receipt: LibraryReceipt { changed: !edit.is_empty() || settings.iter().any(|w| w.before.as_ref() != Some(&w.after)), affected,
             created, page }, before_page: current, preload: page.is_some() && (current != page || !loaded),
-            fallback, growth, page_orders, edit, settings, guards, reveal: created.or(reveal) })
+            fallback, growth, page_orders, edit, settings, guards, reveal: created.or(reveal).or(page.filter(|_| fallback)) })
     }
 
     pub(crate) fn plan_setting(&self, out: &mut Vec<SettingWrite>, key: &str, after: String) -> Result<(), LibraryError> {

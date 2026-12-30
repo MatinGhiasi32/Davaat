@@ -18,12 +18,15 @@ pub(crate) struct Browser {
     pub(super) export_open: bool,
     pub(crate) picture_available: bool,
     pub(super) shapes_open: bool,
+    pub(super) shape_anchor: Option<Shape>,
     pub(super) paper_open: bool,
     pub(crate) study: Option<crate::demo_bitmap::study::Study>,
     pub(super) study_hint: &'static str,
     pub(super) study_paper: bool,
     pub(super) room_seen: bool,
     pub(crate) overview: overview::Overview,
+    pub(crate) previous_view: Option<crate::view_navigation::JumpOrigin>,
+    pub(crate) page_cuts: bool,
     pub(super) last_shape: Option<Shape>,
     first_pen: usize,
     pub(crate) receipt: Option<crate::pdf_export::Receipt>,
@@ -350,11 +353,11 @@ impl Browser {
         let regular = Geometry::fits_lists(geometry.metrics, geometry.client().w, geometry.client().h);
         let mut scene = if self.overview.open && !controls_only && lost == 0 && self.form.is_none() {
             let mut out = self.chooser_frame(geometry, panel, warning);
-            self.overview.column(&mut out, paper.start.right());
+            self.overview.column(&mut out, paper.start.right(), self.previous_view.is_some());
             out
         } else if (self.shapes_open || self.paper_open) && !controls_only && self.form.is_none() {
             let mut out = self.chooser_frame(geometry, panel, warning);
-            if self.paper_open { out.paper_column(paper, lost); } else { out.shape_column(shape, lost); }
+            if self.paper_open { out.paper_column(paper, lost); } else { out.shape_column(shape, self.shape_anchor.or(shape).or(self.last_shape), lost); }
             out
         } else if self.export_open && !controls_only && self.normal() && self.form.is_none() {
             self.export_scene(geometry, panel, warning)
@@ -440,6 +443,15 @@ impl Browser {
                 cell.action = None;
                 cell.role = Role::Disabled;
             }
+            if cell.action == Some(Act::PageCuts) {
+                if controls_only || self.action_pending || lost != 0 || self.form.is_some() && !self.pen_open() || self.shelf.backups.is_some()
+                    || self.shelf.moving.is_some() || self.moving.is_some() || self.trash || cell.role == Role::Disabled {
+                    cell.action = None;
+                    cell.role = Role::Disabled;
+                } else {
+                    cell.selected = self.page_cuts;
+                }
+            }
             if cell.nav == Some(Nav::Count) || cell.action == Some(Act::Overview) {
                 if controls_only || lost != 0 || self.action_pending || self.form.is_some() && !self.pen_open() || self.shelf.moving.is_some()
                     || self.moving.is_some() || self.shelf.backups.is_some() || self.trash || cell.role == Role::Disabled {
@@ -510,6 +522,7 @@ impl Browser {
             let Some(action) = &cell.action else { continue };
             if busy && action.pdf_intent() && !matches!(action, Act::OpenExport)
                 || (lost != 0 || selection.is_some()) && matches!(action, Act::ExportPdf(_) | Act::ExportTool(_))
+                || matches!(action, Act::SelectAllInk) && (!self.picture_available || controls_only || lost != 0)
                 || matches!(action, Act::SavePicture { .. }) && (!self.picture_available || controls_only
                     || self.scope.is_none_or(|s| s.page.is_none()) || self.form.is_some() || self.action_pending
                     || self.section_pending.is_some() || selection.is_some() || lost != 0)
@@ -532,6 +545,7 @@ impl Browser {
     pub(crate) fn follow(&mut self, version: LibraryVersion, changed_scope: bool) {
         self.close_chooser();
         if changed_scope || self.scope != Some(version.scope) {
+            self.previous_view = None;
             self.study = None;
             self.study_paper = false;
         }
@@ -625,6 +639,7 @@ impl Browser {
 
     fn pick(&mut self, row: LibraryRow) {
         self.browsing = true;
+        self.panel_page = FOLLOW_MENU;
         self.selected = Some(row);
         self.status = Status::default();
     }
@@ -643,6 +658,7 @@ impl Browser {
         self.paper_open = false;
         if self.export_open { self.leave_receipt(); }
         self.shapes_open = false;
+        self.shape_anchor = None;
         self.export_open = false;
     }
 
@@ -735,6 +751,10 @@ impl Browser {
                 self.close_chooser();
                 self.export_open = true;
             }
+            return None;
+        }
+        if let Act::BrowseShapes(first) = action {
+            if self.shapes_open { self.shape_anchor = Some(first); }
             return None;
         }
         if matches!(action, Act::CloseShapes | Act::CloseExport | Act::ClosePaper) {

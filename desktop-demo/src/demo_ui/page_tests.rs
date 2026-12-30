@@ -330,7 +330,7 @@ fn pen_column_preserves_workspace_controls() {
     assert_eq!(before.geometry, during.geometry);
     assert_eq!(before.repairs(&during, None, None), Some(vec![before.geometry.panel]));
     for c in &before.cells {
-        if matches!(c.art, Some(Art::Command(band::Icon::Undo | band::Icon::Redo) | Art::Tool(_) | Art::Slot(_)))
+        if matches!(c.art, Some(Art::Command(band::Icon::Undo | band::Icon::Redo) | Art::Tool(_) | Art::Slot(..)))
             || matches!(
                 c.nav,
                 Some(Nav::Book(_) | Nav::Tab { .. } | Nav::Plus | Nav::Up | Nav::Down | Nav::List | Nav::Count)
@@ -367,7 +367,8 @@ fn subpage_and_fold_targets_fit_both_lists_at_every_scale() {
             let mut check = |scene: Chrome| {
                 validate(&scene);
                 for c in &scene.cells {
-                    if c.action == Some(Act::Page(LibraryAction::NewSubpage { parent: id })) { found[0] = true; }
+                    assert_ne!(c.text, "Subpage");
+                    if c.action == Some(Act::Page(LibraryAction::NewPage)) { found[0] = true; }
                     if c.action == Some(Act::Fold { id, folded: false, first: 0 }) {
                         found[1] = true;
                         assert_eq!(c.text, "12");
@@ -388,10 +389,10 @@ fn subpage_and_fold_targets_fit_both_lists_at_every_scale() {
     let g = Geometry::new(Metrics::new(96), 720, 880).unwrap();
     let compact = a.panel().browser_rows(true, Some(a.position.section.0), 96, false);
     let cells: Vec<_> = compact.into_iter().flat_map(|row| row.cells).collect();
-    assert!(cells.iter().any(|c| c.nav == Some(Nav::Subpage) && c.action.is_none()));
+    assert!(!cells.iter().any(|c| c.text == "Subpage"));
     assert!(cells.iter().any(|c| c.action == Some(Act::Page(LibraryAction::NewPage))));
     let painted = a.scene(g, None);
-    assert!(painted.cells.iter().any(|c| c.nav == Some(Nav::Subpage) && c.action.is_none()));
+    assert!(!painted.cells.iter().any(|c| c.text == "Subpage"));
     assert!(painted.cells.iter().any(|c| c.action == Some(Act::Page(LibraryAction::NewPage))));
 }
 

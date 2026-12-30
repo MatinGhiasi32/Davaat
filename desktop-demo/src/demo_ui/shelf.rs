@@ -75,6 +75,21 @@ impl Browser {
         let g = Geometry::with_list(m, width, height, self.strip, listed)?;
         Some(if regular { self.shelf.geometry(g) } else { g })
     }
+    // The left Notebooks shelf can be docked alongside the right page list.
+    // Do not steal paper intended for another tool or an editor over that shelf.
+    pub(crate) fn page_closes_shelf(&self, g: Geometry) -> bool {
+        g.canvas.x > 0 && self.shelf.open && self.form.is_none() && !self.chooser_open()
+            && self.shelf.search.is_none() && self.shelf.backups.is_none() && !self.shelf.bin
+            && self.shelf.moving.is_none()
+    }
+
+    // Bind to the painted, selected notebook toggle. Finger taps use the normal
+    // page gesture path: a pan or second finger cancels this candidate.
+    pub(crate) fn shelf_paper(&self, scene: &Chrome, x: f64, y: f64) -> Option<usize> {
+        if !self.page_closes_shelf(scene.geometry) || !scene.geometry.canvas.contains(x, y) { return None; }
+        scene.cells.iter().position(|c| c.selected && c.action == Some(Act::Shelf))
+    }
+
     pub(crate) fn compact_fallback(&mut self) {
         if self.shelf.open || self.shelf.editing() || self.shelf.moving.is_some() {
             self.close_shelf();
@@ -147,21 +162,14 @@ impl Browser {
                 }) || self.listed_section().is_some_and(|r| row.parent == Some(r.id)),
             }
     }
-    fn is_current(&self, row: &LibraryRow) -> bool {
-        let Some(list) = self.lists.rows(row.kind) else { return false };
-        if list.parent != row.parent || row.deleted.is_some() || !list.snapshot.rows.contains(row) {
-            return false;
-        }
-        match row.kind {
-            Notebook => self.book() == Some(row.id),
-            Section => self.listed_section() == Some(row),
-            Page => {
-                list.snapshot.page == Some(row.id)
-                    && self
-                        .position
-                        .as_ref()
-                        .is_some_and(|p| self.book() == Some(p.notebook.0) && row.parent == Some(p.section.0))
-            }
+    // A row menu belongs to the displayed row, not necessarily the open paper.
+    // Re-check the accepted owner window on every edit, including confirmation.
+    pub(super) fn listed_row(&self, row: &LibraryRow) -> bool {
+        if row.kind == Notebook {
+            self.shelf.open && row.parent.is_none() && row.deleted.is_none()
+                && self.lists.rows(Notebook).is_some_and(|b| b.snapshot.rows.contains(row))
+        } else {
+            self.exportable_row(row)
         }
     }
     pub(crate) fn route_at(
@@ -181,7 +189,7 @@ impl Browser {
             }
             let valid = |row: &&LibraryRow| row.kind == Page && row.id == id && row.starred != starred && row.deleted.is_none();
             if self.shelf.editing() {
-                let row = self.shelf.picked.as_ref().filter(valid).filter(|r| self.is_current(r))?;
+                let row = self.shelf.picked.as_ref().filter(valid).filter(|r| self.listed_row(r))?;
                 self.page_anchor = Some(super::browser::PageAnchor::Star(LibraryRow { starred, ..row.clone() }));
             } else {
                 let row = self.selected.as_ref().filter(valid)?;
@@ -280,8 +288,8 @@ impl Browser {
                     }
                 }
             }
-            Act::ExportMenu(row) if self.exportable_row(&row) => self.toggle_menu(row),
-            Act::OpenPageMenu(row) | Act::ShelfDots(row) if self.is_current(&row) => self.toggle_menu(row),
+            Act::ExportMenu(row) if self.listed_row(&row) => self.toggle_menu(row),
+            Act::OpenPageMenu(row) | Act::ShelfDots(row) if self.listed_row(&row) => self.toggle_menu(row),
             Act::NamedPage(id) if self.listed_section()?.id == id => {
                 self.shelf.tools = false;
                 self.shelf.close_row();
@@ -307,7 +315,7 @@ impl Browser {
                 self.form(FormKind::New(Notebook, None), "");
             }
             Act::Move => {
-                let mut row = self.shelf.picked.take().filter(|r| self.is_current(r))?;
+                let mut row = self.shelf.picked.take().filter(|r| self.listed_row(r))?;
                 if row.kind == Page {
                     row.color = self.shelf.active_color.unwrap_or(row.color);
                 }
@@ -365,7 +373,7 @@ impl Browser {
                     FormKind::New(Page, Some(id)) if self.listed_section()?.id == id => (),
                     FormKind::New(Notebook, None) if self.lists.rows(Notebook).is_some() => (),
                     FormKind::Delete(id) | FormKind::Rename(id) | FormKind::ReplaceClipped(id)
-                        if self.shelf.picked.as_ref().is_some_and(|r| r.id == id && self.is_current(r)) =>
+                        if self.shelf.picked.as_ref().is_some_and(|r| r.id == id && self.listed_row(r)) =>
                     {
                         ()
                     }
@@ -377,7 +385,7 @@ impl Browser {
                 }
             }
             Act::Rename | Act::Delete | Act::Indent | Act::Outdent => {
-                let row = self.shelf.picked.clone().filter(|r| self.is_current(r))?;
+                let row = self.shelf.picked.clone().filter(|r| self.listed_row(r))?;
                 let id = row.id;
                 match action {
                     Act::Rename => self.rename(&row),

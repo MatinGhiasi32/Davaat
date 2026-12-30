@@ -7,13 +7,16 @@ use crate::paint_receipt::Provisional;
 use crate::tool::PenButtons;
 use crate::demo_view::Selection;
 use crate::shape_tool::Shape;
+use crate::ruler::{Drag, Edge, Ruler};
 use nightink::model::{Rect, Xform};
 use nightink::page_edit::{PageEdit, Room};
 use nightink::demo_bridge::{Frame, FrameTag, VisibleInk};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-pub(crate) enum SelectionAction { Remember(u32), Cut(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
+pub(crate) enum SelectionAction {
+    Duplicate,
+    Remember(u32), Cut(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
 
 // Only geometry and the Windows sequence live here. The Editor owns the originals.
 #[derive(Clone, Copy)]
@@ -26,7 +29,14 @@ struct PasteFollow {
     point: Option<(f32, f32)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RoomPreview {
+    pub band: Room,
+    pub live: bool,
+}
+
 enum AfterEdit {
+    Select,
     Clear,
     Room,
     Recolor,
@@ -226,7 +236,11 @@ impl Default for PenEdges {
 }
 
 #[derive(Clone, Copy)]
-enum Binding { Canvas { token: Option<Token>, waiting: bool }, Eraser, Control(PaintHit) }
+enum Binding {
+    Canvas { token: Option<Token>, waiting: bool, edge: Option<Edge> },
+    Ruler(Drag),
+    Eraser, Control(PaintHit),
+}
 #[derive(Clone, Copy)]
 struct Bound {
     binding: Binding, start: Packet, last: Packet, last_turn: u64,
@@ -415,12 +429,8 @@ pub(crate) struct Lasso { pub selected: bool, pub rectangle: bool, pub room: boo
 impl Lasso {
     pub(crate) fn in_room(self) -> bool { self.selected && self.room }
     pub(crate) fn select(&mut self) {
-        if self.selected {
-            // Rectangle remains the barrel mode while the third tool is active.
-            if self.room { self.room = false; self.rectangle = false; }
-            else if self.rectangle { self.room = true; }
-            else { self.rectangle = true; }
-        }
+        if self.selected && !self.room { self.rectangle = !self.rectangle; }
+        self.room = false;
         self.selected = true;
     }
 }
@@ -434,13 +444,17 @@ pub struct Life<P: Port> {
     view: DemoView,
     contact: Option<Bound>,
     pub(crate) shape: Option<Shape>,
-    shape_preview: Option<Stroke>,
+    shape_preview: Vec<Stroke>,
+    shape_lift: Option<Vec<Stroke>>,
+    pub(crate) ruler: Option<Ruler>,
+    ruler_staged: Option<(PaintTag, Ruler)>,
+    ruler_shown: Option<Ruler>,
     pub(crate) pixels_per_dip: f64,
     pub(crate) eraser: Eraser,
     eraser_trail: Option<EraserTrail>,
     pub(crate) lasso: Lasso,
     pub(crate) selection: Option<Selection>,
-    lasso_lift: Option<(Vec<(f32, f32)>, Device)>,
+    lasso_lift: Option<Vec<(f32, f32)>>,
     room_pull: bool,
     room_reply: bool,
     clipboard: Option<Clipboard>,
@@ -456,7 +470,7 @@ pub struct Life<P: Port> {
     dispatching: bool,
     discard_retrieved: bool,
     lift_in_dispatch: Option<Device>,
-    edge_in_dispatch: bool, // Already complete; no lift or callback can revoke the prefix.
+    edge_in_dispatch: bool, // A verified exit has completed the in-canvas prefix.
     history_in_dispatch: bool,
     control_in_dispatch: Option<(Option<Device>, PaintHit)>,
     ok_interrupted: bool,
@@ -496,7 +510,8 @@ impl<P: Port> Life<P> {
         let eraser = Eraser { selected: false, whole: port.whole_eraser() };
         Self {
             port, scope, recovery_opening, seq: 0, edit_cut: 0, view: DemoView::new(viewport), contact: None, fence: None,
-            shape: None, shape_preview: None, pixels_per_dip: 1., eraser, eraser_trail: None,
+            ruler: None, ruler_staged: None, ruler_shown: None,
+            shape: None, shape_preview: Vec::new(), shape_lift: None, pixels_per_dip: 1., eraser, eraser_trail: None,
             lasso: Lasso::default(), selection: None, lasso_lift: None, room_pull: false, room_reply: false, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
             paste_follow: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
@@ -584,7 +599,13 @@ impl<P: Port> Life<P> {
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
     pub fn transport(&mut self) -> &mut P { &mut self.port }
     pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>, &[&Stroke]) -> R) -> R {
-        let draft = live_preview(&self.view, self.shape, self.shape_preview.as_ref());
+        let draft = live_preview(&self.view, self.shape, self.shape_preview.first());
+        // Compound shapes have no concurrent ink reservation. Borrow all parts
+        // of the same draft, never the path actually traced by the hand.
+        if self.compound_drag() && draft.is_some() {
+            let rest: Vec<_> = self.shape_preview[1..].iter().collect();
+            return work(&mut self.port, draft, &rest);
+        }
         let lift = completed_overlay(self.pending.as_ref());
         let saving = lift.is_some() || self.accepted().next().is_some();
         if self.waiting.is_empty() && (draft.is_none() || !saving) {
@@ -596,7 +617,7 @@ impl<P: Port> Life<P> {
         work(&mut self.port, lift, &following)
     }
     pub fn has_local_overlay(&self) -> bool {
-        self.eraser_path().is_some() || self.preview().is_some() || completed_overlay(self.pending()).is_some()
+        self.eraser_path().is_some() || self.compound_drag() || self.preview().is_some() || completed_overlay(self.pending()).is_some()
     }
     pub(crate) fn eraser_path(&self) -> Option<&[(f32, f32)]> {
         self.eraser_trail.as_ref().map(|trail| trail.path.as_slice())
@@ -617,15 +638,20 @@ impl<P: Port> Life<P> {
         Some(ink)
     }
     pub fn preview(&self) -> Option<&Stroke> {
-        live_preview(&self.view, self.shape, self.shape_preview.as_ref())
+        live_preview(&self.view, self.shape, self.shape_preview.first())
+    }
+    // Keep the underlying paint receipt just like a lasso, even if the drag
+    // returns briefly to its starting point and the outline disappears.
+    pub(crate) fn compound_drag(&self) -> bool {
+        self.shape.is_some_and(Shape::compound) && self.view.draft().is_some()
     }
     pub(crate) fn cancel_shape_drag(&mut self) -> bool {
         if self.shape.is_none() || self.view.draft().is_none() { return false; }
-        let Some(Binding::Canvas { token: Some(token), waiting }) = self.contact.map(|b| b.binding) else { return false };
+        let Some(Binding::Canvas { token, waiting, .. }) = self.contact.map(|b| b.binding) else { return false };
         self.contact = None;
         let _ = self.view.cancel();
-        self.shape_preview = None;
-        if !waiting { self.port.retire_contact(token); }
+        self.shape_preview.clear();
+        if let Some(token) = token.filter(|_| !waiting) { self.port.retire_contact(token); }
         self.notice = Notice::Idle;
         true
     }
@@ -640,20 +666,41 @@ impl<P: Port> Life<P> {
         if !self.lasso.selected { self.selection = None; }
         self.eraser.selected = false;
         self.lasso.select();
-        if self.lasso.in_room() { self.selection = None; }
     }
     pub(crate) fn cancel_room_pull(&mut self) -> bool {
         if !self.room_pull { return false; }
         self.lose_contact();
         true
     }
-    pub(crate) fn room_preview(&self, paper: nightink::model::Look, pt_per_dip: f32) -> Option<Room> {
+    pub(crate) fn room_preview(&self, view: crate::demo_adapter::Visible, paper: nightink::model::Look,
+        pt_per_dip: f32,
+    ) -> Option<RoomPreview> {
         if !self.room_pull { return None; }
         let path = &self.view.lasso_trail()?.samples;
-        Some(Room::pull(paper, path.first()?.y, path.last()?.y, pt_per_dip))
+        let pull = Room::pull(paper, path.first()?.y, path.last()?.y, pt_per_dip);
+        // The frame's guide ticket holds this exact revision, including hidden
+        // columns and the full tail even when the A4 plan was truncated.
+        let resolved = self.port.visible_frame(view).and_then(|frame| {
+            let (_, document) = frame.pdf_document().ok()?;
+            let bounds = || document.item_bounds_for(frame.tag.scope.page);
+            let band = pull.preview(bounds()?, frame.scroll_min.1 as f32)?;
+            let mut live = true;
+            if band.distance() < 0. {
+                let (w, h) = (f64::from(view.width), f64::from(view.height));
+                let canvas = Rect::new(view.viewport.to_page(0., 0.).ok()?, view.viewport.to_page(w, h).ok()?);
+                // The bridge already fetches two extra pixels plus one point below the canvas.
+                let fetched = view.viewport.to_page(0., h + 2.).ok()?.1 + 1.;
+                let shift = Xform::shift(0., band.distance());
+                live = !bounds()?.any(|b| b.y0 > fetched && band.moves(b) && shift.rect(b).intersects(&canvas));
+            }
+            Some(RoomPreview { band, live })
+        });
+        Some(resolved.unwrap_or(RoomPreview { band: pull, live: false }))
     }
     pub(crate) fn take_room_reply(&mut self) -> bool { std::mem::take(&mut self.room_reply) }
-    pub(crate) fn editing_overlay(&self) -> bool { self.eraser_trail.is_some() || self.view.lasso_trail().is_some() }
+    pub(crate) fn editing_overlay(&self) -> bool {
+        self.eraser_trail.is_some() || self.view.lasso_trail().is_some() || self.compound_drag()
+    }
 
     /// Only the moving outline is painted while moving/resizing, never speculative ink.
     pub(crate) fn selection_box(&self, pt_per_dip: f32) -> Option<(Rect, bool)> {
@@ -767,6 +814,8 @@ impl<P: Port> Life<P> {
         if self.scope.is_none() || self.closing || self.discard_retrieved || self.contact.is_some()
             || !probe.matches(tag, self.wanted)
             || !self.port.commit_presentation(tag) { return false; }
+        // This sharp navigation copy is synchronous; no gesture can intervene.
+        self.ruler_shown = self.ruler;
         self.show(tag.generation);
         true
     }
@@ -783,6 +832,8 @@ impl<P: Port> Life<P> {
     }
     /// Adoption and withdrawal of its preview change only the ink, not the input mapping.
     pub(crate) fn retire_frame(&mut self) {
+        // A staged shape belongs only to this painted page, never its replacement.
+        if self.shape_lift.take().is_some() { self.lift_in_dispatch = None; }
         self.navigation_limited = false;
         self.port.revoke_presentation();
         self.wanted = self.wanted.and_then(|n| n.checked_add(1));
@@ -875,6 +926,12 @@ impl<P: Port> Life<P> {
         }
     }
 
+    /// A requested move may be newer than the raster, and the raster may be
+    /// newer than the visible pixels. Only a matching paint receipt promotes it.
+    pub(crate) fn stage_ruler(&mut self, tag: PaintTag) {
+        self.ruler_staged = self.ruler.map(|r| (tag, r));
+    }
+
     /// Run after preflight applied replies and callback geometry signals. A pure focus/capture
     /// loss leaves an otherwise matching receipt in the platform mailbox, not yet consumed.
     pub fn presentation_before(&mut self, probe: PaintProbe) -> ReceiptAction {
@@ -882,6 +939,9 @@ impl<P: Port> Life<P> {
         if !probe.matches(tag, self.wanted) { return ReceiptAction::Retire(tag); }
         if !self.dispatching || self.discard_retrieved || self.provisional.is_some() {
             return ReceiptAction::Keep;
+        }
+        if let Some((_, pose)) = self.ruler_staged.filter(|(raster, _)| *raster == tag) {
+            self.ruler_shown = Some(pose);
         }
         self.provisional = Some(Provisional { tag, previously_shown: self.shown });
         self.show(tag.generation);
@@ -942,6 +1002,13 @@ impl<P: Port> Life<P> {
         self.control_in_dispatch = None;
         self.discard_retrieved = lost || next.is_none();
         self.signals(close, self.discard_retrieved);
+    }
+    // A verified exit completes a compound shape before capture is released.
+    // Keep the ordinary veto for an inside lift or any simultaneous real loss.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn during_dispatch_with_capture(&mut self, close: bool, lost: bool, capture_lost: bool) {
+        let clipped_shape = self.edge_in_dispatch && self.shape_lift.is_some();
+        self.during_dispatch(close, lost || (capture_lost && !clipped_shape));
     }
     /// Additional signals raised by capture/query/DispatchMessage before this event is disposed.
     pub fn during_dispatch(&mut self, close: bool, lost: bool) {
@@ -1106,6 +1173,10 @@ impl<P: Port> Life<P> {
             // Validate even the discarded suffix. Never thin the last inside point.
             let endpoint = edges.exit.map_or(0, |j| j + 1);
             if i > endpoint && !redundant(anchor, q, history[i - 1].point?) {
+                let (x, y) = if let Binding::Canvas { edge: Some(edge), .. } = bound.binding {
+                    let projected = self.ruler.as_ref()?.project(q, edge);
+                    self.viewport().to_page(projected.x, projected.y).ok()?
+                } else { (x, y) };
                 earlier.push(Sample { x, y, p: q.pressure });
                 anchor = q;
             }
@@ -1305,6 +1376,19 @@ impl<P: Port> Life<P> {
             }
             return;
         }
+        if let Binding::Ruler(mut drag) = bound.binding {
+            // All ordinary capture, clock and source checks precede this branch.
+            // A ruler gesture never reserves an ink token or enters DemoView.
+            if let (Some(r), Some(start), Some(last)) = (&mut self.ruler, bound.start.point, bound.last.point) {
+                r.contact(&mut drag, start, last, p.point, p.kind == Kind::Up);
+            }
+            self.epochs.record_tail(p);
+            let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
+            self.contact = (p.kind != Kind::Up).then_some(Bound {
+                binding: Binding::Ruler(drag), last: p, last_turn: self.turn, occurrence_counter, ..bound
+            });
+            return;
+        }
         if let Binding::Eraser = bound.binding {
             if let Some(point) = p.point {
                 if !self.trace_eraser(point) { self.lose_contact(); return; }
@@ -1319,9 +1403,9 @@ impl<P: Port> Life<P> {
             }
             return;
         }
-        let Binding::Canvas { token, waiting } = bound.binding else { return };
-        // A barrel press, including a late press, permanently switches this
-        // contact to the last ordinary lasso. Releasing it must not move ink.
+        let Binding::Canvas { token, waiting, mut edge } = bound.binding else { return };
+        // A late barrel press can leave ink active. Only an actual conversion
+        // to a lasso may release the ruler lock.
         if p.buttons.barrel || p.buttons.eraser { self.room_pull = false; }
         // The first verified exit completes ink, even if capture or the final packet
         // never arrives. Subsequent tails are orphans, not a new stroke or a click.
@@ -1337,8 +1421,19 @@ impl<P: Port> Life<P> {
             else if edges.outside { None } else { p.point };
         if let Some(point) = point {
             if !same_sample(p, bound.last) {
+                let point = match edge {
+                    // While an edge is locked the tool is still Draw. Use its
+                    // own timing rule for the first lasso point, not a second timeout.
+                    Some(_) if p.buttons.barrel && crate::tool::Contact::down(bound.start.buttons, 0.).0
+                        .update(p.buttons, f64::from(age)) == crate::tool::Step::TurnIntoLasso => point,
+                    Some(edge) => self.ruler.as_ref().unwrap().project(point, edge),
+                    None => point,
+                };
                 match self.view.update_with_history(point, p.buttons, f64::from(age), earlier.as_deref().unwrap_or_default()) {
-                    Ok(progress) => self.progress(progress),
+                    Ok(progress) => {
+                        if progress == Progress::Lasso { edge = None; }
+                        self.progress(progress);
+                    }
                     Err(_) => { self.lose_contact(); self.notice = Notice::Invalid; return; }
                 }
             }
@@ -1346,7 +1441,8 @@ impl<P: Port> Life<P> {
         if !clipped && p.kind != Kind::Up {
             self.epochs.record_tail(p);
             let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
-            self.contact = Some(Bound { last: p, last_turn: self.turn, occurrence_counter, ..bound });
+            self.contact = Some(Bound { binding: Binding::Canvas { token, waiting, edge },
+                last: p, last_turn: self.turn, occurrence_counter, ..bound });
             return;
         }
         self.finish_canvas(p, age, token, waiting, clipped);
@@ -1372,7 +1468,7 @@ impl<P: Port> Life<P> {
     }
 
     fn finish_prefix(&mut self, bound: Bound) {
-        let Binding::Canvas { token, waiting } = bound.binding else { return };
+        let Binding::Canvas { token, waiting, .. } = bound.binding else { return };
         self.view.keep_freehand();
         let age = bound.last.input_ms.wrapping_sub(bound.start.input_ms);
         self.finish_canvas(bound.last, age, token, waiting, true);
@@ -1388,8 +1484,20 @@ impl<P: Port> Life<P> {
                 self.contact = None;
                 if let Some(token) = token { self.port.retire_contact(token); }
                 self.lift_in_dispatch = Some(p.device);
-                self.lasso_lift = Some((path, p.device));
+                self.lasso_lift = Some(path);
                 self.notice = Notice::Idle;
+            }
+            Ok(Lift::Finished(_)) if self.shape.is_some_and(Shape::compound) => {
+                // Like a lasso, a compound drag never reserves a single-stroke ID.
+                // Defer the whole edit until dispatch loss has had a chance to veto it.
+                self.epochs.record_tail(p);
+                self.contact = None;
+                self.notice = Notice::Idle;
+                if !self.shape_preview.is_empty() {
+                    self.shape_lift = Some(std::mem::take(&mut self.shape_preview));
+                    self.edge_in_dispatch = clipped;
+                    self.lift_in_dispatch = Some(p.device);
+                }
             }
             Ok(Lift::Finished(stroke)) => {
                 let Some(token) = token else { self.lose_contact(); return };
@@ -1398,7 +1506,7 @@ impl<P: Port> Life<P> {
                 let stroke = if self.shape.is_some() {
                     // The raw path is only for contact validation and late barrel
                     // conversion. A tap or a drag back to the start places nothing.
-                    let Some(outline) = self.shape_preview.take() else {
+                    let Some(outline) = self.shape_preview.pop() else {
                         if !waiting { self.port.retire_contact(token); }
                         self.notice = Notice::Idle;
                         return;
@@ -1492,6 +1600,22 @@ impl<P: Port> Life<P> {
             self.missed = None;
             return;
         }
+        // A new canvas contact interrupts the unpainted tail of a gesture.
+        // Rebase once: Down, all history and the live preview use the same pose.
+        if self.ruler.is_some() && self.ruler_shown.is_some() { self.ruler = self.ruler_shown; }
+        let mut edge = None;
+        if let Some(ruler) = self.ruler.as_ref().filter(|_| p.buttons == PenButtons::default()) {
+            if !self.eraser.selected && !self.lasso.selected && self.selection.is_none() && self.shape.is_none() {
+                edge = ruler.edge(point);
+            }
+            if let Some(drag) = ruler.drag_at((point.x, point.y)).filter(|_| edge.is_none()) {
+                if let Some(admission) = pen_admission { self.epochs.admit(admission); }
+                self.contact = Some(Bound { binding: Binding::Ruler(drag), start: p, last: p,
+                    last_turn: self.turn, occurrence_counter: p.counter });
+                self.missed = None;
+                return;
+            }
+        }
         // A destructive tool is fixed at Down. Do not reserve an ink ID or send its preview as ink.
         if p.buttons.eraser || (self.eraser.selected && self.selection.is_none() && !p.buttons.barrel) {
             if !self.idle_for_library() { self.miss(Missed::EditorBusy, Notice::Busy); return; }
@@ -1505,12 +1629,18 @@ impl<P: Port> Life<P> {
         }
         let Some(token) = self.next_token() else { self.miss(Missed::EditorBusy, Notice::Busy); return };
         let select = self.lasso.selected || self.selection.is_some();
+        // Lock only at Down. Preserve raw packets for native evidence, clipping
+        // and thinning; project only the geometry consumed by the live stroke.
+        let point = match edge {
+            Some(edge) => self.ruler.as_ref().unwrap().project(point, edge),
+            None => point,
+        };
         match self.view.begin_with_lasso(point, p.buttons, 0.0, select) {
             Ok(progress) => {
-                // No reservation for a lasso. Only a late side-button conversion had one.
-                let token = (progress != Progress::Lasso).then_some(token);
+                // Lasso and compound shapes use the painted-page edit path.
+                let token = (progress != Progress::Lasso && !self.shape.is_some_and(Shape::compound)).then_some(token);
                 let admitted = match token {
-                    None => self.idle_for_library(),
+                    None => !waiting && self.idle_for_library(),
                     Some(t) => waiting || self.wanted.is_some_and(|generation| self.port.try_begin_contact(t, generation)),
                 };
                 if !admitted {
@@ -1520,7 +1650,8 @@ impl<P: Port> Life<P> {
                 }
                 if let Some(admission) = pen_admission { self.epochs.admit(admission); }
                 self.room_pull = self.lasso.in_room() && self.selection.is_none() && !p.buttons.barrel;
-                self.contact = Some(Bound { binding: Binding::Canvas { token, waiting }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+                if edge.is_some() { self.view.keep_freehand(); }
+                self.contact = Some(Bound { binding: Binding::Canvas { token, waiting, edge }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
                 self.missed = None;
                 self.progress(progress);
             }
@@ -1551,7 +1682,7 @@ impl<P: Port> Life<P> {
             let (left, top) = self.scroll_min();
             let min = (left.min(view.scroll_x_pt()), top.min(view.scroll_y_pt()));
             self.shape_preview = self.view.draft().and_then(|d|
-                shape.outline_in(d.stroke, view.scale() / self.pixels_per_dip, min));
+                shape.strokes(d.stroke, view.scale() / self.pixels_per_dip, min)).unwrap_or_default();
         }
         self.notice = match p { Progress::Draft | Progress::Lasso => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
     }
@@ -1569,14 +1700,14 @@ impl<P: Port> Life<P> {
     fn lose_with(&mut self, reason: Loss) {
         self.room_pull = false;
         let preview = self.contact.take();
-        if self.eraser_trail.take().is_some() || self.lasso_lift.take().is_some() {
+        if self.eraser_trail.take().is_some() || self.lasso_lift.take().is_some() || self.shape_lift.take().is_some() {
             self.lift_in_dispatch = None;
             self.notice = Notice::Idle;
             return;
         }
-        let lost_preview = if let Some(Binding::Canvas { token, waiting }) = preview.map(|contact| contact.binding) {
+        let lost_preview = if let Some(Binding::Canvas { token, waiting, .. }) = preview.map(|contact| contact.binding) {
             let _ = self.view.cancel();
-            self.shape_preview = None;
+            self.shape_preview.clear();
             let Some(token) = token else { self.notice = Notice::Idle; return };
             self.incomplete_cancelled = true;
             if !waiting { self.port.retire_contact(token); }
@@ -1683,9 +1814,6 @@ impl<P: Port> Life<P> {
     }
     fn ack(&mut self, ack: Ack) {
         match ack {
-            // The owned Room edit changed only content, never the input
-            // mapping. Preserve queued pen samples, not paint authority.
-            Ack::FrameRetired if matches!(self.after_edit, AfterEdit::Room) => self.retire_frame(),
             Ack::FrameRetired => self.invalidate(),
             Ack::DrainFailed(ticket) if self.accepted().any(|t| t == ticket) => self.save_failed = true,
             Ack::Durable(ticket) => {
@@ -1789,7 +1917,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             || self.lift_in_dispatch.is_some() || self.history_in_dispatch
             || self.control_in_dispatch.is_some() || self.provisional.is_some()
             || self.pending().is_some() || self.accepted().next().is_some()
-            || self.has_local_overlay() || self.editing_overlay() || self.lasso_lift.is_some()
+            || self.has_local_overlay() || self.editing_overlay() || self.lasso_lift.is_some() || self.shape_lift.is_some()
             || self.save_failed || self.port.failed() || self.port.owner_needs_settlement()
             || self.port.library_action_in_flight() || self.port.has_unverified_ink() || self.port.scope() != Some(id.scope)
         { return None; }
@@ -1930,6 +2058,14 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             && !self.has_local_overlay() && !self.port.has_unverified_ink()
     }
 
+    /// Release only after the final loss check, against the same painted page.
+    pub(crate) fn finish_shape(&mut self) {
+        if self.dispatching { return; }
+        if let Some(strokes) = self.shape_lift.take() {
+            self.submit_page_edit(PageEdit::Shape(strokes), AfterEdit::Clear);
+        }
+    }
+
     /// Call after pump_after: only a complete, uncancelled lift can still own the trail.
     pub(crate) fn finish_eraser(&mut self) {
         if self.dispatching || self.contact.is_some() { return; }
@@ -1944,28 +2080,34 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             let effect = std::mem::replace(&mut self.after_edit, AfterEdit::Clear);
             let follow = self.paste_follow.take();
             self.room_reply = matches!(effect, AfterEdit::Room);
-            if self.room_reply && !matches!(&result, Ok(r) if r.changed) { self.lasso.selected = true; }
             // No clipboard or selection change on a refused save.
-            if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal, .. }) = result {
+            if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal, selection, .. }) = result {
                 self.clipboard_succeeded |= matches!(effect, AfterEdit::Remember(_) | AfterEdit::Cut(_) | AfterEdit::SelectCopies(..));
+                // Paste and Duplicate share the checked landing, not the clipboard effect.
+                if let (Some(mut follow), Some(landing)) = (follow, reveal) {
+                    if self.scope != Some(follow.scope) { return; }
+                    let spec = landing.submitted;
+                    if follow.size == Some((spec.width, spec.height)) && self.viewport() == spec.viewport {
+                        self.set_viewport(landing.checked);
+                    } else {
+                        // The write is complete. Wait for the resized base, then navigate once.
+                        follow.point = Some(landing.point);
+                        self.paste_follow = Some(follow);
+                    }
+                }
                 match effect {
+                    AfterEdit::Select => if let Some(selected) = selection {
+                        self.shape = None;
+                        self.eraser.selected = false;
+                        self.lasso.room = false;
+                        self.selection = Some(selected);
+                    },
                     AfterEdit::Remember(clip) => self.clipboard = Some(clip),
                     AfterEdit::Cut(clip) => {
                         self.clipboard = Some(clip);
                         self.notice = Notice::Cut;
                     }
                     AfterEdit::SelectCopies(clip, by) => {
-                        if let (Some(mut follow), Some(landing)) = (follow, reveal) {
-                            if self.scope != Some(follow.scope) { return; }
-                            let spec = landing.submitted;
-                            if follow.size == Some((spec.width, spec.height)) && self.viewport() == spec.viewport {
-                                self.set_viewport(landing.checked);
-                            } else {
-                                // The write is complete. Wait for the resized base, then navigate once.
-                                follow.point = Some(landing.point);
-                                self.paste_follow = Some(follow);
-                            }
-                        }
                         self.clipboard = Some(clip);
                         self.selection = Some(Selection { ids, bounds: by.rect(clip.bounds), has_picture: clip.has_picture });
                     }
@@ -1979,24 +2121,14 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                 }
             }
         }
-        let Some((path, device)) = self.lasso_lift.take() else { return };
+        let Some(path) = self.lasso_lift.take() else { return };
         let room = std::mem::take(&mut self.room_pull);
         if self.closing || !self.is_current() { return; }
         if room {
             if let (Some(a), Some(b)) = (path.first(), path.last()) {
                 let pull = Room::pull(self.port.paper(), a.1, b.1, pt_per_dip);
                 if pull.distance() != 0. {
-                    let basis = self.port.ink_basis();
                     self.submit_page_edit(PageEdit::Room(pull), AfterEdit::Room);
-                    if matches!(self.after_edit, AfterEdit::Room) {
-                        // As after an ink lift, keep up to two following pen
-                        // lifts locally. Their reservations still require a
-                        // new committed, presented frame and the same mapping.
-                        self.lasso.selected = false;
-                        if let Device::Pen { native_device, .. } = device {
-                            self.ink_run = basis.filter(|_| native_device != 0).map(|b| (native_device, b));
-                        }
-                    }
                 }
             }
             return;
@@ -2022,11 +2154,23 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         }
     }
 
+    pub(crate) fn select_all(&mut self) {
+        self.submit_page_edit(PageEdit::SelectAll, AfterEdit::Select);
+    }
+
     pub(crate) fn selection_action(&mut self, action: SelectionAction) {
         let Some(selected) = &self.selection else { return };
         let ids = selected.ids.clone();
         let clip = |sequence| Clipboard { sequence, bounds: selected.bounds, has_picture: selected.has_picture };
         let (edit, effect) = match action {
+            SelectionAction::Duplicate => {
+                // Leave the originals in place and the new group ready to drag.
+                let b = selected.bounds;
+                let dx = if b.x1 + 12. <= crate::demo_view::PAGE_WIDTH_PT as f32 { 12. }
+                    else if b.x0 >= 12. { -12. } else { 0. };
+                let dy = if b.y1 + 12. <= DEMO_COORD_PT { 12. } else { -12. };
+                (PageEdit::Duplicate { ids, dx, dy }, AfterEdit::Select)
+            }
             SelectionAction::Remember(seq) => (PageEdit::Remember { ids }, AfterEdit::Remember(clip(seq))),
             SelectionAction::Cut(seq) => (PageEdit::Cut { ids }, AfterEdit::Cut(clip(seq))),
             SelectionAction::Delete => (PageEdit::Delete { ids }, AfterEdit::Clear),
@@ -2071,7 +2215,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
 
     fn submit_page_edit(&mut self, edit: PageEdit, effect: AfterEdit) {
         // The presented basis is still available here; try_page_edit retires it.
-        let follow = if matches!(edit, PageEdit::Paste { .. }) {
+        let follow = if matches!(edit, PageEdit::Paste { .. } | PageEdit::Duplicate { .. }) {
             self.port.ink_basis().map(|basis| PasteFollow {
                 scope: basis.scope, size: Some((basis.view.width, basis.view.height)), point: None,
             })

@@ -6,36 +6,36 @@ use super::super::{
     Box2, Metrics,
 };
 use super::sample_ink;
-use nightink::{
-    defaults::PAGE,
-    model::{Pen, PenKind},
-};
+use nightink::model::{Pen, PenKind};
 
 type Point = (f32, f32);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(in crate::demo_ui) struct Stroke {
     pub color: Rgb,
+    pub paper: Rgb,
     pub width: f32,
     pub marker: bool,
     pub rim: bool,
 }
 impl Stroke {
-    pub(super) fn new(pen: &Pen) -> Self {
-        let (color, rim) = sample_ink(pen);
+    pub(super) fn new(pen: &Pen, paper: Rgb) -> Self {
+        let (color, rim) = sample_ink(pen, paper);
         Self {
             color,
+            paper,
             width: pen.width_mm * 96. / 25.4,
             marker: pen.kind == PenKind::Highlighter,
             rim,
         }
     }
-    fn shade(self, bg: Rgb, distance: f32, scale: f32) -> Rgb {
+    fn shade(self, distance: f32, scale: f32) -> Rgb {
+        let bg = self.paper;
         let coverage = distance * scale + 0.5;
         let base = if self.rim { mix(bg, RIM, coverage + scale) } else { bg };
         mix(base, self.color, coverage.min(self.width * scale))
     }
-    pub(super) fn quick(self, bg: Rgb, x: f32, y: f32, scale: f32) -> Rgb {
+    pub(super) fn quick(self, x: f32, y: f32, scale: f32) -> Rgb {
         let d = if self.marker {
             1.5 - (x.abs() - 10.5).max(0.).hypot((y.abs() - self.width / 2. + 1.5).max(0.))
         } else {
@@ -56,7 +56,7 @@ impl Stroke {
             ];
             self.width / 2. - path_distance((x, y), WAVE)
         };
-        self.shade(bg, d, scale)
+        self.shade(d, scale)
     }
 }
 
@@ -125,7 +125,7 @@ impl Preview {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact((w * h * 4) as usize).map_err(|_| ())?;
         for distance in distances {
-            let [red, green, blue] = ink.shade(PAGE, r - distance, s);
+            let [red, green, blue] = ink.shade(r - distance, s);
             bytes.extend_from_slice(&[blue, green, red, 0]);
         }
         self.key = key;

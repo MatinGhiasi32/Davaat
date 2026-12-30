@@ -2,8 +2,12 @@
 //! No touch routed here can produce an ink packet; the panel gets only a qualified tap.
 
 mod writing;
+mod jumps;
+mod next_writing;
+pub(crate) use jumps::JumpOrigin;
 
 use crate::demo_lifecycle::{PaintHit, Scope, DEMO_COORD_PT};
+use crate::ruler::{Drag, Ruler};
 use std::time::{Duration, Instant};
 
 // Start-to-start, not a sleep after the last paint. Allow a little jitter around a 60 Hz tick.
@@ -56,7 +60,14 @@ impl Point {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Jump { Top, Last, Normal }
+pub(crate) enum Jump {
+    Top,
+    Last,
+    Normal,
+    FitWidth,
+    Return,
+    Next,
+}
 
 /// Scroll in page points and zoom relative to the monitor, not physical pixels.
 pub(crate) fn bookmark(view: Viewport, normal: f64) -> Viewport {
@@ -269,6 +280,7 @@ pub(crate) struct Navigation {
     pub canvas_width: f64,
     pub view_left: i32,
     fingers: [Option<Finger>; 2],
+    ruler_drag: Option<Drag>,
     tap: Option<Tap>,
     // Vetoed Study buttons still occupy their contacts. Keep only IDs, never
     // a reusable hit or a page finger that could join a pan or pinch.
@@ -278,6 +290,7 @@ pub(crate) struct Navigation {
     last_pen: Option<u32>,
     pub target: Option<Viewport>,
     pub request: Option<Viewport>,
+    jump_from: Option<JumpOrigin>,
     started: Option<Instant>,
     motion: Option<Instant>,
     last_copy: Option<Instant>,
@@ -336,8 +349,10 @@ impl Navigation {
     }
     fn cancel_page(&mut self) {
         self.fingers = [None; 2];
+        self.ruler_drag = None;
         self.moved = false;
         self.motion = None;
+        self.jump_from = None;
         self.target = None;
         self.request = None;
     }
@@ -352,6 +367,7 @@ impl Navigation {
     }
     pub(crate) fn set_target(&mut self, view: Viewport, exact: Viewport) {
         self.motion = None;
+        self.jump_from = None;
         self.target = (view != exact).then_some(view);
     }
     pub(crate) fn set_motion(&mut self, view: Viewport, exact: Viewport) {
@@ -409,9 +425,11 @@ impl Navigation {
 
     /// Never replace a newer movement with an earlier reply. An over-limit candidate
     /// simply leaves the last displayed view (and its ink permission) alone.
-    pub(crate) fn settled(&mut self, requested: Viewport) {
+    pub(crate) fn settled(&mut self, requested: Viewport) -> Option<JumpOrigin> {
         self.request = None;
-        if self.target == Some(requested) { self.target = None; }
+        if self.target != Some(requested) { return None; }
+        self.target = None;
+        self.jump_from.take()
     }
 
     #[cfg(test)]
@@ -422,9 +440,17 @@ impl Navigation {
         self.touch_on(event, exact, limits, page, hit, pen_contact, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn touch_on(
         &mut self, event: Touch, exact: Viewport, limits: Limits, page: bool, hit: Option<PaintHit>,
         pen_contact: bool, study_button: bool,
+    ) -> Option<PaintHit> {
+        self.touch_with_ruler(event, exact, limits, page, hit, pen_contact, study_button, None)
+    }
+
+    pub(crate) fn touch_with_ruler(
+        &mut self, event: Touch, exact: Viewport, limits: Limits, page: bool, hit: Option<PaintHit>,
+        pen_contact: bool, study_button: bool, mut ruler: Option<&mut Ruler>,
     ) -> Option<PaintHit> {
         let Touch { id, phase, point, finger, time } = event;
         let slot = self.fingers.iter().position(|f| f.is_some_and(|f| f.id == id));
@@ -472,6 +498,13 @@ impl Navigation {
                 let f = Finger { id, at: point, from: point, page_hit, down: time, last: time };
                 if page {
                     if let Some(slot) = self.fingers.iter().position(Option::is_none) {
+                        // Only two starts *on* the ruler turn it. A mixed pair
+                        // belongs to the page, just like a pinch entirely off it.
+                        // A page tap that dismisses the shelf must not also move or reset the ruler.
+                        let drag = ruler.as_ref().filter(|_| hit.is_none()).and_then(|r| r.drag_at((point.x, point.y)));
+                        self.ruler_drag = if self.active() {
+                            self.ruler_drag.and(drag).map(|_| Drag::Turn)
+                        } else { drag };
                         self.fingers[slot] = Some(f);
                         if self.fingers.iter().all(Option::is_some) { self.moved = true; }
                     }
@@ -485,6 +518,12 @@ impl Navigation {
                 // No transform on membership changes. Rebase on the survivor's latest point.
                 let f = self.fingers[slot].take().unwrap();
                 let tap = !self.moved && page && f.page_hit == hit && f.from.distance(point) < limits.slop;
+                if let Some(drag) = self.ruler_drag {
+                    if tap && drag == Drag::Angle {
+                        if let Some(r) = ruler { r.reset(); }
+                    }
+                    self.ruler_drag = self.active().then_some(Drag::Slide);
+                }
                 if !self.active() { self.moved = false; self.motion = None; }
                 if tap { return hit; }
             }
@@ -497,6 +536,10 @@ impl Navigation {
                 }
                 self.fingers[slot] = Some(Finger { at: point, ..f });
                 self.moved = true;
+                if let (Some(drag), Some(r)) = (self.ruler_drag, ruler.as_deref_mut()) {
+                    r.drag(drag, (f.at.x, f.at.y), (point.x, point.y), other.map(|o| (o.at.x, o.at.y)));
+                    return None;
+                }
                 let view = self.target.unwrap_or(exact);
                 let (before, after, scale) = if let Some(other) = other {
                     let old = f.at.distance(other.at);

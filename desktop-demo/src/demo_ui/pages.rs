@@ -26,7 +26,10 @@ pub(super) enum Nav {
     List,
     Message,
     New,
-    Subpage,
+    RowGap,
+    Lifted(usize),
+    Insertion(Rgb, Placement),
+    RowMenu,
     Fold { folded: bool, raised: bool },
     Page { indent: i32, flag: Rgb, starred: bool },
     Dots,
@@ -131,7 +134,7 @@ pub(super) fn name(row: &LibraryRow) -> String {
 
 impl Chrome {
     pub(super) fn nav(&mut self, rect: Box2, text: impl Into<String>, nav: Nav, action: Option<Act>, selected: bool) {
-        let role = if matches!(nav, Nav::New | Nav::Subpage | Nav::Fold { .. } | Nav::Export) && action.is_none() { Role::Disabled } else { Role::Info };
+        let role = if matches!(nav, Nav::New | Nav::Fold { .. } | Nav::Export) && action.is_none() { Role::Disabled } else { Role::Info };
         let cell = self.add(rect, text, role, action);
         cell.selected = selected;
         if matches!(nav, Nav::Up | Nav::Down) {
@@ -197,7 +200,7 @@ impl Panel<'_> {
             if self.lost == 0 {
                 self.chain(&mut out, position, lists.pages.as_ref(), color, widths.path[1]);
             }
-            if let Some(form) = pen { out.pen_column(form); }
+            if let Some(form) = pen { out.pen_column(form, self.paper.paper); }
             return out;
         }
         let moving_page = shelf.moving.as_ref().filter(|r| r.kind == LibraryKind::Page);
@@ -288,7 +291,7 @@ impl Panel<'_> {
             }
         }
         if let Some(form) = pen {
-            out.pen_column(form);
+            out.pen_column(form, self.paper.paper);
             return out;
         }
         // An unavailable or retired window never strands a modal editor or

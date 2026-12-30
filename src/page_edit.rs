@@ -5,12 +5,17 @@ use crate::page::{Gather, Page};
 use std::sync::Arc;
 
 mod room;
+mod select_all;
 pub use room::Room;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PageEdit {
+    // Ordinary ink, allocated and admitted together, like a paste without a clipboard.
+    Shape(Vec<crate::ink::Stroke>),
     Room(Room),
     Erase { path: Vec<(f32, f32)>, radius_pt: f32, whole: bool },
+    SelectAll,
+    Duplicate { ids: Vec<Id>, dx: f32, dy: f32 },
     Remember { ids: Vec<Id> },
     Cut { ids: Vec<Id> },
     Paste { dx: f32, dy: f32 },
@@ -71,11 +76,37 @@ impl PageEdit {
     }
 
     // Unlike successive eraser segments, a selection needs only the original items.
-    pub(crate) fn plan_items(self, page: &Page, clipboard: &[Arc<Item>], new_id: impl FnMut() -> Id)
+    pub(crate) fn plan_items(self, page: &Page, clipboard: &[Arc<Item>], mut new_id: impl FnMut() -> Id)
         -> Result<(Edit, Vec<Id>, Vec<Arc<Item>>), EditError>
     {
         match self {
+            Self::SelectAll => Ok((vec![], select_all::ids(page)?, vec![])),
             Self::Room(room) => Ok((room.plan(page)?, vec![], vec![])),
+            Self::Shape(strokes) => {
+                if strokes.is_empty() { return Err(EditError::InvalidInk); }
+                if strokes.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
+                let mut edit = Vec::with_capacity(strokes.len());
+                let mut z = page.stacking_base();
+                let (left, top) = page.scroll_min();
+                let mut remaining = crate::demo_view::MAX_DRAFT_SAMPLES;
+                for stroke in strokes {
+                    // Validate before Item::ink clamps pressure. A complete shape
+                    // fits the same sample budget as one ordinary pen gesture.
+                    if stroke.samples.is_empty() || stroke.samples.len() > remaining
+                        || !(stroke.width_pt > 0. && stroke.width_pt <= crate::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT)
+                        || !stroke.samples.iter().all(|p| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD
+                            && (0. ..=1.).contains(&p.p))
+                    { return Err(EditError::InvalidInk); }
+                    remaining -= stroke.samples.len();
+                    z = z.checked_add(1).ok_or(EditError::ZOrderExhausted)?;
+                    let item = Item::ink(new_id(), z, stroke);
+                    if item.bounds.x0 < left as f32 || item.bounds.y0 < top as f32
+                        || item.bounds.x1 > crate::demo_view::PAGE_WIDTH_PT as f32 || item.bounds.y1 > MAX_COORD
+                    { return Err(EditError::InvalidInk); }
+                    edit.push(page.change(item.id, Some(Arc::new(item))));
+                }
+                Ok((edit, vec![], vec![]))
+            }
             action => action.plan_selection(page, clipboard, new_id, MAX_ATOMIC_ITEMS),
         }
     }
@@ -87,7 +118,7 @@ impl PageEdit {
         let mut remembered = Vec::new();
         let mut selected = Vec::new();
         let ids: &[Id] = match &self {
-            Self::Erase { .. } | Self::Room(_) => unreachable!("not a selection"),
+            Self::Erase { .. } | Self::Room(_) | Self::Shape(_) | Self::SelectAll => unreachable!("not a selection edit"),
             Self::Paste { .. } => {
                 if clipboard.is_empty() { return Err(EditError::InvalidInk); }
                 if clipboard.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -95,6 +126,7 @@ impl PageEdit {
                 &[] // The original IDs need not exist on the destination page.
             }
             Self::Remember { ids } | Self::Cut { ids } | Self::Delete { ids }
+                | Self::Duplicate { ids, .. }
                 | Self::Transform { ids, .. } | Self::Recolor { ids, .. } => ids,
         };
         if ids.len() > limit { return Err(EditError::QueueFull); }
@@ -121,7 +153,7 @@ impl PageEdit {
             return Ok((vec![], copies, remembered));
         }
         let mut z = 0;
-        if matches!(self, Self::Paste { .. }) {
+        if matches!(self, Self::Paste { .. } | Self::Duplicate { .. }) {
             copies.reserve_exact(selected.len());
             z = page.stacking_base();
         }
@@ -136,7 +168,7 @@ impl PageEdit {
                     if let Body::Ink(s) = &mut out.body { s.color = color; }
                     out
                 }
-                Self::Paste { dx, dy } => {
+                Self::Paste { dx, dy } | Self::Duplicate { dx, dy, .. } => {
                     z = z.checked_add(1).ok_or(EditError::ZOrderExhausted)?;
                     let mut out = item.transformed(Xform::shift(dx, dy));
                     out.z = z;
@@ -144,7 +176,7 @@ impl PageEdit {
                     copies.push(out.id);
                     out
                 }
-                Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::Room(_) => unreachable!(),
+                Self::SelectAll | Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::Room(_) | Self::Shape(_) => unreachable!(),
             };
             if after != **item { edit.push(page.change(after.id, Some(Arc::new(after)))); }
         }

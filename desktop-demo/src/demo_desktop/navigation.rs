@@ -115,6 +115,7 @@ impl<P: DesktopPort> Shell<P> {
         let geometry = self.navigation_canvas();
         let mut limits = geometry.map(|(_, l)| l).unwrap_or_else(|| Limits::new(1, 1, self.normal_scale));
         if self.browser.studying() { limits.slop = 8. * self.px_per_dip(); }
+        limits.slop = self.row_hold.touch_slop(event.id, (point.x, point.y), limits.slop);
         let page = focused && self.life.can_scroll_page() && !self.browser.action_pending
             && (!matches!(event.phase, TouchPhase::Down) || CB.with(|cb| cb.chrome_painted.editor_ready(msg.time, unsafe { GetTickCount64() })))
             && self.browser.form.is_none() && geometry.is_some_and(|(c, _)| c.contains(point.x, point.y));
@@ -123,7 +124,12 @@ impl<P: DesktopPort> Shell<P> {
             event.point.y -= f64::from(canvas.y);
         }
         let bound = self.life.bound();
-        if let Some(hit) = self.navigation.touch_on(event, self.life.viewport(), limits, page, hit, bound.is_some(), study_button) {
+        let viewport = self.life.viewport();
+        let prior = self.life.ruler;
+        let ruler = self.life.ruler.as_mut().filter(|_| !self.browser.studying());
+        let hit = self.navigation.touch_with_ruler(event, viewport, limits, page, hit, bound.is_some(), study_button, ruler);
+        self.dirty |= prior != self.life.ruler;
+        if let Some(hit) = hit {
             self.touch_control_id = Some(event.id);
             self.life.stage_touch_control(hit);
         }
@@ -193,19 +199,29 @@ impl<P: DesktopPort> Shell<P> {
         let shown = CB.with(|cb| cb.motion.get());
         match self.navigation.motion_frame(now, old, canvas.w, canvas.h, shown) {
             MotionFrame::Wait => return,
-            MotionFrame::Preview(preview) => return self.show_preview(hwnd, canvas, preview),
-            MotionFrame::Sharp => {}
+            // Projecting the last bitmap would pan and stretch the screen-fixed ruler.
+            MotionFrame::Preview(preview) if self.life.ruler.is_none() || self.browser.studying() =>
+                return self.show_preview(hwnd, canvas, preview),
+            MotionFrame::Preview(_) | MotionFrame::Sharp => {}
         }
         let Some(target) = self.navigation.next_frame(now) else { return };
         let visible = Visible { scope, generation, viewport: target, width: canvas.w as u32, height: canvas.h as u32 };
         let selected = self.life.selection.is_some();
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
+            bitmap.ruler = self.life.ruler.filter(|_| !self.browser.studying());
             self.life.transport().images(true).clone_into(&mut bitmap.images);
             self.life.transport().try_navigation(visible, |strokes, guides| {
                 let wait = self.navigation.request_age();
                 let raster = Instant::now();
-                let rows = guides.map_or_else(GuideRows::default, |g| GuideRows::from_plan(g, target, visible.height));
+                let cuts = self.browser.page_cuts && !self.browser.studying();
+                let a4 = self.pdf.mode == nightink::export_layout::ExportMode::A4;
+                let rows = if a4 && cuts && guides.is_none() {
+                    GuideRows::pending_cuts(&cb.guides, old, visible, bitmap.px_per_dip)
+                } else {
+                    GuideRows::for_display(guides, target, visible.height, bitmap.px_per_dip, cuts, self.pdf.mode)
+                };
+                let awaiting = a4 && (guides.is_none() || self.browser.finding_cuts());
                 // While a guide plan is outstanding, rebuild its conservative row mask
                 // from this exact candidate set (edge strokes can enter or leave it).
                 if let Some(study) = &self.browser.study {
@@ -216,7 +232,7 @@ impl<P: DesktopPort> Shell<P> {
                     bitmap.raster_navigation(visible.width, visible.height, old, target, strokes, &rows)
                 } else {
                     bitmap.raster(visible.width, visible.height, target, strokes, None, &rows)
-                }.map(|_| (rows, guides.is_none(), wait, raster.elapsed()))
+                }.map(|_| (rows, awaiting, wait, raster.elapsed()))
             })
         });
         let (rows, awaiting, wait, raster_time) = match result {
@@ -238,11 +254,15 @@ impl<P: DesktopPort> Shell<P> {
             self.frame_failure(hwnd, "Paint raster sequence exhausted");
             return;
         };
-        self.navigation.settled(target);
+        let jump_from = self.navigation.settled(target);
         if !self.life.transport().adopt_navigation(visible) { return; }
         if !self.life.set_viewport(target) || self.life.desired() != Some(generation) {
             self.frame_failure(hwnd, "Navigation view could not be installed");
             return;
+        }
+        if let Some(place) = jump_from {
+            self.browser.previous_view = Some(place);
+            self.pdf_repair |= self.browser.overview.open;
         }
         self.last_frame = Some(Instant::now());
         self.raster = raster;

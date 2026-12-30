@@ -509,3 +509,4 @@ fn cut_on_same_page_moves_once_and_replacing_clipboard_cancels_the_move() {
 }
 
 mod copies;
+mod mixed;

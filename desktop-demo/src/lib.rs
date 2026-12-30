@@ -26,6 +26,7 @@ mod demo_input;
 mod demo_ui;
 pub mod demo_lifecycle;
 mod shape_tool;
+mod ruler;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod guide_paint;
 mod input_epoch;

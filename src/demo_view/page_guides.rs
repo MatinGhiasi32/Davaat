@@ -22,7 +22,7 @@ const MAX_STYLE_BYTES: usize = 256 * 1024;
 /// Written-coordinate end lines of one complete logical page in A4 mode, including the final
 /// sheet's current bottom. Keeping that final end is what gives a blank page its first guide.
 #[derive(Clone, Debug)]
-pub struct PageGuides(Arc<[EndGuide]>);
+pub struct PageGuides(Arc<[EndGuide]>, Arc<[crate::export_layout::SheetLayout]>);
 
 impl PageGuides {
     /// Extract existing A4 end guides for a logical page, without computing any new cuts.
@@ -33,8 +33,13 @@ impl PageGuides {
         let page = output.pages().iter().find(|p| p.page_id == page_id)?;
         Some(Self(
             output.end_guides().get(page.sheet_range.clone())?.into(),
+            output.sheets().skip(page.sheet_range.start).take(page.sheet_range.len()).cloned().collect(),
         ))
     }
+
+    /// Only lightweight geometry, not the document or any of its ink or images.
+    /// A preview can keep this through a pen contact while a new plan is in flight.
+    pub fn sheets(&self) -> &[crate::export_layout::SheetLayout] { &self.1 }
 
     pub fn same_plan(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -503,6 +508,33 @@ mod tests {
         // A different Page for the same ID is not a cache hit (reload / revisit).
         let revisited = worker.for_page(&Page::new(1), &style);
         assert!(!Arc::ptr_eq(&undone.0, &revisited.0));
+    }
+
+    #[test]
+    fn page_cuts_match_export_before_and_after_a_wide_edit() {
+        let style = PageStyle::default();
+        let mut page = Page::new(1);
+        let mut worker = GuidePlanner::default();
+        let mut items = vec![ink(1, &[830., 850.]), ink(2, &[2600.])];
+        page.load(items.clone());
+        let check = |ticket: &GuideTicket, items: &[Item]| {
+            let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items }]).unwrap();
+            let pdf = plan(&doc, ExportMode::A4).unwrap();
+            let guides = wait(ticket);
+            assert!(guides.sheets().iter().eq(pdf.sheets()));
+            assert_eq!(&*guides.0, pdf.end_guides());
+            assert!(ticket.pdf_plan().unwrap().sheets().eq(pdf.sheets()));
+        };
+        let before = worker.for_page(&page, &style);
+        check(&before, &items);
+        let wide = Item::ink(3, 3, Stroke { color: [0; 3], width_pt: 2., highlighter: false,
+            samples: vec![Sample { x: 10., y: 120., p: 0.6 }, Sample { x: 955., y: 130., p: 0.6 }] });
+        page.apply(&[page.change(3, Some(Arc::new(wide.clone())))]);
+        items.push(wide);
+        let after = worker.for_page(&page, &style);
+        check(&after, &items);
+        assert!(wait(&after).sheets()[0].scale < 1.);
+        assert_ne!(wait(&before).0[0].y_pt, wait(&after).0[0].y_pt);
     }
 
     #[test]

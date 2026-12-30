@@ -466,6 +466,37 @@ fn review_9_reused_rectangles_bind_the_item_operation_and_destination_not_the_ty
 
 
 #[test]
+fn row_menu_actions_fit_the_inner_card_at_minimum_height() {
+    let mut a = Sample::new(32, 13, 16);
+    let id = a.pages.rows[13].id;
+    super::super::tests::with_level_actions(&mut a.pages, id);
+    let mut cache = Cache::default();
+    for dpi in [96, 100, 102, 110, 120, 144, 192, 288] {
+        let m = Metrics::new(dpi);
+        for row in [&a.books.rows[0], &a.sections.rows[10], &a.pages.rows[13]] {
+            let shelf = Shelf { open: row.kind != Page, picked: Some(row.clone()), ..Default::default() };
+            let g = shelf.geometry(Geometry::new(m, m.px(480), m.px(530)).unwrap());
+            let s = a.panel().workspace(g, &a.lists(), &Widths::default(), None, false, &shelf);
+            inspect(&s, &mut cache, true);
+            let card = s.cells.iter().find(|c| c.nav == Some(Nav::RowMenu)).unwrap().rect;
+            assert_eq!(card.w, m.px(216));
+            let inner = card.inset(m.px(1), m.px(1));
+            let mut count = 0;
+            for c in s.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Export { .. } | Tile::Format { .. }
+                | Tile::Rename(_) | Tile::Move(_) | Tile::Delete(_) | Tile::Indent | Tile::Outdent | Tile::Duplicate)))
+                || c.text == "Export notebook") {
+                let r = c.rect;
+                assert_eq!(r.h, m.px(44));
+                assert!(r.w >= m.px(44) && r.x >= inner.x && r.x + r.w <= inner.x + inner.w
+                    && r.y >= inner.y && r.y + r.h <= inner.y + inner.h, "{}: {r:?} outside {inner:?}", c.text);
+                count += 1;
+            }
+            assert_eq!(count, match row.kind { LibraryKind::Notebook => 4, LibraryKind::Section => 5, Page => 8 });
+        }
+    }
+}
+
+#[test]
 fn menu_highlight_is_not_a_second_active_row_and_format_has_its_own_field() {
     let mut sample = Sample::new(3, 0, 2);
     sample.pages.rows[0].color = [194, 91, 201]; // page colour differs from the active section
@@ -501,14 +532,15 @@ fn menu_highlight_is_not_a_second_active_row_and_format_has_its_own_field() {
                 assert!(!proof.patches.iter().any(|(b, _)| b.x == x && b.y == title.y - m.px(8)));
             }
             for c in scene.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Export { .. } | Tile::Move(_) | Tile::Rename(_))))) {
-                let inset = if page || c.text == "Export section" { 56 } else { 80 };
-                assert_eq!(label(&c.text).x, c.rect.x + m.px(inset));
+                let b = label(&c.text);
+                assert!(b.x >= c.rect.x && b.x + b.w <= c.rect.x + c.rect.w);
+                if c.text.starts_with("Export") { assert_eq!(b.x, c.rect.x + m.px(9)); }
             }
             let format = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Format { .. })))).unwrap();
-            assert_eq!((format.rect.w, format.rect.h), (m.px(100), m.px(40)));
+            assert_eq!((format.rect.w, format.rect.h), (m.px(94), m.px(44)));
             let field = label("PDF: A4");
             assert_eq!(field.h, m.px(32));
-            assert!((field.x - x - m.px(if page { 144 } else { 184 })).abs() <= 1);
+            assert_eq!(field.x, format.rect.x + m.px(4));
             assert!(proof.fills.contains(&(field, painter::RAISED)));
             assert!(proof.styles.contains(&(field, TEXT, 14, 400)));
         }
@@ -545,11 +577,13 @@ fn overflow_preserves_the_toggle_and_selected_pen_beside_guarded_edits() {
     let mut cache = Cache::default();
     for dpi in [96, 110, 120, 144, 192, 240] {
         let m = Metrics::new(dpi);
-        for (width, height) in [(480, 880), (720, 880), (480, 232), (720, 232)] {
+        for (width, height) in [(480, 880), (584, 880), (720, 880), (480, 232), (584, 232), (720, 232)] {
             for strip in [false, true] {
                 let g = Geometry::layout(m, m.px(width), m.px(height), strip).unwrap();
                 let band = |selected| {
                     let mut panel = normal(&sample);
+                    let pos = Sample::new(1, 0, 1).position;
+                    panel.position = Some(&pos);
                     panel.ink_selected = selected;
                     let mut scene = Chrome { targets: Default::default(), section_line: None, geometry: g,
                         cells: Vec::new(), has_bitmap: true };
@@ -571,6 +605,10 @@ fn overflow_preserves_the_toggle_and_selected_pen_beside_guarded_edits() {
                 assert!(edit.cells.iter().any(|c| c.action == Some(Act::Pen(15))));
                 let toggle = |scene: &Chrome| scene.cells.iter().find(|c| c.action == Some(Act::TogglePanel)).unwrap().rect;
                 assert_eq!(toggle(&plain), toggle(&edit));
+                if width < 584 {
+                    assert!(!edit.cells.iter().any(|c| matches!(c.action, Some(Act::DeleteInk | Act::CutInk))));
+                    continue; // Selection actions live in Tools here.
+                }
                 let proof = PanelPaint::default();
                 proof.presented_commands(&plain, || 100);
                 proof.presented_commands(&edit, || 500);

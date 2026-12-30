@@ -349,6 +349,16 @@ impl Editor {
         Ok(editor)
     }
 
+    // Only the app owner calls this after its opening flush, before publishing
+    // revision 1. Never touch titles when merely inspecting a library or backup.
+    pub(crate) fn rename_imported_notebooks(&mut self, now: i64) {
+        for action in self.library.import_renames() {
+            // No retries or speculative model updates. Uncertain actions stay in
+            // custody and prevent the opening snapshot, just as on a manual edit.
+            if self.apply_library_action(action, now).is_err() { break; }
+        }
+    }
+
     pub fn opened(&self) -> &OpenInfo { &self.opened }
     pub fn path(&self) -> &Path { &self.store.path }
     pub(crate) fn saved_view(&self) -> Option<&str> {
@@ -694,6 +704,8 @@ impl Editor {
         let first = self.library.next_item_id();
         let mut used = 0u32;
         let pasting = matches!(action, crate::page_edit::PageEdit::Paste { .. });
+        // A duplicate uses paste bounds but must not consume a pending cut or change the clipboard.
+        let inserting = pasting || matches!(action, crate::page_edit::PageEdit::Duplicate { .. });
         let cutting = matches!(action, crate::page_edit::PageEdit::Cut { .. });
         let cap = if matches!(action, crate::page_edit::PageEdit::Room(_)) { MAX_ROOM_ITEMS } else { MAX_ATOMIC_ITEMS };
         let (left, top) = page.scroll_min();
@@ -718,8 +730,12 @@ impl Editor {
         }
         for c in &edit {
             if let Change::Item { before, after, .. } = c {
+                // Check off-screen results too. Older, wider originals may still be shrunk or deleted.
+                if after.as_ref().and_then(|item| item.stroke())
+                    .is_some_and(|s| s.width_pt > crate::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT)
+                { return Err(EditError::InvalidInk); }
                 for item in before.iter().chain(after) {
-                    if pasting && (item.bounds.x0 < left as f32 || item.bounds.y0 < top as f32
+                    if inserting && (item.bounds.x0 < left as f32 || item.bounds.y0 < top as f32
                         || item.bounds.x1 > crate::demo_view::PAGE_WIDTH_PT as f32 || item.bounds.y1 > MAX_COORD)
                     { return Err(EditError::InvalidInk); }
                     if let Body::Image { rect, .. } = item.body {
@@ -1476,6 +1492,32 @@ mod tests {
             CloseOutcome::Closed(r) => r,
             CloseOutcome::StillOpen { why, .. } => panic!("close unexpectedly retained the Store: {why}"),
         }
+    }
+
+    #[test]
+    fn page_edit_width_limit_allows_shrinking_and_deleting_older_wide_ink() {
+        use crate::model::Xform;
+        use crate::page_edit::PageEdit::*;
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let token = e.reserve_contact(1, 1).unwrap();
+        let wide = Stroke { color: [255; 3], width_pt: 284., highlighter: false,
+            samples: vec![Sample { x: 200., y: 200., p: 0.5 }] };
+        e.accept_stroke(token, wide.clone(), 2).unwrap();
+        assert_eq!(e.flush(3).waiting_ops, 0);
+        let ids = vec![token.id()];
+        let recolor = Recolor { ids: ids.clone(), color: [0; 3] };
+        assert_eq!(e.page_edit(recolor, 4, |_| unreachable!()), Err(EditError::InvalidInk));
+        let shrink = Transform { ids: ids.clone(), by: Xform { sx: 0.5, sy: 0.5, ..Xform::ID } };
+        assert!(e.page_edit(shrink, 5, |_| true).unwrap().0);
+        assert_eq!(e.ink()[0].stroke.width_pt, 142.);
+        assert!(e.undo(6).unwrap());
+        assert_eq!(e.ink()[0].stroke, &wide);
+        assert!(e.redo(7).unwrap());
+        assert!(e.undo(8).unwrap());
+        assert!(e.page_edit(Delete { ids }, 9, |_| true).unwrap().0);
+        assert!(e.ink().is_empty());
+        assert!(closed(e).clean());
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn compact_clipped_name_requires_a_focused_replacement_before_done() {
 }
 
 #[test]
-fn section_menu_fits_between_pagers_and_aligns_without_reducing_hit_width() {
+fn section_menu_fits_between_pagers_and_aligns_inside_card() {
     let a = Sample::new(4, 1, 16);
     let shelf = Shelf { open: true, picked: a.sections.rows.last().cloned(), ..Shelf::default() };
     let mut cache = Cache::default();
@@ -96,12 +96,14 @@ fn section_menu_fits_between_pagers_and_aligns_without_reducing_hit_width() {
             assert!(p.labels.iter().any(|(r, t, _)| r.x == m.px(48) && *t == row.text));
         }
         let export = s.cells.iter().find(|c| c.text == "Export section").unwrap().rect;
+        let card = s.cells.iter().find(|c| c.nav == Some(Nav::RowMenu)).unwrap().rect;
+        let x = card.x + m.px(1);
         let mut y = export.y + export.h;
         for action in [Act::Rename, Act::Move, Act::Delete] {
             let c = s.cells.iter().find(|c| c.action == Some(action.clone())).unwrap();
-            assert_eq!(c.rect, Box2 { x: 0, y, w: g.canvas.x, h: m.px(40) });
-            assert!(p.labels.iter().any(|(r, t, _)| r.x == m.px(80) && r.y == y && *t == c.text));
-            assert!(p.patches.iter().any(|(r, _)| r.x + r.w / 2 == m.px(58) && r.y + r.h / 2 == y + c.rect.h / 2));
+            assert_eq!(c.rect, Box2 { x, y, w: card.w - 2 * m.px(1), h: m.px(44) });
+            assert!(p.labels.iter().any(|(r, t, _)| r.x == x + m.px(80) && r.y == y && *t == c.text));
+            assert!(p.patches.iter().any(|(r, _)| r.x + r.w / 2 == x + m.px(58) && r.y + r.h / 2 == y + c.rect.h / 2));
             y += c.rect.h;
         }
     }
@@ -157,7 +159,7 @@ fn delete_and_outdent_wording_follow_owner_group_and_actual_indent() {
         let m = Metrics::new(dpi);
         let g = Geometry::new(m, m.px(720), m.px(880)).unwrap();
         let mut cache = Cache::default();
-        for (i, label) in [(1, "Make page"), (2, "Move out")] {
+        for (i, label) in [(1, "Promote subpage"), (2, "Promote subpage")] {
             let mut a = Sample::new(3, i, 1);
             let row = a.pages.rows[i].clone();
             with_level_actions(&mut a.pages, row.id);

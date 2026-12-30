@@ -105,10 +105,13 @@ impl Editor {
         if !self.submitted.is_empty() {
             return Err(EditError::SaveBlocked);
         }
-        self.call_store(|store| store.image_edit(ops))
-            .ok_or(EditError::StoreUnavailable)?
-            .map_err(|_| EditError::PictureNotSaved)?;
-        self.apply_changes(edit);
-        Ok(())
+        match self.call_store(|store| store.image_edit(ops)) {
+            Some(Ok(true)) => { self.apply_changes(edit); Ok(()) }
+            Some(Ok(false)) => Err(EditError::PictureNotSaved),
+            _ => {
+                self.proof_failure = Some("Picture edit could not be verified; do not retry".into());
+                Err(EditError::StoreUnavailable)
+            }
+        }
     }
 }

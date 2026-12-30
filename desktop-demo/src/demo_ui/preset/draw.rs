@@ -8,15 +8,12 @@ use super::super::{
     Box2, CellPaint,
 };
 use super::{sample::Stroke, Part};
-use nightink::{
-    defaults::PAGE,
-    model::{Pen, PenKind},
-};
+use nightink::model::{Pen, PenKind};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(in crate::demo_ui) enum Stamp {
     Disc { color: Rgb, active: bool, rim: bool, sliders: Option<Rgb>, small: bool, bg: Rgb },
-    Line(Stroke, Rgb),
+    Line(Stroke),
     Grid,
     Sliders,
     Move(bool, Rgb),
@@ -51,10 +48,7 @@ impl Stamp {
                 blend(CHROME, SOFT, 1.4 - near(x).hypot(near(y)))
             }
             Self::Sliders => blend(CHROME, SOFT, 0.8 - sliders()),
-            Self::Line(mut stroke, bg) => {
-                stroke.rim |= stroke.color == bg;
-                stroke.quick(bg, x, y, s)
-            }
+            Self::Line(stroke) => stroke.quick(x, y, s),
             Self::Move(right, ink) => {
                 let p = (if right { -x } else { x }, y);
                 let d = path_distance(p, &[(2., -6.), (2., 1.), (4., 6.), (6., 1.), (6., -6.)])
@@ -92,6 +86,7 @@ impl Stamp {
 pub(in crate::demo_ui) enum Face {
     Exit { confirm: bool, fill: Rgb, full: bool, hint: bool },
     Hint,
+    White,
     Switch(Part, Rgb),
     Other(bool),
     Current(PenKind, Rgb),
@@ -175,6 +170,10 @@ impl<S: Surface> Drawing<'_, S> {
                 }
             }
             Face::Hint => self.out.label(r, text, SOFT, 12, 400, Align::Center)?,
+            Face::White => {
+                self.rounded(r.inset(0, m.px(2)), 8, RAISED, CHROME, false)?;
+                self.out.label(r, text, fg, 14, 400, Align::Center)?;
+            }
             Face::Switch(part, color) => {
                 if part == Part::Thickness {
                     self.rounded(Box2 { x, y: y + m.px(2), w: m.px(138), h: m.px(40) }, 8, RAISED, CHROME, false)?;
@@ -206,7 +205,7 @@ impl<S: Surface> Drawing<'_, S> {
                     let y = if bottom { y - d } else { y + r.h };
                     self.mark(
                         Box2 { x, y, w: d, h: d },
-                        Mark::Corner { right: false, bottom, inside: CHROME, outside: PAGE },
+                        Mark::Corner { right: false, bottom, inside: CHROME, outside: ink.paper },
                     )?;
                 }
             }
@@ -223,7 +222,7 @@ impl<S: Surface> Drawing<'_, S> {
                 if selected {
                     self.rounded(r.inset(m.px(1), 0), 8, PRESS, CHROME, false)?;
                 }
-                self.stamp(cx, cy, 36, Stamp::Line(ink, if selected { PRESS } else { CHROME }))?;
+                self.stamp(cx, cy, 36, Stamp::Line(ink))?;
             }
             Face::Disc(color) | Face::Fine(Some(color)) => {
                 self.stamp(cx, cy, 38, Stamp::disc(color, selected, matches!(face, Face::Fine(_)), false, CHROME))?

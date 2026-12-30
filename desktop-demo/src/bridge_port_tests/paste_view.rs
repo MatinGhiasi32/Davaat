@@ -613,3 +613,261 @@ fn paste_after_erasing_last_negative_mark_preserves_cut_until_a_valid_retry() {
     assert_eq!(stored_ink(&t.path(), dst), expected);
     quit(life, owner);
 }
+
+#[test]
+fn select_all_offscreen_mixed_copy_across_pages_undo_redo_and_reopen() {
+    use crate::demo_ui::Act;
+    let t = Temp::new();
+    let marks = [
+        Stroke { color: [255; 3], width_pt: 1.75, ..stroke(33., 45.) },
+        Stroke { color: [252, 89, 46], width_pt: 11.25, highlighter: true, ..stroke(41., 1800.) },
+    ];
+    let (src, dst) = setup(&t.path(), false, true, &marks, None);
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(present(&mut life).1, marks[..1]);
+    assert!(life.transport().paper().paper.iter().all(|&v| v < 128));
+    let mut dib = [0u8; 44];
+    dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+    dib[40..].copy_from_slice(&[21, 22, 23, 0]);
+    assert!(life.paste(nightink::image_asset::parse_dib(&dib).unwrap()));
+    present(&mut life);
+    let image = life.transport().images(false)[0].clone();
+    let view = life.viewport();
+    Act::SelectAllInk.edit_ink(&mut life, || panic!("no clipboard access"));
+    present(&mut life);
+    assert_eq!(life.viewport(), view);
+    let selection = life.selection.as_ref().unwrap();
+    let bounds = selection.bounds;
+    assert!(selection.has_picture && selection.ids.contains(&image.id));
+    assert_eq!(selection.ids.len(), 3);
+    assert!(bounds.y1 > 1800. && life.selection_box(1.).is_some());
+    Act::CopyInk.edit_ink(&mut life, || SEQUENCE);
+    present(&mut life);
+    assert_eq!(count(&t.path(), src), 3);
+    assert_eq!(stored_ink(&t.path(), src), marks);
+    turn(&mut life, dst, 1.);
+    let by = paste(&mut life, bounds);
+    present(&mut life);
+    let mut expected = marks.clone();
+    for mark in &mut expected {
+        for p in &mut mark.samples { (p.x, p.y) = by.point(p.x, p.y); }
+    }
+    assert_eq!(stored_ink(&t.path(), dst), expected);
+    assert_eq!(count(&t.path(), dst), 3);
+    assert_eq!(life.transport().images(false)[0].rect, by.rect(image.rect));
+    assert!(life.history(History::Undo));
+    present(&mut life);
+    assert_eq!(count(&t.path(), dst), 0);
+    assert!(life.history(History::Redo));
+    present(&mut life);
+    assert_eq!(count(&t.path(), dst), 3);
+    quit(life, owner);
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(life.scope().unwrap().page, dst as u64);
+    assert!(life.set_viewport(Viewport::with_offset(NORMAL, 2172., 0.).unwrap()));
+    present(&mut life);
+    assert_eq!(life.transport().images(false)[0].picture, image.picture);
+    assert_eq!(stored_ink(&t.path(), dst), expected);
+    turn(&mut life, src, 1.);
+    assert_eq!(stored_ink(&t.path(), src), marks);
+    assert_eq!(life.transport().images(false)[0].rect, image.rect);
+    assert_eq!(count(&t.path(), src), 3);
+    quit(life, owner);
+}
+
+#[test]
+fn select_all_refusal_keeps_previous_selection_and_copy_usable() {
+    use crate::demo_ui::Act;
+    for missing in [false, true] {
+        let t = Temp::new();
+        let mark = stroke(30., 40.);
+        let (src, dst) = setup(&t.path(), false, false, &[mark.clone()], None);
+        let db = Db::open_existing(&t.path()).unwrap();
+        if missing {
+            let item = nightink::model::Item::image(100, 100, 777, Rect::new((30., 3000.), (40., 3010.)));
+            let (kind, data) = nightink::model::encode_body(&item.body);
+            db.run("INSERT INTO item VALUES(100,?,?,100,30,3000,40,3010,0,777,0,?)",
+                &[src.into(), kind.into(), data.as_slice().into()]).unwrap();
+        } else {
+            seeded_ink(&db, src, 100, stroke(40., 3000.));
+            db.exec("WITH RECURSIVE n(i) AS (SELECT 101 UNION ALL SELECT i+1 FROM n WHERE i<4195)
+                INSERT INTO item SELECT i,page,kind,i,x0,y0,x1,y1,tall,asset,modified,data
+                FROM n CROSS JOIN item WHERE item.id=100").unwrap();
+        }
+        drop(db);
+        let (mut life, owner, _) = open(&t.path());
+        let tag = present(&mut life).0;
+        let path = [(10., 10.), (80., 10.), (80., 80.), (10., 80.)];
+        life.selection = life.transport().lasso(tag.generation, &path).unwrap();
+        let ids = life.selection.as_ref().unwrap().ids.clone();
+        let bounds = life.selection.as_ref().unwrap().bounds;
+        Act::CopyInk.edit_ink(&mut life, || SEQUENCE);
+        present(&mut life);
+        Act::SelectAllInk.edit_ink(&mut life, || unreachable!());
+        present(&mut life);
+        let warning = life.transport().save_warning().unwrap();
+        assert!(warning.contains(if missing { "picture unavailable" } else { "Selection too large" }));
+        assert_eq!(life.selection.as_ref().unwrap().ids, ids);
+        assert!(life.paste_internal(SEQUENCE));
+        turn(&mut life, dst, 1.);
+        paste(&mut life, bounds);
+        assert_eq!(count(&t.path(), dst), 1);
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn select_all_duplicate_is_one_step_and_does_not_consume_a_cut() {
+    use crate::demo_ui::Act;
+    let t = Temp::new();
+    let marks = [stroke(40., 40.), stroke(140., 50.)];
+    let (src, dst) = setup(&t.path(), false, false, &marks, None);
+    let (mut life, owner, _) = open(&t.path());
+    let tag = present(&mut life).0;
+    let path = [(10., 10.), (80., 10.), (80., 80.), (10., 80.)];
+    life.selection = life.transport().lasso(tag.generation, &path).unwrap();
+    let cut = life.selection.as_ref().unwrap().bounds;
+    Act::CutInk.edit_ink(&mut life, || SEQUENCE);
+    present(&mut life);
+    Act::SelectAllInk.edit_ink(&mut life, || unreachable!());
+    present(&mut life);
+    let old = life.selection.as_ref().unwrap().ids.clone();
+    Act::DuplicateInk.edit_ink(&mut life, || unreachable!());
+    let ink = present(&mut life).1;
+    assert_eq!(ink, [marks[0].clone(), marks[1].clone(), stroke(52., 52.), stroke(152., 62.)]);
+    let copies = life.selection.as_ref().unwrap();
+    assert_eq!(copies.ids.len(), 2);
+    assert!(copies.ids.iter().all(|id| !old.contains(id)));
+    assert!(life.history(History::Undo));
+    assert_eq!(present(&mut life).1, marks);
+    turn(&mut life, dst, 1.);
+    paste(&mut life, cut);
+    assert_eq!(stored_ink(&t.path(), src), marks[1..]);
+    assert_eq!(count(&t.path(), dst), 1);
+    quit(life, owner);
+}
+
+#[test]
+fn select_all_resize_checks_hidden_width_before_writing_and_reopens() {
+    use crate::demo_ui::Act;
+    for width in [142., 128.] {
+        let t = Temp::new();
+        let mut marks = [stroke(130., 100.), stroke(130., 450.)];
+        for mark in &mut marks { mark.samples.truncate(1); }
+        marks[0].width_pt = width;
+        let (src, _) = setup(&t.path(), false, false, &marks, None);
+        let (mut life, owner, _) = open(&t.path());
+        let view = Viewport::new(NORMAL, 400.).unwrap();
+        assert!(life.set_viewport(view));
+        assert_eq!(present(&mut life).1, marks[1..]);
+        Act::SelectAllInk.edit_ink(&mut life, || unreachable!());
+        present(&mut life);
+        let selected = life.selection.as_ref().unwrap();
+        let ids = selected.ids.clone();
+        let bounds = selected.bounds;
+        assert_eq!(ids.len(), 2);
+        Act::CopyInk.edit_ink(&mut life, || SEQUENCE);
+        present(&mut life);
+        let by = Xform { sx: 2., sy: 2., dx: -bounds.x0, dy: -bounds.y0 };
+        life.selection_action(SelectionAction::Transform(by));
+        let visible = present(&mut life).1;
+        if width == 142. {
+            assert!(life.transport().save_warning().unwrap().contains("drawing limits"));
+            assert_eq!(life.selection.as_ref().unwrap().ids, ids);
+            assert!(life.paste_internal(SEQUENCE));
+            assert_eq!(visible, marks[1..]);
+            assert_eq!(stored_ink(&t.path(), src), marks);
+        } else {
+            assert_eq!(visible[0].width_pt, 4.);
+            assert_eq!(stored_ink(&t.path(), src)[0].width_pt, 256.);
+            assert!(life.history(History::Undo));
+            assert_eq!(present(&mut life).1, marks[1..]);
+        }
+        quit(life, owner);
+        let (mut life, owner, _) = open(&t.path());
+        assert_eq!(present(&mut life).1, marks);
+        assert!(life.set_viewport(view));
+        assert_eq!(present(&mut life).1, marks[1..]);
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn select_all_duplicate_checks_and_reveals_its_offscreen_landing() {
+    use crate::demo_ui::Act;
+    for (n, visible) in [(1, false), (65, false), (65, true)] {
+        let t = Temp::new();
+        let mut mark = stroke(40., 3000.);
+        mark.samples.resize(4096, mark.samples[0]);
+        let mut marks = vec![mark; n];
+        if visible { marks.push(stroke(40., 50.)); }
+        let (src, _) = setup(&t.path(), false, false, &marks, None);
+        let (mut life, owner, _) = open(&t.path());
+        assert_eq!(present(&mut life).1.len(), usize::from(visible));
+        let view = life.viewport();
+        Act::SelectAllInk.edit_ink(&mut life, || unreachable!());
+        present(&mut life);
+        let old = life.selection.as_ref().unwrap().ids.clone();
+        assert_eq!(old.len(), marks.len());
+        Act::DuplicateInk.edit_ink(&mut life, || unreachable!());
+        let shown = present(&mut life).1;
+        if n == 65 {
+            // 532,480 samples in the hidden cluster even when a visible copy prevents a jump.
+            assert!(life.transport().save_warning().unwrap().contains("drawing limits"));
+            assert_eq!(life.viewport(), view);
+            assert_eq!(life.selection.as_ref().unwrap().ids, old);
+            assert_eq!(count(&t.path(), src), marks.len() as i64);
+        } else {
+            assert_ne!(life.viewport(), view);
+            assert_eq!(shown.len(), 2);
+            assert_eq!(shown[1].samples[0].y, 3012.);
+            assert_ne!(life.selection.as_ref().unwrap().ids, old);
+        }
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn duplicate_local_selection_on_a_page_with_more_than_a_frame_of_samples() {
+    use crate::demo_ui::Act;
+    let t = Temp::new();
+    let mut marks = vec![stroke(40., 50.)];
+    for y in [3000., 6000., 9000.] {
+        let mut mark = stroke(40., y);
+        mark.samples.resize(4096, mark.samples[0]);
+        marks.extend(vec![mark; 43]);
+    }
+    let (src, _) = setup(&t.path(), false, false, &marks, None);
+    let (mut life, owner, _) = open(&t.path());
+    let tag = present(&mut life).0;
+    let path = [(10., 10.), (80., 10.), (80., 80.), (10., 80.)];
+    life.selection = life.transport().lasso(tag.generation, &path).unwrap();
+    Act::DuplicateInk.edit_ink(&mut life, || unreachable!());
+    assert_eq!(present(&mut life).1, [marks[0].clone(), stroke(52., 62.)]);
+    assert_eq!(count(&t.path(), src), marks.len() as i64 + 1);
+    quit(life, owner);
+}
+
+#[test]
+fn select_all_refuses_a_visible_extended_picture_instead_of_selecting_only_ink() {
+    use crate::demo_ui::Act;
+    let t = Temp::new();
+    let (src, _) = setup(&t.path(), false, false, &[stroke(40., 50.)], None);
+    let (mut life, owner, _) = open(&t.path());
+    present(&mut life);
+    let mut dib = [0u8; 44];
+    dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+    assert!(life.paste(nightink::image_asset::parse_dib(&dib).unwrap()));
+    present(&mut life);
+    quit(life, owner);
+    Db::open_existing(&t.path()).unwrap().exec("UPDATE item SET data=CAST(data || X'01' AS BLOB) WHERE asset IS NOT NULL").unwrap();
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(present(&mut life).1.len(), 1);
+    assert_eq!(life.transport().images(false).len(), 1);
+    Act::SelectAllInk.edit_ink(&mut life, || unreachable!());
+    present(&mut life);
+    assert_eq!(life.transport().save_warning(), Some("Cannot select all: unsupported ink or picture"));
+    assert!(life.selection.is_none());
+    assert_eq!(count(&t.path(), src), 2);
+    quit(life, owner);
+}

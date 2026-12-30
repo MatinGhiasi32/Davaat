@@ -2036,6 +2036,111 @@ fn new_page_double_tap_ink_and_reopen_use_only_settled_page_frames() {
 }
 
 #[test]
+fn imported_notebook_titles_are_renamed_once_before_the_first_snapshot() {
+    use nightink::library::{LibraryAction as A, LibraryKind as K, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.file();
+    let mut e = Editor::open(&path, 0).unwrap();
+    let page = e.page_id().unwrap();
+    let section = e.nodes().find(|n| n.id == page).unwrap().parent.unwrap();
+    let book = e.nodes().find(|n| n.id == section).unwrap().parent.unwrap();
+    for (id, name) in [(section, "OneNote: Section"), (page, "OneNote: Page")] {
+        e.apply_library_action(A::Rename { id, name: name.into() }, 1).unwrap();
+    }
+    let [same, nested, lower, no_space, later] = ["ریاضی", "Nested", "onenote: Other",
+        "OneNote:Other", "My OneNote: Book"].map(|name| e.apply_library_action(A::Create {
+            kind: K::Notebook, parent: None, name: name.into(), placement: Placement::End,
+        }, 1).unwrap().created.unwrap());
+    assert!(matches!(e.close(2), CloseOutcome::Closed(r) if r.clean()));
+    // A real import or old backup has no owner-entered title marker.
+    let db = Db::open_existing(&path).unwrap();
+    for (id, name) in [(book, "OneNote: ریاضی"), (nested, "OneNote: OneNote: Nested")] {
+        db.run("UPDATE node SET name=? WHERE id=?", &[name.into(), id.into()]).unwrap();
+    }
+    drop(db);
+    let (mut b, owner, opened) = start(&path);
+    assert_eq!(opened.scope.page, page);
+    let p = b.library_version().unwrap().position.as_ref().unwrap();
+    assert_eq!((p.notebook.1.as_str(), p.section.1.as_str()), ("ریاضی", "OneNote: Section"));
+    let rows = library_rows(&mut b, Q::Children { parent: None, offset: 0, limit: 64 }, 3).rows;
+    assert_eq!(rows.iter().map(|r| (r.id, r.name.as_str())).collect::<Vec<_>>(), [
+        (book, "ریاضی"), (same, "ریاضی"), (nested, "OneNote: Nested"), (lower, "onenote: Other"),
+        (no_space, "OneNote:Other"), (later, "My OneNote: Book")]);
+    let tag = frame(&mut b, 0., 4);
+    library_act(&mut b, tag, A::Rename { id: book, name: "OneNote: Deliberate".into() }, 5);
+    clean_close(b, owner, 6);
+    let (b, owner, opened) = start(&path);
+    assert_eq!(opened.scope.page, page);
+    clean_close(b, owner, 7);
+    let e = Editor::open(&path, 8).unwrap();
+    for (id, name) in [(book, "OneNote: Deliberate"), (nested, "OneNote: Nested"), (page, "OneNote: Page")] {
+        assert_eq!(e.nodes().find(|n| n.id == id).unwrap().name, name);
+    }
+    assert!(matches!(e.close(9), CloseOutcome::Closed(r) if r.clean()));
+}
+
+#[test]
+fn intentional_imported_notebook_prefix_survives_create_rename_move_and_reopen() {
+    use nightink::library::{LibraryAction as A, LibraryKind as K, LibraryQuery as Q, Placement};
+    let t = Temp::new(); let path = t.file();
+    let mut e = Editor::open(&path, 0).unwrap();
+    let book = e.nodes().find(|n| n.parent.is_none()).unwrap().id;
+    e.apply_library_action(A::Rename { id: book, name: "Work".into() }, 1).unwrap();
+    let name = "OneNote: Work";
+    let created = e.apply_library_action(A::Create { kind: K::Notebook, parent: None,
+        name: name.into(), placement: Placement::End }, 2).unwrap().created.unwrap();
+    e.apply_library_action(A::Rename { id: book, name: name.into() }, 3).unwrap();
+    assert!(matches!(e.close(4), CloseOutcome::Closed(r) if r.clean()));
+    for first in [book, created] {
+        let (mut b, owner, _) = start(&path);
+        let rows = library_rows(&mut b, Q::Children { parent: None, offset: 0, limit: 64 }, 5).rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, first);
+        assert!(rows.iter().all(|r| r.name == name));
+        if first == book {
+            let tag = frame(&mut b, 0., 6);
+            library_act(&mut b, tag, A::Move { id: created, parent: None, placement: Placement::Before(book) }, 7);
+        }
+        clean_close(b, owner, 8);
+    }
+}
+
+#[test]
+fn refused_imported_notebook_prefix_create_or_rename_writes_nothing() {
+    use nightink::library::{LibraryAction as A, LibraryKind, Placement};
+    let t = Temp::new(); let path = t.file();
+    let mut e = Editor::open(&path, 0).unwrap();
+    let id = e.nodes().find(|n| n.parent.is_none()).unwrap().id;
+    e.apply_library_action(A::Rename { id, name: "Work".into() }, 1).unwrap();
+    Db::open_existing(&path).unwrap().exec("CREATE TRIGGER refuse_marker BEFORE INSERT ON setting
+        WHEN NEW.key LIKE 'nightink.import_title.%' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+    for action in [A::Create { kind: LibraryKind::Notebook, parent: None, name: "OneNote: Work".into(), placement: Placement::End },
+        A::Rename { id, name: "OneNote: Work".into() }] {
+        assert!(e.apply_library_action(action, 2).is_err());
+        let db = Db::open_existing(&path).unwrap();
+        assert_eq!(db.int("SELECT count(*) FROM node WHERE kind=1", &[]).unwrap(), Some(1));
+        assert_eq!(db.int("SELECT id FROM node WHERE name='Work'", &[]).unwrap(), Some(id));
+        assert_eq!(db.int("SELECT count(*) FROM setting WHERE key LIKE 'nightink.import_title.%'", &[]).unwrap(), Some(0));
+    }
+    assert!(matches!(e.close(3), CloseOutcome::Closed(r) if r.clean()));
+}
+
+#[test]
+fn refused_imported_notebook_rename_leaves_title_and_marker_together() {
+    let t = Temp::new(); let path = t.file();
+    let e = Editor::open(&path, 0).unwrap();
+    assert!(matches!(e.close(2), CloseOutcome::Closed(r) if r.clean()));
+    Db::open_existing(&path).unwrap().exec("UPDATE node SET name='OneNote: Test' WHERE kind=1").unwrap();
+    Db::open_existing(&path).unwrap().exec("CREATE TRIGGER refuse_title BEFORE INSERT ON setting
+        WHEN NEW.key LIKE 'nightink.import_title.%' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+    for name in ["OneNote: Test", "Test"] {
+        let (b, owner, _) = start(&path);
+        assert_eq!(b.library_version().unwrap().position.as_ref().unwrap().notebook.1, name);
+        clean_close(b, owner, 3);
+        Db::open_existing(&path).unwrap().exec("DROP TRIGGER IF EXISTS refuse_title").unwrap();
+    }
+}
+
+#[test]
 fn page_neighbours_include_subpages_skip_deleted_and_preserve_the_group_on_insert() {
     use nightink::library::{LibraryAction as A, LibraryKind, LibraryQuery, Placement};
     let t = Temp::new(); let (mut b, owner, opened) = start(&t.file());
