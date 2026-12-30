@@ -59,14 +59,15 @@ impl<P: DesktopPort> Shell<P> {
             0,
             None,
         );
-        let outline = self.life.selection_box(self.pt_per_dip()).map(|(r, _)| r);
+        // Equal bounds do not prove equal selected IDs (or a resting vs. moving box).
+        if frame.outline.is_some() || self.life.selection.is_some() { return false; }
         CB.with(|cb| {
             let current = || {
                 cb.front.get().map(|f| f.tag) == Some(frame.tag)
                     && cb.chrome_painted.get() == Some(frame.tag)
                     && !cb.destroyed.get()
                     && !cb.rebuild.get()
-                    && !cb.loss.get()
+                    && !cb.lost()
                     && !cb.paint_failed.get()
                     && !cb.close.get()
             };
@@ -74,7 +75,7 @@ impl<P: DesktopPort> Shell<P> {
                 return false;
             }
             self.browser.stabilize(&mut next, cb.chrome.borrow().as_ref());
-            let Some(regions) = cb.chrome.borrow().as_ref().and_then(|old| old.repairs(&next, frame.outline, outline))
+            let Some(regions) = cb.chrome.borrow().as_ref().and_then(|old| old.repairs(&next, None, None))
             else {
                 return false;
             };

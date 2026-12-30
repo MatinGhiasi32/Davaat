@@ -539,7 +539,7 @@ impl Port for BridgePort {
     fn remember_eraser_on_close(&mut self, whole: bool) {
         self.bridge.remember_eraser_on_close(whole);
     }
-    fn erase_frame(&self, view: Visible) -> Option<&nightink::demo_bridge::Frame> {
+    fn visible_frame(&self, view: Visible) -> Option<&nightink::demo_bridge::Frame> {
         self.ready_page_frame(view)
     }
     fn reservation_ready(&self, token: Token) -> bool {

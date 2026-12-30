@@ -244,3 +244,41 @@ fn held_line_on_a_long_page_saves_undoes_and_exports_in_colour() {
     assert_eq!(db.int("SELECT count(*) FROM item", &[]).unwrap(), Some(2_001));
     assert_eq!(db.int("SELECT max(z) FROM item", &[]).unwrap(), Some(2_100));
 }
+
+#[test]
+fn edge_highlighter_and_pen_persist_as_one_edit_without_lift() {
+    let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+    for kind in [PenKind::Pen, PenKind::Highlighter] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        assert!(life.set_pen(Pen { kind, color: [113, 207, 240], width_mm: 0.75 }));
+        let tag = frame(&mut life).0;
+        paint(&mut life, tag, false);
+        approach(&mut life);
+        let mut expected = life.preview().unwrap().clone();
+        for q in &mut expected.samples { nightink::model::quantize(q); }
+        let mut p = pen(Kind::Move, 820, 90., 2., 0.5);
+        life.pump_before(Default::default());
+        let edges = life.map_canvas(g, &mut p, &mut []);
+        assert!(edges.ink_tail && edges.outside);
+        let message = PenMessage { id: 7, kind: p.kind, queued_ms: p.queued_ms };
+        life.pen_batch_on(message, PenRead::Decoded(p), Default::default(), Surface::Canvas, 3, &[], edges);
+        life.pump_after(After { lost: true, ..Default::default() });
+        assert_eq!(life.lost_strokes(), 0);
+        settle(&mut life);
+        let (tag, saved, _) = frame(&mut life);
+        assert_eq!(saved, [expected]);
+        paint(&mut life, tag, false);
+        for (action, n) in [(History::Undo, 0), (History::Redo, 1)] {
+            assert!(life.history(action));
+            settle(&mut life);
+            let (tag, ink, _) = frame(&mut life);
+            assert_eq!(ink, saved[..n]);
+            paint(&mut life, tag, false);
+        }
+        quit(life, owner);
+        let (mut reopened, owner, _) = open(&t.path());
+        assert_eq!(frame(&mut reopened).1, saved);
+        quit(reopened, owner);
+    }
+}

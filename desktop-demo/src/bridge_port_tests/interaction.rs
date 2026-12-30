@@ -112,13 +112,22 @@ fn review_3_clearing_or_changing_a_real_lasso_repaints_the_paper() {
             life.pump_after(After::default());
             life.finish_lasso(1.);
         }
+        // A settled lasso retires the old generation. As in sync_frame, obtain
+        // the new exact snapshot before resolving selected IDs for its raster.
+        let (tag, current, _) = frame(&mut life);
+        assert_eq!(current, ink);
+        paint(&mut life, tag, false);
         let outline = life.selection_box(1.).unwrap().0;
         let mut renderer = Renderer::default();
         let draw = |r: &mut Renderer| r.render(96, 96, life.viewport(), &ink.iter().collect::<Vec<_>>(), None).unwrap();
         draw(&mut renderer);
         let clean = renderer.front().unwrap().bytes().to_vec();
-        renderer.selection_box(life.viewport(), outline, 1.);
-        assert!(renderer.front().unwrap().bytes() != clean);
+        renderer.raster_selected(96, 96, life.viewport(), &ink.iter().collect::<Vec<_>>(), &Default::default()).unwrap();
+        renderer.publish_prepared();
+        life.paint_selection(&mut renderer, query(&life), Some((outline, false)), 1.);
+        // Look only beside ink, away from the dashed outline or handle.
+        assert!(renderer.front().unwrap().bytes().chunks_exact(4).zip(clean.chunks_exact(4)).enumerate()
+            .any(|(i, (p, q))| (16..25).contains(&(i / 96)) && (10..28).contains(&(i % 96)) && p[..3] != q[..3]));
         let mut d = Desk::new(&mut life, 1440);
         let selected = d.scene();
         assert!(selected.repairs(&selected, Some(outline), Some(outline)).is_some());

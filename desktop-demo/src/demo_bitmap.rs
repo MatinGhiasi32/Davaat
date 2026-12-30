@@ -52,6 +52,7 @@ struct Layout {
     stride: usize,
     bytes: usize,
     sparse_dots: bool, // Part of the scroll and picture-cache keys.
+    mark_ink: bool, // Only for a settled screen selection. X=255 protects all ink, even markers.
 }
 
 impl Layout {
@@ -64,7 +65,7 @@ impl Layout {
         if w > MAX_DIMENSION || h > MAX_DIMENSION || bytes > MAX_FRAME_BYTES {
             return Err(Error::SizeLimit);
         }
-        Ok(Self { w, h, stride, bytes, sparse_dots: false })
+        Ok(Self { w, h, stride, bytes, sparse_dots: false, mark_ink: false })
     }
 }
 
@@ -391,6 +392,7 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
                stroke.samples.iter().all(|p| y(p) > self.rows.end as f64 + r) { return Ok(()); }
         }
         let mut brush = Brush { color: bgrx(stroke.color), coverage };
+        if SCREEN && self.layout.mark_ink { brush.color[3] = 255; }
         let mut stationary = false;
         segments(view, stroke, false, |a, b| {
             // Consecutive stationary segments share the same dot. Charge them all but paint once.
@@ -522,6 +524,7 @@ impl Brush<'_> {
                 let index = base + bit;
                 if inside(index - row) {
                     word.bits |= 1 << bit;
+                    pixels[index][3] = self.color[3];
                     for (dst, src) in pixels[index][..3].iter_mut().zip(self.color) {
                         let sum = u16::from(src) * HIGHLIGHT_PERCENT + u16::from(*dst) * (100 - HIGHLIGHT_PERCENT);
                         *dst = ((sum + 50) / 100) as u8;
@@ -734,6 +737,94 @@ impl PictureLayer {
     }
 }
 
+// Screen selection styling in DIPs. A moving or fallback outline keeps the original contrast.
+const ACCENT: [u8; 3] = [91, 211, 255];
+const GLOW_DIP: f64 = 3.25;
+const GLOW_OPACITY: f64 = 0.81;
+const RESTING_DASH: (f64, f64, f64, u8) = (1., 12., 5., 135); // width, period, length, alpha
+const ACTIVE_DASH: (f64, f64, f64, u8) = (1.5, 12., 7., 255);
+const HANDLE_DIP: f64 = 6.;
+const GLOW_WORK: usize = 1024 * 1024; // candidate pixels + rows + samples, independent of page size
+
+fn accent(pixel: &mut [u8], alpha: u8) {
+    let a = u16::from(alpha);
+    for (dst, src) in pixel[..3].iter_mut().zip(bgrx(ACCENT)) {
+        *dst = ((u16::from(src) * a + u16::from(*dst) * (255 - a) + 127) / 255) as u8;
+    }
+}
+
+// Use the spare X byte of the fresh display raster as a maximum-opacity mask.
+// This neither stacks light at joints nor tints any ink. Commit the touched pixels
+// only after the entire visible selection fits, otherwise discard the mask.
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+impl Bitmap {
+    fn glow<'a>(&mut self, view: Viewport, px: f64, ids: &[Id],
+        ink: impl Iterator<Item = (Id, &'a Stroke)>, images: &[PlacedImage]) -> bool {
+        if !self.layout.mark_ink || ids.is_empty() || ids.len() > MAX_VISIBLE_STROKES { return false; }
+        let mut selected = Vec::new();
+        if selected.try_reserve_exact(ids.len()).is_err() { return false; }
+        selected.extend_from_slice(ids);
+        selected.sort_unstable();
+        let chosen = |id| selected.binary_search(&id).is_ok();
+        let layout = self.layout;
+        let pixels = self.bytes.as_chunks_mut::<4>().0;
+        let mut touched = Vec::<u32>::new();
+        let mut work = GLOW_WORK;
+        let spread = (px * GLOW_DIP).max(2.);
+        let mut segment = |a: Dot, b: Dot| {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let len2 = dx * dx + dy * dy;
+            let grow = |p: Dot| Dot { r: p.r + spread, ..p };
+            let mut failed = false;
+            spend(&mut work, 1)?;
+            segment_rows(layout, grow(a), grow(b), &mut work, |y, cols| {
+                if failed { return; }
+                if touched.try_reserve(cols.len()).is_err() { failed = true; return; }
+                let v = (a.row + y) as f64 + 0.5 - a.y;
+                for x in cols {
+                    let i = y * layout.w as usize + x;
+                    let mask = &mut pixels[i][3];
+                    if *mask == 255 { continue; }
+                    let u = x as f64 + 0.5 - a.x;
+                    let t = if len2 == 0. { 0. } else { ((u * dx + v * dy) / len2).clamp(0., 1.) };
+                    let (u, v) = (u - t * dx, v - t * dy);
+                    let distance = (u * u + v * v).sqrt() - (a.r + t * (b.r - a.r));
+                    let k = (1. - distance / spread).clamp(0., 1.);
+                    let alpha = (255. * GLOW_OPACITY * k * k * (3. - 2. * k)) as u8;
+                    if alpha > *mask {
+                        if *mask == 0 { touched.push(i as u32); }
+                        *mask = alpha;
+                    }
+                }
+            })?;
+            if failed { Err(Error::Allocation) } else { Ok(()) }
+        };
+        let result = (|| {
+            for (id, stroke) in ink {
+                if chosen(id) { segments(view, stroke, false, &mut segment)?; }
+            }
+            for image in images.iter().filter(|i| chosen(i.id)) {
+                let r = image.rect;
+                let (x0, y0) = view.to_view(r.x0, r.y0).map_err(|_| Error::InvalidStroke)?;
+                let (x1, y1) = view.to_view(r.x1, r.y1).map_err(|_| Error::InvalidStroke)?;
+                let corner = |x, y| Dot { x, y, r: 0., row: 0 };
+                let (a, b, c, d) = (corner(x0,y0), corner(x1,y0), corner(x1,y1), corner(x0,y1));
+                for (p, q) in [(a,b), (b,c), (c,d), (d,a)] { segment(p, q)?; }
+            }
+            Ok::<_, Error>(())
+        })();
+        for i in touched {
+            let pixel = &mut pixels[i as usize];
+            let alpha = std::mem::take(&mut pixel[3]);
+            if result.is_ok() {
+                accent(pixel, alpha);
+                self.ink_rows.insert(i as usize / layout.w as usize);
+            }
+        }
+        result.is_ok()
+    }
+}
+
 /// The front changes only after a fully successful render. A failed resize or partial raster never
 /// changes the pixels or dimensions the consumer can read. The reusable work buffer is private.
 #[derive(Default)]
@@ -754,7 +845,18 @@ impl Renderer {
     /// Last layer on a fresh raster, including one prepared by touch navigation. Work is
     /// bounded by the bitmap edges even when most of the selected ink is off screen.
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-    pub(crate) fn selection_box(&mut self, view: Viewport, r: nightink::model::Rect, px_per_dip: f64) {
+    pub(crate) fn selection_box(&mut self, view: Viewport, r: Rect, px_per_dip: f64) {
+        self.outline(view, r, px_per_dip, false);
+    }
+
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn settled_selection(&mut self, view: Viewport, r: Rect, px: f64, ids: &[Id], frame: &nightink::demo_bridge::Frame) {
+        let glow = self.front.as_mut().is_some_and(|b|
+            b.glow(view, px, ids, frame.ink.iter().map(|i| (i.id(), i.stroke())), &frame.images));
+        self.outline(view, r, px, glow);
+    }
+
+    fn outline(&mut self, view: Viewport, r: Rect, px_per_dip: f64, quiet: bool) {
         let Some(b) = self.front.as_mut() else { return };
         b.scroll = None;
         let (Ok((x0, y0)), Ok((x1, y1))) = (view.to_view(r.x0, r.y0), view.to_view(r.x1, r.y1)) else { return };
@@ -762,24 +864,25 @@ impl Renderer {
         let (y0, y1) = (y0.round() as i32, y1.round() as i32);
         let (w, h) = (b.width() as i32, b.height() as i32);
         let px = |dip: f64| (dip * px_per_dip).round().max(1.0) as i32;
-        let (line, period, dash, handle) = (px(1.5), px(12.), px(7.), px(6.));
-        let mut fill = |x: i32, y: i32, width: i32, height: i32| {
+        let (line, period, dash, alpha) = if quiet { RESTING_DASH } else { ACTIVE_DASH };
+        let (line, period, dash, handle) = (px(line), px(period), px(dash), px(HANDLE_DIP));
+        let mut fill = |x: i32, y: i32, width: i32, height: i32, alpha: u8| {
             for row in y.max(0)..(y + height).min(h) {
                 let offset = row as usize * b.stride();
                 for col in x.max(0)..(x + width).min(w) {
                     let i = offset + col as usize * 4;
-                    b.bytes[i..i+4].copy_from_slice(&bgrx([91, 211, 255]));
+                    accent(&mut b.bytes[i..i+4], alpha);
                     b.ink_rows.insert(row as usize);
                 }
             }
         };
         for x in x0.max(0)..x1.min(w) {
-            if (x - x0) % period < dash { fill(x, y0, 1, line); fill(x, y1, 1, line); }
+            if (x - x0) % period < dash { fill(x, y0, 1, line, alpha); fill(x, y1, 1, line, alpha); }
         }
         for y in y0.max(0)..y1.min(h) {
-            if (y - y0) % period < dash { fill(x0, y, line, 1); fill(x1, y, line, 1); }
+            if (y - y0) % period < dash { fill(x0, y, line, 1, alpha); fill(x1, y, line, 1, alpha); }
         }
-        fill(x1 - handle, y1 - handle, 2 * handle, 2 * handle);
+        fill(x1 - handle, y1 - handle, 2 * handle, 2 * handle, 255);
     }
 
     /// Committed strokes must already be culled and ordered back-to-front by the caller. Markers
@@ -844,14 +947,20 @@ impl Renderer {
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
         rows: &GuideRows,
     ) -> Result<usize, Error> {
-        self.prepare(width, height, view, committed, overlay, rows, None)
+        self.prepare(width, height, view, committed, overlay, rows, None, false)
+    }
+
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn raster_selected(&mut self, width: u32, height: u32, view: Viewport,
+        committed: &[&Stroke], rows: &GuideRows) -> Result<usize, Error> {
+        self.prepare(width, height, view, committed, None, rows, None, true)
     }
 
     /// Only the exact navigation path may supply `previous`: the bridge guarantees
     /// the same presented, immutable page, including its padded visibility query.
     fn prepare(
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
-        rows: &GuideRows, previous: Option<Viewport>,
+        rows: &GuideRows, previous: Option<Viewport>, mark_ink: bool,
     ) -> Result<usize, Error> {
         let mut layout = Layout::checked(width, height)?;
         layout.sparse_dots = self.paper.lines == Lines::Dotted
@@ -859,6 +968,7 @@ impl Renderer {
         check_counts(committed, overlay, false)?;
         let strokes = || committed.iter().copied().chain(overlay);
         let plan = raster_plan(layout, view, strokes().map(|s| (s, false)))?;
+        layout.mark_ink = mark_ink && matches!(plan, RasterPlan::Native { .. });
         let target = match &mut self.scratch {
             Some(frame) => { frame.resize(layout)?; frame }
             None => self.scratch.insert(Bitmap::new(layout)?),
@@ -867,7 +977,7 @@ impl Renderer {
         target.stroke_count = committed.len();
         match plan {
             RasterPlan::Native { budget, used } => {
-                let plain = overlay.is_none() && self.images.is_empty();
+                let plain = !mark_ink && overlay.is_none() && self.images.is_empty();
                 // Admission above is for the entire target, never just the revealed strip.
                 if plain {
                     if let (Some(old), Some(source)) = (previous, self.front.as_ref()) {
@@ -918,7 +1028,7 @@ impl Renderer {
     pub(crate) fn raster_navigation(&mut self, width: u32, height: u32, old: Viewport, view: Viewport,
         committed: &[&Stroke], rows: &GuideRows,
     ) -> Result<usize, Error> {
-        self.prepare(width, height, view, committed, None, rows, Some(old))
+        self.prepare(width, height, view, committed, None, rows, Some(old), false)
     }
 
     fn mask(coverage: &mut Vec<CoverageWord>, bytes: usize, needed: bool) -> Result<&mut [CoverageWord], Error> {
@@ -1149,6 +1259,59 @@ mod tests {
     }
 
     #[test]
+    fn glow_follows_visible_ids_preserves_marker_and_ink_and_clears_on_scroll() {
+        let mut r = Renderer::default();
+        let v = DEFAULT(0.25, 0.).unwrap();
+        let selected = pen(&[pt(48., 80., 0.1), pt(280., 80., 0.1)], 0.5);
+        let mark = marker(&[pt(96., 160., 1.), pt(240., 160., 1.)], 32., [255, 255, 64]);
+        let other = pen(&[pt(180., 68., 1.), pt(180., 128., 1.)], 3.);
+        let strokes = [&selected, &other, &mark];
+        let rows = GuideRows::default();
+        for paper in [[0; 3], [32, 31, 30], [255; 3]] {
+            r.paper.paper = paper;
+            r.paper.lines = Lines::Blank;
+            r.paper.margin = false;
+            r.raster_selected(88, 64, v, &strokes, &rows).unwrap();
+            r.publish_prepared();
+            let before = r.front().unwrap().bytes.clone();
+            assert!(r.front.as_mut().unwrap().glow(v, 1., &[9, 2], [(2, &selected), (3, &other), (9, &mark)].into_iter(), &[]));
+            let b = r.front().unwrap();
+            for (p, q) in b.bytes.chunks_exact(4).zip(before.chunks_exact(4)) {
+                if q[3] == 255 { assert_eq!(p, q); }
+            }
+            assert_ne!(pixel(&r, 35, 21), bgrx(paper)); // thin at low zoom
+            assert_ne!(pixel(&r, 35, 44), bgrx(paper)); // outside marker
+            assert_eq!(pixel(&r, 47, 28), bgrx(paper)); // beside unselected ink
+            assert_eq!(pixel(&r, 35, 24), bgrx(paper)); // feather ends
+            assert!(b.scroll.is_none() && b.ink_rows.contains(44));
+            let mut late = GuideRows::default();
+            late.insert(44);
+            assert_eq!(b.late_guide_patch(&late).unwrap().rows().count(), 0);
+            let next = DEFAULT(0.25, 8.).unwrap();
+            r.raster_navigation(88, 64, v, next, &strokes, &rows).unwrap();
+            r.publish_prepared();
+            let shifted = r.front().unwrap().bytes.clone();
+            r.render(88, 64, next, &strokes, None).unwrap();
+            assert_eq!(r.front().unwrap().bytes(), shifted);
+        }
+    }
+
+    #[test]
+    fn glow_over_budget_never_leaves_a_partial_mask() {
+        let mut r = Renderer::default();
+        let v = view(0.);
+        let line = marker(&[pt(2., 40., 1.), pt(198., 40., 1.)].repeat(100), 36., INK);
+        r.raster_selected(200, 80, v, &[&line], &GuideRows::default()).unwrap();
+        r.publish_prepared();
+        let b = r.front.as_mut().unwrap();
+        let before = b.bytes.clone();
+        assert!(!b.glow(v, 2., &[7], [(7, &line)].into_iter(), &[]));
+        assert_eq!(b.bytes, before);
+        r.selection_box(v, Rect::new((1., 8.), (180., 72.)), 1.);
+        assert_eq!(pixel(&r, 180, 72), bgrx(ACCENT));
+    }
+
+    #[test]
     fn image_bands_match_one_pass_under_markers_ink_and_late_guides() {
         let mut dib = vec![0u8; 40];
         dib[0] = 40;
@@ -1167,6 +1330,13 @@ mod tests {
         let line = pen(&[pt(70., 50., 0.5)], 5.);
         let mut r = Renderer::default();
         r.images.push(image);
+        r.raster_selected(113, 225, view(0.), &[&mark, &line], &GuideRows::default()).unwrap();
+        r.publish_prepared();
+        let original = pixel(&r, 9, 30);
+        let center = pixel(&r, 40, 30);
+        assert!(r.front.as_mut().unwrap().glow(view(0.), 1., &[7], std::iter::empty(), &r.images));
+        assert_ne!(pixel(&r, 9, 30), original);
+        assert_eq!(pixel(&r, 40, 30), center);
         r.render(113, 225, view(0.), &[&mark, &line], None).unwrap();
         assert!(r.front().unwrap().scroll.is_none());
         r.raster_navigation(113, 225, view(0.), view(10.), &[&mark, &line], &GuideRows::default()).unwrap();

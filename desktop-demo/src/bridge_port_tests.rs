@@ -3615,7 +3615,7 @@ fn saved_base_is_prefetched_under_the_next_pen_without_packet_rate_rasters() {
             if ms == period {
                 // Model a reply before the next tick. This read-only lookup cannot
                 // request a frame: the first packet must already have submitted it.
-                await_result(|| { life.drive(); life.transport().erase_frame(q).map(|_| ()) });
+                await_result(|| { life.drive(); life.transport().visible_frame(q).map(|_| ()) });
             }
         }
         assert_eq!(shown, [if period == 1 { 34 } else { 45 }]);

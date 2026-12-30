@@ -97,7 +97,7 @@ pub trait Port {
     fn whole_eraser(&self) -> bool { true }
     fn remember_eraser_on_close(&mut self, _whole: bool) {}
     fn scroll_frame(&self) -> Option<&Frame> { None }
-    fn erase_frame(&self, _view: crate::demo_adapter::Visible) -> Option<&Frame> { None }
+    fn visible_frame(&self, _view: crate::demo_adapter::Visible) -> Option<&Frame> { None }
     fn reservation_ready(&self, _token: Token) -> bool { false }
     fn retire_contact(&mut self, _token: Token) {}
     fn stage_history(&mut self, _token: Token, _generation: u64) -> bool { true }
@@ -206,14 +206,22 @@ pub(crate) struct PaintHit {
 pub(crate) enum Surface { Canvas, Controls(Option<PaintHit>) }
 
 pub(crate) struct PenEdges {
+    pub ink_tail: bool, // A bound ink tail never performs a control hit test.
     pub outside: bool,
     exit: Option<usize>, // First chronological exit in newest-first, still untrusted history.
     outside_history: [bool; MAX_PEN_HISTORY],
     crossed_controls: bool,
 }
+impl PenEdges {
+    pub(crate) fn surface(&self, hit_test: impl FnOnce() -> Surface) -> Surface {
+        if self.ink_tail { Surface::Canvas } else { hit_test() }
+    }
+
+    pub(crate) fn may_exit(&self) -> bool { self.outside || self.exit.is_some() }
+}
 impl Default for PenEdges {
     fn default() -> Self {
-        Self { outside: false, exit: None, outside_history: [false; MAX_PEN_HISTORY], crossed_controls: false }
+        Self { ink_tail: false, outside: false, exit: None, outside_history: [false; MAX_PEN_HISTORY], crossed_controls: false }
     }
 }
 
@@ -223,7 +231,6 @@ enum Binding { Canvas { token: Option<Token>, waiting: bool }, Eraser, Control(P
 struct Bound {
     binding: Binding, start: Packet, last: Packet, last_turn: u64,
     occurrence_counter: u64, // Admitted Down / accepted Move only; zero means absent proof.
-    clipped: bool, // Ink geometry has ended, not the physical occurrence.
 }
 
 /// Sent callback notifications carry an ID, not native sample/occurrence proof.
@@ -449,6 +456,7 @@ pub struct Life<P: Port> {
     dispatching: bool,
     discard_retrieved: bool,
     lift_in_dispatch: Option<Device>,
+    edge_in_dispatch: bool, // Already complete; no lift or callback can revoke the prefix.
     history_in_dispatch: bool,
     control_in_dispatch: Option<(Option<Device>, PaintHit)>,
     ok_interrupted: bool,
@@ -492,7 +500,7 @@ impl<P: Port> Life<P> {
             lasso: Lasso::default(), selection: None, lasso_lift: None, room_pull: false, room_reply: false, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
             paste_follow: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
-            discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
+            discard_retrieved: false, lift_in_dispatch: None, edge_in_dispatch: false, history_in_dispatch: false, control_in_dispatch: None,
             ok_interrupted: false, loss_generation: Some(0),
             closing: false, loss: None, lost_strokes: 0, refused_ink: None, incomplete_cancelled: false,
             handoff: false, pending: None, waiting: Vec::new(), ink_run: None, accepted: [None; MAX_ACCEPTED], wanted: Some(1),
@@ -595,7 +603,7 @@ impl<P: Port> Life<P> {
     }
     pub(crate) fn erase_preview(&mut self, view: crate::demo_adapter::Visible) -> Option<Arc<[VisibleInk]>> {
         let trail = self.eraser_trail.as_mut()?;
-        let frame = self.port.erase_frame(view)?;
+        let frame = self.port.visible_frame(view)?;
         let len = trail.path.len();
         let (base, start) = match &trail.preview {
             Some((tag, n, ink)) if *tag == frame.tag && *n == len => return Some(ink.clone()),
@@ -663,6 +671,20 @@ impl<P: Port> Life<P> {
         }
         Some((self.selection.as_ref()?.outline(pt_per_dip), false))
     }
+    /// Both normal and adopted navigation frames use the exact same visible IDs.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn paint_selection(&self, bitmap: &mut crate::demo_bitmap::Renderer,
+        query: crate::demo_adapter::Visible, outline: Option<(Rect, bool)>, px: f64) {
+        let Some((r, moving)) = outline else { return };
+        if !moving {
+            if let (Some(s), Some(frame)) = (&self.selection, self.port.visible_frame(query)) {
+                bitmap.settled_selection(query.viewport, r, px, &s.ids, frame);
+                return;
+            }
+        }
+        bitmap.selection_box(query.viewport, r, px);
+    }
+
     /// Only a settled owner transition may replace the page scope; native clocks and fences live on.
     pub(crate) fn change_scope(&mut self, next: Scope, viewport: Viewport) -> bool {
         if Some(next) == self.scope { return true; }
@@ -833,6 +855,16 @@ impl<P: Port> Life<P> {
             && Viewport::with_offset(old.scale(), x, y).is_ok_and(|view| self.set_viewport(view))
     }
 
+    // A sent capture change may precede the very retrieval that proves an
+    // exit. Defer only that veto, only for this bound ink tail. All other
+    // interruptions (notably focus and geometry loss) still win immediately.
+    pub(crate) fn pump_before_tail(&mut self, mut event: Before, capture_lost: bool, matching_tail: bool) -> bool {
+        let defer = capture_lost && !event.lost && matching_tail && self.view.draft().is_some();
+        event.lost |= capture_lost && !defer;
+        self.pump_before(event);
+        defer
+    }
+
     /// One bounded preflight per actually retrieved event, including queued input. A ready A ack
     /// is handled before routing B, and invalidation from its adoption outranks an old paint.
     pub fn pump_before(&mut self, event: Before) {
@@ -887,7 +919,7 @@ impl<P: Port> Life<P> {
     pub fn pump_after(&mut self, event: After) {
         self.during_dispatch(event.close, event.lost);
         if self.provisional.is_some() { self.presentation_after(PaintProbe::default()); }
-        let prompt = self.lift_in_dispatch.is_some() || self.history_in_dispatch;
+        let prompt = self.edge_in_dispatch || self.lift_in_dispatch.is_some() || self.history_in_dispatch;
         self.end_dispatch(false, false);
         let reserved = self.pending.as_ref().is_some_and(|p| p.hold == Hold::Retryable && self.port.reservation_ready(p.ticket.token));
         let painted = !self.waiting.is_empty() && self.pending.is_none() && self.is_current();
@@ -905,6 +937,7 @@ impl<P: Port> Life<P> {
         self.ok_interrupted = false;
         self.packet_used = false;
         self.lift_in_dispatch = None;
+        self.edge_in_dispatch = false;
         self.history_in_dispatch = false;
         self.control_in_dispatch = None;
         self.discard_retrieved = lost || next.is_none();
@@ -921,6 +954,7 @@ impl<P: Port> Life<P> {
         self.dispatching = false;
         self.discard_retrieved = false;
         self.lift_in_dispatch = None;
+        self.edge_in_dispatch = false;
         self.history_in_dispatch = false;
         self.control_in_dispatch = None;
     }
@@ -1001,26 +1035,32 @@ impl<P: Port> Life<P> {
         self.pen_retrieved_surface(message, outcome, candidate, Surface::Canvas);
     }
 
-    /// Only a matching freehand tail owns the canvas past its edges. Inspect
+    /// Only a matching ink tail owns the canvas past its edges. Inspect
     /// raw client pixels before translation, zoom, scrolling or history thinning.
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-    pub(crate) fn map_pen(&self, g: crate::demo_ui::Geometry, p: &mut Packet, history: &mut [Packet]) -> PenEdges {
+    pub(crate) fn map_canvas(&self, g: crate::demo_ui::Geometry, p: &mut Packet, history: &mut [Packet]) -> PenEdges {
         let mut edges = PenEdges::default();
+        edges.ink_tail = p.kind != Kind::Down && self.bound() == Some(p.device) && self.view.draft().is_some();
         if let Some(q) = &mut p.point {
-            let freehand = matches!(p.device, Device::Pen { .. }) && p.kind != Kind::Down
-                && self.bound() == Some(p.device) // A button on this packet cannot bypass the edge.
-                && self.shape.is_none() && self.view.draft().is_some();
-            if freehand {
-                edges.outside = !g.canvas.contains(q.x, q.y);
+            if edges.ink_tail {
+                let outside = |s: ViewSample| {
+                    if !s.x.is_finite() || !s.y.is_finite() { return false; }
+                    if !g.canvas.contains(s.x, s.y) { return true; }
+                    let mut local = s;
+                    g.to_canvas(&mut local);
+                    !self.viewport().to_page(local.x, local.y).is_ok_and(|(x, y)|
+                        x.abs() <= DEMO_COORD_PT && y.abs() <= DEMO_COORD_PT)
+                };
+                edges.outside = outside(*q);
                 for (i, h) in history.iter().take(MAX_PEN_HISTORY).enumerate() {
-                    if h.point.is_some_and(|s| !g.canvas.contains(s.x, s.y)) {
+                    if h.point.is_some_and(outside) {
                         edges.outside_history[i] = true;
                         edges.exit = Some(i);
                     }
                 }
             }
             g.to_canvas(q);
-            edges.crossed_controls = g.map_history(history) && !freehand;
+            edges.crossed_controls = g.map_history(history) && !edges.ink_tail;
         }
         edges
     }
@@ -1028,7 +1068,7 @@ impl<P: Port> Life<P> {
     pub(crate) fn wants_pen_history(&self, p: Packet) -> bool {
         matches!(p.device, Device::Pen { .. }) && p.kind == Kind::Move && p.point.is_some()
             && p.buttons == PenButtons::default()
-            && self.contact.is_some_and(|b| !b.clipped && b.last.device == p.device && b.last.buttons == p.buttons)
+            && self.contact.is_some_and(|b| b.last.device == p.device && b.last.buttons == p.buttons)
             && self.view.draft().is_some_and(|d| d.error.is_none() && d.stroke.samples.len() < MAX_DRAFT_SAMPLES / 2)
     }
 
@@ -1159,8 +1199,12 @@ impl<P: Port> Life<P> {
     pub fn packet(&mut self, p: Packet) { self.packet_on(p, Surface::Canvas); }
 
     pub(crate) fn packet_on(&mut self, p: Packet, surface: Surface) {
+        self.packet_at(p, surface, PenEdges::default());
+    }
+
+    pub(crate) fn packet_at(&mut self, p: Packet, surface: Surface, edges: PenEdges) {
         if !self.dispatching || self.packet_used { return; }
-        self.consume_packet(p, surface, &[], PenEdges::default(), false);
+        self.consume_packet(p, surface, &[], edges, false);
     }
 
     // Both entry points have checked the one-packet-per-dispatch guard.
@@ -1224,6 +1268,12 @@ impl<P: Port> Life<P> {
             || (p.kind == Kind::Move && p.point.is_none())
         {
             self.observe_queue(p.queued_ms); // Quarantine observed queue time, not rejected native evidence.
+            // Capture can disappear on the exit itself. The rejected tail never
+            // supplies geometry or native time, only a stop for the existing ink.
+            if edges.outside && !older(p.queued_ms, bound.last.queued_ms) {
+                self.finish_prefix(bound);
+                return;
+            }
             self.lose_with(if mouse { Loss::Contact } else { Loss::PenEvidence });
             return;
         }
@@ -1273,17 +1323,17 @@ impl<P: Port> Life<P> {
         // A barrel press, including a late press, permanently switches this
         // contact to the last ordinary lasso. Releasing it must not move ink.
         if p.buttons.barrel || p.buttons.eraser { self.room_pull = false; }
-        // Freeze at the first trusted exit; re-entry cannot draw a chord or start a tool.
-        // Keep advancing the real packet's evidence until a verified Up (or cancellation).
+        // The first verified exit completes ink, even if capture or the final packet
+        // never arrives. Subsequent tails are orphans, not a new stroke or a click.
         let exit = earlier.as_ref().and(edges.exit);
-        let clipped = bound.clipped || edges.outside || exit.is_some();
-        if (waiting || clipped) && p.buttons != PenButtons::default() { self.lose_contact(); return; }
-        if clipped && p.point.is_some_and(|q| !q.x.is_finite() || !q.y.is_finite() || !(0.0..=1.0).contains(&q.pressure)) {
-            self.lose_contact(); self.notice = Notice::Invalid; return;
+        let clipped = edges.outside || exit.is_some();
+        if waiting && !clipped && p.buttons != PenButtons::default() { self.lose_contact(); return; }
+        if clipped && p.point.is_some_and(|q| !(0.0..=1.0).contains(&q.pressure)) {
+            self.finish_prefix(bound);
+            return;
         }
         if clipped || mouse || skipped || (!history.is_empty() && earlier.is_none()) { self.view.keep_freehand(); }
-        let point = if bound.clipped { None }
-            else if let Some(i) = exit { history.get(i + 1).and_then(|q| q.point) }
+        let point = if let Some(i) = exit { history.get(i + 1).and_then(|q| q.point) }
             else if edges.outside { None } else { p.point };
         if let Some(point) = point {
             if !same_sample(p, bound.last) {
@@ -1293,15 +1343,46 @@ impl<P: Port> Life<P> {
                 }
             }
         }
-        if p.kind != Kind::Up {
+        if !clipped && p.kind != Kind::Up {
             self.epochs.record_tail(p);
             let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
-            self.contact = Some(Bound { clipped, last: p, last_turn: self.turn, occurrence_counter, ..bound });
+            self.contact = Some(Bound { last: p, last_turn: self.turn, occurrence_counter, ..bound });
             return;
         }
+        self.finish_canvas(p, age, token, waiting, clipped);
+    }
+
+    // An out-of-window leave, or a terminal whose native details are unavailable,
+    // can still establish an exit. Never append its coordinates or advance the
+    // native clock from an envelope alone. Only finish an already admitted draft.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn pen_exit(&mut self, id: u32, queued_ms: u32, device: Option<Device>,
+        g: crate::demo_ui::Geometry, (x, y): (f64, f64)) -> bool {
+        if !self.dispatching || self.packet_used || self.discard_retrieved
+            || !x.is_finite() || !y.is_finite() || g.canvas.contains(x, y)
+            || device.is_some_and(|d| self.bound() != Some(d)) { return false; }
+        let Some(bound) = self.contact else { return false };
+        let p = bound.last;
+        if !matches!(p.device, Device::Pen { id: current, .. } if current == id)
+            || older(queued_ms, p.queued_ms) || self.view.draft().is_none() { return false; }
+        self.packet_used = true;
+        self.observe_queue(queued_ms);
+        self.finish_prefix(bound);
+        true
+    }
+
+    fn finish_prefix(&mut self, bound: Bound) {
+        let Binding::Canvas { token, waiting } = bound.binding else { return };
+        self.view.keep_freehand();
+        let age = bound.last.input_ms.wrapping_sub(bound.start.input_ms);
+        self.finish_canvas(bound.last, age, token, waiting, true);
+    }
+
+    fn finish_canvas(&mut self, p: Packet, age: u32, token: Option<Token>, waiting: bool, clipped: bool) {
         // Straightening must not remove evidence of an out-of-range draft.
         if self.view.draft().is_some_and(|d| !valid_stroke(d.stroke)) { self.view.keep_freehand(); }
-        match self.view.finish(p.buttons, f64::from(age)) {
+        let buttons = if clipped { PenButtons::default() } else { p.buttons };
+        match self.view.finish(buttons, f64::from(age)) {
             Ok(Lift::Lasso(path)) => {
                 self.epochs.record_tail(p);
                 self.contact = None;
@@ -1324,7 +1405,8 @@ impl<P: Port> Life<P> {
                     };
                     outline
                 } else { stroke };
-                self.lift_in_dispatch = Some(p.device);
+                if clipped { self.edge_in_dispatch = true; }
+                else { self.lift_in_dispatch = Some(p.device); }
                 let valid = valid_stroke(&stroke);
                 self.edit_cut = self.edit_cut.wrapping_add(1);
                 let lift = Pending {
@@ -1406,7 +1488,7 @@ impl<P: Port> Life<P> {
             let Some(control) = hit.filter(|hit| Some(hit.tag.generation) == self.shown) else { return };
             if self.provisional.is_some() || p.buttons.barrel || p.buttons.eraser { return; }
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-            self.contact = Some(Bound { clipped: false, binding: Binding::Control(control), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.contact = Some(Bound { binding: Binding::Control(control), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
             self.missed = None;
             return;
         }
@@ -1416,7 +1498,7 @@ impl<P: Port> Life<P> {
             self.eraser_trail = Some(EraserTrail::default());
             if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-            self.contact = Some(Bound { clipped: false, binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.contact = Some(Bound { binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
             self.missed = None;
             self.notice = Notice::Drawing;
             return;
@@ -1438,7 +1520,7 @@ impl<P: Port> Life<P> {
                 }
                 if let Some(admission) = pen_admission { self.epochs.admit(admission); }
                 self.room_pull = self.lasso.in_room() && self.selection.is_none() && !p.buttons.barrel;
-                self.contact = Some(Bound { clipped: false, binding: Binding::Canvas { token, waiting }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+                self.contact = Some(Bound { binding: Binding::Canvas { token, waiting }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
                 self.missed = None;
                 self.progress(progress);
             }

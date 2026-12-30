@@ -80,7 +80,7 @@ pub(super) fn down_queued(hwnd: HWND) -> bool {
 
 // Peeking can dispatch sent notifications. Leave them for the normal loss/rebuild path.
 pub(super) fn interrupted() -> bool {
-    CB.with(|cb| cb.loss.get() || cb.rebuild.get() || cb.close.get() || cb.paint_failed.get()
+    CB.with(|cb| cb.lost() || cb.rebuild.get() || cb.close.get() || cb.paint_failed.get()
         || cb.destroyed.get() || cb.touch_losses.get().iter().any(|&id| id != 0))
 }
 
@@ -198,6 +198,7 @@ impl<P: DesktopPort> Shell<P> {
         }
         let Some(target) = self.navigation.next_frame(now) else { return };
         let visible = Visible { scope, generation, viewport: target, width: canvas.w as u32, height: canvas.h as u32 };
+        let selected = self.life.selection.is_some();
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
             self.life.transport().images(true).clone_into(&mut bitmap.images);
@@ -209,6 +210,8 @@ impl<P: DesktopPort> Shell<P> {
                 // from this exact candidate set (edge strokes can enter or leave it).
                 if let Some(study) = &self.browser.study {
                     study.prepare(&mut bitmap, visible.width, visible.height, target, strokes, &rows)
+                } else if selected {
+                    bitmap.raster_selected(visible.width, visible.height, target, strokes, &rows)
                 } else if guides.is_some() {
                     bitmap.raster_navigation(visible.width, visible.height, old, target, strokes, &rows)
                 } else {
@@ -247,10 +250,9 @@ impl<P: DesktopPort> Shell<P> {
         let key = GuideKey { view: visible, tag };
         CB.with(|cb| {
             cb.bitmap.borrow_mut().publish_prepared();
-            let outline = self.life.selection_box(self.pt_per_dip()).map(|(r, _)| r);
-            if let Some(r) = outline {
-                cb.bitmap.borrow_mut().selection_box(target, r, self.px_per_dip());
-            }
+            let selection = if self.browser.studying() { None } else { self.life.selection_box(self.pt_per_dip()) };
+            self.life.paint_selection(&mut cb.bitmap.borrow_mut(), visible, selection, self.px_per_dip());
+            let outline = selection.map(|(r, _)| r);
             cb.guides.stage(key, rows, awaiting);
             cb.front.set(Some(Frame { tag, preview: false, authoritative: true, canvas,
                 controls_only: false, guide_key: Some(key), outline }));

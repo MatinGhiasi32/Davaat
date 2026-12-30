@@ -117,20 +117,24 @@ struct Callbacks {
     caption: Cell<crate::demo_lifecycle::CaptionWrite>,
     modal_gate: Cell<crate::pdf_export::modal::Gate>,
     loss: Cell<bool>,
+    capture_lost: Cell<bool>,
     rebuild: Cell<bool>,
     destroyed: Cell<bool>,
     mouse_capture: Cell<bool>,
     pen: Cell<Option<u32>>,
     pen_down: Cell<Option<(HWND, PenDownVeto)>>,
 }
+impl Callbacks {
+    fn lost(&self) -> bool { self.loss.get() || self.capture_lost.get() }
+}
 thread_local! { static CB: Callbacks = Callbacks::default(); }
 
 #[derive(Default)]
-struct Signals { close: bool, lost: bool, rebuild: bool, paint_failed: bool, focus_lost: bool, touch_losses: [u32; 4] }
+struct Signals { close: bool, lost: bool, capture_lost: bool, rebuild: bool, paint_failed: bool, focus_lost: bool, touch_losses: [u32; 4] }
 fn take_signals() -> Signals {
     CB.with(|cb| {
         let signals = Signals {
-            close: cb.close.replace(false), lost: cb.loss.replace(false),
+            close: cb.close.replace(false), lost: cb.loss.replace(false), capture_lost: cb.capture_lost.replace(false),
             rebuild: cb.rebuild.replace(false), paint_failed: cb.paint_failed.replace(false),
             focus_lost: cb.focus_lost.replace(false), touch_losses: cb.touch_losses.take(),
         };
@@ -140,7 +144,8 @@ fn take_signals() -> Signals {
     })
 }
 impl Signals {
-    fn lost(&self) -> bool { self.lost || self.rebuild || self.paint_failed }
+    fn general_loss(&self) -> bool { self.lost || self.rebuild || self.paint_failed }
+    fn lost(&self) -> bool { self.general_loss() || self.capture_lost }
 }
 
 enum End { Clean, Owner(ExitReason, &'static str) }
@@ -313,7 +318,17 @@ impl<P: DesktopPort> Shell<P> {
                 });
             }
             let signal = take_signals();
-            self.life.pump_before(Before { close: signal.close, lost: signal.lost(), presented: None });
+            let tail = msg.hwnd == hwnd && match self.life.bound() {
+                Some(Device::Pen { id, .. }) => matches!(msg.message, WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERLEAVE)
+                    && demo_input::pointer_id(msg.wParam) == id,
+                Some(Device::Mouse) => !promoted && matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONUP),
+                None => false,
+            };
+            let before = Before { close: signal.close, lost: signal.general_loss(), presented: None };
+            if self.life.pump_before_tail(before, signal.capture_lost, tail) {
+                // The next input fold (or final probe, even on early return) must consume it.
+                CB.with(|cb| cb.capture_lost.set(true));
+            }
             // A retrieved Down can be older than a newly available paint receipt.
             if let Some(time) = CB.with(|cb| cb.paint_fence.take()) { self.life.retire_unrouted(time); }
             if let Some(time) = CB.with(|cb| cb.chrome_painted.take_editor_floor()) { self.life.retire_unrouted(time); }
@@ -480,7 +495,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             // Revalidate the accepted front after dispatch and library sync.
             // A missing receipt cannot send a page. Still drain backup reads.
-            let interrupted = !focused || cb.destroyed.get() || cb.close.get() || cb.loss.get()
+            let interrupted = !focused || cb.destroyed.get() || cb.close.get() || cb.lost()
                 || cb.focus_lost.get() || cb.rebuild.get() || cb.paint_failed.get();
             if interrupted { self.browser.pause_backup(); }
             let scene = cb.chrome.borrow();
@@ -625,7 +640,7 @@ impl<P: DesktopPort> Shell<P> {
         match self.pdf.modal_event() {
             Some(Event::Ready) => {
                 let focused = unsafe { GetFocus() } == hwnd && !self.navigation.active()
-                    && !self.navigation.holding_control() && !CB.with(|cb| cb.loss.get() || cb.focus_lost.get());
+                    && !self.navigation.holding_control() && !CB.with(|cb| cb.lost() || cb.focus_lost.get());
                 // GetFocus may deliver sent messages. Sample the live layout afterwards.
                 let layout = self.picker_layout();
                 if !self.pdf.ready_to_show(&mut self.life, &self.browser, layout, focused) {
@@ -660,7 +675,7 @@ impl<P: DesktopPort> Shell<P> {
         if self.controls_only() || probe.receipt.is_some() { return None; }
         let focused = unsafe { GetFocus() } == hwnd;
         CB.with(|cb| {
-            let interrupted = cb.destroyed.get() || cb.close.get() || cb.loss.get() || cb.focus_lost.get()
+            let interrupted = cb.destroyed.get() || cb.close.get() || cb.lost() || cb.focus_lost.get()
                 || cb.rebuild.get() || cb.paint_failed.get() || cb.painted.get().is_some();
             if !self.browser.find_ready(&mut self.life, focused, interrupted) { return None; }
             let frame = cb.front.get()?;
@@ -1040,6 +1055,12 @@ impl<P: DesktopPort> Shell<P> {
         }))
     }
 
+    fn pen_exit(&mut self, hwnd: HWND, msg: &MSG, device: Option<Device>) -> bool {
+        let Some(g) = self.geometry else { return false };
+        let Some(q) = demo_input::screen_point(hwnd, msg.lParam.0) else { return false };
+        self.life.pen_exit(demo_input::pointer_id(msg.wParam), msg.time, device, g, (q.x, q.y))
+    }
+
     fn input(&mut self, hwnd: HWND, msg: &MSG, promoted: bool, probe: PaintProbe,
              enter: &mut Option<FindEnter>, terminal: &mut bool) -> bool {
         // No queued owner input from the modal interval can become a fresh
@@ -1053,6 +1074,7 @@ impl<P: DesktopPort> Shell<P> {
                 let id = demo_input::pointer_id(msg.wParam);
                 if msg.message == WM_POINTERLEAVE {
                     self.navigation.pen_left(id, msg.time);
+                    if self.pen_exit(hwnd, msg, None) { self.dirty = true; }
                 } else if demo_input::pointer_type(msg.wParam) == Some(PT_PEN) {
                     self.navigation.pen_near(id, msg.time);
                     self.life.transport().cancel_navigation();
@@ -1082,6 +1104,16 @@ impl<P: DesktopPort> Shell<P> {
                 let bound = matches!(self.life.bound(), Some(Device::Pen { id, .. }) if id == envelope.id);
                 let can_start = envelope.kind == Kind::Down && unsafe { GetFocus() } == hwnd && self.capture_available(hwnd);
                 let (mut outcome, count, mut history) = demo_input::pen(hwnd, msg, can_start, source, |p| self.life.wants_pen_history(p));
+                // Up normally has no in-contact position. A cancelled/unreadable
+                // tail can also be the first event outside. Use the message position
+                // only as a boundary, never to supply ink or operate a control.
+                if bound && envelope.kind != Kind::Down
+                    && matches!(outcome, PenRead::Failed(_) | PenRead::Decoded(crate::demo_lifecycle::Packet { point: None, .. }))
+                    && self.pen_exit(hwnd, msg, match outcome { PenRead::Decoded(p) => Some(p.device), _ => None })
+                {
+                    self.dirty = true;
+                    return true;
+                }
                 let mut surface = if self.browser.studying() { Surface::Controls(None) } else { Surface::Canvas };
                 let mut edges = crate::demo_lifecycle::PenEdges::default();
                 if let PenRead::Decoded(ref mut p) = outcome {
@@ -1090,16 +1122,17 @@ impl<P: DesktopPort> Shell<P> {
                     } else { p.point };
                     let canvas_route = !self.life.bound_to_control() && !self.browser.studying();
                     if canvas_route {
-                        if let Some(g) = self.geometry { edges = self.life.map_pen(g, p, &mut history); }
+                        if let Some(g) = self.geometry { edges = self.life.map_canvas(g, p, &mut history); }
                     }
-                    // Like a pressureless lift, an ink tail beyond the edge has no UI hit.
-                    // Keep the real packet and Canvas dirty path, including any last in-bounds history.
-                    surface = self.input_surface(hwnd, point.filter(|_| !edges.outside), probe, msg, true, crossed);
-                    if canvas_route && bound && matches!(surface, Surface::Controls(_)) {
+                    surface = edges.surface(|| self.input_surface(hwnd, point, probe, msg, true, crossed));
+                    if canvas_route && self.life.bound() == Some(p.device) && matches!(surface, Surface::Controls(_)) {
                         self.life.during_dispatch(false, true);
                     }
                 }
-                self.fold_sent_signals(hwnd);
+                // For an observed crossing, finish the verified prefix before the
+                // final probe folds any loss sent during decode. A bad optional
+                // batch still cannot complete a contact; the veto remains live.
+                if !edges.may_exit() { self.fold_sent_signals(hwnd); }
                 // The initial and decode-time candidate signals coalesce until this one take.
                 let candidate = CB.with(|cb| cb.pen_down.take()).map_or_else(PenDownVeto::default, |(_, veto)| veto);
                 if crossed && matches!(outcome, PenRead::Decoded(_)) && self.life.veto_copy_start(msg.time, surface) {
@@ -1148,21 +1181,25 @@ impl<P: DesktopPort> Shell<P> {
                 }
                 let bound = self.life.bound() == Some(Device::Mouse);
                 let captured = CB.with(|cb| cb.mouse_capture.get()) && unsafe { GetCapture() } == hwnd;
-                if !down && bound && (!captured
-                    || (msg.message == WM_MOUSEMOVE && msg.wParam.0 & MOUSE_LEFT_HELD == 0))
-                { self.life.during_dispatch(false, true); }
-                self.fold_sent_signals(hwnd);
+                let held = msg.message != WM_MOUSEMOVE || msg.wParam.0 & MOUSE_LEFT_HELD != 0;
                 let kind = if down { Kind::Down } else if msg.message == WM_LBUTTONUP { Kind::Up } else { Kind::Move };
                 if down || bound {
-                    let mut packet = demo_input::mouse(msg, kind, focused_down, captured);
-                    let surface = self.input_surface(hwnd, packet.point, probe, msg, false, crossed);
+                    let mut packet = demo_input::mouse(msg, kind, focused_down, captured && held);
+                    let point = packet.point;
                     let control = self.life.bound_to_control();
-                    if !control && !self.browser.studying() {
-                        if matches!(surface, Surface::Controls(_)) && bound { self.life.during_dispatch(false, true); }
-                        if let (Some(geometry), Some(p)) = (self.geometry, &mut packet.point) { geometry.to_canvas(p); }
+                    let canvas_route = !control && !self.browser.studying();
+                    let edges = self.geometry.filter(|_| canvas_route)
+                        .map(|g| self.life.map_canvas(g, &mut packet, &mut [])).unwrap_or_default();
+                    if !edges.outside {
+                        if !down && bound && (!captured || !held) { self.life.during_dispatch(false, true); }
+                        self.fold_sent_signals(hwnd);
                     }
-                    self.fold_sent_signals(hwnd);
-                    self.life.packet_on(packet, surface);
+                    let surface = edges.surface(|| self.input_surface(hwnd, point, probe, msg, false, crossed));
+                    if canvas_route && bound && matches!(surface, Surface::Controls(_)) {
+                        self.life.during_dispatch(false, true);
+                    }
+                    if !edges.outside { self.fold_sent_signals(hwnd); }
+                    self.life.packet_at(packet, surface, edges);
                     self.dirty |= !control && (bound || matches!(surface, Surface::Canvas));
                 } else if kind == Kind::Up {
                     // Loss may have cleared the binding during preflight. Dispose of the UP,
@@ -1237,7 +1274,7 @@ impl<P: DesktopPort> Shell<P> {
             // Ctrl+F inside Rename is not a request to discard that name.
             if !repeat && !self.controls_only() && !self.navigation.active() {
                 let focused = unsafe { GetFocus() } == hwnd;
-                let interrupted = CB.with(|cb| cb.destroyed.get() || cb.close.get() || cb.loss.get()
+                let interrupted = CB.with(|cb| cb.destroyed.get() || cb.close.get() || cb.lost()
                     || cb.focus_lost.get() || cb.rebuild.get() || cb.paint_failed.get());
                 if !self.browser.find_ready(&mut self.life, focused, interrupted) { return true; }
                 self.browser.open_find();
@@ -1653,8 +1690,12 @@ impl<P: DesktopPort> Shell<P> {
                             let strokes: Vec<_> = ink.iter().map(|i| i.stroke()).collect();
                             bitmap.render_with_preview(width, height, query.viewport, &strokes, None, &[], &rows).is_ok()
                         });
-                        if !drawn { bitmap.render_with_preview(width, height, query.viewport, current, overlay, rest, &rows)?; }
-                        if let Some((r, _)) = outline { bitmap.selection_box(query.viewport, r, px); }
+                        if !transient && matches!(outline, Some((_, false))) {
+                            bitmap.raster_selected(width, height, query.viewport, current, &rows)?;
+                            bitmap.publish_prepared();
+                        } else if !drawn {
+                            bitmap.render_with_preview(width, height, query.viewport, current, overlay, rest, &rows)?;
+                        }
                         Ok((!transient, transient, false, rows, awaiting))
                     })
                 });
@@ -1695,6 +1736,7 @@ impl<P: DesktopPort> Shell<P> {
                     && !self.life.has_local_overlay() && !self.life.transport().has_unverified_ink()
                     && self.life.transport().scroll_frame().is_some_and(|f| f.has_content());
                 let damage = CB.with(|cb| {
+                    if !waiting_fresh { self.life.paint_selection(&mut cb.bitmap.borrow_mut(), query, outline, px); }
                     cb.painted.set(None);
                     let previous = cb.chrome.take();
                     cb.controls_full_paint.set(None);
@@ -1738,7 +1780,7 @@ impl<P: DesktopPort> Shell<P> {
         if unsafe { GetUpdateRect(hwnd, None, false) }.as_bool() { return; }
         let still_exact = |cb: &Callbacks| cb.front.get().and_then(|f| f.guide_key) == Some(key)
             && cb.chrome_painted.get() == Some(key.tag) && !cb.destroyed.get()
-            && !cb.loss.get() && !cb.rebuild.get() && !cb.close.get() && !cb.paint_failed.get();
+            && !cb.lost() && !cb.rebuild.get() && !cb.close.get() && !cb.paint_failed.get();
         let rows = GuideRows::from_plan(&plan, key.view.viewport, key.view.height);
         let patch = CB.with(|cb| {
             if !still_exact(cb) || !cb.guides.begin_late(key, true) { return None; }
@@ -1846,7 +1888,7 @@ impl<P: DesktopPort> Shell<P> {
 
     fn loss_signals_clear(&self) -> bool {
         !self.modal_disabled && CB.with(|cb| {
-            !cb.destroyed.get() && !cb.close.get() && !cb.loss.get() && !cb.focus_lost.get()
+            !cb.destroyed.get() && !cb.close.get() && !cb.lost() && !cb.focus_lost.get()
                 && !cb.rebuild.get() && !cb.paint_failed.get() && !cb.title_interrupted.get()
                 && !cb.modal_gate.get().disabled() && !cb.cancel_dialog.get()
                 && cb.touch_losses.get().iter().all(|&id| id == 0)
@@ -1887,7 +1929,8 @@ impl<P: DesktopPort> Shell<P> {
             else if let Some(why) = self.canvas_refusal { why }
             else if self.life.is_current() { "" } else { self.frame_message };
         let (library, advice) = self.browser.library_caption(escape);
-        let (title, target) = self.life.title_notice(readiness, library, self.pdf.title(), advice);
+        let (mut title, target) = self.life.title_notice(readiness, library, self.pdf.title(), advice);
+        title.push_str(" · Build 35");
         let now = if target.is_some() { unsafe { GetTickCount64() } } else { 0 };
         if !self.loss_title.prepare(self.title != title, target, now) { return; }
         if CB.with(|cb| cb.destroyed.get()) { return; }
@@ -1964,7 +2007,10 @@ fn record_pen_boundary(hwnd: HWND, wparam: WPARAM, kind: SentPenKind) {
     let _ = CB.try_with(|cb| {
         // Independent, sticky paths: a sent signal may match the existing binding, the retrieved
         // candidate, or both. The candidate must never masquerade as an admitted binding.
-        if pen_callback_loss(cb.pen.get(), id) { cb.loss.set(true); }
+        if pen_callback_loss(cb.pen.get(), id) {
+            if matches!(kind, SentPenKind::CaptureChanged) { cb.capture_lost.set(true); }
+            else { cb.loss.set(true); }
+        }
         if let Some((candidate_window, mut veto)) = cb.pen_down.get() {
             veto.observe(candidate_window == hwnd, kind, id);
             cb.pen_down.set(Some((candidate_window, veto)));
@@ -2004,7 +2050,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_KILLFOCUS | WM_CANCELMODE | WM_MOVE => { let _ = CB.try_with(|cb| { cb.loss.set(true); cb.focus_lost.set(true); }); },
         WM_ACTIVATEAPP if wparam.0 == 0 => { let _ = CB.try_with(|cb| { cb.loss.set(true); cb.focus_lost.set(true); }); },
         WM_CAPTURECHANGED => {
-            let _ = CB.try_with(|cb| { if cb.mouse_capture.get() { cb.loss.set(true); } });
+            let _ = CB.try_with(|cb| { if cb.mouse_capture.get() { cb.capture_lost.set(true); } });
         }
         WM_GETMINMAXINFO if lparam.0 != 0 => {
             let dpi = window_metrics(hwnd);

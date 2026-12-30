@@ -1107,7 +1107,7 @@ mod pen_history {
                 assert!(!edge_packet(&mut life, g, h[0], &mut h));
                 // A bad sibling invalidates the entire optional batch, not the ordinary head.
                 let endpoint = h[if invalid { 0 } else { 3 }].point.unwrap();
-                let preview = life.preview().unwrap().clone();
+                let preview = life.snapshot(|_, held, _| held.unwrap().clone());
                 assert_eq!(preview.samples.len(), 2);
                 assert_eq!((preview.samples[1].x, preview.samples[1].y), (endpoint.x as f32, endpoint.y as f32));
                 edge_packet(&mut life, g, pen(Kind::Up, 15, 15, 105), &mut []);
@@ -1126,8 +1126,9 @@ mod pen_history {
 
     fn edge_packet(life: &mut Life<Fake>, g: crate::demo_ui::Geometry, mut p: Packet, h: &mut [Packet]) -> bool {
         life.begin_dispatch(false, false);
-        let edges = life.map_pen(g, &mut p, h);
+        let edges = life.map_canvas(g, &mut p, h);
         let outside = edges.outside;
+        if outside { assert!(edges.ink_tail); }
         life.pen_batch_on(envelope(p.kind, p.queued_ms), PenRead::Decoded(p), Default::default(),
             Surface::Canvas, h.len().max(1) as u32, h, edges);
         assert!(!life.control_needs_recheck());
@@ -1145,10 +1146,10 @@ mod pen_history {
         h[0].point.as_mut().unwrap().y = 0.;
         edge_packet(&mut life, g, down, &mut []);
         assert!(edge_packet(&mut life, g, h[0], &mut h));
-        let preview = life.preview().unwrap().clone();
+        let preview = life.snapshot(|_, held, _| held.unwrap().clone());
         assert_eq!(preview.samples.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>(),
             [(0., 20.), (5., 7.), (20., 0.), (35., 7.)]);
-        assert!(life.transport().submitted.is_empty());
+        assert_eq!(life.transport().submitted.len(), 1);
         edge_packet(&mut life, g, pen(Kind::Up, 15, 15, 105), &mut []);
         assert_eq!(samples(&life), preview.samples);
         assert_eq!(life.lost_strokes(), 0);
@@ -1172,10 +1173,10 @@ mod pen_history {
                 let mut up = pen(Kind::Up, 810, 810, 810);
                 if reenter {
                     assert!(edge_packet(&mut life, g, at(pen(Kind::Move, 102, 102, 102), x + u, y + v), &mut []));
-                    assert_eq!(life.bound(), Some(PEN));
+                    assert_eq!(life.bound(), None);
                     assert!(!life.wants_pen_history(pen(Kind::Move, 103, 103, 103)));
                     assert!(!edge_packet(&mut life, g, at(pen(Kind::Move, 103, 103, 103), x + 8., y + 90.), &mut []));
-                    assert!(life.transport().submitted.is_empty());
+                    assert_eq!(life.transport().submitted.len(), 1);
                 } else { up = at(up, x + u, y + v); }
                 assert_eq!(edge_packet(&mut life, g, up, &mut []), !reenter);
                 edge_packet(&mut life, g, up, &mut []);
@@ -1192,7 +1193,7 @@ mod pen_history {
     }
 
     #[test]
-    fn edge_first_exit_with_late_barrel_vetoes_ink_but_inside_still_draws() {
+    fn edge_barrel_on_exit_preserves_ink_and_inside_still_draws() {
         let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
         let y = f64::from(g.canvas.y);
         for (u, v, outside) in [(-1., 2., true), (1., f64::from(g.canvas.h), true), (4., 2., false)] {
@@ -1203,9 +1204,9 @@ mod pen_history {
                 p.buttons.barrel = true; // Too late to turn into a lasso.
                 assert_eq!(edge_packet(&mut life, g, p, &mut []), outside);
                 if kind == Kind::Move { edge_packet(&mut life, g, pen(Kind::Up, 151, 151, 151), &mut []); }
-                assert_eq!(life.lost_strokes(), usize::from(outside));
-                assert_eq!(life.transport().submitted.len(), usize::from(!outside));
-                if !outside { assert_eq!(samples(&life).len(), 2); }
+                assert_eq!(life.lost_strokes(), 0);
+                assert_eq!(life.transport().submitted.len(), 1);
+                assert_eq!(samples(&life).len(), if outside { 1 } else { 2 });
             }
         }
     }
@@ -1238,7 +1239,30 @@ mod pen_history {
     }
 
     #[test]
-    fn edge_exit_never_substitutes_for_verified_lift() {
+    fn edge_exit_then_capture_loss_keeps_prefix_without_up() {
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let y = f64::from(g.canvas.y);
+        for (x, v) in [(12., y - 1.), (-1., y + 4.), (f64::from(g.canvas.w), y + 4.), (12., y + f64::from(g.canvas.h))] {
+            let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+            for (kind, t, u, v) in [(Kind::Down, 1, 8., y + 1.), (Kind::Move, 2, 10., y + 2.), (Kind::Move, 3, x, v)] {
+                let mut p = at(pen(kind, t, t, t.into()), u, v);
+                p.verified_start = kind == Kind::Down;
+                life.pump_before(Before::default());
+                let edges = life.map_canvas(g, &mut p, &mut []);
+                let surface = edges.surface(|| { assert_eq!(kind, Kind::Down); Surface::Canvas });
+                assert_eq!(edges.may_exit(), t == 3);
+                life.pen_batch_on(envelope(kind, t), PenRead::Decoded(p), Default::default(), surface, 1, &[], edges);
+                // The callback can be folded at the final probe of the exit itself.
+                life.pump_after(After { lost: t == 3, ..Default::default() });
+            }
+            assert_eq!(life.lost_strokes(), 0);
+            assert_eq!(life.transport().submitted.len(), 1);
+            assert_eq!(samples(&life).iter().map(|q| (q.x, q.y)).collect::<Vec<_>>(), [(8., 1.), (10., 2.)]);
+        }
+    }
+
+    #[test]
+    fn edge_exit_does_not_depend_on_an_eventual_lift() {
         let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
         for why in ["cancel", "capture", "barrel", "late loss"] {
             let mut life = edge_life(Viewport::new(1., 0.).unwrap());
@@ -1254,9 +1278,129 @@ mod pen_history {
             }
             life.end_dispatch(false, false);
             life.drive();
-            assert_eq!(life.lost_strokes(), 1);
-            assert!(life.transport().submitted.is_empty());
-            assert!(life.pending().is_none() && life.bound().is_none());
+            assert_eq!(life.lost_strokes(), 0);
+            assert_eq!(life.transport().submitted.len(), 1);
+            assert!(life.pending().is_some() && life.bound().is_none());
+        }
+    }
+
+    #[test]
+    fn edge_fast_following_stroke_stops_at_page_limit_without_a_button_switch() {
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let top = f64::from(g.canvas.y);
+        let mut life = edge_life(Viewport::new(1., f64::from(DEMO_COORD_PT) - 30.).unwrap());
+        let view = nightink::demo_bridge::ViewSpec { viewport: life.viewport(), width: 96, height: 96 };
+        life.transport().basis = Some(InkBasis { scope: SCOPE, view, revision: 1 });
+        for (t, kind) in [(1, Kind::Down), (2, Kind::Up), (3, Kind::Down), (4, Kind::Move)] {
+            edge_packet(&mut life, g, at(pen(kind, t, t, t.into()), 30., top + f64::from(t)), &mut []);
+        }
+        let mut outside = at(pen(Kind::Move, 5, 5, 5), 30., top + 32.);
+        outside.buttons.barrel = true;
+        assert!(edge_packet(&mut life, g, outside, &mut []));
+        assert_eq!(life.lost_strokes(), 0);
+        assert_eq!(life.transport().submitted.len(), 1);
+        life.snapshot(|_, _, following| {
+            assert_eq!(following.len(), 1);
+            assert_eq!(following[0].samples.len(), 2);
+            assert_eq!(following[0].samples[1].y, DEMO_COORD_PT - 26.);
+        });
+    }
+
+    #[test]
+    fn edge_preflight_capture_loss_waits_only_for_a_matching_outside_ink_tail() {
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let y = f64::from(g.canvas.y);
+        for device in [PEN, Device::Mouse] {
+            for kind in [Kind::Move, Kind::Up] {
+                for case in ["outside", "inside", "different", "focus"] {
+                    let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+                    let packet = |kind, t: u32, v, captured| at(if device == PEN {
+                        pen(kind, t, t, t.into())
+                    } else { mouse(kind, t, 8., captured) }, 8., v);
+                    for (t, k) in [(1, Kind::Down), (2, Kind::Move)] {
+                        life.pump_before(Before::default());
+                        life.packet(packet(k, t, t.into(), true));
+                        life.pump_after(After::default());
+                    }
+                    let before = Before { lost: case == "focus", ..Default::default() };
+                    let deferred = life.pump_before_tail(before, true, case != "different");
+                    assert_eq!(deferred, matches!(case, "outside" | "inside"));
+                    let mut p = packet(kind, 3, if case == "inside" { y+4. } else { y-1. }, false);
+                    let edges = life.map_canvas(g, &mut p, &mut []);
+                    let exit = edges.may_exit();
+                    if !exit { life.during_dispatch(false, deferred); }
+                    let surface = edges.surface(|| Surface::Controls(None));
+                    if device == PEN {
+                        life.pen_batch_on(envelope(kind, 3), PenRead::Decoded(p), Default::default(), surface, 1, &[], edges);
+                    } else { life.packet_at(p, surface, edges); }
+                    life.during_dispatch(false, deferred && exit);
+                    life.pump_after(After::default());
+                    assert_eq!(life.lost_strokes(), usize::from(case != "outside"));
+                    assert_eq!(life.transport().submitted.len(), usize::from(case == "outside"));
+                    if case == "outside" { assert_eq!(samples(&life).len(), 2); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_leave_or_outside_terminal_only_finishes_the_matching_admitted_ink() {
+        let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+        for kind in [Kind::Down, Kind::Move] {
+            let t = if kind == Kind::Down { 10 } else { 20 };
+            life.pump_before(Before::default());
+            life.packet(pen(kind, t, t, t.into()));
+            life.pump_after(After::default());
+        }
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let outside = (8., f64::from(g.canvas.y) - 1.);
+        life.pump_before(Before::default());
+        assert!(!life.pen_exit(7, 21, None, g, outside));
+        assert!(!life.pen_exit(8, 19, None, g, outside));
+        assert!(!life.pen_exit(8, 21, None, g, (8., f64::from(g.canvas.y) + 1.)));
+        assert!(!life.pen_exit(8, 21, Some(Device::Pen { id: 8, native_device: 91 }), g, outside));
+        life.pump_after(After::default());
+        assert_eq!(life.bound(), Some(PEN));
+        assert!(life.pending().is_none());
+        let deferred = life.pump_before_tail(Before::default(), true, true);
+        assert!(life.pen_exit(8, 21, None, g, outside));
+        life.during_dispatch(false, deferred);
+        life.pump_after(After::default());
+        life.pump_before(Before::default());
+        assert!(!life.pen_exit(8, 22, Some(PEN), g, outside));
+        life.pen_retrieved(envelope(Kind::Up, 22), PenRead::Failed(PenFailure::DetailsUnavailable));
+        life.pump_after(After::default());
+        assert_eq!(life.lost_strokes(), 0);
+        assert_eq!(life.transport().submitted.len(), 1);
+        assert_eq!(samples(&life).len(), 2);
+    }
+
+    #[test]
+    fn edge_mouse_and_shape_stop_before_controls_without_inventing_a_shape_tap() {
+        use crate::shape_tool::Shape;
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let y = f64::from(g.canvas.y);
+        for shape in [None, Some(Shape::Line), Some(Shape::Rectangle)] {
+            for drag in [true, false] {
+                let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+                if let Some(shape) = shape { life.select_shape(shape); }
+                for (kind, t, x, v) in [(Kind::Down, 1, 8., y+5.), (Kind::Move, 2, 45., y+20.),
+                    (Kind::Move, 3, 80., y-1.), (Kind::Move, 4, 8., y+70.), (Kind::Up, 5, 8., y+80.)] {
+                    if !drag && t == 2 { continue; }
+                    life.pump_before(Before::default());
+                    // Capture may already be gone when the first outside move arrives.
+                    let mut p = at(mouse(kind, t, x, t != 3 || !drag), x, v);
+                    let edges = life.map_canvas(g, &mut p, &mut []);
+                    if t == 3 { assert!(edges.ink_tail && edges.outside); }
+                    let surface = edges.surface(|| { assert_ne!(t, 3); Surface::Canvas });
+                    life.packet_at(p, surface, edges);
+                    assert!(!life.control_needs_recheck());
+                    life.pump_after(After::default());
+                }
+                assert_eq!(life.lost_strokes(), 0);
+                assert_eq!(life.transport().submitted.len(), usize::from(drag || shape.is_none()));
+                if life.pending().is_some() { assert!(samples(&life).iter().all(|q| q.y <= 20.)); }
+            }
         }
     }
 
