@@ -20,7 +20,7 @@ fn send(life: &mut Life<BridgePort>, p: Packet, history: &[Packet]) {
 fn send_native(life: &mut Life<BridgePort>, p: Packet, count: u32, history: &[Packet]) {
     life.begin_dispatch(false, false);
     let message = PenMessage { id: 7, kind: p.kind, queued_ms: p.queued_ms };
-    life.pen_batch_on(message, PenRead::Decoded(p), Default::default(), Surface::Canvas, count, history, false);
+    life.pen_batch_on(message, PenRead::Decoded(p), Default::default(), Surface::Canvas, count, history, Default::default());
     life.pump_after(After::default());
 }
 

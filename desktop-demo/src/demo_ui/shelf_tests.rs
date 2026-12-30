@@ -500,8 +500,9 @@ fn menu_highlight_is_not_a_second_active_row_and_format_has_its_own_field() {
             if active != selected && page {
                 assert!(!proof.patches.iter().any(|(b, _)| b.x == x && b.y == title.y - m.px(8)));
             }
-            for c in scene.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Export { .. } | Tile::Move | Tile::Rename)))) {
-                assert_eq!(label(&c.text).x, c.rect.x + m.px(56));
+            for c in scene.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Export { .. } | Tile::Move(_) | Tile::Rename(_))))) {
+                let inset = if page || c.text == "Export section" { 56 } else { 80 };
+                assert_eq!(label(&c.text).x, c.rect.x + m.px(inset));
             }
             let format = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Shelf(Tile::Format { .. })))).unwrap();
             assert_eq!((format.rect.w, format.rect.h), (m.px(100), m.px(40)));
@@ -648,3 +649,9 @@ fn compact_done_follows_the_open_section_even_without_tabs_or_a_list_query() {
         }
     }
 }
+
+#[path = "leftovers_tests.rs"]
+mod leftovers_tests;
+
+#[path = "backup_tests.rs"]
+mod backup_checks;

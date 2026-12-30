@@ -1,6 +1,6 @@
-//! Dark pages in the exact order, cut positions and stacking order of the display plan.
-use crate::defaults::{PAGE, RULE_WIDTH_PT, SCREEN_MARGIN, SCREEN_RULE};
-use crate::export_layout::{ExportError, ExportMode, ExportPlan, Limit, SheetLayout};
+//! Pages in the exact order, cut positions and stacking order of the display plan.
+use crate::defaults::{RULE_WIDTH_PT, SCREEN_MARGIN, SCREEN_RULE};
+use crate::export_layout::{ExportError, ExportMode, ExportPlan, Limit, SheetLayout, MAX_SAMPLES_PER_STROKE};
 use crate::ink::{radius, Sample, Stroke};
 use crate::image_asset::Picture;
 use crate::model::{Id, Lines, Look};
@@ -8,13 +8,14 @@ use std::fmt::{self, Write};
 use std::sync::Arc;
 
 mod flate;
+mod pattern;
 
 const OPEN: &str = " >>\nstream\n";
 const FILTER: &str = " /Filter /FlateDecode";
-const MAX_PDF_BYTES: usize = 448 * 1024 * 1024; // fine A4 ink can take ~400 bytes per sample
+const MAX_PDF_BYTES: usize = 448 * 1024 * 1024; // includes the current uncompressed tail
 const HEADER: &[u8] = b"%PDF-1.4\n%\xd0\xd4\xc5\xd8\n";
 const HOUSE_OBJECTS: usize = 3; // catalog, flat page tree, highlight graphics state
-const OBJECTS_PER_SHEET: usize = 3; // page, content stream, indirect stream length
+const OBJECTS_PER_STREAM: usize = 2; // content stream, indirect stream length
 const OBJECTS_PER_FORM: usize = 2; // long-highlight transparency group, indirect stream length
 
 // Keep each fill below PDF 1.4's 1,500 path segment implementation limit.
@@ -84,15 +85,37 @@ fn long_highlight(s: &Stroke) -> bool {
     s.highlighter && s.samples.len() > SAMPLES_PER_FILL
 }
 
+// PDF concatenates /Contents in array order. End a stream only between whole
+// strokes, never inside a fill or a highlight group. This caps uncompressed
+// ink at one maximum stroke's worth of samples even on a continuous sheet.
+// Use the same rule to allocate object IDs and to write their streams.
+fn new_stream(samples: &mut usize, s: &Stroke) -> bool {
+    let next = *samples + s.samples.len();
+    let split = next > MAX_SAMPLES_PER_STROKE;
+    *samples = if split { s.samples.len() } else { next };
+    split
+}
+
+fn begin_stream(out: &mut Buffer, offsets: &mut Vec<usize>) -> Result<usize, fmt::Error> {
+    out.object(offsets)?;
+    write!(out, "<< /Length {} 0 R{OPEN}", offsets.len())?;
+    Ok(out.bytes.len())
+}
+
 fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> Option<Arc<Picture>>) -> fmt::Result {
     let sheets = plan.sheets().len();
     let mut next = HOUSE_OBJECTS + 1;
     let mut page_ids = Vec::with_capacity(sheets);
     for i in 0..sheets {
-        let strokes = plan.sheet_parts(i).2;
-        let forms = strokes.filter(|s| long_highlight(s)).count();
-        page_ids.push((next, forms));
-        next += OBJECTS_PER_SHEET + forms * OBJECTS_PER_FORM + plan.sheet_images(i).len();
+        let (_, look, strokes) = plan.sheet_parts(i);
+        let (mut samples, mut streams, mut forms) = (0, 1, 0);
+        for s in strokes {
+            streams += usize::from(new_stream(&mut samples, s));
+            forms += usize::from(long_highlight(s));
+        }
+        page_ids.push((next, streams, forms));
+        next += 1 + streams * OBJECTS_PER_STREAM + forms * OBJECTS_PER_FORM + plan.sheet_images(i).len();
+        next += usize::from(pattern::needed(look));
     }
     let count = next - 1;
     // At most one extra form per 129 highlighter samples, in addition to the page objects.
@@ -111,17 +134,17 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
     out.write_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")?;
     out.object(&mut offsets)?;
     write!(out, "<< /Type /Pages /Count {sheets} /Kids [")?;
-    for (id, _) in &page_ids {
+    for (id, _, _) in &page_ids {
         write!(out, " {id} 0 R")?;
     }
     out.write_str(" ] >>\nendobj\n")?;
     out.object(&mut offsets)?;
     out.write_str("<< /Type /ExtGState /ca 0.45 /BM /Normal >>\nendobj\n")?;
 
-    for (i, (page_id, forms)) in page_ids.into_iter().enumerate() {
+    for (i, (page_id, streams, forms)) in page_ids.into_iter().enumerate() {
         let (sheet, look, strokes) = plan.sheet_parts(i);
         let stream = page_id + 1;
-        let first_form = page_id + OBJECTS_PER_SHEET;
+        let first_form = stream + streams * OBJECTS_PER_STREAM;
         debug_assert_eq!(offsets.len(), page_id);
         out.object(&mut offsets)?;
         write!(
@@ -133,6 +156,10 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
             write!(out, "/UserUnit {:.9} ", sheet.scale.recip())?;
         }
         out.write_str("/Resources << /ExtGState << /HL 3 0 R >>")?;
+        if pattern::needed(look) {
+            let id = first_form + forms * OBJECTS_PER_FORM + plan.sheet_images(i).len();
+            write!(out, " /Pattern << /Paper {id} 0 R >>")?;
+        }
         if forms > 0 || plan.sheet_images(i).len() > 0 {
             out.write_str(" /XObject <<")?;
             for k in 0..forms {
@@ -143,17 +170,18 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
             }
             out.write_str(" >>")?;
         }
-        writeln!(
-            out,
-            concat!(
-                " >> /Group << /Type /Group /S /Transparency ",
-                "/CS /DeviceRGB >> /Contents {stream} 0 R >>\nendobj"
-            ),
-            stream = stream
-        )?;
-        out.object(&mut offsets)?;
-        write!(out, "<< /Length {} 0 R{OPEN}", stream + 1)?;
-        let start = out.bytes.len();
+        out.write_str(" >> /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> /Contents ")?;
+        if streams == 1 {
+            write!(out, "{stream} 0 R")?;
+        } else {
+            out.write_str("[")?;
+            for id in (stream..first_form).step_by(OBJECTS_PER_STREAM) {
+                write!(out, " {id} 0 R")?;
+            }
+            out.write_str(" ]")?;
+        }
+        out.write_str(" >>\nendobj\n")?;
+        let mut start = begin_stream(out, &mut offsets)?;
         paper(out, sheet, look)?;
         for (k, image) in plan.sheet_images(i).enumerate() {
             let r = image.rect;
@@ -162,7 +190,12 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
             writeln!(out, "q {:.9} 0 0 {:.9} {x:.9} {y:.9} cm /I{k} Do Q", right - x, top - y)?;
         }
         let mut group_count = 0;
+        let mut samples = 0;
         for s in strokes {
+            if new_stream(&mut samples, s) {
+                finish_stream(out, &mut offsets, start)?;
+                start = begin_stream(out, &mut offsets)?;
+            }
             if long_highlight(s) {
                 writeln!(out, "q\n/HL gs\n/H{group_count} Do\nQ")?;
                 group_count += 1;
@@ -177,6 +210,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
             }
         }
         finish_stream(out, &mut offsets, start)?;
+        debug_assert_eq!(offsets.len(), first_form);
         debug_assert_eq!(group_count, forms);
         for s in plan.sheet_parts(i).2.filter(|s| long_highlight(s)) {
             highlight_form(out, &mut offsets, sheet, s)?;
@@ -195,6 +229,9 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
                 p.width(), p.height(), bytes.len())?;
             out.add(bytes)?;
             out.write_str("\nendstream\nendobj\n")?;
+        }
+        if pattern::needed(look) {
+            pattern::tile(out, &mut offsets, sheet, look)?;
         }
     }
     debug_assert_eq!(offsets.len(), count + 1);
@@ -297,13 +334,16 @@ fn xy(sheet: &SheetLayout, x: f64, y: f64) -> (f64, f64) {
     (x, sheet.height_pt - y_down)
 }
 
-// Use the desktop's dark paper, not the dashed end-guide overlay. Keep the ruling
-// aligned with written y=0 after an early cut. The unused part of each sheet stays dark.
+// Cover the entire sheet with its page's paper, without the dashed end-guide overlay.
+// Keep the ruling aligned with written y=0 after an early cut.
 fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
-    color(out, PAGE)?;
+    color(out, look.paper)?;
     rect(out, 0.0, 0.0, s.width_pt, s.height_pt)?;
     if look.lines == Lines::Blank {
         return Ok(());
+    }
+    if look.lines == Lines::Dotted {
+        return pattern::paint(out, s, look);
     }
     let (left, top, bottom) = (s.source_left_pt, s.source_top_pt, s.end_y_pt);
     let spacing = f64::from(look.rule_spacing_pt());
@@ -328,9 +368,16 @@ fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
         }
         return Ok(());
     }
+    if look.lines == Lines::Checklist {
+        pattern::paint(out, s, look)?;
+    }
+    let guides = look.paper_guides();
     color(out, SCREEN_MARGIN)?;
-    let (x, y) = xy(s, look.start.margin() - half, bottom);
-    rect(out, x, y, 2.0 * half * s.scale, (bottom - top) * s.scale)
+    for margin in [guides.margin_x_pt, guides.divider_x_pt].into_iter().flatten() {
+        let (x, y) = xy(s, margin - half, bottom);
+        rect(out, x, y, 2.0 * half * s.scale, (bottom - top) * s.scale)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -467,7 +514,7 @@ fn connector(out: &mut Buffer, s: &SheetLayout, a: Dot, b: Dot, digits: usize) -
 }
 
 fn stroke(out: &mut Buffer, sheet: &SheetLayout, s: &Stroke) -> fmt::Result {
-    color(out, crate::ink_display::CURRENT.stroke(s))?;
+    color(out, s.color)?;
     // Keep fine ink at its original precision and avoid removing large discs where
     // the existing cubic approximation itself can use up the remaining tolerance.
     let fine = f64::from(s.width_pt) * sheet.scale < 0.4;
@@ -541,6 +588,61 @@ pub(crate) mod tests {
             decoded.push(if dict.contains(FILTER) { flate::decode(body) } else { body.to_vec() });
         }
         decoded
+    }
+
+    #[test]
+    fn pdf_fills_each_sheet_with_its_own_stored_paper() {
+        let doc = DocumentBuilder::default()
+            .push_page(7, &PageStyle::decode("paper=112A5D;lines=blank"), &[], None).unwrap()
+            .push_page(8, &PageStyle::decode("paper=FFFFFF;lines=ruled"), &[], None).unwrap()
+            .finish().unwrap();
+        for mode in [ExportMode::A4, ExportMode::Continuous] {
+            let bodies = streams(&encode_pdf(&plan(&doc, mode).unwrap()).unwrap());
+            assert_eq!(bodies.len(), 2);
+            assert!(bodies[0].starts_with(b"0.066666667 0.164705882 0.364705882 rg\n0.000000000 0.000000000 "));
+            assert!(bodies[1].starts_with(b"1.000000000 1.000000000 1.000000000 rg\n0.000000000 0.000000000 "));
+        }
+    }
+
+    #[test]
+    fn dotted_sheet_keeps_picture_and_pattern_after_split_ink_streams() {
+        let mut dib = [0; 44];
+        dib[0] = 40;
+        dib[4] = 1;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[40..].copy_from_slice(&[21, 43, 65, 0]);
+        let picture = crate::image_asset::parse_dib(&dib).unwrap();
+        let items = [
+            Item::image(1, 1, 10, Rect::new((30., 40.), (94., 104.))),
+            Item::ink(2, 2, Stroke {
+                samples: vec![Sample { x: 65., y: 80., p: 0.5 }; MAX_SAMPLES_PER_STROKE],
+                highlighter: true, width_pt: 6., color: [72, 0, 215],
+            }),
+            dot(3, 65., 80., false),
+        ];
+        let doc = DocumentBuilder::default()
+            .push_page(7, &PageStyle::decode("lines=dotted"), &items, Some(&[(10, picture.into())].into())).unwrap()
+            .push_page(8, &PageStyle::decode("lines=checklist"), &[], None).unwrap()
+            .finish().unwrap();
+        let bytes = encode_pdf(&plan(&doc, ExportMode::A4).unwrap()).unwrap();
+        // streams walks startxref and verifies every object ID, offset and stream length.
+        let bodies = streams(&bytes);
+        assert_eq!(bodies.len(), 7);
+        let file = String::from_utf8_lossy(&bytes);
+        for entry in ["/Contents [ 5 0 R 7 0 R ]", "/H0 9 0 R", "/I0 11 0 R", "/Paper 12 0 R",
+            "13 0 obj\n<< /Type /Page ", "/Contents 14 0 R", "/Paper 16 0 R", "xref\n0 17\n"] {
+            assert!(file.contains(entry), "{entry}");
+        }
+        let first = std::str::from_utf8(&bodies[0]).unwrap();
+        assert!(first.find("/Paper scn").unwrap() < first.find("/I0 Do").unwrap());
+        assert!(first.find("/I0 Do").unwrap() < first.find("/H0 Do").unwrap());
+        let second = std::str::from_utf8(&bodies[1]).unwrap();
+        assert!(second.contains(" m\n") && !second.contains(" Do") && !second.contains("/Paper"));
+        assert_eq!(bodies[3], [65, 43, 21]);
+        assert!(std::str::from_utf8(&bodies[4]).unwrap().contains("1 J 1.8 w"));
+        assert!(std::str::from_utf8(&bodies[6]).unwrap().contains("12.25 12.25 re S"));
     }
 
     #[test]
@@ -620,15 +722,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn solid_blue_maps_only_outside_the_marker_alpha_group() {
+    fn pdf_keeps_pen_rgb_in_order_outside_the_marker_alpha_group() {
         use crate::model::encode_ink;
-        let items = [false, true].map(|highlighter| {
-            let id = if highlighter { 2 } else { 1 };
+        let colors: Vec<_> = crate::defaults::PENS.iter().map(|p| p.color).chain([
+            [237, 235, 233], [117, 191, 255], [255, 102, 227], [32, 31, 30],
+            [0, 79, 138], [0, 79, 140], [18, 52, 86],
+        ]).collect();
+        let mut items: Vec<_> = colors.iter().enumerate().map(|(i, &color)| {
+            let id = i as Id + 1;
             Item::ink(id, id, Stroke {
-                samples: vec![Sample { x: 50., y: 40., p: 0.5 }],
-                highlighter, width_pt: 2., color: [0, 79, 139],
+                samples: vec![Sample { x: 50. + i as f32 * 8., y: 40., p: 0.5 }],
+                highlighter: false, width_pt: 2., color,
             })
-        });
+        }).collect();
+        // The last input, a marker, paints below the opaque blue stroke.
+        items.push(Item::ink(50, 50, Stroke {
+            samples: vec![Sample { x: 74., y: 40., p: 0.5 }],
+            highlighter: true, width_pt: 2., color: [0, 79, 139],
+        }));
         let doc = DocumentBuilder::default()
             .push_page(7, &PageStyle::default(), &items, None)
             .and_then(DocumentBuilder::finish).unwrap();
@@ -636,14 +747,25 @@ pub(crate) mod tests {
         let stored = || layout.sheet_parts(0).2.map(encode_ink).collect::<Vec<_>>();
         let before = stored();
         assert_eq!(&before[0][..5], &[1, 1, 0, 79, 139]);
-        assert_eq!(&before[1][..5], &[1, 0, 0, 79, 139]);
+        assert_eq!(before.len(), colors.len() + 1);
+        for (bytes, &[r, g, b]) in before[1..].iter().zip(&colors) {
+            assert_eq!(&bytes[..5], &[1, 0, r, g, b]);
+        }
         let pdf = encode_pdf(&layout).unwrap();
         assert!(String::from_utf8_lossy(&pdf).contains("/ca 0.45 /BM /Normal"));
         let decoded = streams(&pdf);
         let page = std::str::from_utf8(&decoded[0]).unwrap();
         assert_eq!(page.matches("/HL gs").count(), 1);
         assert!(page.contains("q\n/HL gs\n0.000000000 0.309803922 0.545098039 rg\n")); // #004F8B
-        assert!(page.contains("Q\n0.458823529 0.749019608 1.000000000 rg\n")); // #75BFFF
+        let (_, ink) = page.split_once("/HL gs\n").unwrap();
+        let (_, solids) = ink.split_once("\nQ\n").unwrap();
+        let actual: Vec<_> = solids.lines().filter(|s| s.ends_with(" rg")).map(str::to_owned).collect();
+        let expected: Vec<_> = colors.iter().map(|&[r, g, b]| {
+            format!("{:.9} {:.9} {:.9} rg", f64::from(r) / 255., f64::from(g) / 255., f64::from(b) / 255.)
+        }).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual[0], "1.000000000 1.000000000 1.000000000 rg");
+        assert_eq!(actual[3], "0.000000000 0.309803922 0.545098039 rg"); // #004F8B
         assert_eq!(stored(), before);
     }
 
@@ -678,7 +800,7 @@ pub(crate) mod tests {
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[1], [1, 2, 3]);
         let page = std::str::from_utf8(&decoded[0]).unwrap();
-        assert!(page.starts_with("0.125490196 0.121568627 0.117647059 rg\n")); // dark paper
+        assert!(page.starts_with("0.000000000 0.000000000 0.000000000 rg\n")); // dark paper
         assert!(page.contains("19.625000000 0.000000000 0.750000000 3036.500000000 re f")); // grid x=0
         assert!(page.contains("100.000000000 0 0 200.000000000 0.000000000 36.500000000 cm /I0 Do Q\nq\n/HL gs"));
         let highlight = page.find("660.000 136.500 m\n").unwrap();

@@ -10,24 +10,29 @@ use crate::demo_view::{ViewSample, Viewport};
 use crate::tool::PenButtons;
 use std::collections::VecDeque;
 
+const TITLE_ESC_AVAILABLE: TitleAdvice = TitleAdvice { escape: true, library_uncertain: false };
+
 const SCOPE: Scope = Scope { session: 11, library: 22, page: 33, activation: 1 };
 const PEN: Device = Device::Pen { id: 8, native_device: 90 };
 const TIP: PenButtons = PenButtons { barrel: false, eraser: false };
 
 pub(crate) struct Fake {
     replies: VecDeque<Ack>, submitted: Vec<Ticket>, calls: usize, drains: usize, submit: Submit, basis: Option<InkBasis>,
-    retired: Vec<Token>, delay_discard: bool,
+    retired: Vec<Token>, delay_discard: bool, terminal: bool,
 }
 impl Default for Fake {
     fn default() -> Self {
         Self { replies: VecDeque::new(), submitted: Vec::new(), calls: 0, drains: 0, submit: Submit::Queued, basis: None,
-            retired: Vec::new(), delay_discard: false }
+            retired: Vec::new(), delay_discard: false, terminal: false }
     }
 }
 impl Port for Fake {
     fn ink_basis(&self) -> Option<InkBasis> { self.basis }
     fn retire_contact(&mut self, token: Token) { self.retired.push(token); }
-    fn owner_needs_settlement(&self) -> bool { self.delay_discard && !self.retired.is_empty() }
+    fn failed(&self) -> bool { self.terminal }
+    fn owner_needs_settlement(&self) -> bool {
+        self.terminal || (self.delay_discard && !self.retired.is_empty())
+    }
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit {
         assert_eq!(ticket.token.scope, SCOPE);
         assert!(self.submitted.len() < 12);
@@ -362,7 +367,7 @@ fn guide_ready_without_normal_refresh_keeps_the_proved_control_down_and_up() {
     // No normal refresh: readiness is only data. There was no stage, raster swap, invalidate,
     // or change to the already-proved panel hit map. A real existing damage gate is unchanged.
     let probe = PaintProbe { receipt: None, front: Some(tag), damaged: false };
-    let hit = (!probe.damaged && probe.front == Some(tag)).then_some(PaintHit { export: false, tag, index: 4, lost: 0 });
+    let hit = (!probe.damaged && probe.front == Some(tag)).then_some(PaintHit { ok: None, restore: None, export: false, tag, index: 4, lost: 0 });
     assert!(state.shown_rows(view).is_empty());
     assert!(!state.begin_late(key, true)); // no plan stage or ordinary receipt
     state.defer(); // retrieved Down; only optional guide state is affected
@@ -478,7 +483,7 @@ fn controls_require_the_same_proved_target_and_never_reserve_or_leave_ink() {
     let mut t = Trace::new();
     t.paint();
     let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
-    let hit = PaintHit { export: false, tag, index: 4, lost: 0 };
+    let hit = PaintHit { ok: None, restore: None, export: false, tag, index: 4, lost: 0 };
     t.life.pump_before(Before::default());
     t.life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
     assert!(t.life.bound_to_control());
@@ -566,7 +571,7 @@ fn recovery_requires_whole_paint_and_occurrence_fence_survives_page_activation()
     assert!(!life.set_pen(nightink::demo_presets::PenPalette::default().active_pen().clone()));
     let tag = PaintTag { generation: life.desired().unwrap(), raster: 91 };
     let full = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
-    let hit = PaintHit { export: false, tag, index: 4, lost: 0 };
+    let hit = PaintHit { ok: None, restore: None, export: false, tag, index: 4, lost: 0 };
     life.pump_before(Before::default());
     life.presentation_before(full);
     life.packet_on(mouse(Kind::Down, 1, 8.0, true), Surface::Controls(Some(hit)));
@@ -704,14 +709,157 @@ fn resize_into_strip_warns_for_live_or_waiting_ink_and_keeps_the_first_offer() {
 }
 
 #[test]
+fn refused_primary_counts_each_lift_and_active_follower_once_until_acknowledged() {
+    for (queued, active) in [(0, false), (1, false), (2, false), (1, true)] {
+        let mut t = Trace::new();
+        let view = nightink::demo_bridge::ViewSpec { viewport: t.life.viewport(), width: 96, height: 96 };
+        t.life.transport().basis = Some(InkBasis { scope: SCOPE, view, revision: 1 });
+        t.life.show(1);
+        t.life.transport().submit = Submit::Full; // Hold the first lift through all followers.
+        for tick in [1, 3, 5].into_iter().take(1 + queued) {
+            t.event(pen(Kind::Down, tick, tick + 20, u64::from(tick) + 99));
+            t.event(pen(Kind::Up, tick + 1, tick + 21, u64::from(tick) + 100));
+        }
+        t.life.snapshot(|_, first, rest| assert!(first.is_some() && rest.len() == queued));
+        if active {
+            t.event(pen(Kind::Down, 7, 27, 106));
+            assert!(t.life.preview().is_some());
+        }
+        t.life.transport().submit = Submit::InkNotDrawable(crate::demo_bitmap::Error::WorkLimit);
+        t.life.drive();
+        let calls = t.life.transport().calls;
+        let lost = 1 + queued + usize::from(active);
+        assert_eq!(t.life.lost_strokes(), lost);
+        assert_eq!(t.life.loss_reason(), Some(Loss::Contact));
+        assert!(t.life.bound().is_none() && !t.life.has_local_overlay() && t.life.pending().is_none());
+        t.life.transport().submit = Submit::Queued;
+        if active { t.event(pen(Kind::Up, 8, 28, 107)); }
+        t.life.drive();
+        assert!(!t.life.idle_for_capture(Surface::Canvas) && !t.life.idle_for_library());
+        assert!(!t.life.can_scroll_page() && !t.life.history(History::Undo));
+        assert!(!t.life.request_handoff());
+        let title = t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0;
+        let count = if lost == 1 { "Stroke not saved.".into() } else { format!("{lost} strokes were not saved.") };
+        assert!(title.starts_with(&count) && title.contains("Too much ink in this view."));
+        assert!(title.contains("Press Esc.") && !title.contains("OK") && !title.contains("Saved"));
+        assert!(title.contains("Then write in an emptier place."));
+        t.event(pen(Kind::Down, 9, 29, 108));
+        assert!(t.life.bound().is_none() && t.life.pending().is_none());
+        assert_eq!(t.life.missed(), Some(Missed::EditorBusy));
+        assert!(!t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0.contains("Wait, then write it again"));
+        t.event(pen(Kind::Up, 10, 30, 109));
+        assert_eq!(t.life.lost_strokes(), lost);
+        t.turn(Before { close: true, ..Before::default() }, None, After { maintenance: true, ..After::default() });
+        assert_eq!(t.life.close(), Close::ConfirmCancellation);
+        let mut life = t.life.take_clean().err().expect("refused ink must block clean close");
+        life.begin_dispatch(false, false);
+        let tag = PaintTag { generation: life.shown().unwrap(), raster: 17 };
+        let (_, _, _, exact) = crate::demo_ui::paint::ok_fixture(&life, tag);
+        life.stage_touch_control(PaintHit { lost: lost + 1, ..exact });
+        assert!(life.finish_control(Some(tag)).is_none());
+        assert_eq!(life.lost_strokes(), lost);
+        assert_eq!(life.notice(), Notice::RasterLimit);
+        let title = life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0;
+        assert!(title.contains("Too much ink in this view. Press Esc to continue closing.") && !title.contains("OK"));
+        assert!(!title.contains("Saved"));
+        if active {
+            life.end_dispatch(false, false);
+            confirmed_loss_escape(&mut life);
+        } else {
+            crate::demo_ui::paint::tap_ok(&mut life, tag);
+            life.end_dispatch(false, false);
+        }
+        assert!(!life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0.contains("Wait, then write it again"));
+        life.drive();
+        assert_eq!(life.close(), Close::Clean);
+        assert_eq!(life.lost_strokes(), 0);
+        assert!(!life.window_title("", "", "").contains("Too much ink"));
+        assert_eq!(life.transport().calls, calls);
+        assert!(life.transport().submitted.is_empty());
+    }
+}
+
+fn mixed_refusal_before_durable() -> (Trace, Ticket) {
+    let mut t = Trace::new();
+    t.life.show(1);
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.event(pen(Kind::Up, 2, 22, 101));
+    let a = t.life.pending().unwrap().ticket;
+    t.ack(Ack::Offer(a, Disposition::Adopted));
+    t.life.drive();
+    t.life.show(t.life.desired().unwrap());
+    let view = nightink::demo_bridge::ViewSpec { viewport: t.life.viewport(), width: 96, height: 96 };
+    t.life.transport().basis = Some(InkBasis { scope: SCOPE, view, revision: 1 });
+    t.life.transport().submit = Submit::Full;
+    t.event(pen(Kind::Down, 3, 23, 102));
+    t.event(pen(Kind::Up, 4, 24, 103));
+    t.event(pen(Kind::Down, 5, 25, 104));
+    t.event(pen(Kind::Up, 6, 26, 90)); // The follower's counter went backwards.
+    assert_eq!(t.life.loss_reason(), Some(Loss::PenEvidence));
+    t.ack(Ack::DrainFailed(a));
+    t.life.transport().submit = Submit::InkNotDrawable(crate::demo_bitmap::Error::Allocation);
+    t.life.drive();
+    assert_eq!(t.life.loss_reason(), Some(Loss::PenEvidence));
+    assert_eq!(t.life.lost_strokes(), 2);
+    assert_eq!(t.life.notice(), Notice::RasterUnverified);
+    (t, a)
+}
+
+#[test]
+fn refusal_preserves_pen_evidence_loss_and_an_earlier_failed_save() {
+    let (mut t, a) = mixed_refusal_before_durable();
+    let title = t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0;
+    assert!(title.starts_with(SAVE_UNCONFIRMED) && title.contains("Could not check if it fits."));
+    t.turn(Before { close: true, ..Before::default() }, None, After::default());
+    let closing = t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0;
+    assert!(closing.starts_with(SAVE_UNCONFIRMED) && closing.contains("2 strokes were not saved."));
+    assert!(!closing.contains("Esc") && !closing.contains("OK") && !closing.contains("write"));
+    assert_eq!(t.life.loss_reason(), Some(Loss::PenEvidence));
+    assert!(t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).1.is_none());
+    let failed = t.life.loss_id().unwrap();
+    t.life.begin_dispatch(false, false);
+    assert!(!t.life.consume_loss(failed));
+    t.life.end_dispatch(false, false);
+    assert_eq!(t.life.loss_id(), Some(failed));
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    assert!(t.life.save_failed());
+    assert_eq!(t.life.accepted().collect::<Vec<_>>(), [a]);
+    assert!(!t.life.request_handoff());
+    t.ack(Ack::Durable(Ticket { attempt: a.attempt + 1, ..a }));
+    t.life.drive();
+    assert!(t.life.save_failed());
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    assert_eq!(t.life.loss_id(), Some(failed));
+    assert_eq!(t.life.loss_reason(), Some(Loss::PenEvidence));
+    assert_eq!(t.life.lost_strokes(), 2);
+    assert!(t.life.window_title("", "", "").starts_with(SAVE_UNCONFIRMED));
+    assert_eq!(t.life.accepted().collect::<Vec<_>>(), [a]);
+    assert_eq!(t.life.transport().submitted, [a]);
+    t.ack(Ack::Durable(a));
+    t.life.drive();
+    assert!(!t.life.save_failed() && t.life.accepted().next().is_none());
+    assert_eq!(t.life.loss_id(), Some(failed));
+    assert_eq!(t.life.loss_reason(), Some(Loss::PenEvidence));
+    assert_eq!(t.life.notice(), Notice::RasterUnverified);
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    let (text, action) = t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE);
+    assert_eq!(action, Some(failed));
+    assert!(text.starts_with("2 strokes were not saved. Could not check if it fits."));
+    assert!(t.life.loss_key_before(LossTitle::default(), 99, 100, false, true, false).is_none());
+    confirmed_loss_escape(&mut t.life);
+    assert_eq!(t.life.transport().submitted, [a]);
+    assert_eq!(t.life.close(), Close::Clean);
+}
+
+#[test]
 fn loss_button_needs_a_fresh_idle_hit_and_matches_escape_even_during_close() {
-    for input in ["Esc", "touch", "pen"] {
+    for input in ["Esc", "touch", "pen", "mouse"] {
         let mut t = Trace::new();
         t.paint();
         t.event(pen(Kind::Down, 1, 21, 100));
         t.turn(Before { lost: true, ..Before::default() }, None, After::default());
         let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 17 };
-        let hit = PaintHit { export: false, tag, index: 0, lost: 1 };
+        let (_, _, _, hit) = crate::demo_ui::paint::ok_fixture(&t.life, tag);
         assert_eq!(t.life.lost_strokes(), 1);
         if input == "touch" {
             // A late tap cannot cancel a later live stroke or acknowledge the next loss.
@@ -726,31 +874,47 @@ fn loss_button_needs_a_fresh_idle_hit_and_matches_escape_even_during_close() {
         t.life.pump_before(Before { close: true, ..Before::default() });
         t.life.pump_after(After::default());
         assert_eq!(t.life.close(), Close::ConfirmCancellation);
+        let (mut browser, scene, proof, closing_hit) = crate::demo_ui::paint::ok_fixture(&t.life, tag);
+        assert_ne!(closing_hit.ok, hit.ok);
         t.life.pump_before(Before::default());
         for lost in [0, count + 1] {
             t.life.stage_touch_control(PaintHit { lost, ..hit });
             assert_eq!(t.life.finish_control(Some(tag)), None);
         }
-        let hit = PaintHit { lost: count, ..hit };
-        if input == "Esc" { t.life.acknowledge_cancel(); }
-        else {
-            if input == "pen" {
-                t.life.packet_on(pen(Kind::Down, 3, 23, 102), Surface::Controls(Some(hit)));
+        t.life.stage_touch_control(hit);
+        assert!(t.life.finish_control(Some(tag)).is_none());
+        let hit = closing_hit;
+        if input == "Esc" {
+            t.life.pump_after(After::default());
+            confirmed_loss_escape(&mut t.life);
+        } else {
+            if input == "pen" || input == "mouse" {
+                let packet = |kind, tick: u32| if input == "pen" {
+                    pen(kind, tick, tick + 20, u64::from(tick) + 99)
+                } else { mouse(kind, tick, 8., true) };
+                t.life.packet_on(packet(Kind::Down, 300), Surface::Controls(Some(hit)));
                 t.life.pump_after(After::default());
                 assert!(t.life.bound_to_control());
                 t.life.pump_before(Before::default());
-                t.life.packet_on(pen(Kind::Up, 4, 24, 103), Surface::Controls(Some(hit)));
+                t.life.packet_on(packet(Kind::Up, 301), Surface::Controls(Some(hit)));
             } else {
                 t.life.stage_touch_control(hit);
                 assert_eq!(t.life.finish_control(None), None);
                 assert_eq!(t.life.lost_strokes(), count);
-                t.life.stage_touch_control(hit);
+                let mut nav = crate::view_navigation::Navigation::default();
+                let mut tap = |phase, time| nav.touch(crate::view_navigation::Touch {
+                    id: 8, phase, point: crate::view_navigation::Point { x: 8., y: 80. }, finger: true, time,
+                }, t.life.viewport(), crate::view_navigation::Limits::new(640, 400, 1.), false, Some(hit), false);
+                assert!(tap(crate::view_navigation::TouchPhase::Down, 300).is_none());
+                let accepted = tap(crate::view_navigation::TouchPhase::Up, 301).unwrap();
+                t.life.stage_touch_control(accepted);
             }
             t.life.during_dispatch(false, false);
             let proved = t.life.finish_control(Some(tag)).unwrap();
-            t.life.acknowledge_loss(proved.lost);
+            let probe = PaintProbe { front: Some(tag), ..Default::default() };
+            assert!(browser.finish_ok(&mut t.life, &scene, &proof, probe, proved, 301, 305));
+            t.life.pump_after(After::default());
         }
-        t.life.pump_after(After::default());
         assert_eq!(t.life.lost_strokes(), 0);
         assert_eq!(t.life.close(), Close::Clean);
         assert_eq!(t.life.transport().calls, 0);
@@ -917,9 +1081,9 @@ mod pen_history {
     }
 
     #[test]
-    fn validated_panel_crossing_cancels_but_untrusted_crossing_cannot() {
+    fn edge_history_freezes_only_at_a_validated_crossing_before_thinning() {
         use crate::demo_ui::{Geometry, Metrics};
-        for (listed, top, cancel) in [(true, true, true), (true, false, true), (false, false, false)] {
+        for (listed, top, adjoining) in [(true, true, true), (true, false, true), (false, false, false)] {
             let g = Geometry::with_list(Metrics::new(192), 2400, 1700, false, listed).unwrap();
             for invalid in [false, true] {
                 let (mut down, mut h) = arc();
@@ -935,22 +1099,164 @@ mod pen_history {
                     else { q.x = x + delta; q.y += y; }
                 }
                 if invalid { h[1].buttons.barrel = true; }
-                let crossed = g.map_history(&mut h);
-                assert_eq!(crossed, cancel);
-                let mut t = begin(down);
-                t.life.pump_before(Before::default());
-                t.life.pen_batch_on(envelope(Kind::Move, h[0].queued_ms), PenRead::Decoded(h[0]),
-                    PenDownVeto::default(), Surface::Canvas, h.len() as u32, &h, crossed);
-                t.life.pump_after(After::default());
-                if cancel && !invalid {
-                    assert_eq!(t.life.loss_reason(), Some(Loss::Contact));
-                    assert!(t.life.preview().is_none() && t.life.transport().submitted.is_empty());
-                } else {
-                    assert_eq!(t.life.loss_reason(), None);
-                    assert!(t.life.preview().is_some());
-                    if invalid { assert_eq!(t.life.preview().unwrap().samples.len(), 2); }
-                }
+                let mut raw = h;
+                assert_eq!(g.map_history(&mut raw), adjoining);
+                let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+                down.point.as_mut().unwrap().y += y;
+                edge_packet(&mut life, g, down, &mut []);
+                assert!(!edge_packet(&mut life, g, h[0], &mut h));
+                // A bad sibling invalidates the entire optional batch, not the ordinary head.
+                let endpoint = h[if invalid { 0 } else { 3 }].point.unwrap();
+                let preview = life.preview().unwrap().clone();
+                assert_eq!(preview.samples.len(), 2);
+                assert_eq!((preview.samples[1].x, preview.samples[1].y), (endpoint.x as f32, endpoint.y as f32));
+                edge_packet(&mut life, g, pen(Kind::Up, 15, 15, 105), &mut []);
+                assert_eq!(life.loss_reason(), None);
+                assert_eq!(life.transport().submitted.len(), 1);
+                assert_eq!(samples(&life), preview.samples);
             }
+        }
+    }
+
+    fn edge_life(view: Viewport) -> Life<Fake> {
+        let mut life = Life::new(SCOPE, view, Fake::default());
+        life.show(1);
+        life
+    }
+
+    fn edge_packet(life: &mut Life<Fake>, g: crate::demo_ui::Geometry, mut p: Packet, h: &mut [Packet]) -> bool {
+        life.begin_dispatch(false, false);
+        let edges = life.map_pen(g, &mut p, h);
+        let outside = edges.outside;
+        life.pen_batch_on(envelope(p.kind, p.queued_ms), PenRead::Decoded(p), Default::default(),
+            Surface::Canvas, h.len().max(1) as u32, h, edges);
+        assert!(!life.control_needs_recheck());
+        life.end_dispatch(false, false);
+        life.drive();
+        outside
+    }
+
+    #[test]
+    fn edge_batch_with_head_over_controls_exposes_exact_prefix_immediately() {
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+        let (mut down, mut h) = arc();
+        for p in h.iter_mut().chain([&mut down]) { p.point.as_mut().unwrap().y += f64::from(g.canvas.y); }
+        h[0].point.as_mut().unwrap().y = 0.;
+        edge_packet(&mut life, g, down, &mut []);
+        assert!(edge_packet(&mut life, g, h[0], &mut h));
+        let preview = life.preview().unwrap().clone();
+        assert_eq!(preview.samples.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>(),
+            [(0., 20.), (5., 7.), (20., 0.), (35., 7.)]);
+        assert!(life.transport().submitted.is_empty());
+        edge_packet(&mut life, g, pen(Kind::Up, 15, 15, 105), &mut []);
+        assert_eq!(samples(&life), preview.samples);
+        assert_eq!(life.lost_strokes(), 0);
+    }
+
+    #[test]
+    fn edge_release_or_reentry_keeps_one_unstraightened_edit_and_real_save_failure() {
+        let mut g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(192), 2400, 1700).unwrap();
+        g.canvas.x = 280; g.canvas.w -= 280;
+        let (x, y) = (f64::from(g.canvas.x), f64::from(g.canvas.y));
+        for (u, v) in [(-1., 1.), (1., -1.), (f64::from(g.canvas.w), 1.), (1., f64::from(g.canvas.h))] {
+            for reenter in [false, true] {
+                let mut life = edge_life(Viewport::with_offset(2., -20., 200.).unwrap());
+                for (kind, t, dx, dy) in [(Kind::Down, 1, 16., 100.), (Kind::Move, 51, 96., 102.), (Kind::Move, 101, 176., 100.)] {
+                    let p = at(pen(kind, t, t, t.into()), x + dx, y + dy);
+                    assert!(!edge_packet(&mut life, g, p, &mut []));
+                }
+                let prefix = life.preview().unwrap().clone();
+                assert_eq!(prefix.samples.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>(),
+                    [(-12., 250.), (28., 251.), (68., 250.)]);
+                let mut up = pen(Kind::Up, 810, 810, 810);
+                if reenter {
+                    assert!(edge_packet(&mut life, g, at(pen(Kind::Move, 102, 102, 102), x + u, y + v), &mut []));
+                    assert_eq!(life.bound(), Some(PEN));
+                    assert!(!life.wants_pen_history(pen(Kind::Move, 103, 103, 103)));
+                    assert!(!edge_packet(&mut life, g, at(pen(Kind::Move, 103, 103, 103), x + 8., y + 90.), &mut []));
+                    assert!(life.transport().submitted.is_empty());
+                } else { up = at(up, x + u, y + v); }
+                assert_eq!(edge_packet(&mut life, g, up, &mut []), !reenter);
+                edge_packet(&mut life, g, up, &mut []);
+                assert_eq!(samples(&life), prefix.samples);
+                assert_eq!(life.lost_strokes(), 0);
+                assert_eq!(life.transport().submitted.len(), 1);
+                let ticket = life.pending().unwrap().ticket;
+                life.transport().replies.extend([Ack::Offer(ticket, Disposition::Adopted), Ack::DrainFailed(ticket)]);
+                life.drive();
+                assert!(life.save_failed());
+                assert_eq!(life.accepted().collect::<Vec<_>>(), [ticket]);
+            }
+        }
+    }
+
+    #[test]
+    fn edge_first_exit_with_late_barrel_vetoes_ink_but_inside_still_draws() {
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let y = f64::from(g.canvas.y);
+        for (u, v, outside) in [(-1., 2., true), (1., f64::from(g.canvas.h), true), (4., 2., false)] {
+            for kind in [Kind::Move, Kind::Up] {
+                let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+                edge_packet(&mut life, g, at(pen(Kind::Down, 1, 1, 1), 8., y), &mut []);
+                let mut p = at(pen(kind, 150, 150, 150), u, y + v);
+                p.buttons.barrel = true; // Too late to turn into a lasso.
+                assert_eq!(edge_packet(&mut life, g, p, &mut []), outside);
+                if kind == Kind::Move { edge_packet(&mut life, g, pen(Kind::Up, 151, 151, 151), &mut []); }
+                assert_eq!(life.lost_strokes(), usize::from(outside));
+                assert_eq!(life.transport().submitted.len(), usize::from(!outside));
+                if !outside { assert_eq!(samples(&life).len(), 2); }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_bottom_history_past_page_limit_still_needs_full_contact_evidence() {
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        let (top, height) = (f64::from(g.canvas.y), f64::from(g.canvas.h));
+        let scroll = f64::from(DEMO_COORD_PT) - height;
+        for fault in ["none", "nonfinite", "pressure", "order", "identity"] {
+            let mut life = edge_life(Viewport::new(1., scroll).unwrap());
+            let (mut down, mut h) = arc();
+            for p in h.iter_mut().chain([&mut down]) { p.point.as_mut().unwrap().y += top; }
+            h[2].point.as_mut().unwrap().y = top + height + 1.;
+            match fault {
+                "nonfinite" => h[2].point.as_mut().unwrap().y = f64::INFINITY,
+                "pressure" => h[2].point.as_mut().unwrap().pressure = f32::NAN,
+                "order" => h[1].counter = h[2].counter,
+                "identity" => h[2].device = Device::Pen { id: 9, native_device: 90 },
+                _ => {}
+            }
+            edge_packet(&mut life, g, down, &mut []);
+            assert!(!edge_packet(&mut life, g, h[0], &mut h));
+            edge_packet(&mut life, g, pen(Kind::Up, 15, 15, 105), &mut []);
+            let last = samples(&life).last().unwrap();
+            let expected = if fault == "none" { (5., scroll + 7.) } else { (40., scroll + 20.) };
+            assert_eq!((last.x, last.y), (expected.0, expected.1 as f32), "{fault}");
+            assert_eq!(life.lost_strokes(), 0);
+        }
+    }
+
+    #[test]
+    fn edge_exit_never_substitutes_for_verified_lift() {
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1200, 900).unwrap();
+        for why in ["cancel", "capture", "barrel", "late loss"] {
+            let mut life = edge_life(Viewport::new(1., 0.).unwrap());
+            let y = f64::from(g.canvas.y);
+            edge_packet(&mut life, g, at(pen(Kind::Down, 1, 1, 1), 8., y), &mut []);
+            assert!(edge_packet(&mut life, g, at(pen(Kind::Move, 2, 2, 2), 8., y - 1.), &mut []));
+            life.begin_dispatch(false, false);
+            match why {
+                "cancel" => life.pen_retrieved(envelope(Kind::Up, 3), PenRead::Failed(PenFailure::Cancelled)),
+                "capture" => life.during_dispatch(false, true),
+                "barrel" => life.packet(Packet { buttons: PenButtons { barrel: true, ..TIP }, ..pen(Kind::Move, 3, 3, 3) }),
+                _ => { life.packet(pen(Kind::Up, 3, 3, 3)); life.during_dispatch(false, true); }
+            }
+            life.end_dispatch(false, false);
+            life.drive();
+            assert_eq!(life.lost_strokes(), 1);
+            assert!(life.transport().submitted.is_empty());
+            assert!(life.pending().is_none() && life.bound().is_none());
         }
     }
 
@@ -1033,7 +1339,7 @@ fn preview_down_over_band_tabs_or_column_never_starts_ink_or_pan() {
         let mut t=Trace::new();
         t.paint();
         let tag=PaintTag { generation:t.life.shown().unwrap(),raster:2 };
-        let hit=PaintHit { export: false, tag, index: 2, lost: 0 };
+        let hit=PaintHit { ok: None, restore: None, export: false, tag, index: 2, lost: 0 };
         let surface=if g.canvas_input(x,y,false) {Surface::Canvas} else {Surface::Controls(Some(hit))};
         let raw=envelope(Kind::Down,10);
         let mut queued=CopyDowns::queued(Some(raw),Some(12));
@@ -1371,7 +1677,8 @@ fn hidden_shape_loss_keeps_one_ack_and_fresh_shape_before_ok() {
     life.show(life.desired().unwrap());
     assert_eq!(life.lost_strokes(), 1);
     life.begin_dispatch(false, false);
-    life.acknowledge_loss(1);
+    let tag = PaintTag { generation: life.shown().unwrap(), raster: 19 };
+    crate::demo_ui::paint::tap_ok(&mut life, tag);
     life.end_dispatch(false, false);
     assert!(!life.loss_needs_ack());
     assert_eq!(life.shape, Some(Shape::Rectangle));
@@ -1383,7 +1690,7 @@ fn deferred_find_enter_is_single_use_and_rejects_provisional_lost_or_changed_pai
     for case in ["same", "provisional", "damaged", "changed", "loss", "close", "cancel"] {
         let mut life = Life::new(SCOPE, Viewport::new(1.0, 0.0).unwrap(), Fake::default());
         let tag = PaintTag { generation: life.desired().unwrap(), raster: 7 };
-        let hit = PaintHit { tag, index: 4, lost: 0, export: false };
+        let hit = PaintHit { ok: None, restore: None, tag, index: 4, lost: 0, export: false };
         life.show(tag.generation);
         life.pump_before(Before::default());
         let probe = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
@@ -1407,5 +1714,691 @@ fn deferred_find_enter_is_single_use_and_rejects_provisional_lost_or_changed_pai
         assert_eq!(life.finish_control(Some(tag)), None);
         life.pump_after(After::default());
         assert!(life.transport().submitted.is_empty());
+    }
+}
+
+// Synthetic, portable receipts. These never imply that the native caption or pixels were shown.
+pub(crate) fn closing_loss() -> Life<Fake> {
+    let mut life = Life::new(SCOPE, Viewport::new(1., 0.).unwrap(), Fake::default());
+    life.show(life.desired().unwrap());
+    life.pump_before(Before::default());
+    life.packet(pen(Kind::Down, 1, 21, 100));
+    life.pump_after(After::default());
+    assert_eq!(life.bound(), Some(PEN));
+    life.resize_or_presentation_lost();
+    life.pump_before(Before { close: true, ..Default::default() });
+    life.pump_after(After::default());
+    assert!(life.shown().is_none());
+    assert_eq!(life.close(), Close::ConfirmCancellation);
+    life
+}
+
+pub(crate) fn publish_closing<P: crate::demo_adapter::DesktopPort>(life: &Life<P>, proof: &mut LossTitle, at: u32) {
+    let (text, action) = life.title_notice("", "", "", TITLE_ESC_AVAILABLE);
+    let id = action.expect("settled loss with the closing instruction");
+    assert!(text.contains("Press Esc to continue closing.") && !text.contains("OK"));
+    assert!(proof.prepare(false, action, u64::from(at)));
+    proof.published(id, true, life.settled_loss(), u64::from(at));
+    assert!(life.loss_key_before(*proof, at, u64::from(at)+2, false, true, false).is_none());
+}
+
+pub(crate) fn confirmed_loss_escape<P: crate::demo_adapter::DesktopPort>(life: &mut Life<P>) {
+    let mut b = crate::demo_ui::browser::Browser::default();
+    confirmed_loss_escape_in(life, &mut b, &mut LossTitle::default());
+}
+
+pub(crate) fn confirmed_loss_escape_in<P: crate::demo_adapter::DesktopPort>(
+    life: &mut Life<P>, b: &mut crate::demo_ui::browser::Browser, proof: &mut LossTitle,
+) {
+    publish_closing(life, proof, 100);
+    let captured = b.loss_route(life);
+    assert!(captured.is_some());
+    let key = life.loss_key_before(*proof, 101, 102, false, true, false).unwrap();
+    life.pump_before(Before::default());
+    let mut terminal = false;
+    assert!(!b.route_escape(life, &mut terminal));
+    assert!(terminal && b.loss_route(life) == captured);
+    life.during_dispatch(false, false);
+    let blocked = !b.prepare_loss_key(life, captured);
+    assert!(!blocked);
+    assert!(life.finish_loss_key(proof, key, 103, true, blocked));
+    assert_eq!(*proof, LossTitle::default());
+    life.pump_after(After::default());
+    assert!(!life.loss_needs_ack());
+    assert_eq!(life.lost_strokes(), 0);
+    assert_eq!(life.close(), Close::Clean);
+    assert!(life.loss_key_before(*proof, 104, 105, false, true, false).is_none());
+}
+
+pub(crate) fn refused_lifts(count: u32, error: crate::demo_bitmap::Error) -> Life<Fake> {
+    let mut t = Trace::new();
+    t.life.show(1);
+    let view = nightink::demo_bridge::ViewSpec { viewport: t.life.viewport(), width: 96, height: 96 };
+    t.life.transport().basis = Some(InkBasis { scope: SCOPE, view, revision: 1 });
+    t.life.transport().submit = Submit::Full;
+    for i in 0..count {
+        let n = 1 + 2*i;
+        t.event(pen(Kind::Down, n, n+20, 99+u64::from(n)));
+        t.event(pen(Kind::Up, n+1, n+21, 100+u64::from(n)));
+    }
+    t.life.transport().submit = Submit::InkNotDrawable(error);
+    t.life.drive();
+    assert_eq!(t.life.lost_strokes(), count as usize);
+    t.life
+}
+
+#[test]
+fn same_count_is_not_the_same_loss_and_closing_needs_its_own_identity() {
+    let mut t = Trace::new();
+    t.life.show(1);
+    let lose = |t: &mut Trace, tick: u32| {
+        t.event(pen(Kind::Down, tick, tick + 20, 100 + u64::from(tick)));
+        assert_eq!(t.life.bound(), Some(PEN));
+        t.turn(Before { lost: true, ..Before::default() }, None, After::default());
+        assert_eq!(t.life.lost_strokes(), 1);
+        assert_eq!(t.life.loss_reason(), Some(Loss::Contact));
+    };
+    lose(&mut t, 1);
+    let first = t.life.loss_id().unwrap();
+    assert!(!t.life.consume_loss(first));
+    t.life.transport().delay_discard = true;
+    t.life.begin_dispatch(false, false);
+    assert!(!t.life.consume_loss(first));
+    t.life.end_dispatch(false, false);
+    t.life.transport().delay_discard = false;
+    t.life.begin_dispatch(false, false);
+    assert!(t.life.consume_loss(first));
+    assert!(!t.life.consume_loss(first));
+    t.life.end_dispatch(false, false);
+    lose(&mut t, 3);
+    let second = t.life.loss_id().unwrap();
+    assert_ne!(first, second);
+    t.life.begin_dispatch(false, false);
+    assert!(!t.life.consume_loss(first));
+    t.life.during_dispatch(true, false);
+    assert!(!t.life.consume_loss(second));
+    t.life.end_dispatch(false, false);
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    let closing = t.life.loss_id().unwrap();
+    assert_ne!(closing, second);
+    t.life.begin_dispatch(false, false);
+    t.life.during_dispatch(false, true);
+    assert!(!t.life.consume_loss(closing));
+    t.life.end_dispatch(false, false);
+    t.life.retire_frame();
+    assert!(!t.life.is_current());
+    confirmed_loss_escape(&mut t.life);
+    assert!(!t.life.is_current());
+    assert_eq!(t.life.transport().calls, 0);
+}
+
+#[test]
+fn ordinary_loss_cannot_clear_during_a_later_lift_or_after_its_refusal() {
+    let mut t = Trace::new();
+    t.life.show(1);
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.turn(Before { lost: true, ..Before::default() }, None, After::default());
+    let old = t.life.loss_id().unwrap();
+    t.life.transport().submit = Submit::Full;
+    t.event(pen(Kind::Down, 3, 23, 102));
+    assert_eq!(t.life.bound(), Some(PEN));
+    t.event(pen(Kind::Up, 4, 24, 103));
+    let pending = t.life.pending().unwrap().ticket;
+    t.life.begin_dispatch(false, false);
+    assert!(!t.life.consume_loss(old));
+    assert_eq!(t.life.pending().unwrap().ticket, pending);
+    t.life.end_dispatch(false, false);
+    t.life.transport().submit = Submit::InkNotDrawable(crate::demo_bitmap::Error::WorkLimit);
+    t.life.drive();
+    assert!(t.life.pending().is_none());
+    let current = t.life.settled_loss().unwrap();
+    assert_ne!(current, old);
+    t.life.begin_dispatch(false, false);
+    assert!(!t.life.consume_loss(old));
+    assert_eq!(t.life.lost_strokes(), 2);
+    assert_eq!(t.life.notice(), Notice::RasterLimit);
+    t.life.end_dispatch(false, false);
+    assert!(t.life.transport().submitted.is_empty());
+}
+
+#[test]
+fn loss_title_requires_a_successful_current_write_and_strictly_later_key() {
+    let mut t = Trace::new();
+    t.life.show(1);
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.turn(Before { lost: true, ..Before::default() }, None, After::default());
+    t.life.retire_frame();
+    let (_, action) = t.life.title_notice("Cannot refresh the page.", "", "", TITLE_ESC_AVAILABLE);
+    let id = action.unwrap();
+    let mut p = LossTitle::default();
+    let shown = u64::from(u32::MAX) - 1;
+    let now = shown + 4;
+    for (ok, after) in [(false, action), (true, None)] {
+        assert!(p.prepare(false, action, shown));
+        p.published(id, ok, after, shown);
+        assert_eq!(p.escape(action, 0, now, false, true, false), None);
+    }
+    assert!(p.prepare(false, action, shown));
+    p.published(id, true, action, shown);
+    assert!(!p.prepare(false, action, now));
+    for time in [u32::MAX - 2, u32::MAX - 1, 3, 2 + (1 << 31)] {
+        assert_eq!(p.escape(action, time, now, false, true, false), None);
+    }
+    for (repeat, focus, interrupted) in [(true, true, false), (false, false, false), (false, true, true)] {
+        assert_eq!(p.escape(action, 0, now, repeat, focus, interrupted), None);
+    }
+    assert_eq!(p.escape(action, 0, now, false, true, false), action);
+    assert_eq!(p.escape(action, 2, now, false, true, false), action);
+    assert_eq!(p.escape(action, 0, shown - 1, false, true, false), None);
+    let expiry = shown + (1u64 << 31);
+    assert_eq!(p.escape(action, expiry as u32, expiry, false, true, false), None);
+    assert!(p.prepare(false, action, expiry));
+    p.published(id, true, action, expiry);
+    assert!(!p.prepare(false, None, expiry));
+    assert!(p.prepare(false, action, expiry));
+    p.published(id, true, action, expiry);
+    t.turn(Before { close: true, ..Before::default() }, None, After::default());
+    let (title, closing) = t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE);
+    assert!(title.contains("Press Esc to continue closing.") && !title.contains("OK"));
+    assert_ne!(closing, action);
+    assert!(p.prepare(false, closing, expiry));
+    p.published(id, true, closing, expiry);
+    assert_eq!(p.escape(closing, expiry as u32 + 1, expiry + 1, false, true, false), None);
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+}
+
+#[test]
+fn one_escape_cannot_create_and_ack_loss_or_cross_a_close_or_focus_boundary() {
+    let mut t = Trace::new();
+    let mut browser = crate::demo_ui::browser::Browser::default();
+    let mut title = LossTitle::default();
+    t.life.show(1);
+    t.event(pen(Kind::Down, 1, 21, 100));
+    assert!(t.life.loss_key_before(title, 9, 10, false, true, false).is_none());
+    t.life.pump_before(Before { lost: true, ..Before::default() });
+    let mut terminal = false;
+    assert!(!browser.route_escape(&mut t.life, &mut terminal));
+    assert!(terminal);
+    t.life.pump_after(After::default());
+    assert_eq!(t.life.lost_strokes(), 1);
+    let id = t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).1.unwrap();
+    title.published(id, true, Some(id), 20);
+    let key = t.life.loss_key_before(title, 21, 22, false, true, false).unwrap();
+    t.life.pump_before(Before::default());
+    assert!(!browser.route_escape(&mut t.life, &mut terminal) && terminal);
+    t.life.during_dispatch(true, false);
+    assert!(!t.life.finish_loss_key(&mut title, key, 23, true, false));
+    t.life.pump_after(After::default());
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    t.life.retire_frame();
+    for (tick, focused, invalidate, expected) in [(30, false, false, false),
+        (40, true, true, false), (50, true, false, true)] {
+        let closing = t.life.title_notice("Cannot refresh the page.", "", "", TITLE_ESC_AVAILABLE).1.unwrap();
+        title.published(closing, true, Some(closing), tick);
+        let key = t.life.loss_key_before(title, tick as u32 + 1, tick + 2, false, true, false).unwrap();
+        t.life.pump_before(Before::default());
+        assert!(!browser.route_escape(&mut t.life, &mut terminal) && terminal);
+        if invalidate { title.invalidate(); }
+        assert_eq!(t.life.finish_loss_key(&mut title, key, tick + 3, focused, false), expected);
+        t.life.pump_after(After::default());
+        assert_eq!(t.life.close(), if expected { Close::Clean } else { Close::ConfirmCancellation });
+        assert!(!t.life.is_current());
+    }
+}
+
+#[test]
+fn cancelling_another_active_contact_keeps_the_older_loss_and_the_new_one() {
+    let mut t = Trace::new();
+    let mut browser = crate::demo_ui::browser::Browser::default();
+    t.life.show(1);
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.turn(Before { lost: true, ..Before::default() }, None, After::default());
+    let first = t.life.loss_id().unwrap();
+    t.event(pen(Kind::Down, 3, 23, 102));
+    assert_eq!(t.life.bound(), Some(PEN));
+    assert!(t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).1.is_none());
+    t.life.pump_before(Before::default());
+    let mut terminal = false;
+    assert!(!browser.route_escape(&mut t.life, &mut terminal));
+    assert!(!terminal && t.life.bound() == Some(PEN));
+    t.life.pump_after(After::default());
+    assert_eq!(t.life.loss_id(), Some(first));
+    t.life.cancel_without_ack();
+    assert!(t.life.bound().is_none() && t.life.pending().is_none());
+    assert_eq!(t.life.lost_strokes(), 2);
+    assert_ne!(t.life.loss_id(), Some(first));
+    t.event(pen(Kind::Up, 4, 24, 103));
+    assert_eq!(t.life.lost_strokes(), 2);
+    assert!(t.life.transport().submitted.is_empty());
+    t.turn(Before { close: true, ..Before::default() }, None, After::default());
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    confirmed_loss_escape(&mut t.life);
+}
+
+#[test]
+fn discard_delays_action_then_renews_without_front() {
+    let mut t = Trace::new();
+    t.life.show(1);
+    t.life.transport().delay_discard = true;
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.life.resize_or_presentation_lost();
+    t.turn(Before { close: true, ..Default::default() }, None, After::default());
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    assert_eq!(t.life.transport().retired.len(), 1);
+    assert!(t.life.settled_loss().is_none());
+    assert!(!t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0.contains("Esc"));
+    t.life.transport().delay_discard = false;
+    t.life.drive();
+    assert!(t.life.settled_loss().is_some());
+    assert!(t.life.shown().is_none());
+    assert!(t.life.title_notice("", "", "", TITLE_ESC_AVAILABLE).0.contains("Press Esc to continue closing."));
+    assert_eq!(t.life.close(), Close::ConfirmCancellation);
+    confirmed_loss_escape(&mut t.life);
+}
+
+#[test]
+fn library_caption_keeps_ordinary_restore_pending_and_list_precedence() {
+    use crate::demo_ui::{browser::Browser, Status};
+    let mut b = Browser::default();
+    b.query_status = Status::Warning("List unavailable");
+    b.status = Status::Info("Saved");
+    assert_eq!(b.library_caption(false).0, "Saved");
+    b.status = Status::Info("Library updated");
+    assert_eq!(b.library_caption(false).0, "List unavailable");
+    b.strip = true;
+    assert_eq!(b.library_caption(false).0, "Library updated");
+    b.action_pending = true;
+    assert_eq!(b.library_caption(false).0, "");
+    b.restore_message = "Restore paused".into();
+    let (text, advice) = b.library_caption(false);
+    assert_eq!(text, "Restore paused");
+    assert!(!advice.escape && !advice.library_uncertain);
+}
+
+#[test]
+fn uncertain_library_caption_overrides_stale_hints_without_authorizing_a_loss() {
+    use crate::demo_ui::{browser::Browser, Status};
+    let mut plain = Trace::new();
+    plain.life.show(1);
+    for (status, query) in [(Status::Info("Saved"), Status::Uncertain),
+                            (Status::Uncertain, Status::Warning("List unavailable"))] {
+        let mut b = Browser::default();
+        b.status = status;
+        b.query_status = query;
+        let mut life = closing_loss();
+        let id = life.settled_loss().unwrap();
+        for pending in [false, true] {
+            b.action_pending = pending;
+            for restore in ["", "Restore paused"] {
+                b.restore_message = restore.into();
+                let (library, advice) = b.library_caption(false);
+                assert_eq!(library, SAVE_UNCONFIRMED);
+                assert!(advice.library_uncertain && !advice.escape);
+                let (title, action) = plain.life.title_notice("", library, "", advice);
+                assert_eq!(title, format!("{SAVE_UNCONFIRMED} — Davaat"));
+                assert!(action.is_none());
+
+                let escape = b.loss_route(&mut life).is_some();
+                assert_eq!(escape, !pending);
+                let (library, advice) = b.library_caption(escape);
+                let (title, action) = life.title_notice("", library, "", advice);
+                assert_eq!(action, escape.then_some(id));
+                assert_eq!(title.contains("Press Esc to acknowledge."), escape);
+                assert_eq!(title.contains("Esc"), escape);
+                assert!(title.contains("1 stroke was not saved.") && title.contains(SAVE_UNCONFIRMED));
+                for stale in ["Saved", "List unavailable", "Restore paused", "continue closing", "write", "again", "OK"] {
+                    assert!(!title.contains(stale));
+                }
+            }
+        }
+        // Even positive wording input cannot overcome unsettled discard or failed custody.
+        b.action_pending = false;
+        life.transport().delay_discard = true;
+        let (mut failed, _) = mixed_refusal_before_durable();
+        failed.turn(Before { close: true, ..Default::default() }, None, After::default());
+        assert!(failed.life.save_failed());
+        let (library, advice) = b.library_caption(true);
+        for blocked in [&mut life, &mut failed.life] {
+            assert!(b.loss_route(blocked).is_none() && blocked.settled_loss().is_none());
+            let (title, action) = blocked.title_notice("", library, "", advice);
+            assert!(action.is_none() && title.contains(SAVE_UNCONFIRMED));
+            assert!(!title.contains("Esc") && !title.contains("OK") && !title.contains("write"));
+        }
+    }
+}
+
+#[test]
+fn wide_refusal_prompts_only_after_discard_settles_and_the_scene_rebinds() {
+    let b = crate::demo_ui::browser::Browser::default();
+    let m = crate::demo_ui::Metrics::new(192);
+    let g = crate::demo_ui::Geometry::layout(m, m.px(520), m.px(400), true).unwrap();
+    for (error, why) in [(crate::demo_bitmap::Error::WorkLimit, "Too much ink here."),
+                         (crate::demo_bitmap::Error::Allocation, "Could not check it.")] {
+        let mut t = Trace::new();
+        t.life.show(1);
+        t.life.transport().submit = Submit::Full;
+        t.event(pen(Kind::Down, 1, 21, 100));
+        t.event(pen(Kind::Up, 2, 22, 101));
+        let token = t.life.pending().unwrap().ticket.token;
+        t.life.transport().submit = Submit::InkNotDrawable(error);
+        t.life.drive();
+        // Model the bridge's still-unsettled empty discard for this exact reservation.
+        t.life.transport().delay_discard = true;
+        t.life.transport().retire_contact(token);
+        let id = t.life.loss_id().unwrap();
+        let tag = PaintTag { generation: t.life.shown().unwrap(), raster: 12 };
+        let mut scene = b.scene(g, Default::default(), Some(&nightink::demo_presets::PenPalette::default()),
+            Default::default(), t.life.eraser, t.life.lasso, None, t.life.lost_strokes(), None);
+        b.bind_loss(&mut scene, &t.life);
+        assert!(t.life.settled_loss().is_none());
+        assert_eq!(scene.cells[0].text, format!("1 stroke not saved. {why}"));
+        let room = crate::demo_ui::paint::assert_loss_drawing(&scene, false, None);
+        assert!(b.control_hit(&scene, 0, tag).is_none());
+        t.life.transport().delay_discard = false;
+        t.life.drive();
+        assert_eq!(t.life.settled_loss(), Some(id));
+        assert!(b.control_hit(&scene, 0, tag).is_none());
+        assert_eq!(crate::demo_ui::paint::assert_loss_drawing(&scene, false, None), room);
+        b.bind_loss(&mut scene, &t.life);
+        assert_eq!(scene.cells[0].text, format!("1 stroke not saved. {why} Tap OK."));
+        assert_eq!(crate::demo_ui::paint::assert_loss_drawing(&scene, true, None), room);
+        assert!(b.control_hit(&scene, 0, tag).is_some());
+        assert!(t.life.transport().submitted.is_empty());
+    }
+}
+
+fn loss_strip(life: &Life<Fake>, dip: i32) -> crate::demo_ui::Chrome {
+    let b = crate::demo_ui::browser::Browser::default();
+    let m = crate::demo_ui::Metrics::new(192);
+    let g = crate::demo_ui::Geometry::layout(m, m.px(dip), m.px(400), true).unwrap();
+    let mut scene = b.scene_with_shape(g, Default::default(), Some(&nightink::demo_presets::PenPalette::default()),
+        Default::default(), life.eraser, life.lasso, Some(crate::shape_tool::Shape::Line),
+        None, life.lost_strokes(), None);
+    b.bind_loss(&mut scene, life);
+    scene
+}
+
+#[test]
+fn ordinary_loss_strip_stays_identical_through_a_fresh_stroke_until_save_failure() {
+    for w in [320, 519, 520] {
+        let mut t = Trace::new();
+        t.life.show(1);
+        t.event(pen(Kind::Down, 1, 21, 100));
+        t.turn(Before { lost: true, ..Default::default() }, None, After::default());
+        let before = loss_strip(&t.life, w);
+        assert_eq!(before.cells[0].text, if w < 520 { "1 stroke not saved" }
+            else { "1 stroke was not saved. Please write it again." });
+        let stable = |life: &Life<Fake>| {
+            let now = loss_strip(life, w);
+            assert!(now.cells[0] == before.cells[0]);
+            crate::demo_ui::paint::assert_loss_drawing(&now, true, Some("Line active"));
+        };
+        let id = t.life.settled_loss().unwrap();
+        stable(&t.life);
+        t.event(pen(Kind::Down, 3, 23, 102));
+        assert_eq!(t.life.bound(), Some(PEN));
+        assert!(t.life.settled_loss().is_none());
+        stable(&t.life);
+        t.event(pen(Kind::Up, 4, 24, 103));
+        let ticket = t.life.pending().unwrap().ticket;
+        stable(&t.life);
+        t.ack(Ack::Offer(ticket, Disposition::Adopted));
+        t.life.drive();
+        assert_eq!(t.life.accepted().next(), Some(ticket));
+        stable(&t.life);
+        t.ack(Ack::DrainFailed(ticket));
+        t.life.drive();
+        assert!(t.life.save_failed());
+        let failed = loss_strip(&t.life, w);
+        assert_eq!(failed.cells[0].text, if w < 520 { "1 stroke not saved" } else { "1 stroke not saved." });
+        crate::demo_ui::paint::assert_loss_drawing(&failed, false, None);
+        t.ack(Ack::Durable(ticket));
+        t.life.drive();
+        assert_eq!(t.life.settled_loss(), Some(id));
+        stable(&t.life);
+    }
+}
+
+#[test]
+fn closing_loss_strip_never_prompts_rewrite_and_save_failure_has_priority() {
+    for w in [320, 519, 520] {
+        let mut life = closing_loss();
+        let ready = loss_strip(&life, w);
+        assert_eq!(ready.cells[0].text, if w < 520 { "1 stroke not saved" } else { "1 stroke not saved. Tap OK to close." });
+        let slot = crate::demo_ui::paint::assert_loss_drawing(&ready, true, None);
+        life.transport().delay_discard = true;
+        assert!(life.settled_loss().is_none());
+        let blocked = loss_strip(&life, w);
+        assert_eq!(blocked.cells[0].text, if w < 520 { "1 stroke not saved" } else { "1 stroke not saved." });
+        assert_eq!(crate::demo_ui::paint::assert_loss_drawing(&blocked, false, None), slot);
+
+        let (mut t, ticket) = mixed_refusal_before_durable();
+        for close in [false, true] {
+            if close { t.turn(Before { close, ..Default::default() }, None, After::default()); }
+            assert!(t.life.save_failed() && t.life.refusal().is_some());
+            let failed = loss_strip(&t.life, w);
+            assert_eq!(failed.cells[0].text, if w < 520 { "2 strokes not saved" } else { "2 strokes not saved." });
+            crate::demo_ui::paint::assert_loss_drawing(&failed, false, None);
+        }
+        t.ack(Ack::Durable(ticket));
+        t.life.drive();
+        let closing = loss_strip(&t.life, w);
+        assert_eq!(closing.cells[0].text, if w < 520 { "2 strokes not saved" } else { "2 strokes not saved. Tap OK to close." });
+        crate::demo_ui::paint::assert_loss_drawing(&closing, true, None);
+    }
+}
+
+#[test]
+fn equal_loss_pixels_do_not_reuse_the_old_target_or_deadline() {
+    let mut t = Trace::new();
+    t.life.show(1);
+    let tag = PaintTag { generation: 1, raster: 9 };
+    let lose = |t: &mut Trace, tick: u32| {
+        t.event(pen(Kind::Down, tick, tick + 20, 100 + u64::from(tick)));
+        t.turn(Before { lost: true, ..Default::default() }, None, Default::default());
+    };
+    lose(&mut t, 1);
+    let (mut b, old, proof, first) = crate::demo_ui::paint::ok_fixture(&t.life, tag);
+    let probe = PaintProbe { front: Some(tag), ..Default::default() };
+    t.life.begin_dispatch(false, false);
+    t.life.stage_touch_control(first);
+    let hit = t.life.finish_control(Some(tag)).unwrap();
+    assert!(b.finish_ok(&mut t.life, &old, &proof, probe, hit, 301, 305));
+    t.life.end_dispatch(false, false);
+    lose(&mut t, 3);
+    let (_, new, fresh, second) = crate::demo_ui::paint::ok_fixture(&t.life, tag);
+    assert_eq!(first.lost, second.lost);
+    assert_ne!(first, second);
+    assert_eq!(old.cells[0].text, new.cells[0].text);
+    assert!(!proof.ok_ready(&new, second, 301, 305));
+    assert!(proof.set(Some((&old, &new))).is_none());
+    assert!(proof.get().is_none());
+    t.life.begin_dispatch(false, false);
+    t.life.stage_touch_control(first);
+    assert!(t.life.finish_control(Some(tag)).is_none());
+    assert!(b.stage_command(&new, first, &mut t.life).is_none());
+    assert!(!fresh.ok_ready(&new, second, 299, 305));
+    assert!(!fresh.ok_ready(&new, second, 306, 305));
+    assert!(!fresh.ok_ready(&new, second, 301, 100 + (1u64 << 31)));
+    t.life.stage_touch_control(second);
+    let hit = t.life.finish_control(Some(tag)).unwrap();
+    assert!(!b.finish_ok(&mut t.life, &new, &fresh, PaintProbe { damaged: true, ..probe }, hit, 301, 305));
+    t.life.end_dispatch(false, false);
+    assert_eq!(t.life.lost_strokes(), 1);
+}
+
+#[test]
+fn final_ok_recheck_fails_after_an_interruption_or_owner_change() {
+    for why in ["close", "loss", "discard", "failed", "action", "retire"] {
+        let mut life = closing_loss();
+        life.show(life.desired().unwrap());
+        let tag = PaintTag { generation: life.shown().unwrap(), raster: 11 };
+        let (mut b, scene, pp, hit) = crate::demo_ui::paint::ok_fixture(&life, tag);
+        let before = life.loss_id();
+        life.begin_dispatch(false, false);
+        life.stage_touch_control(hit);
+        let hit = life.finish_control(Some(tag)).unwrap();
+        match why {
+            "close" => life.during_dispatch(true, false),
+            "loss" => life.during_dispatch(false, true),
+            "discard" => {
+                assert_eq!(life.transport().retired.len(), 1);
+                life.transport().delay_discard = true;
+            }
+            "failed" => life.transport().terminal = true,
+            "action" => b.action_pending = true,
+            _ => pp.withdraw(),
+        }
+        let probe = PaintProbe { front: Some(tag), ..Default::default() };
+        assert!(!b.finish_ok(&mut life, &scene, &pp, probe, hit, 301, 305));
+        life.end_dispatch(false, false);
+        assert_eq!(life.loss_id(), before);
+        assert_eq!(life.close(), Close::ConfirmCancellation);
+    }
+}
+
+#[test]
+fn forced_owner_keeps_lone_refusal_without_inventing_a_payload() {
+    for (error, why) in [(crate::demo_bitmap::Error::WorkLimit, "too much ink here"),
+                         (crate::demo_bitmap::Error::Allocation, "could not check it")] {
+        let mut t = Trace::new();
+        t.life.show(1);
+        t.life.transport().submit = Submit::InkNotDrawable(error);
+        t.event(pen(Kind::Down, 1, 21, 100));
+        t.event(pen(Kind::Up, 2, 22, 101));
+        assert!(!t.life.request_handoff());
+        let (port, front) = crate::bridge_port::FrontCustody::from_owner(
+            t.life.into_owner(ExitReason::WindowDestroyed));
+        assert!(port.submitted.is_empty() && front.waiting_lifts().is_empty());
+        let mut text = String::new();
+        front.report(None, |s| text.push_str(s));
+        assert!(text.contains("Unacknowledged ink loss: 1.") && text.contains(why));
+        assert!(!text.contains("whole completed stroke") && !text.contains("incomplete contact"));
+    }
+}
+
+#[test]
+fn terminal_accepted_waiting_and_last_contact_stay_distinct() {
+    for mode in ["forced", "resize", "evidence", "veto"] {
+        let mut t = Trace::new();
+        let view = nightink::demo_bridge::ViewSpec { viewport: t.life.viewport(), width: 96, height: 96 };
+        t.life.transport().basis = Some(InkBasis { scope: SCOPE, view, revision: 1 });
+        t.life.show(1);
+        for tick in [1u32, 3] {
+            t.event(pen(Kind::Down, tick, tick + 20, 99 + u64::from(tick)));
+            t.event(pen(Kind::Up, tick + 1, tick + 21, 100 + u64::from(tick)));
+        }
+        let a = t.life.pending().unwrap().ticket;
+        t.ack(Ack::Offer(a, Disposition::Adopted));
+        t.life.drive();
+        let b = t.life.pending().unwrap().ticket;
+        let held = t.life.snapshot(|_, _, rest| (*rest[0]).clone());
+        t.event(pen(Kind::Down, 5, 25, 104));
+        assert_eq!(t.life.bound(), Some(PEN));
+        t.life.transport().terminal = true;
+        t.ack(Ack::DrainFailed(a));
+        t.life.drive();
+        if mode == "evidence" { t.event(pen(Kind::Up, 6, 26, 90)); }
+        if mode == "veto" {
+            t.life.begin_dispatch(false, false);
+            t.life.packet(pen(Kind::Up, 6, 26, 105));
+            t.life.end_dispatch(false, true);
+        }
+        if mode != "forced" {
+            for _ in 0..2 {
+                t.life.resize_or_presentation_lost();
+                assert!(t.life.withdraw_failed_snapshot());
+                t.life.drive();
+            }
+            assert_eq!(t.life.lost_strokes(), 1);
+        }
+        assert!(!t.life.request_handoff());
+        let owner = t.life.into_owner(ExitReason::LoopFailed);
+        assert_eq!(owner.accepted().collect::<Vec<_>>(), [a]);
+        let (port, front) = crate::bridge_port::FrontCustody::from_owner(owner);
+        assert_eq!(port.submitted, [a]);
+        assert_eq!(port.calls, 1);
+        let waiting = front.waiting_lifts();
+        assert_eq!(waiting.len(), 1 + usize::from(mode == "veto"));
+        assert_eq!(waiting[0], Pending { ticket: b, edit: Edit::Ink(held), hold: Hold::Retryable });
+        if mode == "veto" { assert_eq!(waiting[1].hold, Hold::Rejected); }
+        let mut text = String::new();
+        front.report(None, |s| text.push_str(s));
+        assert!(text.contains("Unacknowledged ink loss: 1."));
+        assert!(text.contains("waiting in window memory") && text.contains("acceptance tickets"));
+        assert_eq!(text.contains("incomplete contact was cancelled"), mode != "veto");
+        assert_eq!(text.contains("Pen input could not be verified"), mode == "evidence");
+    }
+}
+
+#[test]
+fn forced_before_durable_keeps_both_reasons_and_one_ticket() {
+    let (t, a) = mixed_refusal_before_durable();
+    assert!(t.life.save_failed());
+    let owner = t.life.into_owner(ExitReason::WindowDestroyed);
+    assert_eq!(owner.accepted().collect::<Vec<_>>(), [a]);
+    assert_eq!(owner.unacknowledged(), Some((2, Loss::PenEvidence, Some(Notice::RasterUnverified))));
+    let (port, front) = crate::bridge_port::FrontCustody::from_owner(owner);
+    assert_eq!(port.submitted, [a]);
+    let mut text = String::new();
+    front.report(None, |s| text.push_str(s));
+    for line in ["Unacknowledged ink loss: 2.", "Pen input could not be verified.",
+                 "A stroke was refused: could not check it.", "acceptance tickets"] {
+        assert!(text.contains(line));
+    }
+}
+
+#[test]
+fn interrupted_primary_up_and_veto_keep_one_rejected_candidate() {
+    for veto in [false, true] {
+        let mut t = Trace::new();
+        t.life.show(1);
+        t.event(pen(Kind::Down, 1, 21, 100));
+        t.life.begin_dispatch(false, false);
+        t.life.packet(pen(Kind::Up, 2, 22, 101));
+        let whole = samples(&t.life).to_vec();
+        t.life.transport().terminal = true;
+        if veto {
+            t.life.end_dispatch(false, true);
+            t.life.resize_or_presentation_lost();
+            assert!(t.life.withdraw_failed_snapshot());
+        }
+        let owner = t.life.into_owner(ExitReason::LoopFailed);
+        assert!(!owner.incomplete_cancelled());
+        assert_eq!(owner.unacknowledged(), veto.then_some((1, Loss::Contact, None)));
+        let held = owner.pending().unwrap();
+        assert_eq!(held.hold, Hold::Rejected);
+        assert!(matches!(&held.edit, Edit::Ink(s) if s.samples == whole));
+        let (port, front) = crate::bridge_port::FrontCustody::from_owner(owner);
+        assert_eq!(port.calls, 0);
+        let mut text = String::new();
+        front.report(None, |s| text.push_str(s));
+        assert_eq!(text.matches("Rejected ink data remains in memory; do not replay it.").count(), 1);
+        assert_eq!(text.contains("Unacknowledged ink loss: 1."), veto);
+        assert!(!text.contains("not offered") && !text.contains("whole completed stroke"));
+    }
+}
+
+#[test]
+fn full_primary_never_retries_after_terminal_failure() {
+    let mut t = Trace::new();
+    t.life.show(1);
+    t.life.transport().submit = Submit::Full;
+    t.event(pen(Kind::Down, 1, 21, 100));
+    t.event(pen(Kind::Up, 2, 22, 101));
+    let first = t.life.pending().unwrap().ticket;
+    let whole = samples(&t.life).to_vec();
+    assert_eq!(t.life.transport().calls, 1);
+    t.life.transport().terminal = true;
+    t.life.transport().submit = Submit::Queued;
+    for _ in 0..3 {
+        t.life.drive();
+        t.turn(Before { close: true, ..Default::default() }, None,
+               After { maintenance: true, ..Default::default() });
+        assert_eq!(t.life.close(), Close::RetainingEdits);
+        assert_eq!(t.life.pending().unwrap().ticket, first);
+        assert_eq!(samples(&t.life), whole.as_slice());
+        assert_eq!(t.life.transport().calls, 1);
+        assert!(t.life.transport().submitted.is_empty());
     }
 }

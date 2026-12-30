@@ -19,7 +19,7 @@ const PAGE_A: Id = 87;
 const PAGE_B: Id = 43;
 const OLD_ID: Id = 101;
 const OLD_Z: i64 = 7;
-const DEFAULT_BLACK: [u8; 3] = [0; 3];
+const DEFAULT_WHITE: [u8; 3] = [255; 3];
 const STYLE_A: &str = "paper=28313A;lines=grid;spacing=18.5;line=314355;margin=0;margin_color=64202B;future_pattern=stripe";
 const STYLE_B: &str = "paper=392D27;lines=ruled;spacing=25;line=435135;margin=1;margin_color=6D3626";
 const LOOK_A: Look = Look {
@@ -240,7 +240,7 @@ fn write_ink(bridge: &mut Bridge, frame: FrameTag, occurrence: u64, now: i64, po
     assert_eq!(bridge.update(view(points[1]), tip, 2.0).unwrap(), Progress::Draft);
     assert_eq!(bridge.update(view(points[2]), tip, 3.0).unwrap(), Progress::Draft);
     assert_eq!(bridge.finish(tip, 4.0).unwrap(), LiftResult::Held);
-    let expected = Stroke { samples: points.to_vec(), color: DEFAULT_BLACK, width_pt: mm_to_pt(0.35), highlighter: false };
+    let expected = Stroke { samples: points.to_vec(), color: DEFAULT_WHITE, width_pt: mm_to_pt(0.35), highlighter: false };
     assert_eq!(bridge.held_ink(), Some((key, &expected)));
     bridge.try_adopt(now + 4).unwrap();
     assert!(matches!(reply(bridge), Update::Ink(InkReceipt { key: got, phase: SavePhase::Adopted }) if got == key));
@@ -290,6 +290,40 @@ fn disk_ink(db: &Db, page: Id) -> Vec<InkRow> {
 }
 
 #[test]
+fn v4_saved_black_first_palette_and_ordinary_black_ink_survive_reopen() {
+    let tmp = Temp::new();
+    let path = tmp.0.join("black.db");
+    make_v4_fixture(&path);
+    let setting = "v1:0;p:000000:3eb33333;p:ffffff:3eb33333";
+    let mut raw = OLD_BYTES.to_vec();
+    raw[1..5].fill(0); // Same two points and 2 pt width, ordinary black ink.
+    let black = InkRow { id: 103, z: 8, bytes: raw };
+    {
+        let db = Db::open_existing(&path).unwrap();
+        db.run("INSERT INTO setting VALUES('demo_pen_palette',?)", &[setting.into()]).unwrap();
+        db.run("INSERT INTO item VALUES(103,?,1,8,12,16,24,27,0,NULL,10,?)",
+            &[PAGE_A.into(), black.bytes.as_slice().into()]).unwrap();
+    }
+    for now in [0, 2000] {
+        let (mut session, opened) = Session::open(&path, now);
+        assert_eq!(opened.scope.page, PAGE_A);
+        let bridge = session.bridge();
+        let palette = &bridge.library_version().unwrap().palette;
+        assert_eq!(palette.encode(), setting);
+        assert_eq!(palette.selected(), 0);
+        let pen = palette.active_pen();
+        assert_eq!((pen.kind, pen.color, pen.width_mm), (PenKind::Pen, [0; 3], 0.35));
+        present(bridge, LOOK_A, now + 1);
+        assert!(visible(bridge).contains(&black));
+        session.close(now + 2);
+    }
+    let db = Db::open_existing(&path).unwrap();
+    assert!(disk_ink(&db, PAGE_A).contains(&black));
+    assert_eq!(db.int("SELECT 1 FROM setting WHERE key='demo_pen_palette' AND value=?",
+        &[setting.into()]).unwrap(), Some(1));
+}
+
+#[test]
 fn v4_library_lift_switch_return_and_reopen_preserve_rows() {
     let tmp = Temp::new();
     let path = tmp.0.join("v4.db");
@@ -300,7 +334,7 @@ fn v4_library_lift_switch_return_and_reopen_preserve_rows() {
     let pen = &bridge.library_version().unwrap().palette;
     assert_eq!(pen.selected(), 0);
     assert_eq!(pen.active_pen().kind, PenKind::Pen);
-    assert_eq!(pen.active_pen().color, DEFAULT_BLACK);
+    assert_eq!(pen.active_pen().color, DEFAULT_WHITE);
     assert_eq!(pen.active_pen().width_mm, 0.35);
     assert_original_hierarchy(bridge, 1);
     let first = present(bridge, LOOK_A, 4);
@@ -356,11 +390,11 @@ fn v4_library_lift_switch_return_and_reopen_preserve_rows() {
     assert_ne!(reopened.scope.opening, opened.scope.opening);
     let b = present(bridge, LOOK_B, 2001);
     assert_eq!(b.scope, reopened.scope);
-    // Reopening retains the original INK_V1 color, not its dark appearance.
+    // The default pen was stored as white and reopens as white.
     let reopened_ink = bridge.frame().unwrap().ink[0].stroke();
-    assert_eq!(reopened_ink.color, [0; 3]);
-    assert_eq!(nightink::ink_display::CURRENT.stroke(reopened_ink), [0xED, 0xEB, 0xE9]);
-    assert_eq!(&saved_b[0].bytes[..5], &[1, 0, 0, 0, 0]);
+    assert_eq!(reopened_ink.color, DEFAULT_WHITE);
+    assert_eq!(nightink::ink_display::CURRENT.stroke(reopened_ink), DEFAULT_WHITE);
+    assert_eq!(&saved_b[0].bytes[..5], &[1, 0, 255, 255, 255]);
     assert_eq!(visible(bridge), saved_b);
     select(bridge, b, PAGE_A, 2002);
     present(bridge, LOOK_A, 2003);

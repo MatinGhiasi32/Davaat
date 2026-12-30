@@ -113,3 +113,37 @@ fn empty_cancelled_and_overridden_drags_never_publish_the_raw_path() {
     assert_eq!(life.edit_cut(), 1); // The explicit eraser edit, even on empty paper.
     quit(life, owner);
 }
+
+#[test]
+fn locked_preview_releases_reverses_and_saves_as_one_undoable_stroke() {
+    for shape in [Shape::Line, Shape::Arrow] {
+        let temp = Temp::new();
+        let (mut life, owner, _) = open(&temp.path());
+        assert!(saved(&mut life).is_empty());
+        life.select_shape(shape);
+        let tip = PenButtons::default();
+        send(&mut life, Kind::Down, 1, 120., 40., tip);
+        // 5.2/100 lies just inside the cone; 5.3/100 lies outside it.
+        for (tick, y) in [(2, 45.2), (3, 45.3), (4, 45.4), (5, 45.2)] {
+            send(&mut life, Kind::Move, tick, 220., y, tip);
+            let shaft = life.preview().unwrap().samples[1];
+            assert!(shaft.x > 120.);
+            assert_eq!(shaft.y == 40., y == 45.2);
+        }
+        send(&mut life, Kind::Move, 6, 120., 40., tip);
+        assert!(life.preview().is_none());
+        send(&mut life, Kind::Move, 7, 20., 36., tip);
+        let preview = life.preview().unwrap().clone();
+        assert!(preview.samples[1].x < 120. && preview.samples[1].y == 40.);
+        send(&mut life, Kind::Up, 8, 0., 0., tip);
+        assert_eq!(saved(&mut life), [preview.clone()]);
+        assert!(life.history(History::Undo));
+        assert!(saved(&mut life).is_empty());
+        assert!(life.history(History::Redo));
+        assert_eq!(saved(&mut life), [preview.clone()]);
+        quit(life, owner);
+        let (mut reopened, owner, _) = open(&temp.path());
+        assert_eq!(saved(&mut reopened), [preview]);
+        quit(reopened, owner);
+    }
+}

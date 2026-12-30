@@ -21,6 +21,7 @@ pub(super) enum Tool {
     Pen(Pen),
     Eraser(bool),
     Lasso(bool),
+    Room,
     Shape(Option<Shape>, Pen),
 }
 
@@ -31,6 +32,9 @@ pub(super) enum Art {
     Tool(Tool),
     Slot(Tool),
     ShapeTile(Shape),
+    PaperTile(Lines, bool),
+    PaperField,
+    PaperSpacing,
     Write(Shape, Pen),
 }
 
@@ -52,6 +56,8 @@ impl Chrome {
         action: Option<Act>,
     ) -> &mut CellPaint {
         self.cells.push(CellPaint {
+            hide_loss_ok: false,
+            preview: None,
             rect,
             text: text.into(),
             subtitle: None,
@@ -211,7 +217,7 @@ impl Panel<'_> {
             button(out, n + 1, "Cut", Act::CutInk, Icon::Cut);
             button(out, n + 2, "Copy", Act::CopyInk, Icon::Copy);
         } else if right_count >= 4 {
-            button(out, 4, "Paper", Act::History(History::CyclePaper), Icon::Paper);
+            button(out, 4, "Paper", Act::Paper, Icon::Paper);
         }
         // Keep a visible pen under the tip. Move only far enough to reveal a
         // hidden selection or to fill space after widening/removing pens.
@@ -244,7 +250,7 @@ impl Panel<'_> {
         // A barrel lasso can leave a selection without changing the persistent tool.
         let selecting = self.lasso.selected || self.ink_selected;
         let erasing = self.eraser.selected && !selecting;
-        let lasso = Tool::Lasso(self.lasso.rectangle);
+        let lasso = if self.lasso.in_room() { Tool::Room } else { Tool::Lasso(self.lasso.rectangle) };
         let eraser = Tool::Eraser(self.eraser.whole);
         add(tray_x, m.px(room), "Lasso", Act::Lasso, selecting, Art::Tool(lasso.clone()));
         add(
@@ -279,7 +285,7 @@ impl Panel<'_> {
             let (tool, label, action) = if erasing {
                 (eraser, if self.eraser.whole { "Whole" } else { "Part" }.into(), Act::Eraser)
             } else if selecting {
-                (lasso, if self.lasso.rectangle { "Rectangle" } else { "Free" }.into(), Act::Lasso)
+                (lasso, if self.lasso.in_room() { "Room" } else if self.lasso.rectangle { "Rectangle" } else { "Free" }.into(), Act::Lasso)
             } else if let Some(shape) = shape {
                 (Tool::Shape(Some(shape), palette.active_pen().clone()), shape.label().into(), Act::OpenShapes)
             } else {

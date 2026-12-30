@@ -4,7 +4,13 @@ use super::*;
 use crate::demo_lifecycle::{PaintHit, Surface as HitSurface};
 use crate::demo_ui::paint::Damage;
 use crate::guide_paint::PaintRect;
-use crate::pdf_export::{modal::Gate, Change, Destination, Dialog, PdfExport, Phase};
+use crate::pdf_export::{modal::Gate, Change, Destination, Dialog, PdfExport, Phase, PickerLayout};
+
+fn picker_layout(scene: &Chrome) -> Option<PickerLayout> {
+    let layout = PickerLayout::checked(Some(scene.geometry), Some(scene), false, false, false, false);
+    assert!(layout.is_some());
+    layout
+}
 
 fn proof(scene: &Chrome, tag: PaintTag) -> PanelPaint {
     let p = PanelPaint::default();
@@ -111,7 +117,7 @@ fn b28_query_in_flight_must_admit_export_intent() {
         }
         assert!(d.life.transport().owner_needs_settlement());
         let target = hit(&d, &entry, tag, "Export");
-        assert!(!d.life.idle_for_capture(HitSurface::Controls(Some(PaintHit { export: false, ..target }))));
+        assert!(!d.life.idle_for_capture(HitSurface::Controls(Some(PaintHit { restore: None, export: false, ..target }))));
         dispatch(&mut d, &entry, target, &mut pdf);
         assert!(matches!(pdf.advance(d.life, &mut d.browser, Some(entry.geometry), no_save), Change::Receipt));
         assert!(d.browser.receipt.as_ref().unwrap().phase == Phase::Working);
@@ -154,6 +160,7 @@ fn b28_lift_pending_must_admit_export_intent() {
     let action = d.browser.stage_command(&menu, accepted, d.life).unwrap();
     d.life.pump_after(After::default());
     pdf.request(d.life, &mut d.browser, accepted, action, chosen);
+    assert!(pdf.ready_to_show(d.life, &d.browser, picker_layout(&menu), true));
     let g = Some(menu.geometry);
     assert!(matches!(pdf.advance(d.life, &mut d.browser, g, no_save), Change::Receipt));
     assert!(labels(&d.current_scene()).contains(&"Making the PDF…".into()));
@@ -432,6 +439,16 @@ fn assert_export(d: &mut Desk, tag: PaintTag, scene: &Chrome, label: &str, pdf: 
         send.send(Ok(Some(Destination::chosen(path.clone()).unwrap()))).unwrap();
         Ok(dialog)
     });
+    if matches!(action, Act::ExportCurrent(_) | Act::ExportRow(_)) {
+        // A read beginning after the bound tap may disable these commands.
+        // It never licenses a missing layout or a snapshot at Show time.
+        assert!(!d.browser.reading_lists());
+        d.browser.querying_lists = true;
+        assert!(pdf.ready_to_show(d.life, &d.browser, picker_layout(scene), true));
+        let hidden = PickerLayout::checked(Some(scene.geometry), None, false, false, false, false);
+        assert!(!pdf.ready_to_show(d.life, &d.browser, hidden, true));
+        d.browser.querying_lists = false;
+    }
     assert!(matches!(
         pdf.advance(d.life, &mut d.browser, Some(scene.geometry), Destination::save),
         Change::Receipt
@@ -792,6 +809,148 @@ fn b28_r2_cut_rejects_later_ink_and_undo_but_not_repaint() {
 }
 
 #[test]
+fn b33_read_during_setup_requires_the_same_visible_export_slot() {
+    use crate::pdf_export::modal::Event;
+    for case in ["pager", "strip", "notebook"] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let mut d = Desk::new(&mut life, 320);
+        let (menu, label) = if case == "notebook" {
+            d.choose(Act::OpenExport);
+            (fit(&mut d, 96, 320, 232, false, A4), BOOK)
+        } else {
+            d.choose(Act::TogglePanel);
+            d.tap(|c| matches!(c.action, Some(Act::Pick(_))));
+            let menu = (0..26).find_map(|part| {
+                d.browser.panel_page = part;
+                let scene = fit(&mut d, 96, 320, 232, false, A4);
+                scene.cells.iter().any(|c| matches!(c.action, Some(Act::ExportRow(_)))).then_some(scene)
+            }).expect("compact Manage export");
+            (menu, "Export page")
+        };
+        let tag = frame(d.life).0;
+        paint(d.life, tag, false);
+        let target = hit(&d, &menu, tag, label);
+        let action = menu.command(target.index).unwrap();
+        assert!(matches!((&action, case),
+            (Act::ExportCurrent(_), "notebook") | (Act::ExportRow(_), "pager" | "strip")));
+        let mut pdf = PdfExport::default();
+        let (mut dialog, send, _) = Dialog::new();
+        let setup = dialog.prepare();
+        dispatch_with(&mut d, &menu, target, &mut pdf, |_| Ok(dialog));
+        let sta = std::thread::spawn(move || assert!(!setup.ready()));
+        assert_eq!(await_result(|| pdf.modal_event()), Event::Ready);
+
+        d.browser.querying_lists = true;
+        let waiting = fit(&mut d, 96, 320, 232, false, A4);
+        let slot = &waiting.cells[target.index];
+        assert!(slot.rect == menu.cells[target.index].rect && slot.action.is_none() && slot.role == Role::Disabled);
+        assert!(pdf.ready_to_show(d.life, &d.browser, picker_layout(&waiting), true), "{case}");
+        let hidden = match case {
+            "pager" => {
+                // Keep the accepted row and geometry, change only the visible page.
+                d.browser.panel_page = menu.cells.iter().find_map(|c| match c.action {
+                    Some(Act::PanelPage(page)) => Some(page),
+                    _ => None,
+                }).unwrap();
+                fit(&mut d, 96, 320, 232, false, A4)
+            }
+            "strip" => {
+                d.browser.querying_lists = false;
+                let resized = fit(&mut d, 96, 340, 232, true, A4);
+                assert!(resized.geometry.strip && resized.geometry.panel.w == 0);
+                d.browser.retire_list_for_geometry();
+                let q = d.browser.query();
+                ask_list(d.life, &mut d.browser.list, q);
+                fit(&mut d, 96, 340, 232, false, A4)
+            }
+            _ => fit(&mut d, 96, 320, 180, true, A4),
+        };
+        assert!(d.browser.pdf_visible() && d.browser.reading_lists());
+        assert!(!pdf.ready_to_show(d.life, &d.browser, picker_layout(&hidden), true), "{case}");
+        pdf.reject_setup(&mut d.browser, true);
+        sta.join().unwrap();
+        assert!(send.send(Ok(None)).is_err() && pdf.idle_for_study());
+        assert!(matches!(d.browser.receipt.take().unwrap().phase, Phase::Failed { .. }));
+        d.browser.querying_lists = false;
+        if case == "strip" {
+            let reply = owner_list_reply(d.life);
+            let q = d.browser.query();
+            assert!(matches!(d.browser.list.receive(q, d.browser.revision, reply),
+                crate::demo_lifecycle::control_list::ListReply::Refreshed));
+        }
+        let client = hidden.geometry.client();
+        let settled = fit(&mut d, 96, client.w, client.h, false, A4);
+        assert!(!settled.cells.iter().any(|c| c.action.as_ref() == Some(&action)));
+        if case == "notebook" {
+            assert_eq!(settled.cells.iter().filter(|c| matches!(c.action, Some(Act::ExportCurrent(_)))).count(), 2);
+        }
+        for g in [hidden.geometry, menu.geometry] {
+            assert!(matches!(pdf.advance(d.life, &mut d.browser, Some(g), no_save), Change::None));
+        }
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn b33_direct_pdf_cannot_use_cached_tools_geometry_before_refit() {
+    use crate::pdf_export::modal::Event;
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    d.choose(Act::OpenExport);
+    let menu = d.scene();
+    route(&mut d, &menu, "Tools");
+    let tools = d.scene();
+    let cached = Some(tools.geometry);
+    assert_eq!(d.browser.panel_page, 0);
+    let tag = frame(d.life).0;
+    paint(d.life, tag, false);
+    let target = hit(&d, &tools, tag, "Export PDF");
+    assert!(tools.command(target.index) == Some(Act::ExportPdf(None)));
+    let mut pdf = PdfExport::default();
+    let (mut dialog, send, _) = Dialog::new();
+    let setup = dialog.prepare();
+    dispatch_with(&mut d, &tools, target, &mut pdf, |_| Ok(dialog));
+    let sta = std::thread::spawn(move || assert!(!setup.ready()));
+    assert_eq!(await_result(|| pdf.modal_event()), Event::Ready);
+    assert!(pdf.ready_to_show(d.life, &d.browser, picker_layout(&tools), true));
+
+    // Before geometry_signal: either pending signal vetoes even with the
+    // old scene still installed. Recovery can lead or lag the target mode.
+    let recovery = d.browser.scene(tools.geometry, A4, None, Look::default(), Default::default(),
+        Default::default(), None, 0, Some("Page unavailable"));
+    let live = Some(&tools);
+    for invalid in [
+        PickerLayout::checked(cached, live, false, false, true, false),
+        PickerLayout::checked(cached, live, false, false, false, true),
+        PickerLayout::checked(cached, live, true, false, false, false),
+        PickerLayout::checked(cached, live, false, true, false, false),
+        PickerLayout::checked(cached, Some(&recovery), false, false, false, false),
+    ] {
+        assert!(!pdf.ready_to_show(d.life, &d.browser, invalid, true));
+    }
+    // After signal folding: hide removed chrome and the frame, but refresh
+    // has not yet replaced the 1440 x 880 cache or paged the Tools rows.
+    d.life.resize_or_presentation_lost();
+    assert!(d.life.shown().is_none());
+    let hidden = PickerLayout::checked(cached, None, false, false, false, false);
+    assert!(!pdf.ready_to_show(d.life, &d.browser, hidden, true));
+    pdf.reject_setup(&mut d.browser, true);
+    sta.join().unwrap();
+    assert!(send.send(Ok(None)).is_err());
+    assert!(pdf.idle_for_study());
+    assert!(matches!(d.browser.receipt.take().unwrap().phase, Phase::Failed { .. }));
+    let small = fit(&mut d, 96, 480, 330, false, A4);
+    assert!(small.cells.iter().all(|c| c.action != Some(Act::ExportPdf(None))));
+    assert!(PickerLayout::checked(cached, Some(&small), false, false, false, false).is_none());
+    for g in [Some(small.geometry), cached] {
+        assert!(matches!(pdf.advance(d.life, &mut d.browser, g, no_save), Change::None));
+    }
+    quit(life, owner);
+}
+
+#[test]
 fn b28_r2_owner_restored_before_path_and_before_first_stroke() {
     use crate::pdf_export::modal::Event;
     for saved in [false, true] {
@@ -811,7 +970,7 @@ fn b28_r2_owner_restored_before_path_and_before_first_stroke() {
         let mut gate = Gate::default();
         // Slow setup: an enabled owner still accepts a new Down.
         assert!(!gate.blocks(800, 800));
-        assert!(!pdf.ready_to_show(d.life, &d.browser, g, false));
+        assert!(!pdf.ready_to_show(d.life, &d.browser, picker_layout(&menu), false));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let sta = std::thread::spawn(move || {
             assert!(setup.ready());
@@ -819,7 +978,7 @@ fn b28_r2_owner_restored_before_path_and_before_first_stroke() {
             done_tx.send(()).unwrap();
         });
         assert_eq!(await_result(|| pdf.modal_event()), Event::Ready);
-        assert!(pdf.ready_to_show(d.life, &d.browser, g, true));
+        assert!(pdf.ready_to_show(d.life, &d.browser, picker_layout(&menu), true));
         gate.enabled(false, 900);
         assert!(gate.disabled() && pdf.resume_dialog());
         assert_eq!(await_result(|| pdf.modal_event()), Event::Returned);
@@ -874,7 +1033,7 @@ fn b28_r2_failed_setup_and_grant_never_own_a_stale_window() {
             let sta = std::thread::spawn(move || assert!(!setup.ready()));
             assert_eq!(await_result(|| pdf.modal_event()), Event::Ready);
             packet(d.life, Kind::Down, 2000, 10.0);
-            assert!(!pdf.ready_to_show(d.life, &d.browser, Some(menu.geometry), true));
+            assert!(!pdf.ready_to_show(d.life, &d.browser, picker_layout(&menu), true));
             pdf.reject_setup(&mut d.browser, true);
             sta.join().unwrap();
             assert_eq!(d.life.bound(), Some(Device::Mouse));
@@ -994,3 +1153,6 @@ fn b28_integrated_folder_clock_starts_after_owner_restores() {
         quit(life, owner);
     }
 }
+
+#[path = "png_dispatch.rs"]
+mod png_dispatch;

@@ -3,6 +3,8 @@ use super::*;
 
 struct Entry {
     edit: Edit,
+    // Undo and redo retain the original admission ceiling, including mixed pictures.
+    cap: usize,
     // Cache the footprint so polling availability needn't scan thousands of eraser fragments.
     pages: BTreeSet<Id>,
 }
@@ -15,6 +17,10 @@ pub(super) struct PageHistory {
 
 impl PageHistory {
     pub(super) fn push(&mut self, edit: Edit) {
+        self.push_with_limit(edit, MAX_ATOMIC_ITEMS);
+    }
+
+    pub(super) fn push_with_limit(&mut self, edit: Edit, cap: usize) {
         if edit.is_empty() { return; }
         let pages: BTreeSet<_> = edit.iter().map(|change| match change {
             Change::Item { page, .. } => *page,
@@ -31,7 +37,7 @@ impl PageHistory {
                 }
             }
         }
-        self.done.push(Entry { edit, pages });
+        self.done.push(Entry { edit, cap, pages });
         if self.done.len() + self.undone.len() > crate::model::MAX_UNDO {
             // Drop only the oldest applied edit or the farthest future redo.
             if self.undone.is_empty() { self.done.remove(0); } else { self.undone.remove(0); }
@@ -53,7 +59,7 @@ impl PageHistory {
 
 impl Editor {
     /// Both painted admission and the write inspect the same whole edit.
-    pub(crate) fn history_head(&self, undo: bool) -> Result<Option<(usize, &[Change])>, EditError> {
+    pub(crate) fn history_head(&self, undo: bool) -> Result<Option<(usize, &[Change], usize)>, EditError> {
         let page = self.page_id().ok_or(EditError::NoPage)?;
         let stack = if undo { &self.history.done } else { &self.history.undone };
         let Some(i) = stack.iter().rposition(|e| e.pages.contains(&page)) else { return Ok(None) };
@@ -69,6 +75,6 @@ impl Editor {
                 return Err(EditError::HistoryNeedsTargetPage);
             }
         }
-        Ok(Some((i, &head.edit)))
+        Ok(Some((i, &head.edit, head.cap)))
     }
 }

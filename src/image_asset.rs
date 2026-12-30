@@ -50,7 +50,7 @@ impl Picture {
             (rect.w() > 0.0 && rect.h() > 0.0 && view.contains(&rect)).then_some(rect)
         };
         // Panned past the sheet, or its visible sliver cannot hold a nonempty rectangle.
-        place(sheet).or_else(|| place((0., crate::defaults::PAGE_WIDTH_PT as f32)))
+        place(sheet).or_else(|| place((view.x0.min(0.), crate::defaults::PAGE_WIDTH_PT as f32)))
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {

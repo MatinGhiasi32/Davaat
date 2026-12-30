@@ -7,6 +7,7 @@ mod half_ink;
 mod recovery;
 mod straighten;
 mod shapes;
+mod room;
 mod writing;
 mod paste_view;
 use crate::bridge_port::{BridgePort, FrontCustody};
@@ -323,6 +324,8 @@ fn guide_metadata_cannot_retire_a_ready_frame() {
     paint(&mut life, tag, false);
     let exact = query(&life);
     assert!(life.is_current());
+    assert_eq!(life.transport().overview_scope(tag.generation), life.scope());
+    assert!(life.transport().overview_scope(tag.generation + 1).is_none());
     await_result(|| life.transport().page_guides(exact).cloned());
     let stale = Visible { generation: exact.generation + 1, ..exact };
     assert!(life.transport().page_guides(stale).is_none());
@@ -981,7 +984,7 @@ fn pageless_recovery_gesture_through_real_port_restores_ancestors_and_original_f
         assert_eq!(read_ink(&db), ink);
         drop(db);
         let tag = PaintTag { generation: life.desired().unwrap(), raster: 110 + i as u64 };
-        let hit = PaintHit { export: false, tag, index, lost: 0 };
+        let hit = PaintHit { ok: None, restore: None, export: false, tag, index, lost: 0 };
         let restore = || LibraryAction::Restore { id };
         assert!(life.transport().stage_recovery_presentation(tag, proof));
         assert_eq!(life.transport().try_recovery_action(tag, proof, restore()), Err(TryError::Stale));
@@ -1065,6 +1068,7 @@ fn exact_marker_budget_refuses_only_the_extra_lift_and_keeps_history_usable() {
     life.transport().try_page_edit(tag.generation, copy()).unwrap();
     settle_at(&mut life, 15_000);
     assert_eq!(life.transport().take_page_edit_reply(), Some(Err(bridge::Reject::HistoryNotDrawable)));
+    assert_eq!(life.transport().save_warning(), Some("Page edit exceeds drawing limits; nothing changed"));
     let (tag, retained, after) = frame_for(&mut life, 800, 400);
     assert_eq!(retained, seven);
     assert_eq!(after, pixels);
@@ -1080,6 +1084,24 @@ fn exact_marker_budget_refuses_only_the_extra_lift_and_keeps_history_usable() {
     assert!(!life.history(History::Undo));
     paint(&mut life, tag, false);
     life.begin_dispatch(false, false);
+    assert!(!life.history(History::Undo)); // A fresh frame alone cannot dismiss the loss.
+    assert_eq!(life.lost_strokes(), 1);
+    let title = life.title_notice("", "", "", crate::demo_lifecycle::TitleAdvice { escape: true, library_uncertain: false }).0;
+    assert!(title.starts_with("Stroke not saved. Too much ink in this view. Press Esc. Then write in an emptier place.") && !title.contains("OK"));
+    assert!(title.contains("Page edit exceeds drawing limits; nothing changed"));
+    let mut browser = crate::demo_ui::browser::Browser::default();
+    let mut version = life.transport().library_version().unwrap().clone();
+    browser.follow(version.clone(), true);
+    assert!(browser.live_ok_version(&mut life));
+    browser.revision += 1;
+    assert!(!browser.live_ok_version(&mut life));
+    version.scope.activation += 1;
+    browser.follow(version, true);
+    assert!(!browser.live_ok_version(&mut life));
+    crate::demo_ui::paint::tap_ok(&mut life, tag);
+    life.pump_after(After::default());
+    assert!(!life.loss_needs_ack());
+    life.begin_dispatch(false, false);
     assert!(life.history(History::Undo));
     life.pump_after(After::default());
     settle_at(&mut life, 18_000);
@@ -1090,7 +1112,7 @@ fn exact_marker_budget_refuses_only_the_extra_lift_and_keeps_history_usable() {
 
 fn choose_control(life: &mut Life<BridgePort>, tag: PaintTag, tick: u32) -> PaintTag {
     use crate::demo_lifecycle::{PaintHit, Surface};
-    let hit = PaintHit { export: false, tag, index: 0, lost: 0 };
+    let hit = PaintHit { ok: None, restore: None, export: false, tag, index: 0, lost: 0 };
     life.pump_before(Before::default());
     life.packet_on(mouse(Kind::Down, tick, 10.0), Surface::Controls(Some(hit)));
     assert!(life.bound_to_control());
@@ -1301,6 +1323,38 @@ fn seeded_ink(db: &Db, page: i64, id: i64, stroke: Stroke) {
     ]).unwrap();
 }
 
+#[test]
+fn overview_truncated_page_keeps_sheet_buttons_and_shows_only_the_more_notice() {
+    use crate::demo_ui::{browser::Browser, Act, Geometry, Metrics};
+    use nightink::editor::{CloseOutcome, Editor};
+    let temp = Temp::new();
+    let editor = Editor::open(&temp.path(), 0).unwrap();
+    let page = editor.page_id().unwrap();
+    assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+    seeded_ink(&Db::open_existing(&temp.path()).unwrap(), page, 100, Stroke {
+        color: [0; 3], width_pt: 2., highlighter: false,
+        samples: vec![crate::ink::Sample { x: 20., y: 960_000., p: 0.5 }],
+    });
+    let (mut life, owner, _) = open(&temp.path());
+    let tag = frame(&mut life).0;
+    assert!(life.transport().overview_scope(tag.generation).is_none());
+    paint(&mut life, tag, false);
+    let scope = life.transport().overview_scope(tag.generation).unwrap();
+    let map = await_result(|| life.transport().overview(tag.generation)).unwrap();
+    assert!(map.truncated());
+    let mut b = Browser::default();
+    b.overview.open = true;
+    let g = Geometry::new(Metrics::new(96), 720, 640).unwrap();
+    assert!(b.overview.tick(Instant::now(), scope, Some(Ok(map)), life.viewport(), g, g.client().h));
+    let palette = &life.transport().library_version().unwrap().palette;
+    let out = b.scene(g, nightink::export_layout::ExportMode::A4, Some(palette), Default::default(),
+        Default::default(), Default::default(), None, 0, None);
+    assert!(out.cells.iter().any(|c| matches!(c.action, Some(Act::Sheet(0, _)))));
+    assert!(out.cells.iter().any(|c| c.text == "More cannot be shown"));
+    assert!(!out.cells.iter().any(|c| c.text == "Overview cannot be shown"));
+    quit(life, owner);
+}
+
 fn dense_page(path: &Path, count: usize, samples: usize) {
     use crate::ink::Sample;
     use nightink::editor::{CloseOutcome, Editor};
@@ -1384,6 +1438,11 @@ fn two_waiting_lifts_fill_a_dense_view_and_only_the_next_lift_is_refused() {
     assert!(!life.transport().has_unverified_ink());
     let retained = frame(&mut life).1;
     assert_eq!(retained.len(), full);
+    life.begin_dispatch(true, false);
+    life.pump_after(After::default());
+    assert_eq!(life.lost_strokes(), 1);
+    assert_eq!(life.close(), Close::ConfirmCancellation);
+    crate::pump_tests::confirmed_loss_escape(&mut life);
     quit(life, owner);
     let (mut life, owner, _) = open(&t.path());
     assert_eq!(frame(&mut life).1, retained);
@@ -2288,6 +2347,7 @@ fn changing_paper_requires_paint_preserves_ink_and_survives_reopen() {
             }
             Blank => assert_eq!(pixel(12, 33), pixel(12, 12)),
             Ruled => assert_eq!(pixels, ruled),
+            _ => panic!("the compatibility cycle has only three papers"),
         }
     }
     quit(life, owner);
@@ -2409,7 +2469,7 @@ fn eraser_end_and_selected_tip_or_mouse_cut_only_on_uncancelled_lift() {
         send(&mut life, Kind::Up, 42, false);
         assert!(life.pending().is_none() && !life.is_current());
         settle(&mut life);
-        assert_eq!(life.transport().take_page_edit_reply(), Some(Ok(Default::default())));
+        assert_eq!(life.transport().take_page_edit_reply(), Some(Ok(nightink::demo_bridge::PageEditResult { changed: true, ..Default::default() })));
         let (tag, cut, _) = frame(&mut life);
         if whole { assert!(cut.is_empty()); } else { assert_eq!(cut.len(), 2); }
         assert!(erase_pixels(&mut life, &cut) == preview);
@@ -3068,11 +3128,33 @@ fn quick_failed_first_save_retains_both_waiting_lifts_through_refresh_and_retry(
         life.drive();
         life.save_failed().then_some(())
     });
+    assert!(life.transport().failed());
+    let a = life.accepted().next().unwrap();
+    let b = life.pending().unwrap().ticket;
+    let whole = life.snapshot(|_, first, rest| {
+        assert!(first.is_none());
+        assert_eq!(rest.len(), 2);
+        [(*rest[0]).clone(), (*rest[1]).clone()]
+    });
+    let check = |life: &mut Life<BridgePort>| {
+        assert_eq!(life.accepted().collect::<Vec<_>>(), [a]);
+        assert_eq!(life.pending().unwrap().ticket, b);
+        assert_eq!(life.lost_strokes(), 0);
+        life.snapshot(|_, first, rest| {
+            assert!(first.is_none());
+            assert_eq!(rest, [&whole[0], &whole[1]]);
+        });
+    };
+    life.resize_or_presentation_lost(); // terminal, before first explicit withdrawal
+    check(&mut life);
     // The automatic refresh and then Ctrl+S both reach the rejected snapshot path.
     for _ in 0..2 {
         let wanted = query(&life);
         assert!(matches!(life.transport().try_snapshot(wanted, |_, _| ()), Snapshot::Rejected));
         assert!(life.withdraw_failed_snapshot());
+        life.resize_or_presentation_lost();
+        life.invalidate();
+        check(&mut life);
         life.pump_before(Before::default());
         life.pump_after(After { maintenance: true, ..After::default() });
         assert!(!life.is_current() && !life.loss_needs_ack() && life.save_failed());
@@ -3081,10 +3163,20 @@ fn quick_failed_first_save_retains_both_waiting_lifts_through_refresh_and_retry(
     life.pump_before(Before { close: true, ..Before::default() });
     life.pump_after(After { maintenance: true, ..After::default() });
     assert_eq!(life.close(), Close::RetainingEdits);
+    life.resize_or_presentation_lost();
+    life.drive();
+    check(&mut life);
+    assert_eq!(life.close(), Close::RetainingEdits);
     assert!(life.request_handoff());
     let (port, pending, keys, waiting) = life.into_owner(ExitReason::RequestedHandoff).hand_to_owner();
     assert!(pending.is_none() && keys.iter().flatten().count() == 1);
     assert_eq!(waiting.len(), 2);
+    assert_eq!(waiting[0].ticket, b);
+    for (held, expected) in waiting.iter().zip(&whole) {
+        assert_eq!(held.hold, Hold::Retryable);
+        assert_eq!(held.ticket.attempt, 0);
+        assert!(matches!(&held.edit, Edit::Ink(s) if s == expected));
+    }
     let sample = |x, p| Sample { x, y: 22., p };
     for (held, expected) in waiting.iter().zip([vec![sample(30., 0.25)], vec![sample(51., 0.25), sample(58.5, 0.75)]]) {
         assert_eq!(held.ticket.attempt, 0);

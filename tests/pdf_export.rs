@@ -65,7 +65,7 @@ fn check(plan: &ExportPlan, name: &str) -> String {
     }
     assert_eq!(pdf.matches("/Type /Page ").count(), plan.sheets().len());
     assert_eq!(
-        pdf.matches("0.125490196 0.121568627 0.117647059 rg")
+        pdf.matches("0.000000000 0.000000000 0.000000000 rg")
             .count(),
         plan.sheets().len()
     );
@@ -287,7 +287,7 @@ fn each_sheet_uses_its_own_paper_without_changing_the_dark_background() {
     fn fills(sheet: &str) -> Vec<&str> {
         sheet.lines().filter(|l| l.ends_with(" rg")).collect()
     }
-    let page = "0.125490196 0.121568627 0.117647059 rg";
+    let page = "0.000000000 0.000000000 0.000000000 rg";
     let rule = "0.188235294 0.235294118 0.250980392 rg"; // #303C40
     let margin = "0.392156863 0.274509804 0.274509804 rg"; // #644646
     assert_eq!(fills(ruled), [page, rule, margin]);

@@ -42,6 +42,7 @@ mod paste_view;
 /// The IDs and optional reveal are one result, owned by a single matching history reply.
 #[derive(Debug, Default, PartialEq)]
 pub struct PageEditResult {
+    pub changed: bool,
     pub ids: Vec<Id>,
     pub reveal: Option<PasteLanding>,
 }
@@ -158,8 +159,30 @@ pub struct Frame {
     guides: Option<GuideTicket>,
     page_name: String,
     lowest: Option<Arc<Item>>,
+    pub scroll_min: (f64, f64),
+    outside: Option<Arc<Item>>,
 }
 impl Frame {
+    /// Top should find an actual mark, not a potentially empty corner formed by
+    /// two different items. Inspect one bounded stroke only on that command.
+    pub fn first_outside(&self) -> Option<(f32, f32)> {
+        let item = self.outside.as_ref()?;
+        let (x, y) = match &item.body {
+            crate::model::Body::Image { rect, .. } => (rect.x0, rect.y0),
+            crate::model::Body::Ink(s) if s.samples.len() <= MAX_VISIBLE_STROKE_SAMPLES => {
+                let top = self.scroll_min.1 < 0.;
+                let edge = |p: &crate::ink::Sample| (if top { p.y } else { p.x }) - radius(s, p.p);
+                let p = s.samples.iter().min_by(|a, b| edge(a).total_cmp(&edge(b)))?;
+                (p.x, p.y)
+            }
+            _ => return None,
+        };
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+
+    /// Constant-time hint for the picture button, not permission to export.
+    pub fn has_content(&self) -> bool { self.lowest.is_some() }
+
     /// Include off-screen content. Aim at the actual low point even on a wide diagonal.
     pub fn last_writing(&self) -> Option<(f32, f32)> {
         let item = self.lowest.as_ref()?;
@@ -193,6 +216,10 @@ impl Frame {
         self.guides.as_ref()?.ready()
     }
 
+    pub fn overview(&self) -> Option<Result<crate::demo_view::SheetMap, &'static str>> {
+        self.guides.as_ref()?.overview()
+    }
+
     /// Display name on this exact frame; independent of PDF plan readiness.
     pub fn page_name(&self) -> &str { &self.page_name }
 
@@ -200,6 +227,13 @@ impl Frame {
     pub fn pdf_page(&self) -> Result<(String, Arc<crate::export_layout::ExportPlan>), &'static str> {
         let plan = self.guides.as_ref().ok_or("Page not ready for PDF")?.pdf_plan()?;
         Ok((self.page_name.clone(), plan))
+    }
+
+    /// The complete validated input for long PDF, independent of the number of A4 cuts.
+    #[doc(hidden)]
+    pub fn pdf_document(&self) -> Result<(String, crate::export_layout::ExportDocument), &'static str> {
+        let document = self.guides.as_ref().ok_or("Page not ready for PDF")?.pdf_document()?;
+        Ok((self.page_name.clone(), document))
     }
 
     /// A valid whole lift must also fit the next snapshot's pre-intersection index budget.
@@ -346,7 +380,7 @@ fn decode_view(text: &str, page: Id) -> Option<Viewport> {
     let x = fields.next()?.parse().ok()?;
     let y = fields.next()?.parse().ok()?;
     if fields.next().is_some() || !(0.25..=4.0).contains(&zoom)
-        || x > f64::from(MAX_COORD) || y > f64::from(MAX_COORD) { return None; }
+        || !(0.0..=f64::from(MAX_COORD)).contains(&x) || !(0.0..=f64::from(MAX_COORD)).contains(&y) { return None; }
     Viewport::with_offset(zoom, x, y).ok()
 }
 
@@ -506,7 +540,7 @@ struct Request {
     kind: Kind,
     now: i64,
 }
-enum LibraryPayload { FindNames(String, crate::library::NameWindow), Query(LibraryQuery), Action(LibraryAction) }
+enum LibraryPayload { FindNames(crate::library::FindQuery, crate::library::NameWindow), Query(LibraryQuery), Action(LibraryAction) }
 pub use crate::store::pdf::{CollectionPlan, PdfTarget};
 type PdfReply = Result<crate::store::pdf::Snapshot, &'static str>;
 
@@ -676,7 +710,14 @@ impl Bridge {
     /// the text belongs to this payload, not the keys carried by every input request.
     pub fn try_find_names(&mut self, revision: u64, text: &str, window: crate::library::NameWindow, now: i64) -> Result<LibraryKey, TryError> {
         if text.len() > crate::library::MAX_LIBRARY_NAME_BYTES { return Err(TryError::NotReady); }
-        let sent = self.send_library(revision, LibraryIntent::FindNames, LibraryPayload::FindNames(text.to_owned(), window), now)?;
+        self.try_find(revision, crate::library::FindQuery::Names(text.to_owned()), window, now)
+    }
+
+    pub fn try_find(&mut self, revision: u64, query: crate::library::FindQuery, window: crate::library::NameWindow, now: i64) -> Result<LibraryKey, TryError> {
+        if matches!(&query, crate::library::FindQuery::Names(text) if text.len() > crate::library::MAX_LIBRARY_NAME_BYTES) {
+            return Err(TryError::NotReady);
+        }
+        let sent = self.send_library(revision, LibraryIntent::FindNames, LibraryPayload::FindNames(query, window), now)?;
         self.retire_recovery();
         Ok(sent)
     }
@@ -1792,8 +1833,9 @@ fn owner_loop(
                         if let Some((scope, view)) = prefs.view.filter(|(scope, _)| live.same_scope(*scope)) {
                             // A right-side bookmark must not be read as a left origin by older builds.
                             let marker = if live.writing_start().right() { ":r" } else { "" };
+                            // Build 30 rejects a negative v1 bookmark. Never change ink to fit one.
                             live.editor.remember_view(format!("{}:{}:{}:{}{marker}", scope.page,
-                                view.scale(), view.scroll_x_pt(), view.scroll_y_pt()));
+                                view.scale(), view.scroll_x_pt().max(0.), view.scroll_y_pt().max(0.)));
                         }
                         if let Some(whole) = prefs.whole_eraser { live.editor.remember_eraser(whole); }
                     }
@@ -1944,8 +1986,8 @@ impl Live {
             LibraryResult::Rejected(Reject::Stale)
         } else {
             match (key.intent, payload) {
-                (LibraryIntent::FindNames, LibraryPayload::FindNames(text, window)) => {
-                    let result = self.editor.find_names(&text, window);
+                (LibraryIntent::FindNames, LibraryPayload::FindNames(query, window)) => {
+                    let result = self.editor.find(&query, window);
                     if result.as_ref().is_err_and(LibraryError::is_uncertain) {
                         self.library_uncertain = true;
                         LibraryResult::Uncertain
@@ -2208,7 +2250,7 @@ impl Live {
         }).map_err(|e| if e == EditError::InvalidInk { Reject::HistoryNotDrawable } else { Reject::Editor(e) })?;
         self.lease = None;
         self.history = applied.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
-        Ok((applied, PageEditResult { ids, reveal }))
+        Ok((applied, PageEditResult { changed: applied, ids, reveal }))
     }
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         self.begin_history(key, now)?;
@@ -2243,7 +2285,7 @@ impl Live {
                 let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
                 frame.paper.lines = match frame.paper.lines {
                     Lines::Ruled => Lines::Grid,
-                    Lines::Grid => Lines::Blank,
+                    Lines::Grid | Lines::Dotted | Lines::Keywords | Lines::Columns | Lines::Checklist => Lines::Blank,
                     Lines::Blank => Lines::Ruled,
                 };
                 if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
@@ -2267,7 +2309,7 @@ impl Live {
                     EditError::HistoryNeedsTargetPage => Reject::HistoryNeedsTargetPage,
                     other => Reject::Editor(other),
                 })?;
-                if let Some((_, edit)) = head {
+                if let Some((_, edit, _)) = head {
                     if let Some(frame) = history_frame(&self.editor, key, edit).map_err(|_| Reject::HistoryNotDrawable)? {
                         if admit.is_some_and(|check| !check(&frame)) { return Err(Reject::HistoryNotDrawable); }
                     }
@@ -2384,12 +2426,14 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
     let paper = *editor.paper().ok_or(FrameIssue::Scope)?.look();
     let mut frame = query_indexed_frame(page, paper, tag, &ItemDelta::new())?;
     frame.lowest = page.lowest_item().cloned();
+    frame.outside = page.first_outside().cloned();
     Ok(frame)
 }
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut out = Frame { tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(), lowest: None };
+    let mut out = Frame { tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(),
+        lowest: None, scroll_min: page.scroll_min(), outside: None };
     // Overlay only the history entry's touched IDs, not the page. Unchanged items use the
     // original index; additions join its candidate stream according to their stored bounds.
     let base = page.view_candidates(rect).ok_or(FrameIssue::Unlocatable)?
@@ -2476,6 +2520,62 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn dense_pdf_keeps_every_stroke_across_streams_or_refuses_the_whole_notebook() {
+        use crate::export_layout::ExportMode;
+        use crate::export_pdf::tests::streams;
+        use crate::ink::Sample;
+        use crate::store::pdf::Snapshot;
+        let t = Temp::new();
+        let path = t.file();
+        let editor = Editor::open(&path, 0).unwrap();
+        let page = editor.page_id().unwrap();
+        assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+        let db = sqlite::Db::open_existing(&path).unwrap();
+        let book = db.int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+        let snapshot = || Snapshot::open(&path, PdfTarget::Collection(book)).unwrap();
+        db.exec("UPDATE node SET pos=0,style='lines=blank' WHERE kind=3").unwrap();
+        let body = |highlighter| crate::model::encode_ink(&Stroke {
+            samples: (20..52).map(|x| Sample { x: x as f32, y: 50., p: 0.5 }).collect(),
+            width_pt: 2., color: [0,79,139], highlighter,
+        });
+        // Both old ceilings exactly; then 50k strokes visibly overlapping on
+        // one sheet (too dense for a frame), and a last mark on a second page.
+        for (start, n, mode) in [(1, 32_768, ExportMode::A4), (32_769, 50_000, ExportMode::Continuous)] {
+            db.run("WITH RECURSIVE seq(i) AS (SELECT ? UNION ALL SELECT i+1 FROM seq WHERE i<?)
+                INSERT INTO item SELECT 100+i,?,1,i,19,49,52,51,0,NULL,0,? FROM seq",
+                &[(start as i64).into(), (n as i64).into(), page.into(), body(false).as_slice().into()]).unwrap();
+            let extra = mode == ExportMode::Continuous;
+            if extra {
+                db.exec("INSERT INTO node SELECT 99,parent,kind,'Last',1,0,'',0,0,NULL,style FROM node WHERE kind=3").unwrap();
+                db.run("INSERT INTO item VALUES(100,99,1,1,19,49,52,51,0,NULL,0,?)", &[body(true).as_slice().into()]).unwrap();
+            }
+            let plan = snapshot().plan(mode).unwrap().1;
+            assert_eq!(plan.sheets().len(), 1 + usize::from(extra));
+            let pdf = plan.encode_pdf().unwrap();
+            let parts = streams(&pdf); // verifies xref, lengths and compressed bytes
+            let batches = (n as usize).div_ceil(512); // 16,384 points per stream
+            let ids: String = (0..batches).map(|i| format!(" {} 0 R", 5 + i * 2)).collect();
+            assert!(String::from_utf8_lossy(&pdf).contains(&format!("/Contents [{ids} ]")));
+            assert_eq!(parts.len(), batches + usize::from(extra));
+            for (i, bytes) in parts[..batches].iter().enumerate() {
+                let count = (n as usize - i * 512).min(512);
+                let text = std::str::from_utf8(bytes).unwrap();
+                assert!(bytes.len() < 512 * 1024);
+                assert_eq!(text.matches("0.000000000 0.309803922 0.545098039 rg\n").count(), count);
+                assert_eq!(text.matches("\nf\n").count(), count);
+                assert_eq!(text.matches(" c\n").count(), count * 8); // both endpoints
+            }
+            if extra {
+                let last = std::str::from_utf8(&parts[batches]).unwrap();
+                assert!(last.contains("/HL gs\n0.000000000 0.309803922 0.545098039 rg\n"));
+                assert_eq!(last.matches("\nf\n").count(), 1);
+            }
+        }
+        db.exec("UPDATE item SET data=x'00' WHERE page=99").unwrap();
+        assert_eq!(snapshot().plan(ExportMode::A4).err().unwrap(), "Page 2 could not be read or drawn");
     }
 
     #[test]

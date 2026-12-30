@@ -51,7 +51,10 @@ impl Stamp {
                 blend(CHROME, SOFT, 1.4 - near(x).hypot(near(y)))
             }
             Self::Sliders => blend(CHROME, SOFT, 0.8 - sliders()),
-            Self::Line(stroke, bg) => stroke.quick(bg, x, y, s),
+            Self::Line(mut stroke, bg) => {
+                stroke.rim |= stroke.color == bg;
+                stroke.quick(bg, x, y, s)
+            }
             Self::Move(right, ink) => {
                 let p = (if right { -x } else { x }, y);
                 let d = path_distance(p, &[(2., -6.), (2., 1.), (4., 6.), (6., 1.), (6., -6.)])

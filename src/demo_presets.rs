@@ -43,7 +43,7 @@ impl PenPalette {
         true
     }
 
-    /// A missing V4 setting (or any invalid setting) gets the stored defaults and Black.
+    /// A missing V4 setting (or any invalid setting) gets the stored defaults and White.
     pub fn from_setting(text: Option<&str>) -> Self {
         text.and_then(Self::decode).unwrap_or_default()
     }
@@ -105,11 +105,16 @@ mod tests {
     fn marker(width_mm: f32) -> Pen { Pen { kind: PenKind::Highlighter, color: [0, 0x7f, 0xff], width_mm } }
 
     #[test]
-    fn missing_or_invalid_settings_select_black_and_all_stored_defaults() {
+    fn missing_or_invalid_settings_select_white_and_all_stored_defaults() {
         let old = PenPalette::from_setting(None);
         assert_eq!(old.presets(), default_pens());
         assert_eq!(old.selected(), 0);
-        assert_eq!(old.active_pen().color, crate::defaults::PENS[0].color);
+        assert_eq!(old.active_pen().color, [255; 3]);
+        assert!(old.encode().starts_with("v1:0;p:ffffff:3eb33333;"));
+        let explicit = "v1:0;p:000000:3eb33333;p:ffffff:3eb33333";
+        let saved = PenPalette::from_setting(Some(explicit));
+        assert_eq!(saved.active_pen().color, [0; 3]);
+        assert_eq!(saved.encode(), explicit);
         assert_eq!(old.active_pen().kind, PenKind::Pen);
         assert_eq!(PenPalette::from_setting(Some("v2:0;p:000000:3f800000")), old);
         assert_eq!(PenPalette::from_setting(Some("v1:1;h:007fff:3f800000")), old);

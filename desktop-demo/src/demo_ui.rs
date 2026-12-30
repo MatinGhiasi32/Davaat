@@ -1,7 +1,6 @@
 //! DPI metrics and the browser's pure, paged panel layout. Each cell has one physical-pixel
 //! rectangle: the shell paints it and uses that very rectangle for its occurrence hit map.
 
-use crate::defaults::{NARROW_SPACING_PT, RULE_SPACING_PT, WIDE_SPACING_PT};
 use crate::demo_lifecycle::{Eraser, History, Lasso};
 use crate::view_navigation::Jump;
 use crate::demo_view::{ViewSample, MAX_SCALE, MIN_SCALE};
@@ -20,6 +19,7 @@ mod shelf_rows;
 mod row_actions;
 mod subpages;
 mod search;
+pub(crate) mod backups;
 pub(crate) use search::FindEnter;
 mod preset;
 mod export;
@@ -29,6 +29,9 @@ pub(crate) mod pages;
 mod page_paint;
 mod shapes;
 mod shape_picker;
+mod overview;
+mod paper_picker;
+pub(crate) mod study;
 use crate::shape_tool::Shape;
 pub(crate) mod painter;
 use band::Art;
@@ -146,17 +149,21 @@ pub(crate) enum Part { Pages { offset: usize, first: usize }, Shelf(usize), Wind
 #[derive(Clone, PartialEq)]
 pub(crate) enum Act {
     History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
-    OpenExport, CloseExport, DismissReceipt, ExportCurrent(export::Choice),
+    Study(study::Command),
+    Overview, CloseOverview, TurnSheets(usize, u64), Sheet(usize, u64),
+    OpenExport, CloseExport, DismissReceipt, ExportCurrent(export::Choice), SavePicture { chooser: bool, revision: u64 },
     ExportMenu(LibraryRow), ExportRow(export::RowChoice), ExportTool(export::ToolChoice),
     ToggleList, ReturnToPages, Sections(Id), Section(Id, Option<Id>), NewSection(Id),
     Shelf, ShelfBook(LibraryRow), ShelfDots(LibraryRow), ShelfBin, NewBook, NamedPage(Id), Utilities,
-    Find, CloseFind, Found(Id), MoreResults(Id),
+    Find, CloseFind, Found(Id), MoreResults(Id), EarlierResults(Id), AllStars,
+    Star { id: Id, starred: bool },
+    Backup(backups::Command),
     Fold { id: Id, folded: bool, first: usize },
     PagePart(Part), Put(Option<Id>, Placement),
     Books, Up, Trash, Prev, Next, Open(LibraryRow), Pick(LibraryRow), OpenPageMenu(LibraryRow), Page(LibraryAction),
     New, Rename, Delete, Restore(Id), Move, Place(Placement),
     Indent, Outdent, Cancel, Confirm,
-    Shapes, OpenShapes, CloseShapes, PickShape(Shape),
+    Shapes, OpenShapes, CloseShapes, PickShape(Shape), Paper, ClosePaper,
     Eraser, Lasso, CopyInk, CutInk, PasteInk, DeleteInk,
     Pen(usize), EditPen, Preset(preset::Edit), SetPdfMode(ExportMode), ExportPdf(Option<Id>), PanelPage(usize),
 }
@@ -241,14 +248,15 @@ impl Act {
 
     /// A canvas-only action must leave the displayed panel unchanged.
     pub(crate) fn panel_status(&self, current: Status) -> Status {
-        if matches!(self, Self::Jump(_) | Self::OpenExport | Self::CloseExport | Self::ExportPdf(_)
+        if matches!(self, Self::Jump(_) | Self::Overview | Self::CloseOverview | Self::TurnSheets(..) | Self::Sheet(..)
+            | Self::OpenExport | Self::CloseExport | Self::ExportPdf(_) | Self::SavePicture { .. }
             | Self::ExportCurrent(_) | Self::ExportRow(_) | Self::Shapes | Self::OpenShapes
-            | Self::PickShape(_) | Self::CloseShapes | Self::Find | Self::CloseFind
-            | Self::Found(_) | Self::MoreResults(_)) { current } else { Status::default() }
+            | Self::PickShape(_) | Self::CloseShapes | Self::Paper | Self::ClosePaper | Self::Find | Self::CloseFind
+            | Self::Found(_) | Self::MoreResults(_) | Self::EarlierResults(_) | Self::AllStars) { current } else { Status::default() }
     }
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id) }
-pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, preset_id: u64, column: preset::State }
+pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, color: painter::Rgb, preset_id: u64, column: preset::State }
 
 impl Form {
     fn target(&self) -> paint::Target {
@@ -265,7 +273,18 @@ impl Form {
         !matches!(self.kind, FormKind::ReplaceClipped(_)) || !self.text.is_empty()
     }
     pub(crate) fn new(kind: FormKind, text: &str) -> Self {
-        Self { kind, text: text.encode_utf16().take(nightink::library::MAX_LIBRARY_NAME_BYTES).collect(), preset_id: 0, column: Default::default() }
+        Self { kind, color: painter::EDGE, text: text.encode_utf16().take(nightink::library::MAX_LIBRARY_NAME_BYTES).collect(), preset_id: 0, column: Default::default() }
+    }
+    pub(crate) fn edit_name(&mut self, unit: u16, focused: bool) -> bool {
+        if !focused || !matches!(self.kind, FormKind::New(..) | FormKind::TabSection(_)
+            | FormKind::Rename(_) | FormKind::ReplaceClipped(_)) { return false; }
+        if unit == 8 {
+            if self.text.pop().is_some_and(|u| (0xdc00..=0xdfff).contains(&u))
+                && self.text.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) { self.text.pop(); }
+        } else if unit >= 0x20 && unit != 0x7f && self.text.len() < nightink::library::MAX_LIBRARY_NAME_BYTES {
+            self.text.push(unit);
+        } else { return false; }
+        true
     }
     pub(crate) fn confirm(&self) -> Result<LibraryAction, &'static str> {
         if !self.ready() {return Err("Type a replacement name first");}
@@ -301,6 +320,9 @@ enum Intent {
 
 #[derive(PartialEq)]
 pub(crate) struct CellPaint {
+    // Pixels only. Admission still requires the bound target and an exact publication.
+    hide_loss_ok: bool,
+    preview: Option<overview::Patch>,
     intent: Option<Intent>,
     nav: Option<Nav>, art: Option<Art>,
     subtitle: Option<Box<str>>,
@@ -312,7 +334,11 @@ impl CellPaint {
     // Dispatch IDs, preset steps and other command targets are not paint.
     // The painter only inspects the action variant (or its absence).
     fn same_picture(&self, other: &Self) -> bool {
-        self.rect == other.rect && self.role == other.role && self.nav == other.nav && self.art == other.art
+        // A fresh A4 cut can still look like the same blank sheet. Request
+        // a real control repair so its new tap destination gets a receipt.
+        (!matches!(self.action, Some(Act::Sheet(..) | Act::TurnSheets(..))) || self.action == other.action)
+            && self.preview == other.preview && self.rect == other.rect && self.role == other.role && self.nav == other.nav && self.art == other.art
+            && self.hide_loss_ok == other.hide_loss_ok
             && self.selected == other.selected && self.divider_after == other.divider_after
             && self.swatch == other.swatch && self.text == other.text && self.subtitle == other.subtitle && self.section_name == other.section_name
             // The same band pen can select ink or a draft. Rebind its hit on
@@ -350,7 +376,8 @@ impl Chrome {
             let x = x0 + self.geometry.metrics.px(c.left);
             let w = x0 + self.geometry.metrics.px(c.right) - x;
             CellPaint {
-                intent: c.intent, nav: c.nav, art: None, subtitle: None, section_name: None, rect: Box2 { x, y, w, h: height }, text: c.text, action: c.action, swatch: c.swatch,
+                hide_loss_ok: false,
+                preview: None, intent: c.intent, nav: c.nav, art: None, subtitle: None, section_name: None, rect: Box2 { x, y, w, h: height }, text: c.text, action: c.action, swatch: c.swatch,
                 role: c.role, selected: c.selected, divider_after: row.divider && i == 0,
             }
         }));
@@ -400,7 +427,11 @@ impl Row {
 // adjoining Manage target, and colour choices stay together as a grid.
 fn menu_rows(rows: Vec<Row>) -> Vec<Row> {
     let mut menu = Vec::new();
-    for row in rows {
+    for mut row in rows {
+        // Prose gets another 6 DIP inside its label. Match the menu's 18 DIP edge.
+        if row.height == INFO_H {
+            for cell in &mut row.cells { cell.left = 12; }
+        }
         if row.height != BUTTON_H || row.cells.iter().any(|c| c.swatch.is_some()) {
             menu.push(row);
             continue;
@@ -488,7 +519,11 @@ impl Panel<'_> {
             }
             if geometry.strip { return out; }
             let mut rows = if tools { self.tools_rows(compact, listed_section, m.dpi()) }
-                else { self.browser_rows(compact, listed_section, m.dpi()) };
+                else { self.browser_rows(compact, listed_section, m.dpi(), geometry.panel.h < m.px(200)) };
+            if geometry.panel.h >= m.px(316) {
+                // The tall Paper column has both writing-side buttons.
+                rows.retain(|r| !r.cells.iter().any(|c| matches!(c.action, Some(Act::History(History::SwitchStart(_))))));
+            }
             if geometry.overflow_shapes() && self.palette.is_some() && self.position.is_some() {
                 let mut row = Row::new(BUTTON_H);
                 row.put(8, 232, "Shapes", Some(Act::OpenShapes));
@@ -500,7 +535,15 @@ impl Panel<'_> {
         let panel = geometry.panel;
         let top = panel.y + m.px(if panel.h >= m.px(460) { 12 } else { 2 });
         let bottom = panel.y + panel.h;
-        let pitch = |r: &Row| m.px(r.height) + m.px(if !menu { GAP } else if r.divider { 10 } else { 0 });
+        // Manage adds a fourth page action row. Keep its full-height rows
+        // on the same 44-DIP pitch as the buttons, without shrinking a hit.
+        let page_actions = self.selected.is_some_and(|r| r.kind == LibraryKind::Page) && self.form.is_none();
+        let pitch = |r: &Row| m.px(r.height) + m.px(match (menu, r.divider) {
+            (true, true) => 10,
+            (true, false) => 0,
+            (false, false) if page_actions && r.height == 44 => 0,
+            _ => GAP,
+        });
         let paged = body.iter().any(|r| r.break_before) || body.iter().map(pitch).sum::<i32>() > bottom - top;
         let in_header = paged && geometry.band.w >= m.px(840);
         if self.lost == 0 { self.context(&mut out, warning, if in_header { panel.w } else { 0 }, widths); }
@@ -550,14 +593,19 @@ impl Panel<'_> {
         out
     }
 
-    fn browser_rows(&self, compact: bool, listed_section: Option<Id>, dpi: u32) -> Vec<Row> {
+    fn browser_rows(&self, compact: bool, listed_section: Option<Id>, dpi: u32, short: bool) -> Vec<Row> {
         let controls_only = self.palette.is_none();
         let pageless = controls_only && self.unavailable.is_none();
         let collection = self.selected.filter(|row| row.kind == LibraryKind::Notebook);
         let mut rows = Vec::new();
-        if self.position.is_some() && !controls_only && self.moving.is_none() {
+        // With only one row per panel, pair the two navigation commands so
+        // that adding the star never adds a trip through another panel.
+        let back_to_pages = self.position.is_some() && !controls_only && self.moving.is_none();
+        let pair_find = short && back_to_pages && self.selected.is_some_and(|r| r.kind == LibraryKind::Page);
+        if back_to_pages {
             let mut back = Row::new(BUTTON_H);
-            back.put(8, 232, "Back to pages", Some(Act::ReturnToPages));
+            back.put(8, if pair_find { 118 } else { 232 }, "Back to pages", Some(Act::ReturnToPages));
+            if pair_find { back.put(122, 232, "Find by name", Some(Act::Find)); }
             rows.push(back);
         }
         if let Some(p) = self.position.filter(|_| !controls_only && self.moving.is_none()) {
@@ -609,7 +657,10 @@ impl Panel<'_> {
                     }
                     if !controls_only {
                         if self.moving_here {
-                            line.put(156, 232, "Before", self.moving.filter(|_| self.structure_allowed()).map(|_| Act::Place(Placement::Before(row.id))));
+                            let before = self.moving.filter(|&(source, parent)| {
+                                self.structure_allowed() && snapshot.is_move_anchor(source, parent, row.id)
+                            });
+                            line.put(156, 232, "Before", before.map(|_| Act::Place(Placement::Before(row.id))));
                         } else {
                             let picked = self.selected.is_some_and(|s| s.id == row.id);
                             line.put(156, 232, if picked { "Selected" } else { "Manage" }, Some(Act::Pick(row.clone()))).selected = picked;
@@ -630,7 +681,7 @@ impl Panel<'_> {
         // Pick keeps its actions visible with the managed item.
         browse.break_before = self.title.is_empty() && self.position.is_some()
             && self.palette.is_some() && self.moving.is_none() && !self.trash;
-        if !controls_only {
+        if !controls_only && !pair_find {
             let mut find = Row::new(BUTTON_H);
             find.break_before = std::mem::take(&mut browse.break_before);
             find.put(8, 232, "Find by name", self.moving.is_none().then_some(Act::Find));
@@ -644,6 +695,11 @@ impl Panel<'_> {
         bin.put(8, 118, "Recycle bin", Some(Act::Trash));
         if !controls_only { bin.put(122, 232, "Edit preset", Some(Act::EditPen)); }
         rows.push(bin);
+        if self.trash && !controls_only {
+            let mut row = Row::new(BUTTON_H);
+            row.put(8, 232, "Look in a backup", Some(Act::Backup(backups::Command::Open)));
+            rows.push(row);
+        }
         let Some(palette) = self.palette else {
             if let Some(why) = self.unavailable {
                 rows.push(Row::message(why, Role::Warning));
@@ -692,6 +748,12 @@ impl Panel<'_> {
         jumps.put(62, 170, "Last writing", Some(Act::Jump(Jump::Last)));
         jumps.put(174, 232, "100%", Some(Act::Jump(Jump::Normal)));
         rows.push(jumps);
+        // The open page's Tools, not Manage, Move or Recycle bin.
+        if self.position.is_some() && self.selected.is_none() && self.moving.is_none() && !self.trash {
+            let mut overview = Row::new(BUTTON_H);
+            overview.put(8, 232, "Overview", Some(Act::Overview));
+            rows.push(overview);
+        }
         let mut pdf = Row::new(BUTTON_H);
         if self.selected.is_some() && collection.is_none() {
             // The format switch is beside the managed item. Make the separate
@@ -704,29 +766,28 @@ impl Panel<'_> {
             pdf.put(116, 232, label, Some(Act::ExportPdf(None)));
         }
         rows.push(pdf);
+        if self.position.is_some() && self.selected.is_none() && self.moving.is_none() && !self.trash {
+            let mut picture = Row::new(BUTTON_H);
+            picture.put(8, 232, "Save as picture", Some(Act::SavePicture { chooser: false, revision: 0 }));
+            rows.push(picture);
+        }
         if let Some(row) = collection {
             let mut export = Row::new(BUTTON_H);
             export.put(8, 232, "Export PDF", (!self.ink_selected).then_some(Act::ExportPdf(Some(row.id))));
             rows.push(export);
         }
         let mut paper = Row::new(BUTTON_H);
-        paper.put(8, 232, "Paper", Some(Act::History(History::CyclePaper)));
+        paper.put(8, 232, "Paper", Some(Act::Paper));
         rows.push(paper);
+        if self.paper.paper_guides().divider_x_pt.is_some() {
+            let mut test = Row::new(BUTTON_H);
+            test.put(8, 232, "Test yourself", (!self.ink_selected && self.lost == 0).then_some(Act::Study(study::Command::Start)));
+            rows.push(test);
+        }
         let mut start = Row::new(BUTTON_H);
         let label = if self.paper.start.right() { "Writing starts: Right" } else { "Writing starts: Left" };
         start.put(8, 232, label, Some(Act::History(History::SwitchStart(dpi))));
         rows.push(start);
-        if self.paper.lines != Lines::Blank {
-            let name = match self.paper.rule_spacing_pt() {
-                NARROW_SPACING_PT => "Narrow".into(),
-                RULE_SPACING_PT => "Normal".into(),
-                WIDE_SPACING_PT => "Wide".into(),
-                pt => format!("{pt:.2} pt"),
-            };
-            let mut spacing = Row::new(BUTTON_H);
-            spacing.put(8, 232, format!("Spacing: {name}"), Some(Act::History(History::CycleSpacing)));
-            rows.push(spacing);
-        }
         if compact {
             // No cycling through colours to reach a hidden slot: with a selection
             // each intermediate tap would otherwise commit a recolour.
@@ -744,7 +805,7 @@ impl Panel<'_> {
                     let c = row.put(left, left + 44, format!("{}{}", if pen.kind == PenKind::Highlighter { "H" } else { "" }, i + 1), Some(Act::Pen(i)));
                     if self.ink_selected { c.intent = Some(Intent::Recolour(i, pen.color)); }
                     c.role = Role::Tile;
-                    c.swatch = Some(Swatch::Tile(nightink::ink_display::CURRENT.swatch(pen.kind, pen.color)));
+                    c.swatch = Some(Swatch::Tile(pen.color));
                 }
                 rows.push(row);
             }
@@ -778,10 +839,19 @@ impl Panel<'_> {
             row.put(156, 232, "Delete", allow(Act::Delete).filter(|_| self.structure_allowed()));
             rows.push(row);
             if selected.kind == LibraryKind::Page {
-                let mut row = Row::new(BUTTON_H);
+                // Full-height rows stay paired even in the expanded utility menu.
+                let mut row = Row::new(44);
                 let levels = self.snapshot.map_or((false,false), |s| subpages::levels(s, selected.id));
                 row.put(8, 126, "Make subpage", allow(Act::Indent).filter(|_| levels.0));
-                row.put(130, 232, "Make page", allow(Act::Outdent).filter(|_| levels.1));
+                row.put(130, 232, subpages::outdent_label(selected), allow(Act::Outdent).filter(|_| levels.1));
+                rows.push(row);
+                let mut row = Row::new(44);
+                // Only the active page can be duplicated; the star is available for any live page.
+                if self.position.is_some() && self.snapshot.is_some_and(|s| s.page == Some(selected.id)) {
+                    row.put(8, 126, "Duplicate", allow(Act::Page(LibraryAction::Duplicate { id: selected.id })));
+                }
+                let label = if selected.starred { "Remove star" } else { "Add star" };
+                row.put(130, 232, label, allow(Act::Star { id: selected.id, starred: !selected.starred }));
                 row.divider = true;
                 rows.push(row);
             }
@@ -789,13 +859,27 @@ impl Panel<'_> {
     }
 
     fn form_rows(form: &Form) -> Vec<Row> {
-        let delete = matches!(form.kind, FormKind::Delete(_));
+        use shelf::Tile;
         let mut rows = vec![];
-        if !delete { rows.push(Row::info("Type a name on the keyboard")); }
-        rows.push(Row::message(String::from_utf16_lossy(&form.text), Role::Name));
+        let text = String::from_utf16_lossy(&form.text);
+        let (label, tile, other) = if matches!(form.kind, FormKind::Delete(_)) {
+            // Keep the target name visible even on the shortest client.
+            let mut name = Row::new(20);
+            name.label(8, 232, text, Role::Name);
+            rows.push(name);
+            let mut note = Row::new(20);
+            note.label(18, 232, "Goes to the recycle bin", Role::Info).nav = Some(Nav::Shelf(Tile::Question));
+            rows.push(note);
+            ("Delete", Tile::Confirm, "Keep")
+        } else {
+            let mut field = Row::new(BUTTON_H);
+            field.label(8, 232, text, Role::Name).nav = Some(Nav::Shelf(Tile::Field(form.color)));
+            rows.push(field);
+            ("Done", Tile::Done(form.color), "Cancel")
+        };
         let mut buttons = Row::new(BUTTON_H);
-        buttons.put(8, 110, if delete { "Delete" } else { "Confirm" }, form.ready().then_some(Act::Confirm));
-        buttons.put(116, 218, if delete { "Keep" } else { "Cancel" }, Some(Act::Cancel));
+        buttons.put(8, 118, label, form.ready().then_some(Act::Confirm)).nav = Some(Nav::Shelf(tile));
+        buttons.put(122, 232, other, Some(Act::Cancel)).nav = Some(Nav::Shelf(Tile::Cancel));
         rows.push(buttons);
         rows
     }
@@ -831,6 +915,7 @@ mod tests {
     pub(super) fn with_level_actions(snapshot: &mut LibrarySnapshot, id: Id) {
         snapshot.page_list = Some(nightink::library::PageList {
             complete: true, offset: 0, focus: None, total: snapshot.rows.len(), any_folded: false, new_subpage: None,
+            move_descendants: Default::default(),
             groups: vec![nightink::library::PageGroup { id, descendants: 0, folded: false, can_indent: true, can_outdent: true }],
         });
     }
@@ -838,7 +923,7 @@ mod tests {
     pub(super) fn fixture() -> LibrarySnapshot {
         let rows = (1..=ROWS as Id).map(|id| LibraryRow {
             id, parent: Some(23), kind: LibraryKind::Page, name: format!("Synthetic page {id}: {}", "long name ".repeat(12)),
-            name_truncated: false, color: [0; 3], level: 0, deleted: None,
+            starred: false, name_truncated: false, color: [0; 3], level: 0, deleted: None,
         }).collect();
         let pen = Pen { kind: PenKind::Highlighter, color: [60, 120, 180], width_mm: 6.0 };
         let pens = PenPalette::new(vec![pen; MAX_PRESETS], MAX_PRESETS - 1).unwrap();
@@ -1293,7 +1378,7 @@ mod tests {
                     p.eraser = Eraser { whole, selected: true };
                     (if whole { "Whole" } else { "Part" }, Act::Eraser)
                 } else {
-                    p.lasso = Lasso { rectangle: whole, selected: true };
+                    p.lasso = Lasso { rectangle: whole, selected: true, room: false };
                     (if whole { "Rectangle" } else { "Free" }, Act::Lasso)
                 };
                 let scene = p.scene(g,0);
@@ -1321,7 +1406,7 @@ mod tests {
             assert_eq!(m.px(Role::Button.size()), ((14 * dpi + 48) / 96) as i32);
             assert_eq!(m.min_client(), (m.px(320), m.px(232)));
             let (all, _) = actions(|i| normal(&snap).scene(geometry, i));
-            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Spacing: Normal", "Export current page"] {
+            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Export current page"] {
                 assert!(all.contains(name), "missing {name} at {dpi} DPI");
             }
             for id in 1..=ROWS {
@@ -1374,7 +1459,7 @@ mod tests {
                 panel.moving_here = true;
                 panel.scene(geometry, i)
             });
-            for id in 1..=ROWS { assert!(moving.contains(&format!("Before {id}"))); }
+            for id in 1..=ROWS { assert_eq!(moving.contains(&format!("Before {id}")), id != 2); }
             assert!(moving.contains("Move here at end") && moving.contains("Cancel move"));
         }
     }
@@ -1639,16 +1724,18 @@ mod tests {
 
     #[test]
     fn spacing_shows_the_current_size_except_on_blank_paper() {
-        let snap = fixture();
-        let geometry = Geometry::new(Metrics::new(192), 2880, 1920).unwrap();
-        for (lines, spacing, label) in [(Lines::Grid, 24., Some("Spacing: Narrow")),
-            (Lines::Ruled, 42., Some("Spacing: Wide")), (Lines::Grid, 14.17, Some("Spacing: 14.17 pt")),
+        let mut b = browser::Browser::default();
+        let palette = fixture().pens;
+        b.route(Act::Paper, false, None);
+        let geometry = b.geometry(Metrics::new(192), 1440, 620, false).unwrap();
+        for (lines, spacing, label) in [(Lines::Grid, 24., Some("Narrow")),
+            (Lines::Ruled, 42., Some("Wide")), (Lines::Dotted, 14.17, Some("14.17")),
             (Lines::Blank, 24., None)] {
-            let mut panel = normal(&snap);
-            panel.paper = Look { lines, spacing, ..Look::default() };
-            let chrome = panel.scene(geometry, 0);
+            let paper = Look { lines, spacing, ..Look::default() };
+            let chrome = b.scene(geometry, Default::default(), Some(&palette), paper,
+                Default::default(), Default::default(), None, 0, None);
             let button = chrome.cells.iter().find(|c| matches!(c.action, Some(Act::History(History::CycleSpacing))));
-            assert_eq!(button.map(|c| c.text.as_str()), label);
+            assert_eq!(button.and_then(|c| c.subtitle.as_deref()), label);
         }
     }
 
@@ -1688,7 +1775,7 @@ mod tests {
                 } else if matches!(form.kind, FormKind::Delete(_)) {
                     assert_eq!(controls, ["Delete".to_owned(), "Keep".to_owned()].into());
                 } else {
-                    assert_eq!(controls, ["Cancel".to_owned(), "Confirm".to_owned()].into());
+                    assert_eq!(controls, ["Cancel".to_owned(), "Done".to_owned()].into());
                 }
             }
             let (recovery, _) = actions(|i| {
@@ -1754,7 +1841,7 @@ mod tests {
         let preview = panel.scene(geometry, 0);
         assert!(preview.cells.iter().any(|c| c.selected && c.role == Role::Pen && c.action == Some(Act::EditPen)));
         assert!(preview.cells.iter().any(|c| c.selected && c.text == "Marker"));
-        assert!(preview.cells.iter().any(|c| matches!(c.nav, Some(Nav::Preset(preset::Face::Sample(ink))) if ink.color == [53,71,128])));
+        assert!(preview.cells.iter().any(|c| matches!(c.nav, Some(Nav::Preset(preset::Face::Sample(ink))) if ink.color == [35,54,112])));
         let Some(LibraryAction::SetPens { pens }) = tap(&mut form, "Done") else { panic!() };
         let setting = pens.encode();
         assert!(setting.starts_with("v1:"));

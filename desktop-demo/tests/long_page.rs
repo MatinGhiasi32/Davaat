@@ -309,3 +309,50 @@ fn measure_long_pages() {
         exercise(layout, count, 11);
     }
 }
+
+#[test]
+#[ignore = "manual release PDF memory check on 50,000 synthetic handwriting strokes"]
+fn export_long_and_dense_handwriting() {
+    use nightink::export_layout::ExportMode;
+    use nightink::export_pdf::encode_pdf;
+
+    for layout in [Layout::Long, Layout::Dense] {
+        let dir = std::env::temp_dir().join(format!("nightink-pdf-{layout:?}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let temp = Temp(dir);
+        let path = temp.0.join("synthetic.db");
+        seed(&path, layout, 50_000);
+        let book = Db::open_existing(&path).unwrap().int("SELECT id FROM node WHERE kind=1", &[]).unwrap().unwrap();
+        let (mut bridge, owner) = launch(path, 1).unwrap();
+        assert!(matches!(next(&mut bridge), Update::Open(Ok(_))));
+        query(&mut bridge, 2., 0.);
+        let tag = bridge.frame().unwrap().tag;
+        bridge.mark_presented(tag).unwrap();
+        let start = Instant::now();
+        let page = loop {
+            match bridge.frame().unwrap().pdf_page() {
+                Ok((_, plan)) => break plan,
+                Err("Preparing page; try Export PDF again") if start.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert!(page.sheets().len() > 1);
+        let pdf = match layout {
+            Layout::Long => encode_pdf(&page).unwrap(),
+            Layout::Dense => {
+                let (_, plan) = bridge.try_pdf_collection(tag, book, 2).unwrap()
+                    .plan_for(ExportMode::Continuous).unwrap();
+                assert_eq!(plan.sheets().len(), 1);
+                plan.encode_pdf().unwrap()
+            }
+        };
+        assert!(pdf.starts_with(b"%PDF-1.") && pdf.ends_with(b"%%EOF\n"));
+        assert!(pdf.capacity() <= 448 * 1024 * 1024);
+        eprintln!("{layout:?}: {} bytes, {} capacity in {:?}", pdf.len(), pdf.capacity(), start.elapsed());
+        bridge.try_close(3).unwrap();
+        assert!(matches!(next(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, .. } if recovery.clean()));
+    }
+}

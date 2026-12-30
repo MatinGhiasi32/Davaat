@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 pub(crate) type Rgb = [u8; 3];
 pub(super) const CHROME: Rgb = [17, 16, 16];
-pub(super) const TEXT: Rgb = [244, 241, 237];
+pub(crate) const TEXT: Rgb = [244, 241, 237];
 pub(super) const SOFT: Rgb = [184, 178, 171];
 pub(super) const OFF: Rgb = [106, 101, 96];
 pub(super) const RAISED: Rgb = [41, 39, 38];
@@ -135,8 +135,14 @@ impl Chrome {
                     captions,
                 };
                 out.patch(r, cache.get(pic)?)?;
-                if matches!(art, Art::ShapeTile(_) | Art::Write(..)) {
+                if matches!(art, Art::PaperField) {
+                    out.label(r, &cell.text, if disabled { OFF } else { TEXT }, 14,
+                        if cell.selected { 600 } else { 400 }, Align::Center)?;
+                } else if matches!(art, Art::ShapeTile(_) | Art::Write(..) | Art::PaperTile(..) | Art::PaperSpacing) {
                     let y = if r.h >= m.px(64) { m.px(40) } else { r.h - m.px(21) };
+                    if let (Art::PaperSpacing, Some(value)) = (art, &cell.subtitle) {
+                        out.label(Box2 { h: y, ..r }, value, if disabled { OFF } else { TEXT }, 12, 400, Align::Center)?;
+                    }
                     let label = Box2 { y: r.y + y, h: m.px(18), ..r };
                     out.label(label, &cell.text, if disabled { OFF } else { TEXT }, 12,
                         if cell.selected { 600 } else { 400 }, Align::Center)?;
@@ -157,14 +163,14 @@ impl Chrome {
                 if cell.role == Role::Name && cell.selected && !disabled {
                     out.fill(Box2 { x: g.panel.x, w: g.panel.w, ..r }, PAGE)?;
                 }
-                draw_cell(out, m, cell, disabled)?;
+                draw_cell(out, cache, m, cell, disabled)?;
             }
         }
         Ok(())
     }
 }
 
-fn draw_cell(out: &mut impl Surface, m: Metrics, cell: &CellPaint, disabled: bool) -> Result<(), ()> {
+fn draw_cell(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &CellPaint, disabled: bool) -> Result<(), ()> {
     let r = cell.rect;
     let selected = cell.selected && !disabled;
     let name = matches!(cell.role, Role::Name | Role::DisabledName);
@@ -195,10 +201,11 @@ fn draw_cell(out: &mut impl Surface, m: Metrics, cell: &CellPaint, disabled: boo
         let half = m.px(3 + 4 * cell.text.chars().count() as i32).min(r.w / 2 - m.px(2));
         bounds = r.inset(r.w / 2 - half, m.px(9));
         out.fill(bounds, CHROME)?;
+    } else if !disabled && matches!(cell.role, Role::Page | Role::Button) {
+        let fill = if selected { PRESS } else { RAISED };
+        super::page_paint::Drawing { out, cache, m }.rounded(r.inset(m.px(1), 0), 8, fill, CHROME, false)?;
     } else if selected && !name {
         out.fill(r, PRESS)?;
-    } else if !disabled && matches!(cell.role, Role::Page | Role::Button) {
-        out.fill(r.inset(m.px(1), 0), RAISED)?;
     }
     if cell.text.is_empty() {
         return Ok(());
@@ -214,7 +221,8 @@ fn draw_cell(out: &mut impl Surface, m: Metrics, cell: &CellPaint, disabled: boo
     } else {
         TEXT
     };
-    let weight = if selected || matches!(cell.role, Role::Page) { 600 } else { 400 };
+    let weight = if selected || matches!(cell.role, Role::Page)
+        || matches!(cell.action, Some(Act::Study(super::study::Command::Done))) { 600 } else { 400 };
     out.label(bounds, &cell.text, color, cell.role.size(), weight, if centered { Align::Center } else { Align::Left })
 }
 
@@ -247,8 +255,9 @@ mod tests {
         for dpi in [96, 144, 192, 288] {
             let m = Metrics::new(dpi);
             for (i, color) in [
-                (0, [237, 235, 233]), (3, [117, 191, 255]), (4, [255, 102, 227]),
-                (7, [231, 18, 37]), (8, PAGE), (9, [255, 244, 33]),
+                (0, [255; 3]), (1, [255, 244, 33]), (2, [62, 120, 248]), (3, [0, 79, 139]),
+                (4, [171, 0, 139]), (5, [254, 34, 196]), (6, [14, 216, 62]),
+                (7, [231, 18, 37]), (8, [0; 3]), (9, [255, 244, 33]),
             ] {
                 let marker = i == 9;
                 let pen = Pen {
@@ -288,8 +297,8 @@ mod tests {
             let mid = m.px(44) / 2;
             let tip = m.px(50);
             let cut = tip - m.px(23);
-            for (stored, color) in [([255; 3], PAGE), ([0; 3], [237, 235, 233])] {
-                let pen = Pen { color: stored, width_mm: 0.35, kind: PenKind::Pen };
+            for color in [[255; 3], [0; 3]] {
+                let pen = Pen { color, width_mm: 0.35, kind: PenKind::Pen };
                 let pic = tool_picture(Tool::Pen(pen), m, 68, false);
                 let data = pic.render().unwrap();
                 let at = |x, y| pixel(&data, pic.w, x, y);
@@ -363,10 +372,13 @@ mod tests {
             let picker = shown(Art::ShapeTile(Rectangle), 40, 44);
             let mut neutral = None;
             for (kind, color, expected) in [
-                (PenKind::Pen, [0, 79, 139], [117, 191, 255]),
-                (PenKind::Highlighter, [0, 79, 139], [18, 53, 79]),
-                (PenKind::Highlighter, [112, 118, 128], [68, 70, 74]), // #707680 at 45% over paper
-                (PenKind::Pen, [255; 3], PAGE),
+                (PenKind::Pen, [0, 79, 139], [0, 79, 139]),
+                (PenKind::Pen, [0, 79, 138], [0, 79, 138]),
+                (PenKind::Pen, [117, 191, 255], [117, 191, 255]),
+                (PenKind::Highlighter, [0, 79, 139], [0, 36, 63]),
+                (PenKind::Highlighter, [112, 118, 128], [50, 53, 58]), // #707680 at 45% over paper
+                (PenKind::Pen, [255; 3], [255; 3]),
+                (PenKind::Pen, PAGE, PAGE),
             ] {
                 let pen = Pen { kind, color, width_mm: 2. };
                 let shape = Tool::Shape(Some(Rectangle), pen.clone());
@@ -383,7 +395,7 @@ mod tests {
                 assert_ne!(write, picker);
                 for pixels in [&write, &slot] {
                     assert!(pixels.contains(&expected));
-                    if color == [255; 3] || color == [112, 118, 128] {
+                    if color == PAGE || color == [112, 118, 128] {
                         assert!(pixels.iter().any(|p| p[0] > 100), "missing cue rim for {color:?} at {dpi}");
                     }
                 }
@@ -412,7 +424,7 @@ mod tests {
             };
             let pixels = cache.get(pic.clone()).unwrap();
             let sample = |y| pixel(pixels, pic.w, pic.w / 2, y);
-            assert_eq!(sample(m.px(28)), if marker { [132, 127, 31] } else { [117, 191, 255] });
+            assert_eq!(sample(m.px(28)), if marker { [115, 110, 15] } else { [0, 79, 139] });
             let span = (m.px(12)..m.px(42)).filter(|&y| sample(y) != RAISED).count() as i32;
             let expected = if marker { m.px(14) } else { m.px(8) };
             assert!((span - expected).abs() <= 2);
@@ -420,6 +432,16 @@ mod tests {
             assert_eq!(cache.get(pic).unwrap().as_ptr(), address);
         }
         assert_eq!(cache.0.len(), 2);
+
+        // A 45% marker can match the slot background exactly. Only its edge should stand out.
+        let pen = Pen { kind: PenKind::Highlighter, color: [91, 87, 84], width_mm: 4. };
+        assert_eq!(crate::demo_ui::preset::sample_ink(&pen), (RAISED, false));
+        let pic = Picture { art: Art::Slot(Tool::Pen(pen)), metrics: m, w: m.px(84), h: m.px(68),
+            selected: false, disabled: false, captions: true };
+        let bytes = cache.get(pic.clone()).unwrap();
+        let center = |y| pixel(bytes, pic.w, pic.w / 2, y);
+        assert_eq!(center(m.px(28)), RAISED);
+        assert!((m.px(16)..m.px(40)).any(|y| center(y) == RIM));
     }
 }
 
@@ -486,4 +508,25 @@ impl super::paint::PanelPaint {
         }
         true
     }
+}
+
+/// The badge belongs to the canvas, not the toolbar or its command map.
+pub(crate) fn room_label(out: &mut impl Surface, cache: &mut Cache, g: super::Geometry, (y, lines): (i32, i32)) -> Result<(), ()> {
+    let n = lines.unsigned_abs();
+    let unit = if n == 1 { "line" } else { "lines" };
+    let text = if lines < 0 { format!("up to {n} {unit} less") } else { format!("{n} {unit}") };
+    let m = g.metrics;
+    // Explicit Show can leave only 80 DIP of canvas in a snapped window.
+    let (text, w) = {
+        let width = out.advance_at(&text, m, 14)? + m.px(20);
+        if width <= g.canvas.w { (text, width) } else {
+            let short = if lines < 0 { format!("≤{n} less") } else { format!("{lines:+}") };
+            let width = out.advance_at(&short, m, 14)? + m.px(20);
+            if width > g.canvas.w { return Ok(()); }
+            (short, width)
+        }
+    };
+    let badge = Box2 { x: g.canvas.x + (g.canvas.w - w) / 2, y: g.canvas.y + y - m.px(12), w, h: m.px(24) };
+    super::page_paint::Drawing { out, cache, m }.rounded(badge, 6, CHROME, crate::demo_bitmap::ROOM_GROUND, false)?;
+    out.label(badge, &text, TEXT, 14, 600, Align::Center)
 }

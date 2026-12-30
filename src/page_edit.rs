@@ -4,8 +4,12 @@ use crate::model::{Body, Edit, Id, Item, Rect, Xform};
 use crate::page::{Gather, Page};
 use std::sync::Arc;
 
+mod room;
+pub use room::Room;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PageEdit {
+    Room(Room),
     Erase { path: Vec<(f32, f32)>, radius_pt: f32, whole: bool },
     Remember { ids: Vec<Id> },
     Cut { ids: Vec<Id> },
@@ -68,14 +72,23 @@ impl PageEdit {
     }
 
     // Unlike successive eraser segments, a selection needs only the original items.
-    pub(crate) fn plan_items(self, page: &Page, clipboard: &[Arc<Item>], mut new_id: impl FnMut() -> Id)
+    pub(crate) fn plan_items(self, page: &Page, clipboard: &[Arc<Item>], new_id: impl FnMut() -> Id)
+        -> Result<(Edit, Vec<Id>, Vec<Arc<Item>>), EditError>
+    {
+        match self {
+            Self::Room(room) => Ok((room.plan(page)?, vec![], vec![])),
+            action => action.plan_selection(page, clipboard, new_id, MAX_ATOMIC_ITEMS),
+        }
+    }
+
+    fn plan_selection(self, page: &Page, clipboard: &[Arc<Item>], mut new_id: impl FnMut() -> Id, limit: usize)
         -> Result<(Edit, Vec<Id>, Vec<Arc<Item>>), EditError>
     {
         let mut copies = Vec::new();
         let mut remembered = Vec::new();
         let mut selected = Vec::new();
         let ids: &[Id] = match &self {
-            Self::Erase { .. } => unreachable!("eraser needs a scratch page"),
+            Self::Erase { .. } | Self::Room(_) => unreachable!("not a selection"),
             Self::Paste { .. } => {
                 if clipboard.is_empty() { return Err(EditError::InvalidInk); }
                 if clipboard.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -85,7 +98,7 @@ impl PageEdit {
             Self::Remember { ids } | Self::Cut { ids } | Self::Delete { ids }
                 | Self::Transform { ids, .. } | Self::Recolor { ids, .. } | Self::Duplicate { ids, .. } => ids,
         };
-        if ids.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
+        if ids.len() > limit { return Err(EditError::QueueFull); }
         selected.try_reserve_exact(ids.len()).map_err(|_| EditError::QueueFull)?;
         for (index, id) in ids.iter().enumerate() {
             let item = page.items.get(id).ok_or(EditError::InvalidInk)?;
@@ -132,7 +145,7 @@ impl PageEdit {
                     copies[index] = out.id;
                     out
                 }
-                Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } => unreachable!(),
+                Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::Room(_) => unreachable!(),
             };
             if after != **item { edit.push(page.change(after.id, Some(Arc::new(after)))); }
         }

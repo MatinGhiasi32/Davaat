@@ -49,28 +49,46 @@ impl Drop for Dialog {
     }
 }
 
-pub(super) fn suggested(title: &str) -> String {
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Format {
+    #[default]
+    Pdf,
+    Png,
+}
+
+impl Format {
+    fn extension(self) -> &'static str { match self { Self::Pdf => "pdf", Self::Png => "png" } }
+}
+
+#[cfg(test)]
+fn suggested(title: &str) -> String { suggest(title, Format::Pdf) }
+
+pub(super) fn suggest(title: &str, format: Format) -> String {
+    let extension = format.extension();
     let clean: String = title
         .chars()
         .take(100)
         .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
         .collect();
     let mut name = clean.trim_matches([' ', '.']);
-    if name.get(name.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".pdf")) {
+    if name.get(name.len().saturating_sub(4)..).is_some_and(|s| s.starts_with('.') && s[1..].eq_ignore_ascii_case(extension)) {
         name = &name[..name.len() - 4];
     }
+    if name.is_empty() {
+        format!("Notes.{extension}")
+    } else if reserved(name) {
+        format!("_{name}.{extension}")
+    } else {
+        format!("{name}.{extension}")
+    }
+}
+
+fn reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ["COM", "LPT"].iter().any(|prefix| {
             stem.strip_prefix(prefix).is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
-        });
-    if name.is_empty() {
-        "Notes.pdf".into()
-    } else if reserved {
-        format!("_{name}.pdf")
-    } else {
-        format!("{name}.pdf")
-    }
+        })
 }
 
 const EXISTS: &str = "File already exists. Choose a different name.";
@@ -93,6 +111,7 @@ impl DirectoryId {
 }
 
 pub(crate) struct Destination {
+    pub(super) format: Format,
     path: PathBuf,
     folder: publish::Folder,
 }
@@ -111,8 +130,10 @@ fn failure(e: io::Error) -> String {
 impl Destination {
     /// Only the launcher has the identities of the two admitted, pinned
     /// directories. A different drive or path spelling is not an exclusion.
-    pub(crate) fn outside_pinned(path: PathBuf, library: &Path, excluded: [DirectoryId; 2]) -> Result<Self, String> {
-        let chosen = Self::outside_library(path, library)?;
+    pub(crate) fn outside_pinned_as(path: PathBuf, library: &Path, excluded: [DirectoryId; 2], format: Format)
+        -> Result<Self, String>
+    {
+        let chosen = Self::outside_library_as(path, library, format)?;
         chosen.folder.exclude(excluded)?;
         Ok(chosen)
     }
@@ -120,13 +141,13 @@ impl Destination {
     /// The launcher refuses unknown files in its private directory or
     /// backups. Resolve the parent (not the leaf) on the dialog lane so
     /// ordinary folder aliases cannot put a PDF or our temp file there.
-    fn outside_library(path: PathBuf, library: &Path) -> Result<Self, String> {
+    fn outside_library_as(path: PathBuf, library: &Path, format: Format) -> Result<Self, String> {
         let parent = path.parent().ok_or("Choose a folder for the PDF.")?;
         #[cfg(windows)]
         publish::check_drive(parent).map_err(|_| LOCAL_FOLDER)?;
         let folder = fs::canonicalize(parent).map_err(|_| LOCAL_FOLDER)?;
         let private = fs::canonicalize(library.parent().ok_or("Choose another folder.")?).map_err(failure)?;
-        let chosen = Self::chosen(folder.join(path.file_name().ok_or("Choose a PDF file.")?))?;
+        let chosen = Self::chosen_as(folder.join(path.file_name().ok_or("Choose a file.")?), format)?;
         chosen.folder.verify(&folder).map_err(failure)?;
         if folder.ancestors().any(|p| p.as_os_str().eq_ignore_ascii_case(private.as_os_str())) {
             return Err("Choose a folder outside the notes library.".into());
@@ -136,16 +157,22 @@ impl Destination {
 
     /// Called off the pump, immediately after Save As returns. Do not silently
     /// append an extension after Windows returned a different name.
-    pub(crate) fn chosen(path: PathBuf) -> Result<Self, String> {
+    fn chosen_as(path: PathBuf, format: Format) -> Result<Self, String> {
         if !path.is_absolute()
-            || !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+            || !path.extension().is_some_and(|s| s.eq_ignore_ascii_case(format.extension()))
+            || format == Format::Png && path.file_name().and_then(|s| s.to_str()).is_none_or(|name| {
+                reserved(name) || name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+            })
             || path.components().any(|c| match c {
                 Component::Normal(s) => s.to_string_lossy().contains(':'),
                 Component::ParentDir => true,
                 _ => false,
             })
         {
-            return Err("Choose a PDF file ending in .pdf.".into());
+            return Err(match format {
+                Format::Pdf => "Choose a PDF file ending in .pdf.",
+                Format::Png => "Choose a PNG file ending in .png.",
+            }.into());
         }
         let folder = publish::Folder::pin(path.parent().ok_or("Choose a folder for the PDF.")?)
             .map_err(|_| LOCAL_FOLDER)?;
@@ -154,7 +181,7 @@ impl Destination {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(failure(e)),
         }
-        Ok(Self { path, folder })
+        Ok(Self { format, path, folder })
     }
     pub(super) fn folder(&self) -> String {
         self.path
@@ -206,6 +233,20 @@ impl Destination {
             return Ok(self.path.file_name().unwrap().to_string_lossy().into_owned());
         }
         Err("Could not create a temporary PDF file.".into())
+    }
+}
+
+// Test-only fixtures. Production can construct a destination only through
+// the shared canonical-parent and excluded-directory identity checks above.
+#[cfg(test)]
+impl Destination {
+    pub(crate) fn chosen(path: PathBuf) -> Result<Self, String> { Self::chosen_as(path, Format::Pdf) }
+    pub(crate) fn png_fixture(path: PathBuf) -> Result<Self, String> { Self::chosen_as(path, Format::Png) }
+    fn outside_library(path: PathBuf, library: &Path) -> Result<Self, String> {
+        Self::outside_library_as(path, library, Format::Pdf)
+    }
+    fn outside_pinned(path: PathBuf, library: &Path, excluded: [DirectoryId; 2]) -> Result<Self, String> {
+        Self::outside_pinned_as(path, library, excluded, Format::Pdf)
     }
 }
 
@@ -295,6 +336,56 @@ mod b28_new_only {
         let meta = fs::symlink_metadata(path).unwrap();
         assert!(meta.is_file() && meta.nlink() == 1);
     }
+    #[test]
+    fn b33_png_preserves_destination_identity_and_never_clobbers() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = root("b33-png-new-only");
+        let notes = dir.join("Notes");
+        let backups = notes.join("backups");
+        let docs = dir.join("Documents");
+        let alias = dir.join("Other spelling");
+        for path in [&notes, &backups, &docs, &alias] { fs::create_dir(path).unwrap(); }
+        let library = notes.join("notes.db");
+        let id = |folder: &Path| {
+            let m = File::open(folder).unwrap().metadata().unwrap();
+            DirectoryId { volume: m.dev(), index: m.ino() }
+        };
+        let excluded = [id(&notes), id(&backups)];
+        let choose = |path| Destination::outside_pinned_as(path, &library, excluded, Format::Png);
+        for private in [&notes, &backups] { assert!(choose(private.join("danger.png")).is_err()); }
+        for ids in [[id(&alias), id(&backups)], [id(&notes), id(&alias)]] {
+            assert!(Destination::outside_pinned_as(alias.join("danger.png"), &library, ids, Format::Png).is_err());
+        }
+        for bad in ["no.pdf", "private.db:stream.png", "fake.png.exe", "unnamed", "NUL.png", "LPT1.export.PNG"] {
+            assert!(choose(docs.join(bad)).is_err());
+        }
+        assert_eq!(suggest("../家/part:1.PNG", Format::Png), "_家_part_1.png");
+        assert_eq!(suggest("CON", Format::Png), "_CON.png");
+        assert_eq!(suggest("...", Format::Png), "Notes.png");
+        let path = docs.join("گزارش.PNG");
+        let stage = choose(path.clone()).unwrap();
+        assert!(stage.write(|f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("synthetic disk full"))
+        }).is_err());
+        contains_only(&docs, &[]);
+        assert_eq!(stage.write(|f| {
+            f.write_all(b"complete")?;
+            f.sync_all()?;
+            fs::write(&path, b"other")
+        }).unwrap_err(), EXISTS);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert!(choose(path.clone()).is_err());
+        contains_only(&docs, &[&path]);
+        contains_only(&notes, &[&backups]);
+        contains_only(&backups, &[]);
+        contains_only(&alias, &[]);
+        fixture_file(&path);
+        drop(stage);
+        fs::remove_file(path).unwrap();
+        for path in [&docs, &backups, &notes, &alias, &dir] { fs::remove_dir(path).unwrap(); }
+    }
+
     #[test]
     fn b28_integrated_alias_to_either_protected_directory_never_stages() {
         use std::os::unix::fs::MetadataExt;

@@ -5,6 +5,8 @@
 //!
 //! What a run that died has left behind is judged by its content, whoever made it. See `finish_others`.
 
+pub mod restore;
+
 use crate::lock::{preserve_set, try_lock, Lock};
 use crate::sqlite::{exact_name, Arg, Db, Error, Result};
 use crate::store::{check_name, check_reads, identity, inspect, owner, real_path, unix_ms, VERSION};

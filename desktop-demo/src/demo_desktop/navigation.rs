@@ -37,7 +37,7 @@ pub(super) fn paint_preview(hdc: HDC, brush: HBRUSH, area: RECT, canvas: Box2, b
         RECT { bottom: top, ..full }, RECT { top: bottom, ..full },
         RECT { top, bottom, right: left, ..full }, RECT { top, bottom, left: right, ..full },
     ] {
-        if edge.right > edge.left && edge.bottom > edge.top { solid(hdc, brush, &edge, PAGE)?; }
+        if edge.right > edge.left && edge.bottom > edge.top { solid(hdc, brush, &edge, bitmap.paper_rgb)?; }
     }
     if area.right <= left || area.bottom <= top || area.left >= right || area.top >= bottom { return Ok(()); }
     let stride = bitmap.stride();
@@ -74,12 +74,12 @@ pub(super) fn pending_downs(hwnd: HWND) -> CopyDowns {
     )
 }
 
-fn down_queued(hwnd: HWND) -> bool {
+pub(super) fn down_queued(hwnd: HWND) -> bool {
     queued(hwnd, WM_POINTERDOWN, WM_POINTERDOWN) || queued(hwnd, WM_LBUTTONDOWN, WM_LBUTTONDOWN)
 }
 
 // Peeking can dispatch sent notifications. Leave them for the normal loss/rebuild path.
-fn interrupted() -> bool {
+pub(super) fn interrupted() -> bool {
     CB.with(|cb| cb.loss.get() || cb.rebuild.get() || cb.close.get() || cb.paint_failed.get()
         || cb.destroyed.get() || cb.touch_losses.get().iter().any(|&id| id != 0))
 }
@@ -92,23 +92,29 @@ impl<P: DesktopPort> Shell<P> {
         { return None; }
         let canvas = frame.canvas;
         let limits = Limits::new(canvas.w, canvas.h, self.normal_scale).with_shelf(canvas.x);
-        Some((canvas, limits.for_start(self.navigation.start)))
+        Some((canvas, limits.with_content(self.life.scroll_min()).for_start(self.navigation.start)))
     }
 
-    pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe) {
+    pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe, crossed: bool) {
         let mut event = demo_input::touch(hwnd, msg, self.normal_scale * 72.0 / 25.4 * 30.0);
         let point = ViewSample { x: event.point.x, y: event.point.y, pressure: 0.5 };
-        let hit = match self.input_surface(hwnd, Some(point), probe, msg, false) {
+        let hit = match self.input_surface(hwnd, Some(point), probe, msg, false, crossed) {
             Surface::Controls(hit) => hit,
             Surface::Canvas => None,
         };
+        // Start is a Study button even on the ordinary Tools/Paper scene.
+        let study_button = matches!(event.phase, TouchPhase::Down) && hit.is_some_and(|h| h.ok.is_none()
+            && (self.browser.studying() || CB.with(|cb| cb.chrome.try_borrow().is_ok_and(|scene|
+                scene.as_ref().and_then(|s| s.cells.get(h.index)).is_some_and(|c| matches!(c.action, Some(Act::Study(_))))))));
         let focused = unsafe { GetFocus() } == hwnd;
         let signal = self.fold_sent_signals(hwnd);
         if signal.lost() || signal.close || signal.touch_losses.contains(&event.id)
             || signal.touch_losses.contains(&u32::MAX)
         { event.phase = TouchPhase::Cancel; }
+        self.navigation.check_ok_touch(&mut event, hit, focused, &self.life);
         let geometry = self.navigation_canvas();
-        let limits = geometry.map(|(_, l)| l).unwrap_or_else(|| Limits::new(1, 1, self.normal_scale));
+        let mut limits = geometry.map(|(_, l)| l).unwrap_or_else(|| Limits::new(1, 1, self.normal_scale));
+        if self.browser.studying() { limits.slop = 8. * self.px_per_dip(); }
         let page = focused && self.life.can_scroll_page() && !self.browser.action_pending
             && (!matches!(event.phase, TouchPhase::Down) || CB.with(|cb| cb.chrome_painted.editor_ready(msg.time, unsafe { GetTickCount64() })))
             && self.browser.form.is_none() && geometry.is_some_and(|(c, _)| c.contains(point.x, point.y));
@@ -117,7 +123,7 @@ impl<P: DesktopPort> Shell<P> {
             event.point.y -= f64::from(canvas.y);
         }
         let bound = self.life.bound();
-        if let Some(hit) = self.navigation.touch(event, self.life.viewport(), limits, page, hit, bound.is_some()) {
+        if let Some(hit) = self.navigation.touch_on(event, self.life.viewport(), limits, page, hit, bound.is_some(), study_button) {
             self.touch_control_id = Some(event.id);
             self.life.stage_touch_control(hit);
         }
@@ -201,7 +207,9 @@ impl<P: DesktopPort> Shell<P> {
                 let rows = guides.map_or_else(GuideRows::default, |g| GuideRows::from_plan(g, target, visible.height));
                 // While a guide plan is outstanding, rebuild its conservative row mask
                 // from this exact candidate set (edge strokes can enter or leave it).
-                if guides.is_some() {
+                if let Some(study) = &self.browser.study {
+                    study.prepare(&mut bitmap, visible.width, visible.height, target, strokes, &rows)
+                } else if guides.is_some() {
                     bitmap.raster_navigation(visible.width, visible.height, old, target, strokes, &rows)
                 } else {
                     bitmap.raster(visible.width, visible.height, target, strokes, None, &rows)

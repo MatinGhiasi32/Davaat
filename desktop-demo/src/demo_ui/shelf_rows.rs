@@ -41,6 +41,10 @@ impl Panel<'_> {
         let m = g.metrics;
         let area = Box2 { x: 0, w: g.canvas.x, ..g.canvas };
         let head = Box2 { h: m.px(60), ..area };
+        if let Some(backups) = &shelf.backups {
+            backups.paint(out, area, false);
+            return;
+        }
         if let Some(search) = &shelf.search {
             search.paint(out, area, false);
             return;
@@ -52,8 +56,15 @@ impl Panel<'_> {
         let moving = shelf.moving.as_ref();
         let kind = moving.map(|r| r.kind);
         let note = moving.filter(|r| r.kind != Page || g.panel.w == 0);
+        let sections = lists.sections.as_ref().filter(|s| s.parent == Some(book));
+        // An unloaded or partial window is not proof of an empty destination.
+        let empty = note.is_some_and(|r| {
+            let list = match r.kind { Notebook => lists.books.as_ref(), Section => sections, Page => return false };
+            list.is_some_and(|l| l.offset == 0 && l.snapshot.next_offset.is_none()
+                && !l.snapshot.truncated && l.snapshot.rows.iter().all(|other| other.id == r.id))
+        });
         if let Some(r) = note {
-            out.note(area, r);
+            out.note(area, r, empty);
         } else {
             let heading = match shelf.creating {
                 Some(Notebook) => "New notebook",
@@ -77,7 +88,6 @@ impl Panel<'_> {
             );
         }
         let Some(books) = &lists.books else { return };
-        let sections = lists.sections.as_ref().filter(|s| s.parent == Some(book));
         let mut entries = vec![];
         let mut focus = 0;
         window(&mut entries, books, Notebook, true);
@@ -129,7 +139,10 @@ impl Panel<'_> {
             .map(|e| match e {
                 Entry::Item(row) if row.kind == Section && Some(row.id) != section && shelf.picked.as_ref() == Some(row) =>
                     m.px(if self.receipt_row == Some(row.id) { 172 } else { 92 }),
-                Entry::Item(row) => extent(m, row.kind, shelf.picked.as_ref() == Some(row), self.form),
+                // At the minimum height fractional DPI can round the two
+                // pagers up. Give up a pixel of trailing padding, not a row.
+                Entry::Item(row) => extent(m, row.kind, shelf.picked.as_ref() == Some(row), self.form)
+                    .min(area.h - 2 * head.h - 2 * m.px(44)),
                 Entry::Add(kind) if shelf.creating == Some(*kind) => m.px(104),
                 Entry::Add(Section) => m.px(56),
                 Entry::Add(Notebook) => m.px(48),
@@ -146,7 +159,7 @@ impl Panel<'_> {
         for i in range.clone() {
             let block = Box2 { h: heights[i], ..row };
             match entries[i] {
-                Entry::Item(r) if kind == Some(r.kind) => out.target(block, Some(r), r.parent, moving.unwrap()),
+                Entry::Item(r) if kind == Some(r.kind) => out.target(block, Some(r), r.parent, r.kind, moving.unwrap().color, empty),
                 Entry::Item(r) => {
                     let open = if r.kind == Notebook { r.id == book } else { Some(r.id) == section };
                     let picked = shelf.picked.as_ref() == Some(r);
@@ -174,7 +187,7 @@ impl Panel<'_> {
                         );
                     }
                     if let Some(form) = form {
-                        out.editor(block, form, r.color);
+                        out.editor(block, form, r.color, None);
                     } else if picked {
                         out.actions(block, r, books, !self.ink_selected, self.pdf_mode, open);
                     }
@@ -182,7 +195,7 @@ impl Panel<'_> {
                 Entry::Add(k) if shelf.creating == Some(k) => {
                     out.row_back(block, Some(color));
                     if let Some(form) = self.form {
-                        out.editor(block, form, color);
+                        out.editor(block, form, color, None);
                     }
                 }
                 Entry::Add(k) => {
@@ -192,7 +205,10 @@ impl Panel<'_> {
                     let area = if section { row } else { block };
                     out.tile(area, label, Tile::Add(section), Some(action), false);
                 }
-                Entry::End(parent) => out.target(block, None, parent, moving.unwrap()),
+                Entry::End(parent) => {
+                    let source = moving.unwrap();
+                    out.target(block, None, parent, source.kind, source.color, empty);
+                }
                 Entry::Window(k, offset, earlier) => {
                     let part = if earlier { "Earlier" } else { "More" };
                     let what = if k == Notebook { "notebooks" } else { "sections" };
@@ -215,12 +231,15 @@ impl Panel<'_> {
     fn recycle(&self, out: &mut Chrome, head: Box2, shelf: &Shelf) {
         let m = out.geometry.metrics;
         out.tile(head, "Recycle bin", Tile::Back, Some(Act::ShelfBin), false);
+        let bottom = out.geometry.client().h - m.px(60);
+        out.tile(Box2 { y: bottom, ..head }, "Look in a backup", Tile::BackupLink,
+            Some(Act::Backup(backups::Command::Open)), false);
         let Some(s) = self.snapshot else { return };
         let mut r = Box2 { y: head.y + head.h, ..head };
         if s.rows.is_empty() {
             out.nav(r.inset(m.px(18), 0), "Recycle bin is empty", Nav::Empty, None, false);
         }
-        let count = ((out.geometry.client().h - r.y) / r.h) as usize;
+        let count = ((bottom - r.y) / r.h) as usize;
         let start = shelf.first.filter(|i| *i < s.rows.len()).unwrap_or(0);
         let earlier = start > 0 || self.prior_items;
         if earlier {

@@ -36,8 +36,10 @@ pub(super) fn reveal(page: &Page, pasted: &[Id], spec: ViewSpec, start: WritingS
         if best.is_none_or(|(old, _)| key < old) { best = Some((key, point)); }
     }
     let (_, (px, py)) = best?;
-    let center = |p: f32, size: f64, end: f64| (f64::from(p) - size / 2.).clamp(0., (end - size).max(0.));
-    let checked = Viewport::with_offset(view.scale(), center(px, w, PAGE_WIDTH_PT), center(py, h, f64::from(MAX_COORD))).ok()?;
+    let (left, top) = page.scroll_min();
+    let center = |p: f32, size: f64, min: f64, end: f64| (f64::from(p) - size / 2.).clamp(min, (end - size).max(0.));
+    let checked = Viewport::with_offset(view.scale(), center(px, w, left, PAGE_WIDTH_PT),
+        center(py, h, top, f64::from(MAX_COORD))).ok()?;
     Some(PasteLanding { submitted: spec, point: (px, py), checked })
 }
 

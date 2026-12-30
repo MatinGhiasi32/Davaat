@@ -1010,6 +1010,7 @@ fn backup_due_uses_the_caller_clock_without_replacing_retention_policy() {
 }
 
 mod library_action {
+    mod shortcuts;
     mod subpages;
     use super::*;
     use nightink::demo_presets::{PenPalette, PEN_PALETTE_KEY};
@@ -2016,4 +2017,54 @@ fn rejected_selection_preview_keeps_the_cut_and_does_not_consume_ids_or_z() {
     assert_eq!(pasted, [proposed.unwrap()]);
     assert_eq!(e.ink().iter().map(|i| (i.id, i.z)).collect::<Vec<_>>(), [(b, 2), (pasted[0], 3)]);
     assert!(close(e, 8).clean());
+}
+
+#[test]
+fn new_papers_undo_without_touching_ink_and_reopen() {
+    use nightink::page::{PaperChoice, Spacing};
+    for kind in [Lines::Dotted, Lines::Keywords, Lines::Columns, Lines::Checklist] {
+        let t = Temp::new();
+        let path = t.path();
+        let mut e = Editor::open(&path, 0).unwrap();
+        let id = stroke(&mut e, 40., 1);
+        let ink = || text(&path, "SELECT hex(data) FROM item");
+        let before = ink();
+        let initial = e.paper().unwrap().encode();
+        let choice = PaperChoice { lines: kind, spacing: Some(Spacing::Wide) };
+        assert!(e.set_paper(choice, 2).unwrap());
+        assert!(!e.set_paper(choice, 3).unwrap());
+        assert!(e.undo(4).unwrap());
+        assert_eq!(e.paper().unwrap().encode(), initial);
+        assert!(e.redo(5).unwrap());
+        assert!(close(e, 6).clean());
+        let e = Editor::open(&path, 7).unwrap();
+        let look = e.paper().unwrap().look();
+        assert_eq!((look.lines, look.spacing), (kind, 42.));
+        assert_eq!(e.ink().iter().map(|i| i.id).collect::<Vec<_>>(), [id]);
+        assert_eq!(ink(), before);
+        assert!(close(e, 8).clean());
+    }
+}
+
+#[test]
+fn new_study_pages_and_subpages_inherit_paper_not_ink() {
+    use nightink::library::LibraryAction;
+    for kind in [Lines::Dotted, Lines::Keywords, Lines::Columns, Lines::Checklist] {
+        let t = Temp::new();
+        let mut editor = Editor::open(&t.path(), 0).unwrap();
+        let parent = editor.page_id().unwrap();
+        let id = stroke(&mut editor, 40., 1);
+        assert!(editor.set_lines(kind, 2).unwrap());
+        assert_eq!(editor.flush(3).waiting_ops, 0);
+        let original = editor.paper().unwrap().encode();
+        for action in [LibraryAction::NewPage, LibraryAction::NewSubpage { parent }] {
+            let new = editor.apply_library_action(action, 4).unwrap().created.unwrap();
+            assert_eq!(editor.page_id(), Some(new));
+            assert_eq!(editor.paper().unwrap().encode(), original);
+            assert!(editor.ink().is_empty());
+            editor.select_page(parent, 5).unwrap();
+            assert_eq!(editor.ink()[0].id, id);
+        }
+        assert!(close(editor, 6).clean());
+    }
 }

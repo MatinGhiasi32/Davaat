@@ -4,7 +4,8 @@
 use super::{browser::Browser, shelf::Tile, *};
 use crate::demo_lifecycle::{PaintHit, PaintTag};
 use nightink::demo_bridge::{LibraryKey, LibraryResult, LibraryScope, LibraryUpdate, LibraryVersion, TryError};
-use nightink::library::{NameResults, NameWindow, MAX_LIBRARY_NAME_BYTES};
+mod shortcuts;
+use nightink::library::{FindQuery, NameResults, NameWindow, MAX_LIBRARY_NAME_BYTES};
 
 pub(crate) struct OpeningMatch {
     hit: nightink::library::NameHit,
@@ -16,6 +17,9 @@ pub(crate) struct OpeningMatch {
 pub(crate) struct Search {
     pub(super) active: Option<Id>,
     text: String,
+    all_stars: bool,
+    visible: Vec<usize>,
+    projected: Option<Geometry>,
     high: Option<u16>,
     window: NameWindow,
     request: Option<LibraryKey>,
@@ -42,6 +46,8 @@ impl Search {
                 self.window = NameWindow::At(id);
             }
         }
+        self.visible.clear();
+        self.projected = None;
         self.request = None;
         self.results = None;
         self.failed = false;
@@ -52,7 +58,7 @@ impl Search {
         let pending = self.high.take();
         if unit == 8 {
             if self.text.pop().is_none() {
-                return false;
+                return self.back_to_shortcuts();
             }
         } else {
             let c = match unit {
@@ -75,6 +81,7 @@ impl Search {
             }
             self.text.push(c);
         }
+        self.all_stars = false;
         self.refresh();
         self.window = NameWindow::First;
         self.reselect = None;
@@ -83,6 +90,13 @@ impl Search {
     }
 
     fn accept(&mut self, results: NameResults) {
+        if let Some(total) = results.starred_total {
+            self.reselect = None;
+            let first_visit = total.min(44);
+            self.mark = if first_visit < results.hits.len() { first_visit } else { 0 };
+            self.results = Some(results);
+            return;
+        }
         self.mark = match self.reselect.take() {
             Some(id) => match results.hits.iter().position(|h| h.row.id == id) {
                 Some(index) => index,
@@ -102,6 +116,13 @@ impl Search {
 
     pub(crate) fn step(&mut self, down: bool) {
         let Some(results) = &self.results else { return };
+        if results.starred_total.is_some() {
+            if let Some(index) = self.visible.iter().position(|&i| i == self.mark) {
+                let next = if down { index + 1 } else { index.saturating_sub(1) };
+                if let Some(&i) = self.visible.get(next) { self.mark = i; }
+            }
+            return;
+        }
         if !down {
             if self.mark > 0 {
                 self.mark -= 1;
@@ -127,6 +148,15 @@ impl Search {
             self.results = None;
             self.mark = 0;
         }
+    }
+
+    fn result_row(&self, out: &mut Chrome, area: Box2, hit: &nightink::library::NameHit, selected: bool, star: bool) {
+        let row = &hit.row;
+        out.tile(area, pages::name(row), Tile::Found(row.kind, row.color, Some(row.id) == self.active, star),
+            Some(Act::Found(row.id)), selected);
+        let cell = out.cells.last_mut().unwrap();
+        cell.subtitle = Some(hit.notebook.as_ref().map_or("Notebook", |(_, n)| n.as_str()).into());
+        cell.section_name = hit.section.as_deref().map(Into::into);
     }
 
     pub(super) fn paint(&self, out: &mut Chrome, area: Box2, compact: bool) {
@@ -167,52 +197,47 @@ impl Search {
                 y += h;
             }
         };
-        if text.trim().is_empty() {
-            return hint(&["Finds notebooks, sections and pages", "by name, not your handwriting."]);
-        }
         if self.failed {
             return hint(&["Search unavailable.", "Edit the name to try again."]);
         }
         let Some(results) = &self.results else { return };
         if results.hits.is_empty() {
+            if self.all_stars { return hint(&["No starred pages."]); }
+            if text.trim().is_empty() { return hint(&["Finds notebooks, sections and pages", "by name, not your handwriting."]); }
             return hint(&["No name contains this.", "Handwriting is not searched."]);
         }
         let room = area.y + area.h - y;
         let h = m.px(height);
-        let fit = (room / h) as usize;
-        if fit == 0 {
-            return;
-        }
-        let show_more = fit >= 3 && (results.more || results.hits.len() > fit);
-        let count = if show_more {
-            ((room - m.px(44)) / h) as usize
-        } else {
-            fit
+        let body = Box2 { y, h: room, ..area };
+        if let Some(total) = results.starred_total { return self.project(out, body, compact, results, total); }
+        let fit = room / h;
+        if fit < 1 { return; }
+        // Lay out at most 64 results. Page one may fit an extra result;
+        // each later page needs room for Earlier and, if necessary, More.
+        // Walk from the start so paging one step back never skips a row.
+        let pager = if fit >= 3 { m.px(44) } else { 0 };
+        let mut start = 0;
+        let (end, earlier, more) = loop {
+            let earlier = pager > 0 && (start > 0 || results.earlier);
+            let available = room - if earlier { pager } else { 0 };
+            let more = pager > 0 && (results.more || results.hits.len() - start > (available / h) as usize);
+            let count = ((available - if more { pager } else { 0 }) / h) as usize;
+            let end = (start + count).min(results.hits.len());
+            if self.mark < end { break (end, earlier, more); }
+            start = end;
         };
-        let start = self.mark / count * count;
-        let end = (start + count).min(results.hits.len());
+        if earlier {
+            out.nav(Box2 { y, h: pager, ..area }, if self.all_stars { "Earlier" } else { "Earlier results" },
+                Nav::Earlier, Some(Act::EarlierResults(results.hits[start].row.id)), false);
+            y += pager;
+        }
         for (i, hit) in results.hits[start..end].iter().enumerate() {
-            let row = &hit.row;
-            out.tile(
-                Box2 { y, h, ..area },
-                pages::name(row),
-                Tile::Found(row.kind, row.color, Some(row.id) == self.active),
-                Some(Act::Found(row.id)),
-                start + i == self.mark,
-            );
-            let cell = out.cells.last_mut().unwrap();
-            cell.subtitle = Some(hit.notebook.as_ref().map_or("Notebook", |(_, n)| n.as_str()).into());
-            cell.section_name = hit.section.as_deref().map(Into::into);
+            self.result_row(out, Box2 { y, h, ..area }, hit, start + i == self.mark, self.all_stars);
             y += h;
         }
-        if show_more && (end < results.hits.len() || results.more) {
-            out.nav(
-                Box2 { y, h: m.px(44), ..area },
-                "More results",
-                Nav::Later,
-                Some(Act::MoreResults(results.hits[end - 1].row.id)),
-                false,
-            );
+        if more {
+            out.nav(Box2 { y, h: pager, ..area }, if self.all_stars { "More" } else { "More results" },
+                Nav::Later, Some(Act::MoreResults(results.hits[end - 1].row.id)), false);
         }
     }
 }
@@ -245,7 +270,7 @@ impl Browser {
     }
 
     pub(crate) fn marked_result(&self, scene: &Chrome, tag: PaintTag, owner: &LibraryVersion) -> Option<FindEnter> {
-        if self.form.is_some() || self.shapes_open || self.export_open
+        if self.form.is_some() || self.chooser_open()
             || self.scope != Some(owner.scope) || self.revision != owner.revision {
             return None;
         }
@@ -256,7 +281,7 @@ impl Browser {
     }
 
     pub(crate) fn open_find(&mut self) {
-        if self.form.is_some()
+        if self.transferring() || self.form.is_some()
             || self.shelf.moving.is_some()
             || self.moving.is_some()
             || self.scope.and_then(|scope| scope.page).is_none()
@@ -264,7 +289,10 @@ impl Browser {
         {
             return;
         }
-        if self.shelf.search.is_some() {
+        if let Some(search) = &mut self.shelf.search {
+            // Ctrl+F again after a wide-window jump starts a fresh overview.
+            // Never replace a typed query or invalidate an in-flight reply.
+            if search.showing_shortcuts() { search.refresh(); }
             return;
         }
         let status = self.query_status;
@@ -287,7 +315,7 @@ impl Browser {
 
     pub(crate) fn send_find(
         &mut self,
-        send: impl FnOnce(u64, &str, NameWindow) -> Result<LibraryKey, TryError>,
+        send: impl FnOnce(u64, FindQuery, NameWindow) -> Result<LibraryKey, TryError>,
     ) -> bool {
         if self.reading_lists() || self.action_pending {
             return false;
@@ -296,10 +324,10 @@ impl Browser {
         if s.failed || s.results.is_some() || s.request.is_some() {
             return false;
         }
-        if s.text.trim().is_empty() {
-            return false;
-        }
-        let Ok(key) = send(self.revision, &s.text, s.window) else {
+        let query = if s.all_stars { FindQuery::Favourites }
+            else if s.text.trim().is_empty() { FindQuery::Shortcuts }
+            else { FindQuery::Names(s.text.clone()) };
+        let Ok(key) = send(self.revision, query, s.window) else {
             return false;
         };
         s.request = Some(key);
@@ -332,7 +360,16 @@ impl Browser {
         let search = self.shelf.search.as_mut()?;
         let results = search.results.as_ref()?;
         let id = match action {
-            Act::MoreResults(last) => {
+            Act::AllStars if results.starred_total.is_some_and(|total| total > 0) => {
+                *search = Search { active: search.active, all_stars: true, ..Search::default() };
+                return None;
+            }
+            Act::EarlierResults(first) if results.starred_total.is_none() => {
+                search.mark = results.hits.iter().position(|h| h.row.id == first)?;
+                search.step(false);
+                return None;
+            }
+            Act::MoreResults(last) if results.starred_total.is_none() => {
                 let end = results.hits.iter().position(|h| h.row.id == last)? + 1;
                 search.more(end);
                 return None;

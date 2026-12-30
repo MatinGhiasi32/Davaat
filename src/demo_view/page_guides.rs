@@ -2,8 +2,12 @@
 //! without another scan; the worker's input contains no draft, database, or window handle.
 
 use super::Viewport;
+mod overview;
+pub use overview::SheetMap;
+#[cfg(test)]
+use crate::export_layout::plan;
 use crate::export_layout::{
-    plan, DocumentBuilder, EndGuide, ExportMode, ExportPlan, MAX_ITEMS,
+    DocumentBuilder, EndGuide, ExportMode, ExportPlan, MAX_ITEMS,
     MAX_SAMPLES_PER_STROKE, MAX_TOTAL_SAMPLES,
 };
 use crate::model::{Id, Item, PageStyle};
@@ -53,6 +57,7 @@ pub(crate) struct GuideTicket(Arc<OnceLock<Result<Planned, &'static str>>>);
 
 #[derive(Debug)]
 struct Planned {
+    truncated: bool,
     guides: PageGuides,
     plan: Arc<ExportPlan>,
 }
@@ -62,12 +67,24 @@ const UNAVAILABLE: &str = "Could not prepare PDF page";
 
 impl GuideTicket {
     pub(crate) fn ready(&self) -> Option<&PageGuides> {
-        Some(&self.0.get()?.as_ref().ok()?.guides)
+        let p = self.0.get()?.as_ref().ok()?;
+        (!p.truncated).then_some(&p.guides)
+    }
+
+    fn planned(&self) -> Result<&Planned, &'static str> {
+        let planned = self.0.get().ok_or("Preparing page; try Export PDF again")?;
+        planned.as_ref().map_err(|why| *why)
+    }
+
+    // Only the A4 cuts can be truncated. Share the immutable input, never a partial plan.
+    pub(crate) fn pdf_document(&self) -> Result<crate::export_layout::ExportDocument, &'static str> {
+        Ok(self.planned()?.plan.document().clone())
     }
 
     pub(crate) fn pdf_plan(&self) -> Result<Arc<ExportPlan>, &'static str> {
-        let planned = self.0.get().ok_or("Preparing page; try Export PDF again")?;
-        planned.as_ref().map(|p| p.plan.clone()).map_err(|why| *why)
+        let p = self.planned()?;
+        if p.truncated { return Err(TOO_LARGE); }
+        Ok(p.plan.clone())
     }
 }
 
@@ -124,8 +141,9 @@ impl Input {
             .push_page(self.id, &self.style, &items, Some(&self.pictures))
             .and_then(DocumentBuilder::finish)
             .map_err(describe)?;
-        let output = plan(&doc, ExportMode::A4).map_err(describe)?;
+        let (output, truncated) = crate::export_layout::plan_checked(&doc, ExportMode::A4, true).map_err(describe)?;
         Ok(Planned {
+            truncated,
             guides: PageGuides::from_plan(&output, self.id).ok_or(UNAVAILABLE)?,
             plan: Arc::new(output),
         })
@@ -371,6 +389,7 @@ mod tests {
         let mut page = Page::new(1);
         let (ticket, request) = planner.prepare(&page, &PageStyle::default());
         assert!(planner.mailbox.is_none() && ticket.ready().is_none());
+        assert!(ticket.pdf_plan().is_err() && ticket.pdf_document().is_err());
         // If a future caller splits owner turns, an intervening item edit still cannot publish
         // geometry from that different page version into the original exact-frame ticket.
         page.load(vec![ink(2, &[820.0, 860.0])]);
@@ -379,6 +398,7 @@ mod tests {
         let fresh = planner.for_page(&page, &PageStyle::default());
         assert!(wait(&fresh).0[0].y_pt < 820.0);
         assert!(ticket.ready().is_none());
+        assert!(ticket.pdf_plan().is_err() && ticket.pdf_document().is_err());
     }
 
     #[test]
@@ -486,6 +506,35 @@ mod tests {
     }
 
     #[test]
+    fn room_and_undo_replace_overview_tickets_and_keep_the_same_cuts_as_pdf() {
+        use crate::page_edit::{PageEdit, Room};
+        let mut planner = GuidePlanner::default();
+        let mut page = Page::new(1);
+        page.loaded = true;
+        page.load(vec![ink(1, &[830.])]);
+        let style = PageStyle::decode("lines=dotted;spacing=24");
+        let first = planner.for_page(&page, &style);
+        assert_eq!(wait(&first).0.len(), 1);
+        let before = first.overview().unwrap().unwrap();
+        let pull = Room::pull(*style.look(), 800., 824., 1.);
+        let (edit, _, _) = PageEdit::Room(pull).plan(&mut page, &[], || unreachable!()).unwrap();
+        let changed = planner.for_page(&page, &style);
+        let ends = wait(&changed);
+        let moved = changed.overview().unwrap().unwrap();
+        assert!(!before.same(&moved));
+        assert_eq!((before.count(), moved.count()), (1, 2));
+        assert_eq!(moved.top(1), Some(ends.0[0].y_pt));
+        assert_eq!(&*ends.0, changed.pdf_plan().unwrap().end_guides());
+        assert_eq!(moved.read(1).unwrap().parts().1.count(), 1);
+        page.apply(&[edit[0].reversed()]);
+        let restored = planner.for_page(&page, &style);
+        assert_eq!(&*wait(&restored).0, &*wait(&first).0);
+        let undone = restored.overview().unwrap().unwrap();
+        assert_eq!(undone.count(), 1);
+        assert!(!undone.same(&moved) && !undone.same(&before));
+    }
+
+    #[test]
     fn one_waiting_job_is_replaced_and_close_discards_it() {
         let mailbox: Mailbox = Arc::default();
         let mut planner = GuidePlanner::default();
@@ -551,6 +600,7 @@ mod tests {
         let ticket = worker.for_page(&page, &style);
         assert!(ticket.ready().is_none() && worker.mailbox.is_none());
         assert!(ticket.pdf_plan().unwrap_err().contains("too large"));
+        assert!(ticket.pdf_document().unwrap_err().contains("too large"));
         assert!(Arc::ptr_eq(&ticket.0, &worker.for_page(&page, &style).0));
         // Len = 0 does not imply a cheap HashMap scan.
         let mut sparse = Page::new(2);
@@ -602,7 +652,9 @@ mod tests {
         page.load(
             (0..MAX_ITEMS)
                 .map(|i| {
-                    let y = 24.0 * i as f32 + 5.0;
+                    // Keep the former 786,432 pt height: twice as many items, not
+                    // twice as many sheets (the independent sheet limit is 1,024).
+                    let y = 12.0 * i as f32 + 5.0;
                     ink((i + 1) as Id, &[y; 8])
                 })
                 .collect(),

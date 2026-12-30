@@ -40,7 +40,7 @@ fn normal_distance(delta: f32, slope: f32) -> f32 {
 }
 
 // Distance inside two edges meeting at a rounded corner.
-fn corner(side: f32, bottom: f32, radius: f32) -> f32 {
+pub(super) fn corner(side: f32, bottom: f32, radius: f32) -> f32 {
     if side >= radius || bottom >= radius {
         side.min(bottom)
     } else {
@@ -100,6 +100,13 @@ fn distance((x, y): Point, (a, b): Point, (c, d): Point) -> f32 {
 }
 pub(super) fn path_distance(p: Point, path: &[Point]) -> f32 {
     path.windows(2).map(|pair| distance(p, pair[0], pair[1])).fold(f32::INFINITY, f32::min)
+}
+
+fn room(x: f32, y: f32) -> f32 {
+    let p = (x.abs(), y.abs());
+    distance(p, (0., 8.), (10., 8.))
+        .min(distance(p, (0., 0.), (0., 4.5)))
+        .min(distance(p, (0., 4.5), (2.8, 1.7)))
 }
 
 fn lasso(x: f32, y: f32, rectangle: bool) -> f32 {
@@ -169,6 +176,7 @@ fn slot_pixel(tool: &Tool, x: f32, y: f32, s: f32, color: Rgb, rim: bool) -> Rgb
             let end = if *whole { 26. - x.abs() } else { (26. - x.abs()).min(x.abs() - 9.) };
             mix(bg, if *whole { OFF } else { SOFT }, (1.2 - (y - 28.).abs()).min(end) * s + 0.5)
         }
+        Tool::Room => mix(bg, TEXT, (0.8 - room(x, y - 27.)) * s + 0.5),
         Tool::Lasso(rect) => mix(bg, SOFT, (0.8 - lasso(x / 0.85, (y - 27.) / 0.85, *rect)) * 0.85 * s + 0.5),
         Tool::Shape(shape, p) => {
             let width = (p.width_mm * 96. / 25.4).clamp(1.2, 4.);
@@ -179,7 +187,7 @@ fn slot_pixel(tool: &Tool, x: f32, y: f32, s: f32, color: Rgb, rim: bool) -> Rgb
         Tool::Pen(p) => {
             let width = (p.width_mm * 96. / 25.4).min(14.);
             let d = width / 2. - path_distance((x, y - 28.), if width > 5. { BOW } else { WAVE });
-            let bg = if rim { mix(bg, RIM, (d + 1.) * s + 0.5) } else { bg };
+            let bg = if rim || color == bg { mix(bg, RIM, (d + 1.) * s + 0.5) } else { bg };
             mix(bg, color, d * s + 0.5)
         }
     }
@@ -216,10 +224,9 @@ impl Picture {
         let marker = (across(13.), across(6.5), up(11.), up(25.));
         let eraser = (across(12.), across(9.), up(10.), up(24.));
         let shoulder = up(34.);
-        // Cache keys and hit intents keep the original pen. Only this picture uses display RGB.
         let write = matches!(&self.art, Art::Write(..));
         let (ink, rim) = match &self.art {
-            Art::Tool(Tool::Pen(p)) => (nightink::ink_display::CURRENT.swatch(p.kind, p.color), false),
+            Art::Tool(Tool::Pen(p)) => (p.color, false),
             Art::Slot(Tool::Pen(p) | Tool::Shape(_, p)) => {
                 let (color, rim) = super::preset::sample_ink(p);
                 // A marker can become dim only after blending. Protect the shape cue, not the pen preview.
@@ -250,6 +257,7 @@ impl Picture {
         };
         let pixel = |x: f32, y: f32| match &self.art {
             Art::Mark(mark) => mark.pixel(x, y, self.w as f32 / s, self.h as f32 / s, s),
+            Art::PaperTile(..) | Art::PaperField | Art::PaperSpacing => self.paper_pixel(x, y, s),
             Art::Command(mark) => {
                 let cy = if self.captions {
                     26.
@@ -258,13 +266,15 @@ impl Picture {
                 } else {
                     32.
                 };
-                if x.abs() > 11. || (y - cy).abs() > 11. {
-                    return CHROME;
-                }
+                let bg = if self.selected && *mark == Icon::Paper {
+                    let d = corner(self.w as f32 / (2. * s) - 2. - x.abs(), 18. - (y - cy).abs(), 8.);
+                    mix(CHROME, PRESS, d * s + 0.5)
+                } else { CHROME };
+                if x.abs() > 11. || (y - cy).abs() > 11. { return bg; }
                 let x = if *mark == Icon::Redo { -x } else { x };
                 let pt = (12. + x * 24. / 22., 12. + (y - cy) * 24. / 22.);
                 let d = icon(*mark).iter().map(|p| path_distance(pt, p)).fold(f32::INFINITY, f32::min);
-                mix(CHROME, if *mark == Icon::Delete { DANGER } else { TEXT }, (0.8 - d * 22. / 24.) * s + 0.5)
+                mix(bg, if *mark == Icon::Delete { DANGER } else { TEXT }, (0.8 - d * 22. / 24.) * s + 0.5)
             }
             Art::ShapeTile(shape) | Art::Write(shape, _) => {
                 let half = self.h as f32 / (2. * s);
@@ -279,7 +289,7 @@ impl Picture {
                 let bg = if rim { mix(bg, RIM, (d + 1.3) * s + 0.5) } else { bg };
                 mix(bg, ink, d * s + 0.5)
             }
-            Art::Tool(tool @ (Tool::Lasso(_) | Tool::Shape(..))) => {
+            Art::Tool(tool @ (Tool::Lasso(_) | Tool::Room | Tool::Shape(..))) => {
                 let cy = if slim { 21. } else { 32. };
                 let d = (x.abs() - self.w as f32 / (2. * s) + 10.)
                     .max(0.)
@@ -289,6 +299,7 @@ impl Picture {
                     return bg;
                 }
                 let d = match tool {
+                    Tool::Room => room(x, y - cy),
                     Tool::Lasso(rect) => lasso(x, y - cy, *rect),
                     Tool::Shape(Some(Shape::Rectangle), _) => rect_edge(x, y - cy, across(10.), up(7.5)),
                     Tool::Shape(shape, _) => shape_mark(*shape, x / k, (y - cy) / k) * k,

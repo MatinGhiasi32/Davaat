@@ -15,7 +15,7 @@ mod selection;
 pub use selection::Selection;
 
 mod page_guides;
-pub use page_guides::PageGuides;
+pub use page_guides::{PageGuides, SheetMap};
 pub(crate) use page_guides::{GuidePlanner, GuideTicket};
 
 pub const MIN_SCALE: f64 = 1.0 / 64.0;
@@ -52,15 +52,19 @@ pub struct Viewport {
 
 impl Viewport {
     pub fn new(scale: f64, scroll_y_pt: f64) -> Result<Self, Error> {
-        Self::with_offset(scale, 0.0, scroll_y_pt)
+        // The original, vertical-only entry point describes ordinary paper.
+        let view = Self::with_offset(scale, 0.0, scroll_y_pt)?;
+        if scroll_y_pt < 0. { return Err(Error::InvalidScroll); }
+        Ok(view)
     }
 
     pub fn with_offset(scale: f64, scroll_x_pt: f64, scroll_y_pt: f64) -> Result<Self, Error> {
         if !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
             return Err(Error::InvalidScale);
         }
-        if !(0.0..=MAX_PAGE_POINT_PT).contains(&scroll_x_pt)
-            || !(0.0..=MAX_PAGE_POINT_PT).contains(&scroll_y_pt) {
+        // Which part of the signed coordinate space is reachable depends on live items.
+        let range = -MAX_PAGE_POINT_PT..=MAX_PAGE_POINT_PT;
+        if !range.contains(&scroll_x_pt) || !range.contains(&scroll_y_pt) {
             return Err(Error::InvalidScroll);
         }
         Ok(Self { scale, scroll_x_pt, scroll_y_pt })
@@ -445,6 +449,24 @@ mod tests {
     }
 
     #[test]
+    fn signed_offsets_round_trip_both_sides_of_the_stored_grid() {
+        for scale in [0.25, 1., 4.] {
+            for x in [-7800., 7800.] {
+                let view = Viewport::with_offset(scale, x - 12.5, -52.25).unwrap();
+                for i in 0..256 {
+                    let p = (x as f32 + i as f32 / 256., -28.);
+                    let (u, v) = view.to_view(p.0, p.1).unwrap();
+                    assert_eq!(view.to_page(u, v), Ok(p));
+                }
+            }
+        }
+        for bad in [f64::NAN, f64::NEG_INFINITY, -MAX_PAGE_POINT_PT - 1., MAX_PAGE_POINT_PT + 1.] {
+            assert_eq!(Viewport::with_offset(1., bad, -1.), Err(Error::InvalidScroll));
+            assert_eq!(Viewport::with_offset(1., -1., bad), Err(Error::InvalidScroll));
+        }
+    }
+
+    #[test]
     fn invalid_scale_scroll_and_transform_overflow_are_explicit() {
         for scale in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, MIN_SCALE / 2.0, MAX_SCALE * 2.0] {
             assert_eq!(Viewport::new(scale, 0.0), Err(Error::InvalidScale));
@@ -483,12 +505,13 @@ mod tests {
     }
 
     #[test]
-    fn tap_is_one_pressure_sample_and_stores_the_raw_black_pen() {
+    fn tap_is_one_pressure_sample_and_stores_the_raw_white_pen() {
         let mut d = demo();
         d.begin(point(0.0, 0.0, 0.5), TIP, 1.0).unwrap();
         let stroke = finished(d.finish(TIP, 1.0).unwrap());
         assert_eq!(stroke.samples, [Sample { x: 0.0, y: 100.0, p: 0.5 }]);
-        assert_eq!(stroke.color, [0; 3]);
+        assert_eq!(stroke.color, [255; 3]);
+        assert_eq!(&crate::model::encode_ink(&stroke)[..5], &[1, 0, 255, 255, 255]);
         assert_eq!(stroke.width_pt, mm_to_pt(PENS[0].width_mm));
         assert!(!stroke.highlighter);
     }

@@ -11,8 +11,9 @@ pub(super) enum Nav {
     Menu,
     Export,
     ExportChoice { chip: Option<Rgb> },
+    SavePicture,
     PdfBadge(crate::pdf_export::Phase),
-    Receipt(crate::pdf_export::Phase),
+    Receipt(crate::pdf_export::Phase, crate::pdf_export::Format),
     Book(Rgb),
     Tab { color: Rgb, left: Rgb, right: Rgb, destination: bool },
     Plus,
@@ -20,12 +21,14 @@ pub(super) enum Nav {
     Up,
     Down,
     Count,
+    SheetCount,
+    Sheet { small: bool, right: bool, paper: Rgb },
     List,
     Message,
     New,
     Subpage,
     Fold { folded: bool, raised: bool },
-    Page { indent: i32, flag: Rgb },
+    Page { indent: i32, flag: Rgb, starred: bool },
     Dots,
     Earlier,
     Later,
@@ -231,7 +234,7 @@ impl Panel<'_> {
                     if let Some(to) = destination {
                         self.page_mode(&mut out, rows, shelf, color, first, Some(to));
                     } else {
-                        out.note(g.panel, source);
+                        out.note(g.panel, source, false);
                     }
                 } else if shelf
                     .picked
@@ -243,7 +246,7 @@ impl Panel<'_> {
                     Self::column(&mut out, position, rows, sections, color, first);
                 }
             } else if let Some(source) = shelf.moving.as_ref().filter(|r| r.kind == LibraryKind::Page) {
-                out.note(g.panel, source);
+                out.note(g.panel, source, false);
             } else if let Some(rows) = sections.filter(|s| s.snapshot.rows.is_empty()) {
                 if rows.offset == 0 {
                     let m = g.metrics;
@@ -407,7 +410,8 @@ impl Panel<'_> {
             || list.snapshot.truncated
             || places.len() < list.snapshot.rows.len();
         if more {
-            out.nav(Box2 { x, w: m.px(44), ..row }, "", Nav::Overflow, Some(Act::Sections(p.notebook.0)), false);
+            let hidden = destination.is_some_and(|id| !places.iter().any(|(_, _, r)| r.id == id));
+            out.nav(Box2 { x, w: m.px(44), ..row }, "", Nav::Overflow, Some(Act::Sections(p.notebook.0)), hidden);
         } else {
             out.nav(Box2 { x, w: m.px(44), ..row }, "", Nav::Plus, Some(Act::NewSection(p.notebook.0)), false);
         }
@@ -513,7 +517,7 @@ impl Panel<'_> {
         let end = stop.min(start + room - usize::from(more));
         for (_, r) in list.indexed().skip(start - base).take(end - start) {
             let open = current && s.page == Some(r.id);
-            let nav = Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color };
+            let nav = Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color, starred: r.starred };
             let action = Act::Page(LibraryAction::SelectPage { id: r.id });
             let w = row.w - m.px(58);
             let name_width = w - if subpages::group(s, r.id).is_some() { m.px(40) } else { 0 };

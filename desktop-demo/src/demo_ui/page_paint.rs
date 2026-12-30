@@ -33,9 +33,13 @@ pub(super) fn colors(item: Rgb) -> (Rgb, Rgb) {
     (open, mix(CHROME, open, 0.54))
 }
 
+pub(super) const STAR_GOLD: Rgb = [0xe0, 0xb3, 0x41];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Glyph {
     Find,
+    Star(bool),
+    Duplicate,
     Up,
     Down,
     Right,
@@ -91,6 +95,18 @@ impl Mark {
                 }
                 let p = (12. + x * 24. / w, 12. + y * 24. / h);
                 let paths: &[&[(f32, f32)]] = match g {
+                    Glyph::Star(filled) => {
+                        const STAR: &[(f32, f32)] = &[
+                            (12.,3.6), (14.6,9.2), (20.7,9.9), (16.2,14.1), (17.4,20.1),
+                            (12.,17.1), (6.6,20.1), (7.8,14.1), (3.3,9.9), (9.4,9.2), (12.,3.6),
+                        ];
+                        // Even/odd crossing. The same rounded edge as other glyphs.
+                        if filled && STAR.windows(2).filter(|edge| {
+                            let [(x, y), (a, b)] = [edge[0], edge[1]];
+                            (y > p.1) != (b > p.1) && p.0 < x + (p.1 - y) * (a - x) / (b - y)
+                        }).count() % 2 == 1 { return ink; }
+                        &[STAR]
+                    }
                     Glyph::Find => {
                         let lens = ((p.0 - 10.5).hypot(p.1 - 10.5) - 6.).abs();
                         let handle = path_distance(p, &[(15., 15.), (20., 20.)]);
@@ -110,6 +126,10 @@ impl Mark {
                         &[(3.6, 13.2), (3.6, 20.4), (20.4, 20.4), (20.4, 13.2)],
                         &[(12., 15.6), (12., 3.)],
                         &[(6.6, 8.4), (12., 3.), (17.4, 8.4)],
+                    ],
+                    Glyph::Duplicate => &[
+                        &[(8., 8.), (19., 8.), (19., 20.), (8., 20.), (8., 8.)],
+                        &[(5., 16.), (5., 4.), (15., 4.)],
                     ],
                     Glyph::Move => &[
                         &[(12., 3.5), (12., 20.5)],
@@ -221,7 +241,11 @@ pub(super) fn draw(
     match *nav {
         Nav::Preset(part) => d.preset(cell, part, disabled)?,
         Nav::Shelf(tile) => d.shelf(g, cell, tile, disabled)?,
-        Nav::Receipt(phase) => d.receipt(cell, phase)?,
+        Nav::Receipt(phase, format) => d.receipt(cell, phase, format)?,
+        Nav::SavePicture => {
+            d.rounded(r, 8, RAISED, CHROME, false)?;
+            d.out.label(r, text, fg, 14, 400, Align::Center)?;
+        }
         Nav::Export | Nav::PdfBadge(_) => {
             let (glyph, fg) = match *nav {
                 Nav::PdfBadge(phase) => (phase.glyph(), if matches!(phase, crate::pdf_export::Phase::Failed { .. }) { WARNING } else { fg }),
@@ -290,7 +314,7 @@ pub(super) fn draw(
             d.icon(if active { Glyph::Up } else { Glyph::Down }, x + r.w - m.px(16), y + m.px(21), 14, soft, bg)?;
             d.out.label(Box2 { x: x + m.px(42), w: r.w - m.px(72), ..r }, text, fg, 15, 600, Align::Left)?;
         }
-        Nav::Tab { color, left, right, destination } => {
+        Nav::Tab { color, left, right, .. } => {
             let (open, quiet) = colors(color);
             let quiet_ink = |c| if disabled { mix(CHROME, c, 0.4) } else { c };
             let top = y + m.px(if active { 3 } else { 7 });
@@ -305,11 +329,6 @@ pub(super) fn draw(
                         Mark::Foot { right, tab: open, neighbor: quiet_ink(neighbor) },
                     )?;
                 }
-            }
-            if destination {
-                // The normal open feet and section line continue to identify
-                // the paper. A short bright underline marks only the drop tab.
-                d.out.fill(Box2 { x: cx - m.px(14), y: bottom - m.px(4), w: m.px(28), h: m.px(2) }, TEXT)?;
             }
             d.out.label(
                 body.inset(m.px(14), 0),
@@ -336,7 +355,9 @@ pub(super) fn draw(
             if cell.action.is_none() { OFF } else { fg },
             CHROME,
         )?,
-        Nav::Count => d.out.label(r, text, soft, 14, 400, Align::Center)?,
+        Nav::Count => d.out.label(r, text, if active {fg} else {soft}, 14, if active {600} else {400}, Align::Center)?,
+        Nav::SheetCount => d.out.label(r, text, soft, 14, 400, Align::Right)?,
+        Nav::Sheet { small, right, paper } => d.sheet(cell, small, right, paper)?,
         Nav::List => {
             if active {
                 d.rounded(Box2 { y: y + m.px(2), h: m.px(33), ..r }, 8, RAISED, CHROME, false)?;
@@ -364,7 +385,7 @@ pub(super) fn draw(
                 d.icon(Glyph::Down, x + m.px(22), cy, 14, ink, bg)?;
             }
         }
-        Nav::Page { indent, flag } => {
+        Nav::Page { indent, flag, starred } => {
             if active {
                 let full = Box2 { w: g.panel.w, ..r };
                 d.out.fill(full, PAGE)?;
@@ -387,7 +408,11 @@ pub(super) fn draw(
                 d.out.fill(Box2 { x: a, y: y + m.px(14), w: stroke, h: m.px(10) }, branch)?;
                 d.out.fill(Box2 { x: a, y: y + m.px(24) - stroke, w: m.px(6), h: stroke }, branch)?;
             }
-            let right = if matches!(cell.action, Some(Act::Put(..))) { 18 } else { 6 };
+            let mut right = if matches!(cell.action, Some(Act::Put(..))) { 18 } else { 6 };
+            if starred {
+                right += 18;
+                d.icon(Glyph::Star(true), x + r.w - m.px(6), cy, 12, STAR_GOLD, if active { PAGE } else { CHROME })?;
+            }
             d.out.label(
                 Box2 { x: x + pad, w: r.w - pad - m.px(right), ..r },
                 text,
@@ -404,7 +429,7 @@ pub(super) fn draw(
             if cell.action.is_some() {
                 d.icon(if earlier { Glyph::Up } else { Glyph::Down }, x + m.px(26), cy, 18, color, CHROME)?;
             }
-            let pad = m.px(if cell.action.is_some() { 44 } else { 18 });
+            let pad = m.px(if x == 0 { 48 } else if cell.action.is_some() { 44 } else { 18 });
             d.out.label(Box2 { x: x + pad, w: r.w - pad - m.px(8), ..r }, text, color, 14, 400, Align::Left)?;
         }
         Nav::Empty => d.out.label(r, text, SOFT, 15, 400, Align::Left)?,
@@ -422,6 +447,12 @@ pub(super) fn draw(
             }
         }
         Nav::Separator => d.icon(Glyph::Right, cx, cy, 14, OFF, CHROME)?,
+    }
+    // The feet and section line still identify the paper. Mark the drop
+    // destination just once, even when it is hidden behind the dots.
+    if matches!(nav, Nav::Tab { destination: true, .. }) || *nav == Nav::Overflow && active {
+        let bottom = g.canvas.y - m.px(3);
+        d.out.fill(Box2 { x: cx - m.px(14), y: bottom - m.px(4), w: m.px(28), h: m.px(2) }, TEXT)?;
     }
     Ok(())
 }
@@ -453,6 +484,8 @@ pub(super) fn loss(out: &mut impl Surface, cache: &mut Cache, g: Geometry, cell:
         d.out.label(Box2 { x: r.x + m.px(48), w: r.w - m.px(138), ..r }, &cell.text, WHITE, 15, 600, Align::Left)?;
         Box2 { x: r.x + r.w - m.px(84), y: cy - m.px(16), w: m.px(72), h: m.px(32) }
     };
+    // Keep the text bounds and reserved button slot stable while the target is unavailable.
+    if cell.hide_loss_ok { return Ok(()); }
     d.rounded(ok, 8, [126, 49, 42], WARN_BG, false)?;
     d.out.label(ok, "OK", WHITE, 14, 600, Align::Center)
 }

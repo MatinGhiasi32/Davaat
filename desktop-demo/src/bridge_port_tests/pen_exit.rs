@@ -46,7 +46,7 @@ fn accept(d: &mut Desk<'_>, scene: &Chrome, tag: PaintTag, requested: Act, key: 
     let hit =
         |down| panel.command_hit(scene, (r.x + r.w / 2).into(), (r.y + r.h / 2).into(), Some(down), || tick.into());
     assert!(hit(tick - 100).is_none());
-    let hit = PaintHit { export: false, tag, index: hit(tick).unwrap(), lost: 0 };
+    let hit = PaintHit { ok: None, restore: None, export: false, tag, index: hit(tick).unwrap(), lost: 0 };
     d.life.pump_before(Before::default());
     d.life.packet_on(mouse(Kind::Down, tick, 10.), Surface::Controls(Some(hit)));
     d.life.pump_after(After::default());
@@ -124,14 +124,27 @@ fn submit(d: &mut Desk<'_>, command: Act, key: bool, full: bool, tick: u32) {
     frame_for(d.life, canvas.w as u32, canvas.h as u32);
 }
 
+// Paper is now a chooser, not an edit in the band. Prime Redo with the same
+// paper change, then exercise the actual painted history command across exit.
+fn prime_redo(life: &mut Life<BridgePort>) {
+    for action in [History::CyclePaper, History::Undo] {
+        let tag = frame(life).0;
+        paint(life, tag, false);
+        assert!(life.history(action));
+        life.drive();
+        settle(life);
+    }
+}
+
 fn dispatch(width: i32, key: bool, full: bool) {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
+    prime_redo(&mut life);
     let mut d = Desk::new(&mut life, width);
     for (tick, dir, expected) in
-        [(500, History::CyclePaper, Grid), (900, History::Undo, Ruled), (1300, History::Redo, Grid)]
+        [(500, History::Redo, Grid), (900, History::Undo, Ruled), (1300, History::Redo, Grid)]
     {
-        submit(&mut d, Act::History(dir), key && dir != History::CyclePaper, full, tick);
+        submit(&mut d, Act::History(dir), key && tick != 500, full, tick);
         assert_eq!(d.life.transport().paper().lines, expected);
     }
     submit(&mut d, Act::PasteInk, key, full, 1700);
@@ -195,19 +208,20 @@ fn dispatch_loss_and_real_resize_still_veto_the_old_offer() {
     for resize in [false, true] {
         let t = Temp::new();
         let (mut life, owner, _) = open(&t.path());
+        prime_redo(&mut life);
         let mut d = Desk::new(&mut life, 800);
         edit(&mut d);
         let scene = d.current_scene();
         let g = scene.geometry;
         let tag = frame_for(d.life, g.canvas.w as u32, g.canvas.h as u32).0;
         paint(d.life, tag, false);
-        let act = accept(&mut d, &scene, tag, Act::History(History::CyclePaper), false, 500);
+        let act = accept(&mut d, &scene, tag, Act::History(History::Redo), false, 500);
         let version = d.life.transport().library_version().unwrap();
         assert!(d.browser.outside_pen(&act, &version.palette, g));
         if resize {
             occupy_mailbox(d.life, tag, g);
         }
-        assert!(d.life.history(History::CyclePaper));
+        assert!(d.life.history(History::Redo));
         d.life.pump_after(After { lost: !resize, ..After::default() });
         if resize {
             assert!(!d.browser.finish_pen_redraw(d.life));
@@ -331,10 +345,7 @@ fn short_wide_header() {
                         before.cells.iter().any(|c| matches!(c.action, Some(Act::History(History::SwitchStart(_))))),
                         page == 2
                     );
-                    assert_eq!(
-                        before.cells.iter().any(|c| c.action == Some(Act::History(History::CycleSpacing))),
-                        page == 2 && lines != Blank
-                    );
+                    assert!(!before.cells.iter().any(|c| c.action == Some(Act::History(History::CycleSpacing))));
                     for (label, x) in [("Saved", 920), ("Back", 1208), (number.as_str(), 1284), ("More", 1356)] {
                         assert!(
                             during.cells.iter().any(|c| c.text == label && c.rect.x == x && c.rect.y == 68),

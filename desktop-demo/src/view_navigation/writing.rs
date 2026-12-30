@@ -46,7 +46,9 @@ impl Navigation {
         if let Some(saved) = self.restore {
             if !start.right() { return limits.restore(saved); }
             let scale = limits.scale(saved.scale() * limits.normal);
-            return limits.for_start(start).bound(scale, saved.scroll_x_pt() - limits.width / scale, saved.scroll_y_pt());
+            // Opening a short right-starting sheet must not pan into any overhang.
+            let x = (saved.scroll_x_pt() - limits.width / scale).max(0.);
+            return limits.for_start(start).bound(scale, x, saved.scroll_y_pt());
         }
         let scale = limits.scale(scale);
         let width = limits.width / scale;
@@ -57,7 +59,7 @@ impl Navigation {
             if limits.shelf != f64::from(self.view_left) && scale == old.scale() {
                 return limits.reframe(old, self.view_left);
             }
-            x = Limits::uncovered(old, self.view_left).scroll_x_pt() + limits.shelf / scale;
+            x = limits.reflow_x(old, self.view_left, scale);
         } else if self.canvas_width > 0. {
             let was = self.canvas_width / old.scale();
             if scale == old.scale() && self.canvas_width + f64::from(self.view_left) == limits.width + limits.shelf
@@ -106,12 +108,28 @@ impl Limits {
         self
     }
 
-    pub(crate) fn page_jump(self, view: Viewport, jump: Jump, last: Option<(f32, f32)>, start: WritingStart) -> Viewport {
-        if jump == Jump::Top {
-            self.bound(view.scale(), origin(start, self.width / view.scale()), 0.)
-        } else {
-            self.jump(view, jump, last)
+    pub(crate) fn sheet_jump(self, view: Viewport, top: f64, left: Option<f64>) -> Viewport {
+        // Keep the horizontal pan unless a signed extension would be offscreen.
+        // 24 DIP = 18 pt at the monitor's normal scale, independent of zoom.
+        let inset = 18. * self.normal / view.scale();
+        let x = view.scroll_x_pt();
+        let x = match left {
+            Some(edge) if (edge < 0. || x < 0.) && !(x..x + self.width / view.scale()).contains(&edge) => edge - inset,
+            _ => x,
+        };
+        self.bound(view.scale(), x, top - inset)
+    }
+
+    pub(crate) fn page_jump(self, view: Viewport, jump: Jump, point: Option<(f32, f32)>, start: WritingStart) -> Viewport {
+        if jump != Jump::Top { return self.jump(view, jump, point); }
+        let top = self.bound(view.scale(), origin(start, self.width / view.scale()), self.min.1);
+        if view == top && self.min != (0., 0.) {
+            if let Some((x, y)) = point {
+                return self.bound(view.scale(), f64::from(x) - self.width * 0.5 / view.scale(),
+                    f64::from(y) - self.height * 0.5 / view.scale());
+            }
         }
+        top
     }
 }
 

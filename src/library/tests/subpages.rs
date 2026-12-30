@@ -155,6 +155,87 @@ fn full_group_refuses_growth_and_still_deletes() {
 }
 
 #[test]
+fn new_subpage_counts_the_whole_group_even_for_a_folded_off_window_parent() {
+    for folded in [false, true] {
+        for parent_index in [63, 64] {
+            let (mut l, _, section) = setup();
+            let ids = pages(&mut l, 128);
+            let (root, child, parent) = (ids[63], ids[64], ids[parent_index]);
+            for id in &ids[64..126] {
+                l.nodes.get_mut(id).unwrap().level = 1;
+            }
+            l.nodes.get_mut(&ids[65]).unwrap().level = 2;
+            let offered = |l: &Library, active, offset| list(l, section, active, offset, None).page_list.unwrap().new_subpage;
+            l.set_fold(root, folded, parent).unwrap();
+            for offset in [0, 64] {
+                assert_eq!(offered(&l, parent, offset), Some(parent));
+            }
+            apply(&mut l, NewSubpage { parent }, parent);
+            l.set_fold(root, folded, parent).unwrap();
+            for active in [root, child] {
+                for offset in [0, 64] {
+                    assert_eq!(offered(&l, active, offset), None);
+                }
+                assert_eq!(l.plan(NewSubpage { parent: active }, Some(active), true).unwrap_err(), LibraryError::GroupFull);
+            }
+            assert_eq!(offered(&l, ids[126], 0), Some(ids[126]));
+            l.plan(NewPage, Some(root), true).unwrap();
+        }
+    }
+}
+
+#[test]
+fn new_subpage_uses_physical_sibling_capacity_not_the_folded_count() {
+    let (mut l, _, section) = setup();
+    let ids = pages(&mut l, 4095);
+    let parent = ids[0];
+    assert_eq!(list(&l, section, parent, 0, None).page_list.unwrap().new_subpage, Some(parent));
+    apply(&mut l, NewSubpage { parent }, parent);
+    l.set_fold(parent, true, parent).unwrap();
+    let info = list(&l, section, parent, 0, None).page_list.unwrap();
+    assert_eq!(info.total, 4095);
+    assert_eq!(info.new_subpage, None);
+    assert_eq!(l.plan(NewSubpage { parent }, Some(parent), true).unwrap_err(), LibraryError::Budget);
+}
+
+#[test]
+fn moving_group_excludes_even_a_pinned_descendant_in_the_next_window() {
+    let (mut l, book, section) = setup();
+    let ids = pages(&mut l, 68);
+    let (root, child, active) = (ids[63], ids[64], ids[65]);
+    l.nodes.get_mut(&child).unwrap().level = 1;
+    l.nodes.get_mut(&active).unwrap().level = 2;
+    let here = Some(section);
+    for folded in [false, true] {
+        l.set_fold(root, folded, active).unwrap();
+        let first = list(&l, section, active, 0, None);
+        assert_eq!(first.rows[63].id, root);
+        assert!(!first.is_move_anchor(root, here, root));
+        assert!(first.is_move_anchor(root, here, ids[62]));
+        let next = list(&l, section, active, first.next_offset.unwrap(), None);
+        assert_eq!(next.rows[0].id, if folded { active } else { child });
+        assert!(next.rows.iter().any(|r| r.id == active));
+        assert!(!next.is_move_anchor(root, here, child));
+        assert!(!next.is_move_anchor(root, here, active));
+        assert!(!next.is_move_anchor(child, here, active));
+        assert!(next.is_move_anchor(root, here, ids[66]));
+    }
+    for placement in [Placement::Before(ids[62]), Placement::End] {
+        l.plan(Move { id: root, parent: here, placement }, Some(active), true).unwrap();
+    }
+    let (other, edit) = l.create(Kind::Section, Some(book), "Other", 1);
+    l.apply(&edit);
+    let (anchor, edit) = l.create(Kind::Page, Some(other), "Target", 0);
+    l.apply(&edit);
+    let target = list(&l, other, active, 0, None);
+    assert!(target.is_move_anchor(root, Some(other), anchor));
+    assert!(!target.is_move_anchor(root, here, anchor));
+    let action = Move { id: root, parent: Some(other), placement: Placement::Before(anchor) };
+    apply(&mut l, action, active);
+    assert_eq!(l.children(Some(other)).iter().map(|n| n.id).collect::<Vec<_>>(), [root, child, active, anchor]);
+}
+
+#[test]
 fn fold_across_windows_resolves_active_page_among_thousands() {
     let (mut l, _, section) = setup();
     let ids = pages(&mut l, 4096);

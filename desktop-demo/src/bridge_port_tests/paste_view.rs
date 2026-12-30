@@ -444,3 +444,172 @@ fn delayed(width: u32, height: u32, normal: f64, action: DuringPaste) {
     assert_eq!(&stored_ink(&t.path(), dst)[usize::from(refuse)..], &[stroke(2461., 1.), stroke(3061., 501.)]);
     quit(life, owner);
 }
+
+#[test]
+fn signed_frame_erase_undo_write_and_build30_bookmark() {
+    let t = Temp::new();
+    let left = stroke(-7800., -28.);
+    let ordinary = stroke(125., 120.);
+    let (page, _) = setup(&t.path(), false, false, &[left.clone(), ordinary.clone()], None);
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(present(&mut life).1, [ordinary.clone()]);
+    assert_eq!(life.scroll_min(), (-7825., -53.));
+    assert_eq!(life.transport().scroll_frame().unwrap().first_outside(), Some((-7800., -28.)));
+    assert!(life.scroll_page(-72.));
+    assert_eq!(life.viewport().scroll_y_pt(), -53.);
+    let view = Viewport::with_offset(1., -7822., -50.).unwrap();
+    assert!(life.set_viewport(view));
+    assert_eq!(present(&mut life).1, [left.clone()]);
+    life.eraser.select();
+    packet(&mut life, Kind::Down, 10, 22.);
+    assert_eq!(life.bound(), Some(Device::Mouse));
+    assert!(!life.scroll_page(72.));
+    assert_eq!(life.viewport(), view);
+    packet(&mut life, Kind::Up, 11, 22.);
+    life.finish_eraser();
+    assert!(present(&mut life).1.is_empty());
+    assert_eq!(life.scroll_min(), (0., 0.));
+    assert!(!life.scroll_page(0.));
+    assert_eq!(life.viewport(), view);
+    assert!(life.history(History::Undo));
+    assert_eq!(present(&mut life).1, [left.clone()]);
+    assert_eq!(life.scroll_min(), (-7825., -53.));
+    life.eraser.selected = false;
+    genuine_lift(&mut life, 20);
+    let written = present(&mut life).1;
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0], left);
+    let sample = written[1].samples[0];
+    assert_eq!((sample.x, sample.y), (-7812., -28.));
+    let scope = life.scope().unwrap();
+    life.transport().remember_on_close(scope, view);
+    quit(life, owner);
+    assert_eq!(stored_ink(&t.path(), page), [left, ordinary, written[1].clone()]);
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(life.transport().library_version().unwrap().resume, Some(Viewport::new(1., 0.).unwrap()));
+    assert!(life.set_viewport(view));
+    assert_eq!(present(&mut life).1, written);
+    quit(life, owner);
+}
+
+#[test]
+fn signed_rtl_lasso_move_copy_paste_picture_and_replay() {
+    let t = Temp::new();
+    let mark = stroke(-7800., -28.);
+    setup(&t.path(), true, false, &[mark.clone()], None);
+    let (mut life, owner, _) = open(&t.path());
+    assert!(life.transport().library_version().unwrap().start.right());
+    assert!(life.set_viewport(Viewport::with_offset(1., -7822., -50.).unwrap()));
+    let (tag, ink) = present(&mut life);
+    assert_eq!(ink, [mark.clone()]);
+    let path = [(-7810., -38.), (-7780., -38.), (-7780., -10.), (-7810., -10.)];
+    let selected = life.transport().lasso(tag.generation, &path).unwrap().unwrap();
+    let by = selected.drag_in(&[(-7800., -28.), (-7808., -32.)], 1., life.scroll_min()).unwrap();
+    assert_eq!(by, Xform::shift(-8., -4.));
+    life.selection = Some(selected);
+    life.selection_action(SelectionAction::Transform(by));
+    assert_eq!(present(&mut life).1, [stroke(-7808., -32.)]);
+    assert_eq!(life.scroll_min(), (-7833., -57.));
+    assert!(life.history(History::Undo));
+    let (tag, ink) = present(&mut life);
+    assert_eq!(ink, [mark.clone()]);
+    life.selection = life.transport().lasso(tag.generation, &path).unwrap();
+    let bounds = life.selection.as_ref().unwrap().bounds;
+    life.selection_action(SelectionAction::Remember(SEQUENCE));
+    present(&mut life);
+    let by = paste(&mut life, bounds);
+    let (x, y) = by.point(-7800., -28.);
+    assert!(x < 0.);
+    assert_eq!(present(&mut life).1, [mark, stroke(x, y)]);
+    let mut dib = [0u8; 44];
+    dib[0] = 40;
+    dib[4] = 1;
+    dib[8] = 1;
+    dib[12] = 1;
+    dib[14] = 32;
+    assert!(life.paste(nightink::image_asset::parse_dib(&dib).unwrap()));
+    present(&mut life);
+    let rect = life.transport().images(false)[0].rect;
+    assert_eq!(rect.center(), (-7222., 350.));
+    quit(life, owner);
+}
+
+#[test]
+fn signed_top_and_duplicate_reach_the_same_saved_ink_with_a_shelf() {
+    use crate::view_navigation::Navigation;
+    for rtl in [false, true] {
+        let t = Temp::new();
+        let mark = stroke(-7800., -4100.);
+        let (source, _) = setup(&t.path(), rtl, false, &[mark.clone()], None);
+        let (mut life, owner, _) = open(&t.path());
+        assert!(present(&mut life).1.is_empty());
+        let start = life.transport().library_version().unwrap().start;
+        let point = life.transport().scroll_frame().unwrap().first_outside();
+        assert_eq!(point, Some((-7800., -4100.)));
+        let limits = Limits::new(WIDTH as i32, HEIGHT as i32, 1.)
+            .with_shelf(280).with_content(life.scroll_min()).for_start(start);
+        let mut nav = Navigation::default();
+        nav.open(start, None);
+        nav.applied(limits, start);
+        let first = limits.page_jump(Viewport::new(2., 0.).unwrap(), Jump::Top, point, start);
+        assert_eq!(first.scroll_y_pt(), -4125.);
+        assert_eq!(first.scroll_x_pt(), if rtl { start.edge() - WIDTH as f64 / 2. } else { 0. });
+        let view = limits.page_jump(first, Jump::Top, point, start);
+        assert_eq!(view.to_view(-7800., -4100.).unwrap(), (50., 50.));
+        assert!(life.set_viewport(view));
+        let (tag, ink) = present(&mut life);
+        assert_eq!(ink, [mark.clone()]);
+        let previous = life.scope().unwrap();
+        let revision = life.transport().library_version().unwrap().revision;
+        life.transport().try_library_action(revision, tag.generation, LibraryAction::Duplicate { id: source }).unwrap();
+        assert!(matches!(owner_list_reply(&mut life).result, bridge::LibraryResult::Action(Ok(_))));
+        let next = life.transport().scope().unwrap();
+        assert_ne!(previous.page, next.page);
+        assert!(life.change_scope(next, view));
+        nav.duplicated(previous, view, 1.);
+        assert_eq!(nav.reflow(limits.with_content(life.scroll_min()), view, 2., start), view);
+        assert_eq!(present(&mut life).1, [mark.clone()]);
+        quit(life, owner);
+        assert_eq!(stored_ink(&t.path(), source), [mark.clone()]);
+        assert_eq!(stored_ink(&t.path(), next.page as Id), [mark]);
+    }
+}
+
+#[test]
+fn paste_after_erasing_last_negative_mark_preserves_cut_until_a_valid_retry() {
+    let t = Temp::new();
+    let marks = [stroke(50., 50.), stroke(650., 550.)];
+    let left = stroke(-7800., -28.);
+    let (src, dst) = setup(&t.path(), false, false, &marks, Some(left.clone()));
+    let (mut life, owner, _) = open(&t.path());
+    let bounds = stage(&mut life, false);
+    turn(&mut life, dst, 1.);
+    let view = Viewport::with_offset(1., -7822., -50.).unwrap();
+    assert!(life.set_viewport(view));
+    assert_eq!(present(&mut life).1, [left]);
+    life.lasso.selected = false;
+    life.eraser.select();
+    packet(&mut life, Kind::Down, 20, 22.);
+    packet(&mut life, Kind::Up, 21, 22.);
+    life.finish_eraser();
+    assert!(present(&mut life).1.is_empty());
+    life.eraser.selected = false;
+    assert_eq!(life.scroll_min(), (0., 0.));
+    assert_eq!(life.viewport(), view);
+    assert!(paste(&mut life, bounds).rect(bounds).x1 < 0.);
+    assert!(life.transport().save_warning().unwrap().contains("nothing changed"));
+    assert_eq!(stored_ink(&t.path(), src), marks);
+    assert_eq!(count(&t.path(), dst), 0);
+    assert!(life.paste_internal(SEQUENCE));
+    assert!(life.set_viewport(Viewport::new(1., 0.).unwrap()));
+    present(&mut life);
+    let by = paste(&mut life, bounds);
+    let mut expected = marks;
+    for mark in &mut expected {
+        for p in &mut mark.samples { (p.x, p.y) = by.point(p.x, p.y); }
+    }
+    assert_eq!(present(&mut life).1, expected);
+    assert_eq!(count(&t.path(), src), 0);
+    assert_eq!(stored_ink(&t.path(), dst), expected);
+    quit(life, owner);
+}

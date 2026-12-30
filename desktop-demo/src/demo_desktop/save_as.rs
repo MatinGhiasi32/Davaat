@@ -1,7 +1,7 @@
 //! The owner's GetMessage loop must keep draining ink and close replies.
 //! Only this separate STA enters the shell's modal loop. Never move a COM
 //! interface across threads, or call the editor from a dialog callback.
-use crate::pdf_export::{modal::Setup, Destination};
+use crate::pdf_export::{modal::Setup, Destination, Format};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -51,12 +51,16 @@ unsafe extern "system" fn check_close(_: HWND, _: u32, _: usize, _: u32) {
     });
 }
 
-fn choose(setup: Setup, title: &str, cancel: Arc<AtomicBool>) -> windows::core::Result<Option<PathBuf>> {
+fn choose(setup: Setup, title: &str, format: Format, cancel: Arc<AtomicBool>) -> windows::core::Result<Option<PathBuf>> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _apartment = Apartment;
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("Davaat — Save As"))?;
+        let (heading, label, pattern, extension) = match format {
+            Format::Pdf => (w!("Davaat — Save As"), w!("PDF (*.pdf)"), w!("*.pdf"), w!("pdf")),
+            Format::Png => (w!("Save page as picture"), w!("PNG picture (*.png)"), w!("*.png"), w!("png")),
+        };
+        dialog.SetTitle(heading)?;
         dialog.SetOptions(
             (dialog.GetOptions()? & !FOS_OVERWRITEPROMPT)
                 | FOS_FORCEFILESYSTEM
@@ -65,9 +69,9 @@ fn choose(setup: Setup, title: &str, cancel: Arc<AtomicBool>) -> windows::core::
                 | FOS_NOCHANGEDIR
                 | FOS_NOTESTFILECREATE,
         )?;
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("PDF (*.pdf)"), pszSpec: w!("*.pdf") }])?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: label, pszSpec: pattern }])?;
         dialog.SetFileTypeIndex(1)?;
-        dialog.SetDefaultExtension(w!("pdf"))?;
+        dialog.SetDefaultExtension(extension)?;
         let name: Vec<_> = title.encode_utf16().chain([0]).collect();
         dialog.SetFileName(PCWSTR(name.as_ptr()))?;
         // Unlike SetFolder, SetDefaultFolder preserves Windows' last location.
@@ -107,6 +111,7 @@ fn choose(setup: Setup, title: &str, cancel: Arc<AtomicBool>) -> windows::core::
 pub(super) fn open(
     setup: Setup,
     title: String,
+    format: Format,
     library: PathBuf,
     excluded: [crate::pdf_export::DirectoryId; 2],
     send: std::sync::mpsc::Sender<Result<Option<Destination>, String>>,
@@ -116,9 +121,9 @@ pub(super) fn open(
     const FAILED: &str = "Save As could not open. Try again.";
     let failure = send.clone();
     if std::thread::Builder::new().name("nightink-save-as".into()).spawn(move || {
-        let result = choose(setup, &title, cancel)
+        let result = choose(setup, &title, format, cancel)
             .map_err(|_| FAILED.to_owned())
-            .and_then(|path| path.map(|p| Destination::outside_pinned(p, &library, excluded)).transpose());
+            .and_then(|path| path.map(|p| Destination::outside_pinned_as(p, &library, excluded, format)).transpose());
         let _ = send.send(result);
     }).is_err() {
         let _ = failure.send(Err(FAILED.to_owned()));

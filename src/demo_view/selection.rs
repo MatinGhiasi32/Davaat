@@ -46,6 +46,10 @@ impl Selection {
     /// Outside starts a fresh loop. A tap inside the box leaves it selected. Project
     /// handle travel onto the diagonal, fixing the opposite corner of the actual ink.
     pub fn drag(&self, path: &[(f32, f32)], pt_per_dip: f32) -> Option<Xform> {
+        self.drag_in(path, pt_per_dip, (0., 0.))
+    }
+
+    pub fn drag_in(&self, path: &[(f32, f32)], pt_per_dip: f32, min: (f64, f64)) -> Option<Xform> {
         let &(x, y) = path.first()?;
         let &(end_x, end_y) = path.last()?;
         let r = self.outline(pt_per_dip);
@@ -54,10 +58,13 @@ impl Selection {
         let (dx, dy) = (end_x - x, end_y - y);
         if dx.hypot(dy) < 2.0 * pt_per_dip { return Some(Xform::ID); }
         let b = self.bounds;
-        // The view cannot scroll past the page's left, top or right edge. Ink moved there would be lost to sight.
+        // Preserve the familiar stop on ordinary pages. An already-overhanging
+        // group must never snap back to an edge at the start of a drag.
         if !handle {
             let right = (super::PAGE_WIDTH_PT as f32 - b.x1).max(0.0);
-            return Some(Xform::shift(dx.max(-b.x0.max(0.0)).min(right), dy.max(-b.y0.max(0.0))));
+            let left = (min.0 as f32 - b.x0).min(0.);
+            let top = (min.1 as f32 - b.y0).min(0.);
+            return Some(Xform::shift(dx.clamp(left, right), dy.max(top)));
         }
         let (w, h) = (b.w(), b.h());
         let diag2 = (w * w + h * h).max(0.001);
@@ -74,8 +81,9 @@ impl Selection {
     pub fn paste_shift(bounds: Rect, view: Rect) -> Option<Xform> {
         fn shift(lo: f32, hi: f32, start: f32, end: f32, limit: f32) -> Option<f32> {
             use crate::model::GRID;
-            let (start, end) = (start.max(0.), end.min(limit));
-            let (min, max) = ((-lo * GRID).ceil(), ((limit - hi) * GRID).floor());
+            let end = end.min(limit);
+            let min = ((start.min(0.) - lo) * GRID).ceil();
+            let max = ((limit - hi) * GRID).floor();
             if start >= end || min > max { return None; }
             let middle = ((start + end - lo - hi) * (GRID / 2.)).round();
             Some(middle.clamp(min, max) / GRID)

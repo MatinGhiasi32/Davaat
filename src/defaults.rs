@@ -1,5 +1,4 @@
-//! Default tools in toolbar order. Colors are always original stored RGB;
-//! only a display surface should derive a theme-specific color.
+//! Default tools in toolbar order. Stored RGB is also the ink color on every canvas.
 
 pub struct PenDef {
     pub name: &'static str,
@@ -19,7 +18,7 @@ const fn rgb(v: u32) -> [u8; 3] {
 }
 
 pub const PENS: [PenDef; 9] = [
-    pen("Black", 0x000000, 0.35),
+    pen("White", 0xFFFFFF, 0.35),
     pen("Yellow", 0xFFF421, 0.35),
     pen("Blue 1", 0x3E78F8, 0.35),
     pen("Blue 2", 0x004F8B, 0.35),
@@ -27,8 +26,7 @@ pub const PENS: [PenDef; 9] = [
     pen("Pink 2", 0xFE22C4, 0.35),
     pen("Green", 0x0ED83E, 0.35),
     pen("Red", 0xE71225, 0.50),
-    // Intentionally indistinguishable from dark paper, almost so on light.
-    pen("White", 0xFFFFFF, 0.35),
+    pen("Black", 0x000000, 0.35),
 ];
 
 pub const PAGE: [u8; 3] = crate::ink_display::CURRENT.canvas();
@@ -37,6 +35,12 @@ pub const MARGIN: [u8; 3] = rgb(0x910000);
 
 /// Subdued desktop and PDF colours, distinct from the measured originals above.
 pub const SCREEN_RULE: [u8; 3] = rgb(0x303C40);
+/// The small dots and box outlines need more contrast than full-width rules.
+pub const SCREEN_DOT: [u8; 3] = rgb(0x5C6C72);
+pub const SCREEN_CHECK: [u8; 3] = rgb(0x4A585D);
+pub const DOT_RADIUS_PT: f64 = 0.9;
+pub const CHECK_SIZE_PT: f64 = 13.0;
+pub const CHECK_GAP_PT: f64 = 5.0;
 pub const SCREEN_MARGIN: [u8; 3] = rgb(0x644646);
 
 /// Distance between rule lines, in points (1/72 inch).

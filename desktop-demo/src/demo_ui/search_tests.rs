@@ -51,6 +51,7 @@ fn hit(id: Id, kind: LibraryKind) -> NameHit {
 fn results(count: usize) -> NameResults {
     NameResults {
         hits: (0..count).map(|i| hit(i as Id + 10, LibraryKind::Page)).collect(),
+        starred_total: None,
         earlier: false,
         more: false,
     }
@@ -196,7 +197,7 @@ fn results_refresh_by_id_or_first_and_edits_retire_old_targets() {
     let g = Geometry::new(Metrics::new(96), 1440, 900).unwrap();
     assert!(b.route_at(g, Act::Found(10), false, None).is_none());
     assert!(!b.send_find(|rev, text, window| {
-        assert_eq!((rev, text, window), (1, "ab", NameWindow::First));
+        assert_eq!((rev, text, window), (1, FindQuery::Names("ab".into()), NameWindow::First));
         Err(TryError::Busy)
     }));
     assert!(!b.querying_search);
@@ -225,6 +226,7 @@ fn exact_result_opens_by_id_and_only_wide_windows_retain_the_query() {
         b.open_find();
         b.shelf.search.as_mut().unwrap().accept(NameResults {
             hits: vec![hit(20, LibraryKind::Section)],
+            starred_total: None,
             earlier: false,
             more: false,
         });
@@ -239,6 +241,7 @@ fn exact_result_opens_by_id_and_only_wide_windows_retain_the_query() {
         assert!(b.shelf.search.as_ref().unwrap().results.is_none());
         b.shelf.search.as_mut().unwrap().accept(NameResults {
             hits: vec![hit(30, LibraryKind::Notebook)],
+            starred_total: None,
             earlier: false,
             more: false,
         });
@@ -314,6 +317,7 @@ fn crossing_64_in_both_directions_marks_the_adjacent_id() {
     assert!(s.current().is_none());
     s.accept(NameResults {
         hits: vec![hit(74, LibraryKind::Page)],
+        starred_total: None,
         earlier: true,
         more: false,
     });
@@ -330,6 +334,7 @@ fn crossing_64_in_both_directions_marks_the_adjacent_id() {
     assert!(s.current().is_none());
     s.accept(NameResults {
         hits: vec![hit(73, LibraryKind::Page)],
+        starred_total: None,
         earlier: true,
         more: false,
     });
@@ -409,6 +414,60 @@ fn ready_life() -> crate::demo_lifecycle::Life<crate::pump_tests::Fake> {
     let mut life = Life::new(scope, crate::demo_view::Viewport::new(1., 0.).unwrap(), crate::pump_tests::Fake::default());
     life.show(life.desired().unwrap());
     life
+}
+
+#[test]
+fn paper_replaces_find_shapes_and_export_with_one_back_target() {
+    for dpi in [96, 192] {
+        let m = Metrics::new(dpi);
+        for (w, h) in [(320, 232), (480, 530), (1440, 880)] {
+            let geometry = |b: &Browser| b.geometry(m, m.px(w), m.px(h), false).unwrap();
+            let mut life = ready_life();
+            let mut b = browser();
+            b.status = Status::Warning("Save failed");
+            b.open_find();
+            assert!(b.dismissal() == Some(Act::CloseFind));
+            for (open, close) in [
+                (Act::Paper, Act::ClosePaper), (Act::OpenShapes, Act::CloseShapes),
+                (Act::Paper, Act::ClosePaper), (Act::OpenExport, Act::CloseExport),
+                (Act::Paper, Act::ClosePaper),
+            ] {
+                if open == Act::OpenShapes {
+                    b.take_tool(&mut life, open);
+                } else {
+                    assert!(b.route_at(geometry(&b), open, false, None).is_none());
+                }
+                assert!(b.shelf.search.is_none() && b.dismissal() == Some(close.clone()));
+                assert_eq!([b.paper_open, b.shapes_open, b.export_open].into_iter().filter(|v| *v).count(), 1);
+                let painted = scene(&b, geometry(&b));
+                // Find leaves the 280-DIP shelf visible only on wide screens.
+                let canvas = painted.geometry.canvas;
+                assert_eq!(canvas.x, if w >= 1000 { m.px(280) } else { 0 });
+                if canvas.x == 0 {
+                    super::super::tests::validate(&painted);
+                } else {
+                    for (i, cell) in painted.cells.iter().enumerate() {
+                        let r = cell.rect;
+                        assert!(r.y + r.h <= canvas.y || r.x + r.w <= canvas.x || r.x >= canvas.x + canvas.w);
+                        let hit = painted.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into());
+                        assert_eq!(hit, cell.action.as_ref().filter(|_| !cell.disabled(false)).map(|_| i));
+                    }
+                }
+                let mut backs = painted.cells.iter().filter(|c| c.text == "Back");
+                let r = backs.next().unwrap().rect;
+                assert!(backs.next().is_none());
+                let hit = painted.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).unwrap();
+                assert!(painted.cells[hit].action == Some(close));
+            }
+            assert!(b.escape(&mut life));
+            assert!(b.dismissal().is_none() && !b.chooser_open());
+            b.route(Act::Paper, false, None);
+            b.open_find();
+            assert!(b.dismissal() == Some(Act::CloseFind) && !b.chooser_open());
+            assert!(b.escape(&mut life) && b.dismissal().is_none());
+            assert_eq!(b.status.text(), "Save failed");
+        }
+    }
 }
 
 #[test]
@@ -544,4 +603,164 @@ fn find_and_shape_chooser_never_leave_a_hidden_search_or_clear_a_warning() {
     assert!(b.shelf.search.is_none() && b.reading_lists());
     assert!(matches!(b.query_status, Status::Uncertain));
     assert_eq!(b.status.text(), "Save failed");
+}
+
+#[test]
+fn shortcut_overview_groups_and_marks_only_visible_rows_at_one_and_two_x() {
+    for dpi in [96, 192] {
+        let m = Metrics::new(dpi);
+        for (w, h) in [(320,180), (320,232), (480,530), (1440,960)] {
+            let mut b = browser();
+            b.open_find();
+            let g = b.geometry(m, m.px(w), m.px(h), false).unwrap();
+            let mut overview = results(14);
+            overview.starred_total = Some(2);
+            for hit in &mut overview.hits[..2] { hit.row.starred = true; }
+            overview.hits[4] = overview.hits[1].clone(); // Starred AND recent
+            b.shelf.search.as_mut().unwrap().accept(overview);
+            let drawn = scene(&b, g);
+            b.note_band_drawn(&drawn);
+            let ids = drawn.cells.iter().enumerate().filter_map(|(i, c)| {
+                let Some(Act::Found(id)) = c.action else { return None };
+                let r = c.rect;
+                assert_eq!(drawn.hit(r.x.into(), r.y.into()), Some(i));
+                assert!(r.y + r.h <= g.client().h);
+                assert_eq!(c.selected, id == 12);
+                assert_eq!(c.subtitle.as_deref(), Some("کتاب"));
+                assert_eq!(c.section_name.as_deref(), Some("Latin"));
+                Some(id)
+            }).collect::<Vec<_>>();
+            assert_eq!(b.shelf.search.as_ref().unwrap().current(), Some(12));
+            let labels = drawn.cells.iter().filter(|c| matches!(c.nav, Some(Nav::Shelf(Tile::FindHeading)))).count();
+            assert_eq!(labels, if w == 320 { 0 } else { 2 });
+            match (w,h) {
+                (320,180) => assert_eq!(ids, [12]),
+                (320,232) => assert_eq!(ids, [12,13]),
+                (480,530) => assert_eq!(ids, [10,11,12,13,15]),
+                _ => assert_eq!(ids, [10,11,12,13,15,16,17,18,19,20]),
+            }
+            let s = b.shelf.search.as_mut().unwrap();
+            s.step(false);
+            // A second pump with the same paint must not rewind the keyboard mark.
+            s.note_shortcuts(&drawn);
+            assert_eq!(s.current(), Some(if w == 320 { 12 } else { 11 }));
+            if w > 320 { s.step(true); }
+            assert_eq!(b.route_at(g, Act::Found(12), false, None), Some(LibraryAction::SelectPage { id: 12 }));
+        }
+    }
+}
+
+#[test]
+fn all_stars_and_names_share_both_pagers_through_owner_boundary() {
+    for dpi in [96, 192] {
+        for (w, h) in [(400, 460), (480, 530), (1440, 900)] {
+            for stars in [true, false] {
+                let m = Metrics::new(dpi);
+                let mut b = browser();
+                b.open_find();
+                let g = b.geometry(m, m.px(w), m.px(h), false).unwrap();
+                if stars {
+                    let mut overview = results(44);
+                    overview.starred_total = Some(71);
+                    b.shelf.search.as_mut().unwrap().accept(overview);
+                    assert!(scene(&b, g).cells.iter().any(|c| c.text == "All 71 starred" && c.action == Some(Act::AllStars)));
+                    b.route_at(g, Act::AllStars, false, None);
+                    assert!(b.shelf.search.as_ref().unwrap().all_stars);
+                } else {
+                    b.shelf.search.as_mut().unwrap().edit(b'z' as u16);
+                }
+                let mut first = results(64);
+                first.more = true;
+                b.shelf.search.as_mut().unwrap().accept(first.clone());
+                let mut seen = Vec::new();
+                while b.shelf.search.as_ref().unwrap().current().is_some() {
+                    let drawn = scene(&b, g);
+                    let mut later = None;
+                    for (i, c) in drawn.cells.iter().enumerate() {
+                        if let Some(Act::Found(id)) = c.action { seen.push(id); }
+                        if let Some(Act::MoreResults(_)) = c.action { later = c.action.clone(); }
+                        if matches!(c.action, Some(Act::MoreResults(_) | Act::EarlierResults(_))) {
+                            let r = c.rect;
+                            assert_eq!(r.h, m.px(44));
+                            assert!(r.y + r.h <= g.client().h);
+                            assert_eq!(drawn.hit((r.x + 1).into(), (r.y + 1).into()), Some(i));
+                        }
+                    }
+                    assert!(seen.len() <= 64);
+                    b.route_at(g, later.unwrap(), false, None);
+                }
+                assert_eq!(seen, (10..74).collect::<Vec<_>>());
+                let s = b.shelf.search.as_mut().unwrap();
+                assert_eq!(s.window, NameWindow::After(73));
+                s.accept(NameResults { hits: vec![hit(74, LibraryKind::Page)], earlier: true, ..Default::default() });
+                let earlier = |b: &Browser| scene(b,g).cells.into_iter().find(|c|
+                    c.text == if stars { "Earlier" } else { "Earlier results" }).and_then(|c| c.action);
+                b.route_at(g, earlier(&b).unwrap(), false, None);
+                let s = b.shelf.search.as_mut().unwrap();
+                assert_eq!(s.window, NameWindow::Before(74));
+                s.accept(first);
+                assert_eq!(s.current(), Some(73));
+                let mut end = 74;
+                loop {
+                    let drawn = scene(&b, g);
+                    let ids = drawn.cells.iter().filter_map(|c| match c.action { Some(Act::Found(id)) => Some(id), _ => None }).collect::<Vec<_>>();
+                    assert_eq!(ids.last(), Some(&(end - 1)));
+                    end = ids[0];
+                    let Some(prev) = earlier(&b) else { break };
+                    b.route_at(g, prev, false, None);
+                    assert_eq!(b.shelf.search.as_ref().unwrap().current(), Some(end - 1));
+                }
+                assert_eq!(end, 10);
+                if stars {
+                    b.route(Act::CloseFind, false, None);
+                    assert!(!b.shelf.search.as_ref().unwrap().all_stars);
+                    assert!(!b.send_find(|_, q, w| {
+                        assert_eq!((q, w), (FindQuery::Shortcuts, NameWindow::First));
+                        Err(TryError::Busy)
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn previous_star_owns_recent_once_and_all_stars_keeps_the_true_total() {
+    for dpi in [96, 192] {
+        let m = Metrics::new(dpi);
+        for (w, h) in [(320, 232), (480, 530), (1440, 880)] {
+            for total in [1usize, 3, 75] {
+                let mut b = browser();
+                b.open_find();
+                let g = b.geometry(m, m.px(w), m.px(h), false).unwrap();
+                let mut r = results(total.min(44));
+                r.starred_total = Some(total);
+                for h in &mut r.hits { h.row.starred = true; }
+                let previous = if total > 44 { 88 } else { 10 };
+                let mut first = hit(previous, LibraryKind::Page);
+                first.row.starred = true;
+                r.hits.push(first);
+                if total > 1 { r.hits.push(r.hits[1].clone()); }
+                r.hits.push(hit(99, LibraryKind::Page));
+                b.shelf.search.as_mut().unwrap().accept(r);
+                let s = scene(&b, g);
+                b.note_band_drawn(&s);
+                let found: Vec<_> = s.cells.iter().filter(|c| c.action == Some(Act::Found(previous))).collect();
+                assert_eq!(found.len(), 1);
+                assert!(found[0].selected && matches!(found[0].nav, Some(Nav::Shelf(Tile::Found(_, _, _, true)))));
+                if w >= 480 {
+                    let heading = s.cells.iter().find(|c| c.text == "Recent").unwrap();
+                    assert_eq!(found[0].rect.y, heading.rect.y + heading.rect.h);
+                }
+                let all = s.cells.iter().find(|c| c.action == Some(Act::AllStars));
+                assert_eq!(all.map(|c| c.text.as_str()), (w >= 480 && total > 44).then_some("All 75 starred"));
+                let q = b.shelf.search.as_mut().unwrap();
+                assert_eq!(q.current(), Some(previous));
+                q.step(true);
+                assert_eq!(q.current(), Some(99));
+                q.step(false);
+                assert_eq!(q.current(), Some(previous));
+            }
+        }
+    }
 }

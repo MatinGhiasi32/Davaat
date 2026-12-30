@@ -7,6 +7,10 @@ pub(super) fn new_subpage(s: &LibrarySnapshot) -> Option<Act> {
     (s.page == Some(parent)).then_some(Act::Page(LibraryAction::NewSubpage { parent }))
 }
 
+pub(super) fn outdent_label(row: &LibraryRow) -> &'static str {
+    if row.level == 2 { "Move out" } else { "Make page" }
+}
+
 pub(super) fn levels(s: &LibrarySnapshot, id: Id) -> (bool, bool) {
     s.page_list
         .as_ref()

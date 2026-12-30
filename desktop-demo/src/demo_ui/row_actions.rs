@@ -23,8 +23,8 @@ impl Chrome {
         let nav = match row.kind {
             Notebook => Nav::Shelf(Tile::Book(row.color, raised)),
             Section => Nav::Shelf(Tile::Section(row.color, raised)),
-            Page if raised => Nav::Shelf(Tile::Page(row.level.clamp(0, 2) as i32)),
-            Page => Nav::Page { indent: row.level.clamp(0, 2) as i32, flag: row.color },
+            Page if raised => Nav::Shelf(Tile::Page(row.level.clamp(0, 2) as i32, row.starred)),
+            Page => Nav::Page { indent: row.level.clamp(0, 2) as i32, flag: row.color, starred: row.starred },
         };
         let gap = if row.kind == Page { 58 } else { 56 };
         let w = if dots.is_some() { r.w - m.px(gap) } else { r.w };
@@ -42,21 +42,21 @@ impl Chrome {
             self.tile(rect, "", Tile::Dots(raised || open && row.kind == Page), Some(menu), menu_open);
         }
     }
-    pub(super) fn editor(&mut self, area: Box2, form: &Form, color: Rgb) {
+    pub(super) fn editor(&mut self, area: Box2, form: &Form, color: Rgb, pages: Option<&LibrarySnapshot>) {
         let m = self.geometry.metrics;
         let delete = matches!(form.kind, FormKind::Delete(_));
         let x = area.x + m.px(if area.x == 0 { 18 } else { 12 });
         let field = Box2 { x, y: area.y + m.px(8), w: m.px(206), h: m.px(40) };
-        if delete {
-            let kind = if area.x == 0 { "with its contents." } else { "with its subpages." };
-            for (i, s) in ["Goes to the recycle bin", kind].into_iter().enumerate() {
-                self.tile(
-                    Box2 { x: area.x + m.px(18), y: area.y + m.px(42 + 20 * i as i32), h: m.px(20), ..field },
-                    s,
-                    Tile::Question,
-                    None,
-                    false,
-                );
+        if let FormKind::Delete(id) = form.kind {
+            let mut line = |y, text| self.tile(
+                Box2 { x: area.x + m.px(18), y: area.y + m.px(y), h: m.px(20), ..field },
+                text, Tile::Question, None, false,
+            );
+            if pages.is_some_and(|s| subpages::group(s, id).is_none()) {
+                line(52, "Goes to the recycle bin.");
+            } else {
+                line(42, "Goes to the recycle bin");
+                line(62, if pages.is_some() { "with its subpages." } else { "with its contents." });
             }
         } else {
             self.tile(field, String::from_utf16_lossy(&form.text), Tile::Field(color), None, false);
@@ -75,8 +75,8 @@ impl Chrome {
         let m = self.geometry.metrics;
         let mut r = Box2 { y: area.y + m.px(if row.kind == Notebook { 48 } else { 44 }), h: m.px(40), ..area };
         if row.kind != Notebook {
-            // Keep the five-row page and three-row section budgets even
-            // between two pagers at minimum height. No edit actions on siblings.
+            // Siblings expose export only. Pages share Rename and Move;
+            // the wider section indent needs a full row for each.
             let (label, next) = export::format_choice(mode);
             let w = r.w - m.px(100);
             let title = if row.kind == Page { "Export page" } else { "Export section" };
@@ -85,39 +85,47 @@ impl Chrome {
                       allowed.then_some(Act::SetPdfMode(next)), false);
             if !current { return; }
             r.y += r.h;
-            let w = r.w / 2;
-            self.tile(Box2 { w, ..r }, "Rename", Tile::Rename, allowed.then_some(Act::Rename), false);
-            self.tile(Box2 { x: r.x + w, w: r.w - w, ..r }, "Move", Tile::Move, allowed.then_some(Act::Move), false);
-            r.y += r.h;
+            if row.kind == Page {
+                let w = r.w / 2;
+                self.tile(Box2 { w, ..r }, "Rename", Tile::Rename(Page), allowed.then_some(Act::Rename), false);
+                self.tile(Box2 { x: r.x + w, w: r.w - w, ..r }, "Move", Tile::Move(Page), allowed.then_some(Act::Move), false);
+                r.y += r.h;
+            }
         }
         let mut add = |title, tile, action, enabled| {
             self.tile(r, title, tile, (allowed && enabled).then_some(action), false);
             r.y += r.h;
         };
-        if row.kind == Notebook {
-            add("Rename", Tile::Rename, Act::Rename, true);
-            add("Move", Tile::Move, Act::Move, true);
+        if row.kind != Page {
+            add("Rename", Tile::Rename(row.kind), Act::Rename, true);
+            add("Move", Tile::Move(row.kind), Act::Move, true);
         }
         if row.kind == Page {
             let (indent, outdent) = subpages::levels(rows.snapshot, row.id);
             add("Make subpage", Tile::Indent, Act::Indent, indent);
-            add("Make page", Tile::Outdent, Act::Outdent, outdent);
+            add(subpages::outdent_label(row), Tile::Outdent, Act::Outdent, outdent);
+            let w = r.w / 2;
+            self.tile(Box2 { w, ..r }, "Duplicate", Tile::Duplicate,
+                allowed.then_some(Act::Page(LibraryAction::Duplicate { id: row.id })), false);
+            self.tile(Box2 { x: r.x + w, w: r.w - w, ..r }, "Delete", Tile::Delete(Page), allowed.then_some(Act::Delete), false);
+            return;
         }
-        add("Delete", Tile::Delete, Act::Delete, true);
+        add("Delete", Tile::Delete(row.kind), Act::Delete, true);
     }
-    pub(super) fn note(&mut self, area: Box2, source: &LibraryRow) {
+    pub(super) fn note(&mut self, area: Box2, source: &LibraryRow, empty: bool) {
         let m = self.geometry.metrics;
         let r = Box2 { x: area.x + m.px(8), y: area.y + m.px(8), w: area.w - m.px(16), h: m.px(60) };
-        self.tile(r, format!("Moving “{}”", name(source)), Tile::Moving, None, false);
+        self.tile(r, format!("Moving “{}”", name(source)), Tile::Moving { empty }, None, false);
         self.tile(Box2 { x: r.x + r.w - m.px(46), w: m.px(44), ..r }, "", Tile::Cross, Some(Act::Cancel), false);
     }
-    pub(super) fn target(&mut self, r: Box2, row: Option<&LibraryRow>, parent: Option<Id>, source: &LibraryRow) {
+    pub(super) fn target(&mut self, r: Box2, row: Option<&LibraryRow>, parent: Option<Id>,
+                         kind: LibraryKind, color: Rgb, empty: bool) {
         // Placement changes the action and adds a line, not the row's picture.
-        self.tile(r, "", Tile::Line(source.color, source.kind), None, false);
+        self.tile(r, "", Tile::Line(color, kind), None, false);
         if let Some(item) = row {
             self.entry(r, item, false, Some(Act::Put(parent, Placement::Before(item.id))), None);
         } else {
-            self.tile(r, "Here, at the end", Tile::End(source.kind), Some(Act::Put(parent, Placement::End)), false);
+            self.tile(r, if empty { "Here" } else { "Here, at the end" }, Tile::End(kind), Some(Act::Put(parent, Placement::End)), false);
         }
     }
 }
@@ -130,7 +138,7 @@ pub(super) fn extent(m: Metrics, kind: LibraryKind, picked: bool, form: Option<&
     match form {
         Some(Form { kind: FormKind::Delete(_), .. }) => m.px(152),
         Some(_) => m.px(104),
-        None => m.px(h + 8) + m.px(40) * if kind == Page { 5 } else { 3 },
+        None => m.px(h + 8) + m.px(40) * match kind { Page => 5, Section => 4, Notebook => 3 },
     }
 }
 
@@ -171,7 +179,7 @@ impl Panel<'_> {
         out.nav(heading, name(section), Nav::EmptySection(color), None, false);
         let block = Box2 { y: col.y + heading.h, h: m.px(104), ..col };
         out.row_back(block, Some(color));
-        out.editor(block, form, color);
+        out.editor(block, form, color, None);
     }
     pub(super) fn page_mode(
         &self,
@@ -186,9 +194,7 @@ impl Panel<'_> {
         let m = out.geometry.metrics;
         let source = shelf.moving.as_ref().filter(|r| r.kind == Page);
         let picked = shelf.picked.as_ref().filter(|r| r.kind == Page);
-        if let Some(r) = source {
-            out.note(col, r);
-        } else {
+        if source.is_none() {
             out.page_buttons(pages.snapshot, pages.snapshot.page.map(|_| Act::Page(LibraryAction::NewPage)));
         }
         if let Some(to) = destination {
@@ -206,13 +212,9 @@ impl Panel<'_> {
         let mut entries = Vec::new();
         let mut heights = Vec::new();
         let mut focus = 0;
-        let mut skipping = false;
         for r in &s.rows {
-            if let Some(src) = source {
-                skipping = r.id == src.id || skipping && r.level > src.level;
-                if skipping {
-                    continue;
-                }
+            if source.is_some_and(|src| !s.is_move_anchor(src.id, pages.parent, r.id)) {
+                continue;
             }
             let active = picked == Some(r);
             if active {
@@ -221,7 +223,9 @@ impl Panel<'_> {
             entries.push(Some(r));
             heights.push(if active && s.page != Some(r.id) { m.px(if self.receipt_row == Some(r.id) { 172 } else { 92 }) } else { extent(m, Page, active, self.form) });
         }
-        if source.is_some() {
+        let empty = entries.is_empty() && pages.offset == 0 && s.next_offset.is_none() && !s.truncated;
+        if let Some(src) = source {
+            out.note(col, src, empty);
             entries.push(None);
             heights.push(row.h);
         }
@@ -249,7 +253,7 @@ impl Panel<'_> {
         }
         for i in range.clone() {
             let area = Box2 { h: heights[i], ..row };
-            if let Some(src) = source {
+            if let Some(to) = destination {
                 let group = entries[i].and_then(|r| subpages::group(s, r.id));
                 let mut target = row;
                 if let Some(g) = group {
@@ -257,7 +261,7 @@ impl Panel<'_> {
                     let (count, nav, _) = subpages::fold(g, base + range.start, false);
                     out.nav(Box2 { x: row.x + target.w, w: m.px(40), ..row }, count, nav, None, false);
                 }
-                out.target(target, entries[i], pages.parent, src);
+                out.target(target, entries[i], pages.parent, Page, to.row.color, empty);
             } else if let Some(r) = entries[i] {
                 let open = s.page == Some(r.id);
                 // Both rows share the raised background and joined corners.
@@ -266,13 +270,20 @@ impl Panel<'_> {
                     out.row_back(area, open.then_some(color));
                 }
                 let w = row.w - m.px(58);
-                let title = if self.form.is_none() {
+                let star = open && Some(r) == picked && self.form.is_none();
+                let title = if star {
+                    let x = w - m.px(40);
+                    let toggle = Act::Star { id: r.id, starred: !r.starred };
+                    out.tile(Box2 { x: row.x + x, w: w - x, ..row }, "", Tile::Star(r.starred),
+                        (!self.ink_selected).then_some(toggle), false);
+                    x
+                } else if self.form.is_none() {
                     out.fold_arrow(row, w, s, r.id, open || Some(r) == picked, base + range.start)
                 } else { w };
                 if Some(r) == picked {
                     if self.form.is_none_or(|f| matches!(f.kind, FormKind::Delete(_))) {
                         let title = if self.form.is_none() { title } else { row.w };
-                        out.tile(Box2 { w: title, ..row }, name(r), Tile::Page(r.level.clamp(0, 2) as i32), None, open);
+                        out.tile(Box2 { w: title, ..row }, name(r), Tile::Page(r.level.clamp(0, 2) as i32, !star && r.starred), None, open);
                         if self.form.is_none() {
                             out.nav(
                                 Box2 { x: row.x + w, w: m.px(44), ..row },
@@ -284,13 +295,13 @@ impl Panel<'_> {
                         }
                     }
                     if let Some(form) = self.form {
-                        out.editor(area, form, color);
+                        out.editor(area, form, color, Some(s));
                     } else {
                         out.actions(area, r, pages, !self.ink_selected, self.pdf_mode, open);
                     }
                 } else {
-                    let nav = if open { Nav::Shelf(Tile::Page(r.level.clamp(0, 2) as i32)) }
-                        else { Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color } };
+                    let nav = if open { Nav::Shelf(Tile::Page(r.level.clamp(0, 2) as i32, r.starred)) }
+                        else { Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color, starred: r.starred } };
                     out.nav(Box2 { w: title, ..row }, name(r), nav, Some(Act::Page(LibraryAction::SelectPage { id: r.id })), open);
                     let menu = if open { Act::OpenPageMenu(r.clone()) } else { Act::ExportMenu(r.clone()) };
                     out.tile(Box2 { x: row.x + w, w: m.px(44), ..row }, "", Tile::Dots(open), Some(menu), false);

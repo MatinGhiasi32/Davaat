@@ -72,7 +72,7 @@ pub(in crate::demo_ui) fn reachable(g: Geometry, n: usize) {
             }
             if let (Edit::Colour(raw), Some(Nav::Preset(Face::Disc(shown)))) = (edit, c.nav) {
                 let kind = draft.active_pen().kind;
-                assert_eq!(shown, CURRENT.swatch(kind, raw));
+                assert_eq!(shown, raw);
                 if !chips.contains(&(kind, raw)) { chips.push((kind, raw)); }
             }
             if !edits.contains(&edit) {
@@ -137,27 +137,26 @@ fn column_reaches_every_action_at_every_supported_size() {
 }
 
 #[test]
-fn pen_discs_edit_stored_values_even_when_two_discs_look_the_same() {
+fn pen_discs_and_previews_show_the_exact_edit_targets() {
     let saved = PenPalette::default();
     let mut b = Browser::default();
     b.form(FormKind::Pen(saved.clone()), "");
-    let dark = [0xEDEBE9, 0xFFF421, 0x3E78F8, 0x75BFFF, 0xFF66E3, 0xFE22C4, 0x0ED83E, 0xE71225, 0x201F1E];
-    for (def, expected) in PENS.into_iter().zip(dark) {
+    for def in PENS {
         let page = scene(&b, &saved, 1440, 960, 0);
         let cell = page.cells.iter().find(|c| c.action == Some(Act::Preset(Edit::Colour(def.color)))).unwrap();
         let Some(Nav::Preset(Face::Disc(shown))) = cell.nav else { panic!("missing swatch") };
-        assert_eq!(shown, rgb(expected));
+        assert_eq!(shown, def.color);
         Edit::Colour(def.color).apply(b.form.as_mut().unwrap());
         let FormKind::Pen(draft) = &b.form.as_ref().unwrap().kind else { panic!() };
         assert_eq!(draft.active_pen().color, def.color);
         assert_eq!(Stroke::new(draft.active_pen()).color, shown);
     }
-    // The last preset stores #FFFFFF, not the visually identical #201F1E.
+    // The final edit selected black; neither white nor dark gray is selected.
     let page = scene(&b, &saved, 1440, 960, 0);
-    for raw in [[255; 3], PAGE] {
+    for raw in [[255; 3], PAGE, [32, 31, 30]] {
         let cell = page.cells.iter().find(|c| c.action == Some(Act::Preset(Edit::Colour(raw)))).unwrap();
-        assert!(matches!(cell.nav, Some(Nav::Preset(Face::Disc(c))) if c == PAGE));
-        assert_eq!(cell.selected, raw == [255; 3]);
+        assert!(matches!(cell.nav, Some(Nav::Preset(Face::Disc(c))) if c == raw));
+        assert_eq!(cell.selected, raw == [0; 3]);
     }
 }
 
@@ -173,7 +172,7 @@ fn fine_editor_keeps_raw_channels_and_hex_when_the_preview_changes() {
     assert_eq!(edit, Edit::Colour([0, 79, 139]));
     edit.apply(b.form.as_mut().unwrap());
     let after = scene(&b, &saved, 1440, 960, 0);
-    assert!(after.cells.iter().any(|c| c.text == "#004F8B" && c.nav == Some(Nav::Preset(Face::Hex([117, 191, 255])))));
+    assert!(after.cells.iter().any(|c| c.text == "#004F8B" && c.nav == Some(Nav::Preset(Face::Hex([0, 79, 139])))));
     assert!(after.cells.iter().any(|c| c.nav == Some(Nav::Preset(Face::Channel(2, 139)))));
     let LibraryAction::SetPens { pens } = b.form.as_ref().unwrap().confirm().unwrap() else { panic!() };
     assert_eq!(pens.encode(), "v1:0;p:004f8b:3eb33333");
@@ -266,7 +265,7 @@ fn pen_column_does_not_transfer_commands_between_parts_or_across_a_resize() {
     b.form(FormKind::Pen(saved.clone()), "");
     let mut t = 500;
     for name in
-        ["Colour", "More colours", "Fine colour", "+16", "Colour", "Pen or marker", "Add", "Next pen", "Thickness", "+"]
+        ["Colour", "More colours", "Fine colour", "-16", "Colour", "Pen or marker", "Add", "Next pen", "Thickness", "+"]
     {
         let chrome = scene(&b, &saved, 320, 232, 0);
         let hit = chrome.cells.iter().position(|c| c.text == name).unwrap();
@@ -345,7 +344,7 @@ fn sample_width_colour_and_rim_are_physical_not_rounded_dips() {
                 let mut exact = false;
                 for y in 0..b.h {
                     let rgb = pixel(x, y);
-                    exact |= rgb == if kind == PenKind::Highlighter { [132, 127, 31] } else { color };
+                    exact |= rgb == if kind == PenKind::Highlighter { [115, 110, 15] } else { color };
                     span += (rgb[0] as f32 - PAGE[0] as f32) / (ink.color[0] as f32 - PAGE[0] as f32);
                 }
                 assert!(exact);

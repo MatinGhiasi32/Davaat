@@ -18,17 +18,43 @@ pub(crate) enum Phase {
     Failed { safe: bool },
 }
 
+impl Phase {
+    pub(crate) fn cleanup_warning(self, detail: &str) -> bool {
+        matches!(self, Self::Failed { .. }) && detail == INCOMPLETE_FILE
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Receipt {
     pub action: Act,
+    pub format: Format,
     pub phase: Phase,
     pub detail: String,
     pub folder: String,
     pub seen: bool,
 }
 
+/// Only for granting Show, never for starting the writer. A pending save
+/// can withdraw the input front but retain the same displayed controls.
+/// Geometry loss instead hides the scene, even before the next refit.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct PickerLayout(Geometry);
+
+impl PickerLayout {
+    pub(crate) fn checked(
+        cached: Option<Geometry>, scene: Option<&crate::demo_ui::Chrome>,
+        controls_only: bool, recovery_front: bool, rebuild: bool, paint_failed: bool,
+    ) -> Option<Self> {
+        if rebuild || paint_failed || !scene?.retain_bitmap(controls_only || recovery_front, cached) {
+            return None;
+        }
+        cached.map(Self)
+    }
+}
+
 pub(super) struct Pending {
     action: Act,
+    picture: Option<PictureCapture>,
     scope: Option<Scope>,
     activation: Option<LibraryScope>,
     revision: u64,
@@ -46,15 +72,15 @@ const STILL_SAVING: &str = "The page is still being saved. Try again in a moment
 
 impl Receipt {
     pub(crate) fn failed(action: Act, why: &str) -> Self {
-        let safe = !matches!(why, LOST | SAVE_FAILED | STILL_SAVING);
         let detail = Self::reason(why);
-        Self { action, phase: Phase::Failed { safe }, detail: detail.into(), folder: String::new(), seen: false }
+        let safe = detail != INCOMPLETE_FILE && !matches!(why, LOST | SAVE_FAILED | STILL_SAVING);
+        Self { format: action.export_format(), action, phase: Phase::Failed { safe }, detail: detail.into(), folder: String::new(), seen: false }
     }
     pub(super) fn reason(why: &str) -> &str {
         match why {
             s if s.starts_with("Save As") => "Save As could not open. Try again.",
             s if s.starts_with("PDF write failed; incomplete file may remain") => {
-                "Saving failed. An incomplete file may remain."
+                INCOMPLETE_FILE
             }
             s if s.starts_with("Cannot create PDF") || s.starts_with("PDF write failed") => {
                 "Could not save the file. Try another folder."
@@ -78,11 +104,16 @@ impl Receipt {
             | destination::LOCAL_FOLDER
             | "Choose a folder outside the notes library."
             | "Choose a PDF file ending in .pdf."
+            | "Choose a PNG file ending in .png."
+            | page_png::TOO_LONG | page_png::TOO_WIDE | page_png::WAIT | page_png::EMPTY | page_png::FAILED
             | "This section has no pages"
             | "This notebook has no pages"
             | "Page too large to export as PDF"
+            | "Page contains invalid or unsupported content"
+            | "Page too large or contains unsupported items"
+            | "Could not prepare PDF page"
             | "Could not save the file. Try another folder."
-            | "Saving failed. An incomplete file may remain."
+            | INCOMPLETE_FILE
             | "Too much for one PDF. Try fewer pages."
             | "Could not read the library for PDF" => why,
             s if s
@@ -101,6 +132,12 @@ impl PdfExport {
     #[cfg(test)]
     pub(crate) fn expire_wait(&mut self) {
         self.pending.as_mut().unwrap().since -= Duration::from_secs(31);
+    }
+
+    pub(crate) fn idle_for_study(&self) -> bool {
+        // An already running writer owns an immutable snapshot. No new
+        // chooser or snapshot may be admitted between Study entry and Done.
+        !self.picking() && self.pending.is_none()
     }
 
     pub(crate) fn picking(&self) -> bool {
@@ -122,7 +159,7 @@ impl PdfExport {
         action: Act,
         pick: impl FnOnce(String) -> Result<Dialog, String>,
     ) {
-        if !hit.export || !action.pdf_intent() {
+        if browser.studying() || !hit.export || !action.pdf_intent() {
             return;
         }
         if self.active.is_some() && action == Act::OpenExport && !browser.can_open_export(false) {
@@ -143,7 +180,9 @@ impl PdfExport {
         }
         // Open Save As only on the dispatch which proved this tap. Waiting for
         // a committed frame or a guide plan must never interrupt later writing.
-        if matches!(action, Act::ExportRow(_) | Act::ExportTool(_) | Act::ExportCurrent(_) | Act::ExportPdf(_)) {
+        let mut picture = None;
+        if matches!(action, Act::ExportRow(_) | Act::ExportTool(_) | Act::ExportCurrent(_) | Act::ExportPdf(_) | Act::SavePicture { .. }) {
+            self.format = action.export_format();
             if life.lost_strokes() != 0 {
                 self.refuse(browser, action, LOST);
                 return;
@@ -160,6 +199,43 @@ impl PdfExport {
                 self.refuse(browser, action, CHANGED);
                 return;
             }
+            if let Act::SavePicture { revision, .. } = action {
+                if revision != browser.revision || !browser.picture_available {
+                    self.refuse(browser, action, CHANGED);
+                    return;
+                }
+                let unsaved = life.accepted().next().is_some();
+                if life.save_failed() || life.transport().failed() {
+                    self.refuse(browser, action, SAVE_FAILED);
+                    return;
+                }
+                if !life.idle_for_edit() || life.has_local_overlay()
+                    || unsaved || life.transport().has_unverified_ink()
+                {
+                    self.refuse(browser, action, STILL_SAVING);
+                    return;
+                }
+                // No A4 cut count, Overview geometry or displayed bitmap is
+                // authoritative here. Validate the full presented document.
+                let capture = match life.transport().pdf_document(hit.tag.generation) {
+                    Ok((_, document)) => document.picture_capture(),
+                    Err(why) => {
+                        self.refuse(browser, action, match why {
+                            "Preparing page; try Export PDF again" => page_png::WAIT,
+                            // This is a shared snapshot failure, not a PNG size
+                            // limit. Preserve the existing allowlisted PDF reason;
+                            // never suggest an export we already know was refused.
+                            _ => why,
+                        });
+                        return;
+                    }
+                };
+                if let Err(why) = page_png::preflight(capture.area) {
+                    self.refuse(browser, action, why);
+                    return;
+                }
+                picture = Some(capture);
+            }
             let label = browser.pdf_label(&action);
             let name = label
                 .as_deref()
@@ -171,7 +247,7 @@ impl PdfExport {
             self.unseen_failure = false;
             self.status.clear();
             self.updated = None;
-            match pick(destination::suggested(name)) {
+            match pick(destination::suggest(name, self.format)) {
                 Ok(dialog) => self.dialog = Some(dialog),
                 Err(why) => {
                     self.refuse(browser, action, &why);
@@ -181,6 +257,7 @@ impl PdfExport {
         }
         self.pending = Some(Pending {
             action,
+            picture,
             scope: life.scope(),
             activation: browser.activation(),
             revision: browser.revision,
@@ -196,6 +273,8 @@ impl PdfExport {
         if self.active.is_some() {
             return Change::Receipt;
         }
+        // A stale generation can be refused before request sets the format.
+        self.format = action.export_format();
         self.unseen_failure = true;
         self.status = Receipt::reason(why).into();
         self.updated = Some(Instant::now());
@@ -229,11 +308,14 @@ impl PdfExport {
             }
             let Some(r) = &mut browser.receipt else { return Change::None };
             if self.active.is_none() {
-                if let Some(file) = self.status.strip_prefix("PDF: ") {
+                let prefix = if r.format == Format::Png { "PNG: " } else { "PDF: " };
+                if let Some(file) = self.status.strip_prefix(prefix) {
                     r.phase = Phase::Done;
                     r.detail = file.into();
                 } else {
+                    let format = r.format;
                     *r = Receipt::failed(r.action.clone(), &self.status);
+                    r.format = format;
                 }
                 return Change::Receipt;
             }
@@ -245,6 +327,9 @@ impl PdfExport {
             }
             return Change::None;
         };
+        // Entry normally requires no outstanding intent. If a stale one
+        // survives a mode change, cancel setup and never start its writer.
+        if browser.studying() { self.cancel_dialog(); }
         if let Some(dialog) = &self.dialog {
             if life.close() != Close::Open {
                 self.unseen_failure |= dialog.confirmed();
@@ -268,6 +353,9 @@ impl PdfExport {
                 Ok(None) => return Change::None, // plain original menu; no write, no new message
                 Err(why) => return self.refuse(browser, p.action, &why),
                 Ok(Some(destination)) => {
+                    if destination.format != p.action.export_format() {
+                        return self.refuse(browser, p.action, "Save As stopped");
+                    }
                     p.destination = Some(Arc::new(destination));
                     if !confirmed {
                         p.since = Instant::now();
@@ -290,7 +378,7 @@ impl PdfExport {
             || life.pending().is_some_and(|p| matches!(p.hold, Hold::Rejected | Hold::Uncertain))
         {
             Some(SAVE_FAILED)
-        } else if life.close() != Close::Open
+        } else if browser.studying() || life.close() != Close::Open
             || life.scope() != p.scope
             || p.scope.is_none()
             || life.transport().scope() != p.scope
@@ -318,6 +406,7 @@ impl PdfExport {
                 this.status = "Waiting for the page…".into();
                 browser.receipt = Some(Receipt {
                     action: p.action.clone(),
+                    format: p.action.export_format(),
                     phase: Phase::Working,
                     detail: "Waiting for the page…".into(),
                     folder: String::new(),
@@ -363,11 +452,17 @@ impl PdfExport {
             return self.refuse(browser, p.action, "Save As stopped");
         };
         let folder = destination.folder();
-        self.start_with(life, generation, root, move |_, bytes| save(&destination, bytes));
+        if (p.picture.is_some() != (destination.format == Format::Png)) || (p.picture.is_some() && root.is_some()) {
+            return self.refuse(browser, p.action, CHANGED);
+        }
+        self.start_checked(life, generation, root, p.picture.as_ref(), move |_, bytes| save(&destination, bytes));
         if self.active.is_some() {
-            let detail = browser.pdf_label(&p.action).unwrap_or_else(|| "Current page".into());
+            let detail = browser.pdf_label(&p.action).or_else(|| {
+                p.picture.as_ref()?;
+                life.transport().presented_page_name(generation).map(str::to_owned)
+            }).unwrap_or_else(|| "Current page".into());
             browser.receipt =
-                Some(Receipt { action: p.action, phase: Phase::Working, detail, folder, seen: false });
+                Some(Receipt { format: p.action.export_format(), action: p.action, phase: Phase::Working, detail, folder, seen: false });
         } else if matches!(
             self.status.as_str(),
             "Preparing page; try Export PDF again" | "Wait for the page to save, then retry"
@@ -394,6 +489,7 @@ impl PdfExport {
                 p.checking_folder = true;
                 browser.receipt = Some(Receipt {
                     action: p.action.clone(),
+                    format: p.action.export_format(),
                     phase: Phase::Working,
                     detail: "Checking the folder…".into(),
                     folder: String::new(),
@@ -414,11 +510,11 @@ impl PdfExport {
         &self,
         life: &mut Life<impl DesktopPort>,
         browser: &Browser,
-        geometry: Option<Geometry>,
+        layout: Option<PickerLayout>,
         focused: bool,
     ) -> bool {
-        let (Some(p), Some(g)) = (&self.pending, geometry) else { return false };
-        if !focused
+        let (Some(p), Some(PickerLayout(g))) = (&self.pending, layout) else { return false };
+        if browser.studying() || !focused
             || life.close() != Close::Open
             || life.bound().is_some()
             || life.edit_cut() != p.cut
@@ -432,11 +528,34 @@ impl PdfExport {
         {
             return false;
         }
+        if let Some(expected) = &p.picture {
+            let Some(generation) = life.shown() else { return false };
+            let unsaved = life.accepted().next().is_some();
+            if !life.idle_for_edit() || life.save_failed() || unsaved
+                || life.has_local_overlay() || life.transport().has_unverified_ink()
+                || !life.transport().pdf_document(generation).is_ok_and(|(_, doc)| expected.matches(&doc))
+            {
+                return false;
+            }
+        }
         let Some(v) = life.transport().library_version() else { return false };
-        Some(v.scope) == p.activation
-            && v.revision == p.revision
-            && v.position == browser.position
-            && browser.displayed_pdf(&p.action, g, v, p.mode)
+        if Some(v.scope) != p.activation || v.revision != p.revision || v.position != browser.position
+            || !browser.displayed_pdf(&p.action, g, v, p.mode)
+        {
+            return false;
+        }
+        // Identity alone does not prove that the action is still offered.
+        // Rebuild the current commands (including compact More, pager and
+        // chooser free height) only at grant. After selection a Working
+        // receipt deliberately disables them; advance checks the target.
+        if browser.geometry(g.metrics, g.client().w, g.client().h, false) != Some(g) {
+            return false;
+        }
+        let palette = v.palette.clone();
+        let scene = browser.scene_with_shape(
+            g, p.mode, Some(&palette), life.transport().paper(), life.eraser, life.lasso, life.shape, None, 0, None,
+        );
+        browser.has_pdf_slot(&scene, &p.action)
     }
     pub(crate) fn reject_setup(&mut self, browser: &mut Browser, interrupted: bool) {
         self.dialog = None;
@@ -449,7 +568,11 @@ impl PdfExport {
         }
     }
     pub(crate) fn observed(&mut self, browser: &Browser) {
-        if browser.receipt.as_ref().is_some_and(|r| r.seen && matches!(r.phase, Phase::Failed { .. })) {
+        // Seen is not proof of an untruncated warning for this particular
+        // attempt. Keep the private-file notice through verified close.
+        if browser.receipt.as_ref().is_some_and(|r| {
+            r.seen && matches!(r.phase, Phase::Failed { .. }) && !r.phase.cleanup_warning(&r.detail)
+        }) {
             self.unseen_failure = false;
         }
     }

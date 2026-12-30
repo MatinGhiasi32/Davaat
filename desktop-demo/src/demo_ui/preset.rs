@@ -7,7 +7,6 @@ use super::{Act, Box2, CellPaint, Chrome, Form, FormKind, Intent, Nav, Role};
 pub(super) use draw::{Face, Stamp};
 use nightink::defaults::PAGE;
 use nightink::demo_presets::{PenPalette, MAX_PRESETS, MAX_WIDTH_MM, MIN_WIDTH_MM};
-use nightink::ink_display::CURRENT;
 use nightink::model::{hex, Pen, PenKind, HIGHLIGHT_ALPHA};
 pub(super) use sample::Preview;
 use sample::Stroke;
@@ -145,7 +144,7 @@ impl Edit {
 /// Compute the sample and its UI rim once. The existing marker rim uses the
 /// unblended color; only the sample itself includes the blank paper beneath it.
 pub(super) fn sample_ink(pen: &Pen) -> (Rgb, bool) {
-    let color = CURRENT.swatch(pen.kind, pen.color);
+    let color = pen.color;
     let rim = super::shapes::dim(color);
     if pen.kind == PenKind::Pen {
         return (color, rim);
@@ -243,10 +242,10 @@ impl Column<'_> {
                     continue;
                 }
                 if i == 24 {
-                    ("Fine colour", Face::Fine((active == 24).then(|| CURRENT.swatch(pen.kind, color))), Edit::Fine(true), active == 24)
+                    ("Fine colour", Face::Fine((active == 24).then_some(color)), Edit::Fine(true), active == 24)
                 } else {
                     let c = rgb(colors[i]);
-                    ("", Face::Disc(CURRENT.swatch(pen.kind, c)), Edit::Colour(c), i == active)
+                    ("", Face::Disc(c), Edit::Colour(c), i == active)
                 }
             };
             let edge = |i: usize| 12 + ((216 * i + 2) / 5) as i32;
@@ -277,7 +276,7 @@ impl Column<'_> {
             }
         }
         if room >= 200 {
-            self.add(12, y + 156, 172, 44, format!("#{}", hex(color)), Face::Hex(CURRENT.swatch(pen.kind, color)), None);
+            self.add(12, y + 156, 172, 44, format!("#{}", hex(color)), Face::Hex(color), None);
             self.add(184, y + 156, 44, 44, "Colours", Face::Grid, Some(Edit::Fine(false)));
         }
     }
@@ -393,7 +392,7 @@ impl Column<'_> {
         let start = if low { 48 } else { 60 };
         let room = h - start;
         let cramped = room < 136;
-        let swatch = CURRENT.swatch(pen.kind, pen.color);
+        let swatch = pen.color;
         for (i, (part, label)) in
             [(Part::Thickness, "Thickness"), (Part::Colour, "Colour"), (Part::Tools, "Pen or marker")]
                 .into_iter()
@@ -477,6 +476,19 @@ impl Chrome {
             return Some(Act::EditPen);
         }
         self.cells.get(index)?.action.clone()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quick_marker_rim_follows_the_actual_background() {
+    use super::painter::{CHROME, PRESS, RIM};
+    let ink = Stroke::new(&Pen { kind: PenKind::Highlighter, color: [129, 122, 118], width_mm: 4. });
+    assert_eq!((ink.color, ink.rim), (PRESS, false));
+    for (bg, edge) in [(PRESS, RIM), (CHROME, CHROME)] {
+        let line = Stamp::Line(ink, bg);
+        assert_eq!(line.pixel(0., 0., 2.), PRESS);
+        assert_eq!(line.pixel(12.5, 0., 2.), edge);
     }
 }
 

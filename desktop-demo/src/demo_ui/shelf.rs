@@ -9,6 +9,7 @@ use LibraryKind::{Notebook, Page, Section};
 pub(crate) struct Shelf {
     pub open: bool,
     pub search: Option<search::Search>,
+    pub backups: Option<backups::Panel>,
     pub tools: bool,
     pub bin: bool,
     pub book: Option<Id>,
@@ -52,8 +53,9 @@ impl Shelf {
 
 impl Browser {
     pub(crate) fn geometry(&self, m: Metrics, width: i32, height: i32, controls_only: bool) -> Option<Geometry> {
+        if self.studying() { return Geometry::study(m, width, height); }
         let mut g = self.ordinary_geometry(m, width, height, controls_only)?;
-        if (self.pen_open() || self.shapes_open || self.export_open) && !controls_only {
+        if (self.pen_open() || self.chooser_open()) && !controls_only {
             // Keep the strip (and the paper's top) exactly as it was. Borrow
             // only the page-list width. A narrow shelf returns on dismissal.
             if width < m.px(1000) { g.canvas.x = 0; }
@@ -82,7 +84,7 @@ impl Browser {
     }
     pub(crate) fn toggle_list(&mut self, g: Geometry) {
         self.leave_receipt();
-        if self.shapes_open || self.export_open {
+        if self.chooser_open() {
             self.close_chooser();
             self.shelf.tools = false;
             if g.band.w < g.metrics.px(1000) {
@@ -106,6 +108,7 @@ impl Browser {
     }
     pub(super) fn close_shelf(&mut self) {
         self.shelf.search = None;
+        if !self.transferring() { self.shelf.backups = None; }
         if self.shelf.bin {
             self.trash = false;
             self.retire_list();
@@ -168,8 +171,27 @@ impl Browser {
         controls_only: bool,
         create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
-        if !controls_only && matches!(action, Act::Found(_) | Act::MoreResults(_)) {
+        if self.studying() || matches!(action, Act::Study(_)) { return None; }
+        if !controls_only && matches!(action, Act::Found(_) | Act::MoreResults(_) | Act::EarlierResults(_) | Act::AllStars) {
             return self.find_action(g, action);
+        }
+        if let Act::Star { id, starred } = action {
+            if controls_only || self.form.is_some() || self.shelf.moving.is_some() || self.moving.is_some() || self.trash {
+                return None;
+            }
+            let valid = |row: &&LibraryRow| row.kind == Page && row.id == id && row.starred != starred && row.deleted.is_none();
+            if self.shelf.editing() {
+                let row = self.shelf.picked.as_ref().filter(valid).filter(|r| self.is_current(r))?;
+                self.page_anchor = Some(super::browser::PageAnchor::Star(LibraryRow { starred, ..row.clone() }));
+            } else {
+                let row = self.selected.as_ref().filter(valid)?;
+                let list = self.list.snapshot()?;
+                if !list.rows.contains(row) { return None; }
+                self.page_anchor = Some(super::browser::PageAnchor::Manage {
+                    section: row.parent?, offset: self.offset, focus: Some(id),
+                });
+            }
+            return Some(LibraryAction::SetStarred { id, starred });
         }
         if let Act::Fold {id, folded, first} = action {
             if controls_only || self.form.is_some() || self.shelf.moving.is_some() || self.moving.is_some() { return None; }
@@ -184,7 +206,7 @@ impl Browser {
         }
         if g.band.w < g.metrics.px(1000) && self.shelf.open {
             // A covered shelf returns on its own button just as on Back.
-            if (self.shapes_open || self.export_open) && action == Act::Shelf {
+            if self.chooser_open() && action == Act::Shelf {
                 self.close_chooser();
                 return None;
             }
@@ -215,8 +237,7 @@ impl Browser {
                 self.shelf.open = !close;
             }
             Act::Utilities => {
-                self.shapes_open = false;
-                self.export_open = false;
+                self.close_chooser();
                 self.strip = false;
                 self.close_shelf();
                 self.shelf.close_row();
@@ -305,7 +326,7 @@ impl Browser {
                     return None;
                 }
                 if let Placement::Before(id) = placement {
-                    if id == source.id || !rows.snapshot.rows.iter().any(|r| r.id == id && r.parent == parent) {
+                    if !rows.snapshot.is_move_anchor(source.id, parent, id) {
                         return None;
                     }
                 }
@@ -375,11 +396,19 @@ impl Browser {
 pub(super) enum Tile {
     Title,
     FindIcon,
+    Duplicate,
+    BackupLink,
+    Backup(backups::Icon),
+    Bring,
+    Progress,
+    Notice,
     FindField,
     FindClose,
-    Found(LibraryKind, Rgb, bool),
+    FindHeading,
+    Star(bool),
+    Found(LibraryKind, Rgb, bool, bool),
     Back,
-    Page(i32),
+    Page(i32, bool),
     Book(Rgb, bool),
     Section(Rgb, bool),
     Add(bool),
@@ -389,17 +418,17 @@ pub(super) enum Tile {
     Band(Option<Rgb>, bool),
     Export { compact: bool },
     Format { compact: bool },
-    Rename,
-    Move,
+    Rename(LibraryKind),
+    Move(LibraryKind),
     Indent,
     Outdent,
-    Delete,
+    Delete(LibraryKind),
     Field(Rgb),
     Done(Rgb),
     Cancel,
     Question,
     Confirm,
-    Moving,
+    Moving { empty: bool },
     Cross,
     Destination(usize, Rgb),
     Line(Rgb, LibraryKind),

@@ -32,7 +32,7 @@ enum Work {
     // or a pure list read. The keyed read still owns the mailbox until drained.
     InkWaiting { token: Token, frame: FrameTag, read: Option<LibraryKey> },
     Library { key: LibraryKey, action: bool },
-    PageEdit { key: HistoryKey, adopted: bool },
+    PageEdit { key: HistoryKey, adopted: bool, room: bool },
     Ink {
         token: Token,
         key: ContactKey,
@@ -68,6 +68,7 @@ pub struct BridgePort {
     page_edit_reply: Option<Result<nightink::demo_bridge::PageEditResult, Reject>>,
     failed: bool,
     save_warning: Option<&'static str>,
+    recheck_lift: bool,
     #[cfg(test)]
     injected_time: Option<i64>,
     #[cfg(test)]
@@ -105,6 +106,7 @@ impl BridgePort {
             page_edit_reply: None,
             failed: false,
             save_warning: None,
+            recheck_lift: false,
             #[cfg(test)]
             injected_time: None,
             #[cfg(test)]
@@ -159,12 +161,20 @@ impl BridgePort {
             && self.bridge.frame()?.tag == frame && key.scope == frame.scope.into())
             .then_some((key, frame))
     }
+    fn pdf_frame(&self, generation: u64) -> Result<&nightink::demo_bridge::Frame, &'static str> {
+        // A submitted lift/history retires the frame; Work becomes Idle only after proof.
+        let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
+        #[cfg(test)]
+        if self.defer_pdf_plan { return Err("Preparing page; try Export PDF again"); }
+        self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")
+    }
     fn ready_page_frame(&self, wanted: Visible) -> Option<&nightink::demo_bridge::Frame> {
         let (actual, tag, FrameState::Ready) = self.frame? else { return None };
         if self.failed || actual != wanted || self.scope != Some(wanted.scope) { return None; }
         self.bridge.frame().filter(|frame| frame.tag == tag)
     }
     fn retry_reservation(&mut self) {
+        if self.failed { return; }
         let Work::InkWaiting { token, frame, read: None } = self.work else { return };
         match self.bridge.try_reserve(frame, token.serial, self.now()) {
             Ok(key) => {
@@ -198,10 +208,10 @@ impl BridgePort {
     fn settle_reply(&mut self, reply: Update) -> Option<Ack> {
         match (self.work, reply) {
             (_, Update::Idle | Update::StaleFrame(_)) => None,
-            (Work::PageEdit { key, adopted: false }, Update::History(reply, result)) if key == reply => {
+            (Work::PageEdit { key, adopted: false, room }, Update::History(reply, result)) if key == reply => {
                 if result == Ok(true) {
                     self.save_warning = None;
-                    self.work = Work::PageEdit { key, adopted: true };
+                    self.work = Work::PageEdit { key, adopted: true, room };
                     return None;
                 }
                 self.save_warning = match result {
@@ -210,8 +220,11 @@ impl BridgePort {
                         self.failed = true;
                         Some(crate::demo_lifecycle::SAVE_UNCONFIRMED)
                     }
+                    Err(Reject::Editor(nightink::editor::EditError::QueueFull)) if room => Some(crate::demo_lifecycle::ROOM_FULL),
+                    Err(Reject::Editor(nightink::editor::EditError::PageTooLong)) => Some(crate::demo_lifecycle::PAGE_FULL),
                     Err(Reject::Editor(nightink::editor::EditError::QueueFull)) => Some("Edit too large (4,096 items or 8 MiB)"),
                     Err(Reject::Editor(nightink::editor::EditError::PictureLimit)) => Some("Check pictures: 64 or 32 megapixels per page"),
+                    Err(Reject::HistoryNotDrawable) if room => Some(crate::demo_lifecycle::ROOM_UNSAFE),
                     Err(Reject::HistoryNotDrawable) => Some("Page edit exceeds drawing limits; nothing changed"),
                     Err(_) => Some("Could not apply page edit; nothing changed"),
                 };
@@ -219,7 +232,7 @@ impl BridgePort {
                 self.work = Work::Idle;
                 Some(Ack::FrameRetired)
             }
-            (Work::PageEdit { key, adopted: true }, Update::Status(s)) => {
+            (Work::PageEdit { key, adopted: true, .. }, Update::Status(s)) => {
                 match s.history.filter(|h| h.key == key).map(|h| h.phase) {
                     Some(SavePhase::Durable) => {
                         self.page_edit_reply = Some(Ok(self.bridge.take_page_edit_result()));
@@ -324,6 +337,7 @@ impl BridgePort {
                 let disposition = match r.phase {
                     SavePhase::Adopted => {
                         self.save_warning = None;
+                        self.recheck_lift = true;
                         self.work = Work::Ink {
                             token,
                             key,
@@ -428,11 +442,18 @@ impl BridgePort {
                     ..
                 },
                 Update::Status(s),
-            ) => self.canonical(
-                ticket,
-                s.ink.filter(|a| a.key == key).map(|a| a.phase),
-                s.save.blocked.is_some(),
-            ),
+            ) => {
+                let phase = s.ink.filter(|a| a.key == key).map(|a| a.phase);
+                let blocked = s.save.blocked.is_some();
+                let ack = self.canonical(ticket, phase, blocked);
+                // The first status can race the writer. Ask once more on receipt, rather
+                // than leave following whole lifts in RAM until 100 ms maintenance.
+                // Status only: never replay an offer, force a barrier or loop on a busy DB.
+                if std::mem::take(&mut self.recheck_lift) && phase == Some(SavePhase::Pending) && !blocked {
+                    self.try_drain();
+                }
+                ack
+            }
             (
                 Work::History {
                     key,
@@ -497,8 +518,16 @@ impl BridgePort {
 }
 
 impl Port for BridgePort {
+    fn failed(&self) -> bool { self.failed }
+    fn scroll_frame(&self) -> Option<&nightink::demo_bridge::Frame> {
+        let frame = self.bridge.frame()?;
+        (port_scope(frame.tag.scope)? == self.scope?).then_some(frame)
+    }
     fn ink_basis(&self) -> Option<InkBasis> {
-        if self.failed || !matches!(self.work, Work::Ink { .. } | Work::InkWaiting { .. } | Work::Idle) { return None; }
+        // This is mapping evidence only, not a reservation. The page edit
+        // must retire and a fresh frame be presented before try_begin_contact.
+        if self.failed || !matches!(self.work, Work::Ink { .. } | Work::InkWaiting { .. }
+            | Work::PageEdit { room: true, .. } | Work::Idle) { return None; }
         let tag = self.bridge.frame()?.tag;
         let scope = self.scope?;
         if port_scope(tag.scope) != Some(scope) { return None; }
@@ -619,6 +648,9 @@ impl Port for BridgePort {
         // Preview/Up may revoke the front before an outstanding view or list reply drains. The
         // already-admitted Down alone owns this bridge proof until it reserves or cancels.
         if !matches!(self.work, Work::InkWaiting { .. }) { self.bridge.revoke_presentation(); }
+    }
+    fn library_action_in_flight(&self) -> bool {
+        !self.failed && matches!(self.work, Work::Library { action: true, .. })
     }
     fn owner_needs_settlement(&self) -> bool {
         self.failed || !matches!(self.work, Work::Idle)
@@ -825,7 +857,6 @@ pub(crate) fn pen_frame_due<P: DesktopPort + NavigationReplies>(
 }
 
 impl DesktopPort for BridgePort {
-    fn failed(&self) -> bool { self.failed }
     fn lasso(&self, generation: u64, path: &[(f32, f32)]) -> Result<Option<crate::demo_view::Selection>, TryError> {
         // A late side-button press can still be retiring the original ink reservation.
         let (view, _, FrameState::Ready) = self.frame.ok_or(TryError::NotReady)? else { return Err(TryError::NotReady) };
@@ -841,9 +872,10 @@ impl DesktopPort for BridgePort {
     fn try_page_edit(&mut self, generation: u64, edit: nightink::page_edit::PageEdit) -> Result<(), TryError> {
         self.available(generation).ok_or(TryError::NotReady)?;
         if self.history_offer.is_some() || self.library_reply.is_some() { return Err(TryError::Busy); }
+        let room = matches!(edit, nightink::page_edit::PageEdit::Room(_));
         let key = self.bridge.try_page_edit(edit, self.now(), admit_history_frame)?;
         self.page_edit_reply = None;
-        self.work = Work::PageEdit { key, adopted: false };
+        self.work = Work::PageEdit { key, adopted: false, room };
         self.forget_frame();
         Ok(())
     }
@@ -878,10 +910,10 @@ impl DesktopPort for BridgePort {
         if self.scope == Some(scope) { self.bridge.remember_on_close(view); }
     }
     fn library_version(&self) -> Option<&LibraryVersion> { self.bridge.library_version() }
-    fn try_find_names(&mut self, revision: u64, text: &str, window: nightink::library::NameWindow) -> Result<LibraryKey, TryError> {
+    fn try_find(&mut self, revision: u64, query: nightink::library::FindQuery, window: nightink::library::NameWindow) -> Result<LibraryKey, TryError> {
         if self.failed || !matches!(self.work, Work::Idle) || self.library_reply.is_some() { return Err(TryError::Busy); }
         if self.recovery_scene.is_some() || self.scope.is_none() { return Err(TryError::NotReady); }
-        let key = self.bridge.try_find_names(revision, text, window, self.now())?;
+        let key = self.bridge.try_find(revision, query, window, self.now())?;
         self.work = Work::Library { key, action: false };
         Ok(key)
     }
@@ -943,12 +975,20 @@ impl DesktopPort for BridgePort {
         let tag = self.presented_frame(generation)?;
         Some(self.bridge.frame().filter(|f| f.tag == tag)?.page_name())
     }
+    fn overview_scope(&self, generation: u64) -> Option<Scope> {
+        let tag = self.available(generation)?;
+        let frame = self.bridge.frame().filter(|f| f.tag == tag)?;
+        port_scope(frame.tag.scope)
+    }
+    fn overview(&self, generation: u64) -> Option<Result<crate::demo_view::SheetMap, &'static str>> {
+        let tag = self.available(generation)?;
+        self.bridge.frame().filter(|f| f.tag == tag)?.overview()
+    }
     fn pdf_page(&self, generation: u64) -> Result<(String, Arc<nightink::export_layout::ExportPlan>), &'static str> {
-        // A submitted lift/history retires the frame; Work becomes Idle only after proof.
-        let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
-        #[cfg(test)]
-        if self.defer_pdf_plan { return Err("Preparing page; try Export PDF again"); }
-        self.bridge.frame().filter(|f| f.tag == tag).ok_or("Page changed; retry")?.pdf_page()
+        self.pdf_frame(generation)?.pdf_page()
+    }
+    fn pdf_document(&self, generation: u64) -> Result<(String, nightink::export_layout::ExportDocument), &'static str> {
+        self.pdf_frame(generation)?.pdf_document()
     }
     fn pdf_collection(&mut self, generation: u64, root: nightink::demo_bridge::PdfTarget) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
         let tag = self.available(generation).ok_or("Wait for the page to save, then retry")?;
@@ -1097,9 +1137,39 @@ mod custody {
         unpublished: Option<(ContactKey, Stroke)>,
         incomplete_cancelled: bool,
         no_window_report: bool,
+        loss: Option<(usize, crate::demo_lifecycle::Loss, Option<crate::demo_lifecycle::Notice>)>,
     }
 
     impl FrontCustody {
+        pub(crate) fn from_owner<P: crate::demo_lifecycle::Port>(
+            owner: crate::demo_lifecycle::Owner<P>,
+        ) -> (P, Self) {
+            let cancelled = owner.incomplete_cancelled();
+            let loss = owner.unacknowledged();
+            let (port, pending, accepted, waiting) = owner.hand_to_owner();
+            let mut front = Self::from_window(pending, accepted, cancelled, waiting);
+            front.loss = loss;
+            (port, front)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn waiting_lifts(&self) -> &[Pending] { &self.waiting }
+
+        pub(crate) fn report(&self, owner: Option<&OwnerExit>, mut say: impl FnMut(&str)) {
+            self.describe(owner, |line| say(line));
+            let Some((count, evidence, refusal)) = self.loss else { return };
+            let lower = if count == usize::MAX { "at least " } else { "" };
+            say(&format!("Unacknowledged ink loss: {lower}{count}. This is a count, not proof of recovery."));
+            if evidence == crate::demo_lifecycle::Loss::PenEvidence {
+                say("Pen input could not be verified.");
+            }
+            match refusal {
+                Some(crate::demo_lifecycle::Notice::RasterLimit) => say("A stroke was refused: too much ink here."),
+                Some(crate::demo_lifecycle::Notice::RasterUnverified) => say("A stroke was refused: could not check it."),
+                _ => {}
+            }
+        }
+
         pub(crate) fn from_window(
             pending: Option<Pending>,
             accepted: [Option<Ticket>; MAX_ACCEPTED],
@@ -1145,8 +1215,10 @@ mod custody {
             if self.no_window_report {
                 say("The window did not return a custody report; window-side custody is unconfirmed.");
             }
+            let mut rejected = false;
             if let Some(pending) = &self.pending {
                 match pending.edit {
+                    Edit::Ink(_) if pending.hold == Hold::Rejected => rejected = true,
                     Edit::Ink(_) => {
                         say("A whole completed stroke from the window remains in memory.")
                     }
@@ -1158,7 +1230,10 @@ mod custody {
                     say("The pending request's adoption is unconfirmed; do not replay it.");
                 }
             }
-            if !self.waiting.is_empty() {
+            if rejected || self.waiting.iter().any(|p| p.hold == Hold::Rejected) {
+                say("Rejected ink data remains in memory; do not replay it.");
+            }
+            if self.waiting.iter().any(|p| p.hold != Hold::Rejected) {
                 say("Completed pen strokes are waiting in window memory; they were not offered or saved.");
             }
             if self.unpublished.is_some() {
@@ -1294,6 +1369,56 @@ mod admission_tests {
     }
 
     #[test]
+    fn terminal_waiter_drains_prepared_view_without_reserving() {
+        let tmp = Temp::new();
+        let (mut p, owner) = open(&tmp.path());
+        let base = Visible { scope: p.scope().unwrap(), generation: 1,
+            viewport: Viewport::new(1., 0.).unwrap(), width: 128, height: 128 };
+        wait(|| {
+            p.try_ack();
+            match p.try_snapshot(base, |_, _| ()) {
+                Snapshot::Ready(()) => Some(()), Snapshot::Pending => None,
+                Snapshot::Rejected => panic!("synthetic base unavailable"),
+            }
+        });
+        assert!(p.commit_presentation(PaintTag { generation: 1, raster: 1 }));
+        let next = Visible { generation: 2, viewport: Viewport::new(2., 10.).unwrap(), ..base };
+        assert!(matches!(p.try_navigation(next, |_, _| ()), Snapshot::Pending));
+        let token = ticket(&p, 1).token;
+        assert!(p.bridge.preparing_view() && p.try_begin_contact(token, 1));
+        assert!(matches!(p.work, Work::InkWaiting { read: None, .. }));
+        // The real queued reply has not yet been polled. Inject only the terminal port flag.
+        p.failed = true;
+        wait(|| { p.try_ack(); (!p.bridge.preparing_view()).then_some(()) });
+        assert!(matches!(p.navigation, Some((v, _, FrameState::Ready)) if v == next));
+        assert!(matches!(p.work, Work::InkWaiting { token: t, read: None, .. } if t == token));
+        assert!(p.failed() && p.owner_needs_settlement());
+        drop(p);
+        assert!(matches!(owner.join().unwrap(), nightink::demo_bridge::OwnerExit::Live {
+            cause: nightink::demo_bridge::ExitCause::EndpointLost, contact: None, ..
+        }));
+    }
+
+    #[test]
+    fn rejected_and_ordinary_custody_lines_are_independent() {
+        let held = |serial, hold| crate::demo_lifecycle::Pending {
+            ticket: Ticket { token: Token { scope: Scope { session: 1, library: 1, page: 1, activation: 1 }, serial }, attempt: 0 },
+            hold, edit: Edit::Ink(mark([10.])),
+        };
+        for (primary, ordinary) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut waiting = vec![held(2, crate::demo_lifecycle::Hold::Rejected)];
+            if ordinary { waiting.push(held(3, crate::demo_lifecycle::Hold::Retryable)); }
+            let f = FrontCustody::from_window(primary.then(|| held(1, crate::demo_lifecycle::Hold::Rejected)),
+                [None; crate::demo_lifecycle::MAX_ACCEPTED], false, waiting);
+            let mut text = String::new();
+            f.report(None, |s| text.push_str(s));
+            assert_eq!(text.matches("Rejected ink data remains in memory; do not replay it.").count(), 1);
+            assert_eq!(text.contains("not offered or saved"), ordinary);
+            assert!(!text.contains("whole completed stroke") && !text.contains("Unacknowledged ink loss"));
+        }
+    }
+
+    #[test]
     fn writing_start_rejections_name_the_paper_not_undo_or_redo() {
         let t = Temp::new();
         let (mut port, owner) = open(&t.path());
@@ -1308,6 +1433,60 @@ mod admission_tests {
             port.work = Work::History { ticket, key, adopted: false };
             assert_eq!(port.settle_reply(Update::History(key, Err(error))), Some(Ack::NoChange(ticket)));
             assert_eq!(port.save_warning(), Some(message));
+        }
+        close(port, owner);
+    }
+
+    #[test]
+    fn a_raced_lift_gets_one_early_proof_without_replay_or_maintenance() {
+        let tmp = Temp::new();
+        let path = tmp.path();
+        let (mut port, owner) = open(&path);
+        let db = Db::open_existing(&path).unwrap();
+        // Model losing everything in memory by reopening only a committed SQLite
+        // snapshot twice. No use of the live owner's retry or shutdown path.
+        let cut = |name: &str, count: usize| {
+            let copy = tmp.0.join(name);
+            db.copy_to(&copy).unwrap();
+            for _ in 0..2 {
+                let e = Editor::open(&copy, 0).unwrap();
+                assert!(!e.opened().recovered_stroke);
+                let ink = e.ink();
+                assert_eq!(ink.len(), count);
+                for (i, item) in ink.iter().enumerate() {
+                    let x = 120. + 20. * i as f32;
+                    let mut expected = mark([x, x + 5., x + 15.]);
+                    expected.samples.iter_mut().for_each(nightink::model::quantize);
+                    assert_eq!(item.stroke, &expected);
+                }
+                assert!(matches!(e.close(1), CloseOutcome::Closed(r) if r.clean()));
+            }
+        };
+        let lock = Db::open_existing(&path).unwrap();
+        for i in 0..2 {
+            let (tag, count, _) = frame(&mut port, i + 1, 800);
+            assert_eq!(count, i as usize);
+            assert!(port.commit_presentation(tag));
+            let pen = ticket(&port, i + 1);
+            assert!(port.try_begin_contact(pen.token, i + 1));
+            wait(|| { port.try_ack(); port.reservation_ready(pen.token).then_some(()) });
+            cut(&format!("reserved-{i}.db"), count);
+            lock.exec("BEGIN IMMEDIATE").unwrap();
+            let x = 120. + 20. * i as f32;
+            assert_eq!(port.try_submit(pen, &Edit::Ink(mark([x, x + 5., x + 15.]))), Submit::Queued);
+            assert_eq!(wait(|| port.try_ack()), Ack::Offer(pen, Disposition::Adopted));
+            port.try_drain();
+            let pending = wait(|| match port.bridge.poll() { Update::Idle => None, u => Some(u) });
+            assert!(matches!(&pending, Update::Status(s) if s.ink.unwrap().phase == SavePhase::Pending));
+            cut(&format!("pending-{i}.db"), count);
+            lock.exec("ROLLBACK").unwrap();
+            wait(|| (db.int("SELECT count(*) FROM item", &[]).unwrap() == Some(i as i64 + 1)).then_some(()));
+            cut(&format!("committed-{i}.db"), count + 1);
+            assert_eq!(port.settle_reply(pending), None);
+            assert!(!port.recheck_lift);
+            // No drive, no second submission, no injected clock advance.
+            assert_eq!(wait(|| port.try_ack()), Ack::Durable(pen));
+            cut(&format!("verified-{i}.db"), count + 1);
         }
         close(port, owner);
     }
@@ -1380,7 +1559,7 @@ mod admission_tests {
             let by = s.drag(&path, 3.0).unwrap(); // 200% DPI, 2/3 px per point
             port.try_page_edit(generation, PageEdit::Transform { ids: s.ids, by }).unwrap();
             assert_eq!(ack(port), Ack::FrameRetired);
-            assert_eq!(port.take_page_edit_reply(), Some(Ok(Default::default())));
+            assert_eq!(port.take_page_edit_reply(), Some(Ok(nightink::demo_bridge::PageEditResult { changed: true, ..Default::default() })));
         }
 
         let tmp = Temp::new();
@@ -1449,6 +1628,7 @@ mod admission_tests {
         assert!(port.commit_presentation(first));
         let before = wait(|| port.pdf_page(1).ok()).1;
         assert!(port.pdf_page(2).is_err());
+        assert!(port.pdf_document(2).is_err());
         let mut life = Life::new(port.scope().unwrap(), Viewport::new(4.0 / 3.0, 0.0).unwrap(), port);
         life.show(1);
         let mut export = PdfExport::default();
@@ -1469,8 +1649,10 @@ mod admission_tests {
         wait(|| { port.try_ack(); matches!(port.work, Work::Ink { lease: Lease::Ready, .. }).then_some(()) });
         assert_eq!(port.try_submit(edit, &Edit::Ink(mark([150.0]))), Submit::Queued);
         assert!(port.pdf_page(1).is_err());
+        assert!(port.pdf_document(1).is_err());
         assert_eq!(ack(port), Ack::Offer(edit, Disposition::Adopted));
         assert!(port.pdf_page(1).is_err());
+        assert!(port.pdf_document(1).is_err());
         port.set_test_time(1_000);
         assert_eq!(ack(port), Ack::Durable(edit));
         let (second, count, _) = frame(port, 2, 800);
@@ -1482,6 +1664,54 @@ mod admission_tests {
         release.send(()).unwrap();
         wait(|| (!export.status().starts_with("Exporting")).then_some(()));
         assert_eq!(export.status(), "PDF: First.pdf");
+        close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
+    }
+
+    #[test]
+    fn current_long_pdf_worker_accepts_a_page_past_the_a4_limit() {
+        let tmp = Temp::new();
+        let path = tmp.path();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        editor.set_lines(nightink::model::Lines::Blank, 1).unwrap();
+        let mut ink = mark([100.]);
+        ink.width_pt = 2.;
+        ink.samples[0].y = 960_000.;
+        let token = editor.reserve_contact(1, 2).unwrap();
+        editor.accept_stroke(token, ink, 3).unwrap();
+        assert!(matches!(editor.close(700), CloseOutcome::Closed(r) if r.clean()));
+
+        let (mut port, owner) = open(&path);
+        let scope = port.scope().unwrap();
+        let viewport = Viewport::new(4.0 / 3.0, 0.0).unwrap();
+        let visible = Visible { scope, generation: 1, viewport, width: 800, height: 400 };
+        wait(|| {
+            port.try_ack();
+            match port.try_snapshot(visible, |_, strokes| assert!(strokes.is_empty())) {
+                Snapshot::Ready(()) => Some(()),
+                Snapshot::Pending => None,
+                Snapshot::Rejected => panic!("expected a blank viewport above the distant mark"),
+            }
+        });
+        assert!(port.commit_presentation(PaintTag { generation: 1, raster: 1 }));
+        let map = wait(|| port.overview(1)).unwrap();
+        assert!(map.truncated());
+        assert!(port.pdf_page(1).is_err() && port.pdf_document(1).is_ok());
+        let mut life = crate::demo_lifecycle::Life::new(scope, viewport, port);
+        life.show(1);
+        let mut export = crate::pdf_export::PdfExport::default();
+        export.start_with(&mut life, 1, None, |_, _| panic!("must not save an A4 prefix"));
+        assert_eq!(export.status(), "Page too large to export as PDF");
+        export.mode = nightink::export_layout::ExportMode::Continuous;
+        export.start_with(&mut life, 1, None, |_, bytes| {
+            let pdf = String::from_utf8_lossy(bytes);
+            assert!(pdf.starts_with("%PDF-1.6") && pdf.contains("/Count 1 "));
+            assert!(pdf.contains(&format!("/UserUnit {:.9} ", 960_037.5 / 14_400.0)));
+            Ok("Long.pdf".into())
+        });
+        wait(|| (!export.status().starts_with("Exporting")).then_some(()));
+        assert_eq!(export.status(), "PDF: Long.pdf");
+        assert!(life.transport().overview(1).unwrap().unwrap().same(&map));
+        assert!(life.transport().pdf_page(1).is_err());
         close(life.into_owner(crate::demo_lifecycle::ExitReason::LoopFailed).hand_to_owner().0, owner);
     }
 

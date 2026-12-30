@@ -115,11 +115,10 @@ fn run_checked(args: impl Iterator<Item = OsString>, mode: StartupMode) -> ExitC
             Some(pdf),
         ),
         Some(RunExit::OwnerRequired { detail, custody }) => {
-            let cancelled = custody.incomplete_cancelled();
-            let (port, pending, accepted, waiting) = custody.hand_to_owner();
+            let (port, front) = FrontCustody::from_owner(custody);
             (
                 Some(port.into_bridge()),
-                FrontCustody::from_window(pending, accepted, cancelled, waiting),
+                front,
                 false,
                 detail,
                 None,
@@ -209,13 +208,13 @@ fn retain(
     // custody while the dialog is visible and after it is dismissed; it is not a close button.
     if mode == StartupMode::Direct {
         let mut message = format!("{detail}\n\nDavaat is still running to hold any unsaved work it could retain. Do not end this app: ending it can lose unsaved work.\n\n");
-        front.describe(owner.as_ref(), |line| { message.push_str(line); message.push('\n'); });
+        front.report(owner.as_ref(), |line| { message.push_str(line); message.push('\n'); });
         if let RecoveryNotice::Deferred(text) = recovery_notice { message.push_str(&text); message.push('\n'); }
         message.push_str("\nDo not reopen, move, or delete the library set. No automatic replay or export.");
         show_dialog(&message);
     } else {
         console_notice(detail);
-        front.describe(owner.as_ref(), console_notice);
+        front.report(owner.as_ref(), console_notice);
         console_notice(KEEP);
     }
     let custody = (library, owner, front);

@@ -230,7 +230,7 @@ fn pending_names(life: &mut Life<BridgePort>) -> crate::demo_ui::browser::Browse
     for unit in "Untitled".encode_utf16() {
         b.shelf.search.as_mut().unwrap().edit(unit);
     }
-    assert!(b.send_find(|revision, text, window| life.transport().try_find_names(revision, text, window)));
+    assert!(b.send_find(|revision, text, window| life.transport().try_find(revision, text, window)));
     assert!(life.transport().owner_needs_settlement());
     assert!(life.transport().ink_basis().is_none()); // still Work::Library
     b

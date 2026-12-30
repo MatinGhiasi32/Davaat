@@ -13,6 +13,14 @@ use std::ops::Range;
 use std::sync::{Arc, Weak};
 use std::thread;
 
+mod paper;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+pub(crate) mod page_png;
+mod room;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+pub(crate) mod study;
+pub(crate) const ROOM_GROUND: [u8; 3] = [47, 44, 42];
+
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 pub use nightink::demo_bridge::{MAX_VISIBLE_SAMPLES as MAX_FRAME_SAMPLES, MAX_VISIBLE_STROKES};
@@ -43,6 +51,7 @@ struct Layout {
     h: u32,
     stride: usize,
     bytes: usize,
+    sparse_dots: bool, // Part of the scroll and picture-cache keys.
 }
 
 impl Layout {
@@ -55,7 +64,7 @@ impl Layout {
         if w > MAX_DIMENSION || h > MAX_DIMENSION || bytes > MAX_FRAME_BYTES {
             return Err(Error::SizeLimit);
         }
-        Ok(Self { w, h, stride, bytes })
+        Ok(Self { w, h, stride, bytes, sparse_dots: false })
     }
 }
 
@@ -64,11 +73,15 @@ const ROW_WORDS: usize = (MAX_DIMENSION as usize).div_ceil(64);
 // Dense runs of nearer-than-usual ends use this prefix; the next normal paint can show all ends.
 const LATE_GUIDE_ROW_LIMIT: usize = 16;
 
+// Dashed page ends plus an optional transient room band in raster rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GuideRows([u64; ROW_WORDS]);
+pub(crate) struct GuideRows {
+    bits: [u64; ROW_WORDS],
+    room: Option<room::Ground>,
+}
 
 impl Default for GuideRows {
-    fn default() -> Self { Self([0; ROW_WORDS]) }
+    fn default() -> Self { Self { bits: [0; ROW_WORDS], room: None } }
 }
 
 impl GuideRows {
@@ -81,18 +94,18 @@ impl GuideRows {
     }
 
     pub(crate) fn insert(&mut self, y: usize) {
-        self.0[y / 64] |= 1_u64 << (y % 64);
+        self.bits[y / 64] |= 1_u64 << (y % 64);
     }
 
     fn contains(&self, y: usize) -> bool {
-        self.0[y / 64] & (1_u64 << (y % 64)) != 0
+        self.bits[y / 64] & (1_u64 << (y % 64)) != 0
     }
 
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-    pub(crate) fn is_empty(&self) -> bool { self.0.iter().all(|bits| *bits == 0) }
+    pub(crate) fn is_empty(&self) -> bool { self.bits.iter().all(|bits| *bits == 0) }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().enumerate().filter(|(_, bits)| **bits != 0).flat_map(|(i, bits)| {
+        self.bits.iter().enumerate().filter(|(_, bits)| **bits != 0).flat_map(|(i, bits)| {
             (0..64).filter(move |bit| bits & (1 << bit) != 0).map(move |bit| i * 64 + bit)
         })
     }
@@ -116,7 +129,10 @@ impl LateGuidePatch {
 pub struct Bitmap {
     // Only an unadorned native render can supply rows to the same committed page.
     scroll: Option<(Viewport, Look, GuideRows)>,
+    // Preview edges belong to the published pixels, not a pending renderer request.
+    pub(crate) paper_rgb: [u8; 3],
     pub(crate) stroke_count: usize,
+    pub(crate) room_label: Option<(i32, i32)>, // centre row and signed whole-line count
     layout: Layout,
     bytes: Vec<u8>,
     ink_rows: GuideRows,
@@ -131,12 +147,13 @@ impl Bitmap {
     fn new(layout: Layout) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         overwrite_size(&mut bytes, layout.bytes)?;
-        Ok(Self { layout, bytes, scroll: None, stroke_count: 0, ink_rows: GuideRows::default() })
+        Ok(Self { layout, bytes, paper_rgb: PAGE, scroll: None, room_label: None, stroke_count: 0, ink_rows: GuideRows::default() })
     }
 
     fn resize(&mut self, layout: Layout) -> Result<(), Error> {
         overwrite_size(&mut self.bytes, layout.bytes)?;
         self.scroll = None;
+        self.room_label = None;
         self.layout = layout;
         Ok(())
     }
@@ -225,7 +242,10 @@ impl Bitmap {
 
 // Keep all projection and pixel tests in absolute frame coordinates. Only the byte and
 // coverage offsets are local to the band. Each band replays the same two ordered layers.
-struct Band<'a> {
+// Only screen frames use the fixed-size late-guide row bitsets. Export bands
+// use absolute row indices up to 65534, and have no dashes or room overlays.
+type Band<'a> = PageBand<'a, true>;
+struct PageBand<'a, const SCREEN: bool> {
     layout: Layout,
     paper: Look,
     rows: Range<usize>,
@@ -233,24 +253,42 @@ struct Band<'a> {
     ink_rows: &'a mut GuideRows,
 }
 
-impl Band<'_> {
+impl<const SCREEN: bool> PageBand<'_, SCREEN> {
     fn guides(&mut self, view: Viewport, rows: &GuideRows) {
         let scale = view.scale();
         let spacing = f64::from(self.paper.rule_spacing_pt());
         let step = spacing * scale;
         let half_line = (f64::from(RULE_WIDTH_PT) * scale).max(1.0) / 2.0;
-        let margin_x = (self.paper.start.margin() - view.scroll_x_pt()) * scale;
         let w = self.layout.w;
-        let margin = if self.paper.lines == Lines::Ruled {
-            pixels(margin_x - half_line, margin_x + half_line, w)
-        } else { 0..0 };
-        let paper = bgrx(PAGE);
+        if self.paper.lines == Lines::Dotted {
+            self.dots(view, rows);
+            return;
+        }
+        let guides = self.paper.paper_guides();
+        let margins = [guides.margin_x_pt, guides.divider_x_pt].map(|x| {
+            let Some(x) = x else { return 0..0 };
+            let px = (x - view.scroll_x_pt()) * scale;
+            pixels(px - half_line, px + half_line, w)
+        });
+        let check = (self.paper.lines == Lines::Checklist && step >= 4.)
+            .then(|| paper::Check::new(self.paper, view, w));
+        let paper = bgrx(self.paper.paper);
         let rule = bgrx(SCREEN_RULE);
         let margin_color = bgrx(SCREEN_MARGIN);
         let on_rule = |scroll: f64, pixel: usize| {
-            let pt = scroll + (pixel as f64 + 0.5) / scale;
-            let phase = pt.rem_euclid(spacing) * scale;
-            step >= 4.0 && phase.min(step - phase) <= half_line
+            if SCREEN {
+                let pt = scroll + (pixel as f64 + 0.5) / scale;
+                let phase = pt.rem_euclid(spacing) * scale;
+                step >= 4.0 && phase.min(step - phase) <= half_line
+            } else {
+                // Project the nearest rule once in the global pixel grid. Both
+                // sides of a half-pixel tie compare with exactly the same line,
+                // not two separately rounded distances converted back to points.
+                let center = pixel as f64 + 0.5;
+                let offset = scroll * scale;
+                let line = ((offset + center) / step).round() * step - offset;
+                (center - line).abs() <= half_line
+            }
         };
         let columns: Vec<usize> = if self.paper.lines == Lines::Grid {
             (0..w as usize).filter(|&x| on_rule(view.scroll_x_pt(), x)).collect()
@@ -258,18 +296,25 @@ impl Band<'_> {
         let origin = RowOrigin::new(view);
         for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + y;
-            let ruled = self.paper.lines != Lines::Blank && on_rule(origin.phase / scale, origin.row + y);
+            let ruled = self.paper.lines != Lines::Blank && if SCREEN {
+                on_rule(origin.phase / scale, origin.row + y)
+            } else {
+                on_rule(view.scroll_y_pt(), y)
+            };
             let line_color = if ruled { rule } else { paper };
             let pixels = row.as_chunks_mut::<4>().0;
             pixels.fill(line_color);
-            pixels[margin.clone()].fill(margin_color);
+            for margin in &margins { pixels[margin.clone()].fill(margin_color); }
+            if let Some(check) = &check {
+                check.paint(pixels, origin.phase + (origin.row + y) as f64 + 0.5);
+            }
             for &x in &columns { pixels[x] = rule; }
-            if rows.contains(y) { dash_row(row); }
+            if SCREEN && rows.contains(y) { dash_row(row); }
         }
     }
 
     // Sample at pixel centers in absolute view coordinates; index bytes relative to this band.
-    fn image(&mut self, view: Viewport, image: &PlacedImage) {
+    fn image(&mut self, view: Viewport, image: &PlacedImage, clip: Range<usize>) {
         let r = image.rect;
         let scale = view.scale();
         let left = (f64::from(r.x0) - view.scroll_x_pt()) * scale;
@@ -277,13 +322,14 @@ impl Band<'_> {
         let width = f64::from(r.w()) * scale;
         let height = f64::from(r.h()) * scale;
         let cols = pixels(left, left + width, self.layout.w);
+        let cols = cols.start.max(clip.start)..cols.end.min(clip.end);
         if cols.is_empty() { return; }
         let rows = pixels(top, top + height, self.layout.h);
         let p = &image.picture;
         let sx = p.width() as f64 / width;
         let sy = p.height() as f64 / height;
         for y in rows.start.max(self.rows.start)..rows.end.min(self.rows.end) {
-            self.ink_rows.insert(y); // A late guide must not overwrite this picture.
+            if SCREEN { self.ink_rows.insert(y); } // A late guide must not overwrite this picture.
             let src = (((y as f64 + 0.5 - top) * sy) as usize).min(p.height() - 1) * p.width();
             let start = (y - self.rows.start) * self.layout.stride;
             let row = self.bytes[start..start + self.layout.stride].as_chunks_mut::<4>().0;
@@ -294,9 +340,13 @@ impl Band<'_> {
         }
     }
 
+}
+
+impl PageBand<'_, true> {
     fn background(&mut self, view: Viewport, rows: &GuideRows, images: &[PlacedImage]) {
         self.guides(view, rows);
-        for image in images { self.image(view, image); }
+        if let Some(room) = &rows.room { room.paint(self); }
+        for image in images { self.image(view, image, 0..self.layout.w as usize); }
     }
 
     fn draw<'a>(&mut self, view: Viewport, images: &[PlacedImage], strokes: impl Iterator<Item = &'a Stroke> + Clone,
@@ -308,21 +358,30 @@ impl Band<'_> {
         } else {
             self.background(view, rows, images);
         }
+        self.ink(view, strokes, coverage, budget)
+    }
+}
+
+impl<const SCREEN: bool> PageBand<'_, SCREEN> {
+    fn ink<'a>(&mut self, view: Viewport, strokes: impl Iterator<Item = &'a Stroke> + Clone,
+        coverage: &mut [CoverageWord], budget: usize,
+    ) -> Result<usize, Error> {
         coverage.fill(CoverageWord::default());
         let mut work = budget;
         for (i, stroke) in strokes.clone().filter(|s| s.highlighter).enumerate() {
-            self.stroke(view, stroke, Some((coverage, i + 1)), &mut work)?;
+            self.stroke(view, stroke, Some((coverage, i + 1)), &mut work, |cols| cols)?;
         }
         for stroke in strokes.filter(|s| !s.highlighter) {
-            self.stroke(view, stroke, None, &mut work)?;
+            self.stroke(view, stroke, None, &mut work, |cols| cols)?;
         }
         Ok(budget - work)
     }
 
     fn stroke(
         &mut self, view: Viewport, stroke: &Stroke, coverage: Option<(&mut [CoverageWord], usize)>, work: &mut usize,
+        clip: impl Fn(Range<usize>) -> Range<usize>,
     ) -> Result<(), Error> {
-        if self.bytes.len() < self.layout.bytes {
+        if SCREEN && self.bytes.len() < self.layout.bytes {
             // Reject only strokes wholly above/below this band; an extra pixel covers
             // marker quantization even at MAX_SCALE.
             let r = (f64::from(radius(stroke, 1.0)) * view.scale()).max(MIN_PIXEL_RADIUS) + 1.0;
@@ -330,24 +389,25 @@ impl Band<'_> {
             if stroke.samples.iter().all(|p| y(p) < self.rows.start as f64 - r) ||
                stroke.samples.iter().all(|p| y(p) > self.rows.end as f64 + r) { return Ok(()); }
         }
-        let mut brush = Brush { color: bgrx(nightink::ink_display::CURRENT.stroke(stroke)), coverage };
+        let mut brush = Brush { color: bgrx(stroke.color), coverage };
         let mut stationary = false;
         segments(view, stroke, false, |a, b| {
             // Consecutive stationary segments share the same dot. Charge them all but paint once.
             let repeat = stationary && a == b;
             stationary = a == b;
-            self.segment(a, b, &mut brush, work, repeat)
+            self.segment(a, b, &mut brush, work, repeat, &clip)
         })
     }
 
-    fn segment(&mut self, a: Dot, b: Dot, brush: &mut Brush<'_>, work: &mut usize, repeat: bool) -> Result<(), Error> {
+    fn segment(&mut self, a: Dot, b: Dot, brush: &mut Brush<'_>, work: &mut usize, repeat: bool,
+        clip: impl Fn(Range<usize>) -> Range<usize>) -> Result<(), Error> {
         let (dx, dy, dr) = (b.x - a.x, b.y - a.y, b.r - a.r);
         let curve = dx * dx + dy * dy - dr * dr;
         segment_rows_in(self.layout, self.rows.clone(), a, b, work, |y, cols| {
             if repeat { return; }
             // The same charged row walker marks a conservative footprint, without touching
             // ink geometry, blending, or spending a second pass over committed samples.
-            if !cols.is_empty() { self.ink_rows.insert(y); }
+            if SCREEN && !cols.is_empty() { self.ink_rows.insert(y); }
             let center_y = (a.row + y) as f64 + 0.5;
             let row = (y - self.rows.start) * self.layout.w as usize;
             let py = center_y - a.y;
@@ -365,7 +425,7 @@ impl Band<'_> {
                     covers(0.0) || covers(1.0)
                 }
             };
-            brush.paint_row(self.bytes.as_chunks_mut::<4>().0, row, cols, inside);
+            brush.paint_row(self.bytes.as_chunks_mut::<4>().0, row, clip(cols), inside);
         })
     }
 }
@@ -509,7 +569,9 @@ struct RowOrigin { row: usize, phase: f64 }
 impl RowOrigin {
     fn new(view: Viewport) -> Self {
         let pixels = view.scroll_y_pt() * view.scale();
-        Self { row: pixels as usize, phase: pixels.fract() }
+        // Above zero, keep the full signed translation in phase. The overlap
+        // fast path then falls back to a full raster instead of reusing wrong rows.
+        Self { row: pixels as usize, phase: if pixels < 0. { pixels } else { pixels.fract() } }
     }
 }
 
@@ -677,6 +739,7 @@ impl PictureLayer {
 pub struct Renderer {
     // Same page while navigating. Refresh from the bridge before each new scene or draft.
     pub(crate) paper: Look,
+    pub(crate) px_per_dip: f64,
     pub(crate) images: Vec<PlacedImage>,
     background: Option<PictureLayer>,
     front: Option<Bitmap>,
@@ -789,7 +852,9 @@ impl Renderer {
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
         rows: &GuideRows, previous: Option<Viewport>,
     ) -> Result<usize, Error> {
-        let layout = Layout::checked(width, height)?;
+        let mut layout = Layout::checked(width, height)?;
+        layout.sparse_dots = self.paper.lines == Lines::Dotted
+            && f64::from(self.paper.rule_spacing_pt()) * view.scale() < 6. * self.px_per_dip.max(1.);
         check_counts(committed, overlay, false)?;
         let strokes = || committed.iter().copied().chain(overlay);
         let plan = raster_plan(layout, view, strokes().map(|s| (s, false)))?;
@@ -797,6 +862,7 @@ impl Renderer {
             Some(frame) => { frame.resize(layout)?; frame }
             None => self.scratch.insert(Bitmap::new(layout)?),
         };
+        target.paper_rgb = self.paper.paper;
         target.stroke_count = committed.len();
         match plan {
             RasterPlan::Native { budget, used } => {
@@ -826,11 +892,15 @@ impl Renderer {
                 if plain { target.scroll = Some((view, self.paper, rows.clone())); }
                 Ok(work)
             }
-            RasterPlan::Legacy(legacy, legacy_view) => {
+            RasterPlan::Legacy(mut legacy, legacy_view) => {
+                legacy.sparse_dots = layout.sparse_dots;
                 self.background = None;
                 let mut low = Bitmap::new(legacy)?;
-                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &GuideRows::default(), 1, self.paper, &self.images, None)?;
-                target.expand_legacy(&low, view.scale() / BASE_PAGE_SCALE);
+                let ratio = view.scale() / BASE_PAGE_SCALE;
+                let mut low_rows = GuideRows::default();
+                low_rows.room = rows.room.as_ref().map(|room| room.scaled(ratio, legacy.h));
+                let used = Self::draw(&mut low, &mut self.coverage, legacy_view, strokes(), MAX_INK_WORK, &low_rows, 1, self.paper, &self.images, None)?;
+                target.expand_legacy(&low, ratio);
                 // Keep guide rows in client pixels even when the ink needed a lower-resolution
                 // pass. As with late updates, never paint over an occupied row.
                 let mut clear = GuideRows::default();
@@ -896,7 +966,7 @@ impl Renderer {
                 let mut work = budget;
                 for (ink_rows, used) in results {
                     spend(&mut work, used?)?;
-                    for (dst, src) in target.ink_rows.0.iter_mut().zip(ink_rows.0) { *dst |= src; }
+                    for (dst, src) in target.ink_rows.bits.iter_mut().zip(ink_rows.bits) { *dst |= src; }
                 }
                 return Ok(budget - work);
             }
@@ -933,6 +1003,32 @@ mod tests {
     }
 
     #[test]
+    fn signed_ink_and_rules_match_a_grid_aligned_positive_translation() {
+        let render = |scale, dx: f32, dy: f32, lines| {
+            let mut r = Renderer::default();
+            r.paper.spacing = 32.;
+            r.paper.lines = lines;
+            let view = Viewport::with_offset(scale, f64::from(-7820.25 + dx), f64::from(-49.5 + dy)).unwrap();
+            let path = [pt(-7800. + dx, -28. + dy, 0.5), pt(-7791.375 + dx, -15.25 + dy, 0.75)];
+            let ink = pen(&path, 4.);
+            let wash = marker(&path, 9., [10, 110, 30]);
+            r.render(256, 200, view, &[], None).unwrap();
+            let blank = r.front().unwrap().bytes().to_vec();
+            r.render(256, 200, view, &[&ink, &wash], None).unwrap();
+            let painted = r.front().unwrap().bytes().to_vec();
+            assert!(painted != blank);
+            painted
+        };
+        for scale in [0.25, 1., 2., 4.] {
+            for lines in [Lines::Blank, Lines::Ruled, Lines::Grid, Lines::Dotted] {
+                let left = render(scale, 0., 0., lines);
+                assert!(left == render(scale, 15616., 0., lines));
+                assert!(left == render(scale, 15616., 64., lines));
+            }
+        }
+    }
+
+    #[test]
     fn scrolling_moves_exact_rows_in_both_directions_at_several_zoom_levels() {
         let path = [pt(15.25, 16., 0.1), pt(77., 32., 0.7), pt(11., 125., 1.), pt(100., 112., 0.5)];
         let line = pen(&path, 3.25);
@@ -942,7 +1038,7 @@ mod tests {
         let (w, h) = (177, 139);
         let layout = Layout::checked(w, h).unwrap();
         for (scale, offset) in [(1., 0.5), (1.25, 0.), (8. / 3., 0.), (4., 0.25)] {
-            for lines in [Lines::Ruled, Lines::Grid, Lines::Blank] {
+            for lines in [Lines::Ruled, Lines::Grid, Lines::Blank, Lines::Dotted, Lines::Checklist, Lines::Columns, Lines::Keywords] {
                 let mut r = Renderer::default();
                 let mut full = Renderer::default();
                 r.paper.lines = lines;
@@ -1636,7 +1732,7 @@ mod tests {
         r.render(43, 40, view(0.0), &[], None).unwrap();
         let frame = r.front().unwrap();
         assert_eq!((frame.width(), frame.height(), frame.stride(), frame.bytes().len()), (43, 40, 172, 6880));
-        assert_eq!(pixel(&r, 12, 12), [0x1e, 0x1f, 0x20, 0]);
+        assert_eq!(pixel(&r, 12, 12), [0; 4]);
         assert_eq!(pixel(&r, 12, 33), [0x40, 0x3c, 0x30, 0]);
         assert_eq!(pixel(&r, 37, 33), [0x46, 0x46, 0x64, 0]);
         assert!(frame.bytes().chunks_exact(4).all(|p| p[3] == 0));
@@ -1974,10 +2070,10 @@ mod tests {
         let retraced = marker(&[a, b, b, a, b], 4.0, [200, 100, 20]);
         let no_pressure = marker(&[a, Sample { p: 0.0, ..b }], 4.0, [200, 100, 20]);
         r.render(44, 40, view(0.0), &[&straight], None).unwrap();
-        assert_eq!(pixel(&r, 12, 32), [26, 62, 108, 0]); // Page.
+        assert_eq!(pixel(&r, 12, 32), [9, 45, 90, 0]); // Page.
         assert_eq!(pixel(&r, 12, 33), [44, 78, 116, 0]); // Rule.
         assert_eq!(pixel(&r, 37, 33), [48, 84, 145, 0]); // Margin.
-        assert_eq!(pixel(&r, 12, 31), [26, 62, 108, 0]); // Closed disk boundary.
+        assert_eq!(pixel(&r, 12, 31), [9, 45, 90, 0]); // Closed disk boundary.
         assert_eq!(pixel(&r, 12, 30), bgrx(PAGE));
         let expected = r.front().unwrap().bytes().to_vec();
         for s in [&retraced, &no_pressure, &straight] {
@@ -1989,7 +2085,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_brush_maps_only_solid_blue_and_keeps_raw_marker_alpha() {
+    fn shape_brush_keeps_blue_and_blends_only_the_marker() {
         use crate::shape_tool::Shape;
         use nightink::model::{decode_ink, encode_ink};
         let layout = Layout::checked(16, 16).unwrap();
@@ -2007,10 +2103,10 @@ mod tests {
                     bytes: &mut buf, ink_rows: &mut GuideRows::default() };
                 band.draw(view(0.), &[], std::iter::once(stroke), &mut mask,
                     MAX_INK_WORK, &GuideRows::default(), None).unwrap();
-                // #004F8B at 45% over #201F1E, or opaque #75BFFF.
-                let expected = if highlighter { [18, 53, 79] } else { [117, 191, 255] };
+                // #004F8B at 45% over black, or opaque #004F8B, in BGRX order.
+                let expected = if highlighter { [63, 36, 0, 0] } else { [139, 79, 0, 0] };
                 let i = 9 * layout.stride + 9 * 4;
-                assert_eq!(&buf[i..i + 4], &bgrx(expected));
+                assert_eq!(&buf[i..i + 4], &expected);
                 assert_eq!(encode_ink(stroke), bytes);
             }
         }
@@ -2023,19 +2119,19 @@ mod tests {
         let red = marker(&point, 4.0, [255, 0, 0]);
         let blue = marker(&point, 4.0, [0, 0, 255]);
         r.render(16, 16, view(0.0), &[&red], Some(&blue)).unwrap();
-        assert_eq!(pixel(&r, 9, 9), bgrx([73, 9, 124]));
+        assert_eq!(pixel(&r, 9, 9), bgrx([63, 0, 115]));
         r.render(16, 16, view(0.0), &[&blue, &red], None).unwrap();
-        assert_eq!(pixel(&r, 9, 9), bgrx([125, 9, 72]));
+        assert_eq!(pixel(&r, 9, 9), bgrx([115, 0, 63]));
 
         let opaque = pen(&point, 1.0);
         let mut opaque_later = opaque.clone();
         opaque_later.color = [9, 200, 21];
         r.render(16, 16, view(0.0), &[&opaque, &red, &opaque_later], Some(&blue)).unwrap();
         assert_eq!(pixel(&r, 9, 9), bgrx(opaque_later.color));
-        assert_eq!(pixel(&r, 10, 9), bgrx([73, 9, 124]));
+        assert_eq!(pixel(&r, 10, 9), bgrx([63, 0, 115]));
         r.render(16, 16, view(0.0), &[&opaque_later, &red, &blue], Some(&opaque)).unwrap();
         assert_eq!(pixel(&r, 9, 9), bgrx(opaque.color));
-        assert_eq!(pixel(&r, 10, 9), bgrx([73, 9, 124]));
+        assert_eq!(pixel(&r, 10, 9), bgrx([63, 0, 115]));
     }
 
     #[test]
@@ -2060,7 +2156,7 @@ mod tests {
         }
         let opaque = pen(&[pt(11.5, 11.5, 0.5)], 1.0);
         r.render(16, 16, viewport, &[&opaque], Some(d.draft().unwrap().stroke)).unwrap();
-        assert_eq!(pixel(&r, 6, 6), [22, 72, 122, 0]); // Both diagonals cover this only once.
+        assert_eq!(pixel(&r, 6, 6), [5, 55, 104, 0]); // Both diagonals cover this only once.
         assert_eq!(pixel(&r, 11, 11), bgrx(INK)); // Non-collinear join behind existing ink.
         let preview = r.front().unwrap().bytes().to_vec();
 
@@ -2092,7 +2188,7 @@ mod tests {
         let preview = r.front().unwrap().bytes().to_vec();
         for ink in [committed, &reopened] {
             r.render(12, 12, viewport, &[ink], None).unwrap();
-            assert_eq!(pixel(&r, 4, 6), [22, 72, 122, 0]);
+            assert_eq!(pixel(&r, 4, 6), [5, 55, 104, 0]);
             assert_eq!(r.front().unwrap().bytes(), preview);
         }
         assert_eq!(draft.samples, [raw]); // Rendering never modifies the caller's sample.
@@ -2111,7 +2207,7 @@ mod tests {
         let top = marker(&[pt(6.5, 6.5, 0.5)], 2.0, [232, 122, 12]);
         let mut strokes = vec![&under; MAX_VISIBLE_STROKES];
         r.render(8, 8, viewport, &strokes, Some(&top)).unwrap();
-        assert_eq!(pixel(&r, 6, 6), [22, 72, 122, 0]);
+        assert_eq!(pixel(&r, 6, 6), [5, 55, 104, 0]);
         let old = r.front().unwrap().bytes().to_vec();
         strokes.push(&top);
         assert_eq!(r.render(9, 9, viewport, &strokes, None), Err(Error::SampleLimit));

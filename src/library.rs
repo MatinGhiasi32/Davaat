@@ -8,9 +8,12 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
 mod navigation;
+mod copy;
 mod subpages;
+mod shortcuts;
 mod search;
-pub use search::{NameHit, NameResults, NameWindow};
+pub(crate) use shortcuts::RECENT;
+pub use search::{FindQuery, NameHit, NameResults, NameWindow};
 mod names;
 pub use navigation::{LibraryLists, ListRows};
 pub use subpages::{PageGroup, PageList};
@@ -39,7 +42,7 @@ impl LibraryRow {
     fn display(n: &Node) -> Self {
         let name = display_name(n);
         LibraryRow { id: n.id, parent: n.parent, kind: LibraryKind::from_kind(n.kind).expect("query filtered kind"),
-            name: name.to_owned(), name_truncated: name.len() != n.name.len(), color: n.color, level: n.level, deleted: n.deleted }
+            starred: false, name: name.to_owned(), name_truncated: name.len() != n.name.len(), color: n.color, level: n.level, deleted: n.deleted }
     }
 }
 
@@ -126,10 +129,10 @@ impl Library {
     pub fn create(&mut self, kind: Kind, parent: Option<Id>, name: &str, at: usize) -> (Id, Edit) {
         let id = self.next_node;
         self.next_node += 1;
-        // A new page looks like the page before it, so a chosen background carries on.
+        // Keep the preceding page's level and ruling, but not its paper colour.
         let siblings = self.children(parent);
         let at = at.min(siblings.len());
-        let like = at.checked_sub(1).and_then(|i| siblings.get(i)).filter(|_| kind == Kind::Page);
+        let like = at.checked_sub(1).and_then(|i| siblings.get(i)).copied().filter(|_| kind == Kind::Page);
         let n = Node {
             id,
             parent,
@@ -141,9 +144,18 @@ impl Library {
             color: COLORS[(id + (id >> 32)) as usize % COLORS.len()],
             created: unix_ms(),
             deleted: None,
-            style: like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page()),
+            style: self.creation_style(kind, like),
         };
         (id, vec![self.put(n)])
+    }
+
+    // Override only the new page's copy, never the source style or the stored setting.
+    fn creation_style(&self, kind: Kind, like: Option<&Node>) -> PageStyle {
+        let mut style = like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page());
+        if kind == Kind::Page {
+            style.set_paper(crate::defaults::PAGE);
+        }
+        style
     }
 
     pub fn default_style(&self) -> PageStyle {
@@ -313,12 +325,17 @@ pub enum Placement { End, Before(Id) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LibraryAction {
+    Duplicate { id: Id },
+    /// One proved page. Submit the same verified handle once per remaining
+    /// page, only after success, or drop it between requests to cancel.
+    BringBack(crate::backup::restore::Prepared),
     /// A blank sibling of the current page; the editor then tries to select it.
     NewPage,
     /// Append a blank page in the browsed section, then try to open it.
     NewPageIn { section: Id },
     /// Append directly under this page, after all of its descendants, then try to open it.
     NewSubpage { parent: Id },
+    SetStarred { id: Id, starred: bool },
     SetPageFold { id: Id, folded: bool },
     Create { kind: LibraryKind, parent: Option<Id>, name: String, placement: Placement },
     Rename { id: Id, name: String },
@@ -353,6 +370,7 @@ pub struct LibraryRow {
     pub kind: LibraryKind,
     pub name: String,
     pub name_truncated: bool,
+    pub starred: bool,
     pub color: [u8; 3],
     pub level: i64,
     pub deleted: Option<i64>,
@@ -391,6 +409,7 @@ pub struct LibraryReceipt {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryError {
+    Copy(&'static str),
     InvalidName,
     InvalidParent,
     InvalidPosition,
@@ -422,13 +441,14 @@ impl LibraryError {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SettingWrite {
-    pub key: &'static str,
+    pub key: String,
     pub before: Option<String>,
     pub after: String,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryPlan {
+    pub copies: Option<std::sync::Arc<crate::store::copy::Copies>>,
     pub edit: Edit,
     pub settings: Vec<SettingWrite>,
     /// Read-only preconditions, including destination/anchor ancestry. The order and contents of
@@ -794,7 +814,7 @@ impl Library {
             else if best.peek().is_some_and(|max| row < *max) { *best.peek_mut().unwrap() = row; }
         }
         let has_more = best.len() == take;
-        let rows = best.into_sorted_vec().into_iter().skip(offset).take(limit).map(|row| LibraryRow::display(row.node)).collect();
+        let rows = best.into_sorted_vec().into_iter().skip(offset).take(limit).map(|row| self.display_row(row.node)).collect();
         let next = offset + limit;
         Ok(LibrarySnapshot { rows, page_list: None, next_offset: (has_more && next <= MAX_LIBRARY_OFFSET).then_some(next),
             truncated: has_more && next > MAX_LIBRARY_OFFSET, page, pens: self.owned_pen_palette() })
@@ -852,7 +872,7 @@ impl Library {
                 let id = self.next_node;
                 let n = Node { id, parent, kind: kind.kind(), name, pos: 0.0, level: like.map_or(0, |n| n.level) + i64::from(subpage),
                     color: COLORS[(id + (id >> 32)) as usize % COLORS.len()], created: unix_ms(), deleted: None,
-                    style: like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page()) };
+                    style: self.creation_style(kind.kind(), like) };
                 if !bounded_node(&n) { return Err(LibraryError::Budget); }
                 if kind == LibraryKind::Page {
                     page_orders.push(PageOrder::insert(parent, &siblings, &siblings, at, &[&n])?);
@@ -862,7 +882,7 @@ impl Library {
                 created = Some(id);
             }
             // Session actions are handled before the editor asks for a write plan.
-            LibraryAction::SetPageFold { .. } => return Err(LibraryError::InvalidState),
+            LibraryAction::Duplicate { .. } | LibraryAction::BringBack(_) | LibraryAction::SetPageFold { .. } => return Err(LibraryError::InvalidState),
             LibraryAction::Rename { id, name } => {
                 let n = self.checked_node(id, true)?;
                 if !name_ok(&name, LibraryKind::from_kind(n.kind).unwrap()) { return Err(LibraryError::InvalidName); }
@@ -975,6 +995,10 @@ impl Library {
                     edit = self.placement_edit(parent, &siblings, at, revived)?;
                 }
             }
+            LibraryAction::SetStarred { id, starred } => {
+                inputs.push(id);
+                self.plan_star(&mut settings, id, starred)?;
+            }
             LibraryAction::SelectPage { id } => {
                 self.checked_node(id, true)?;
                 if !self.supports_page(id) { return Err(LibraryError::UnsupportedNode); }
@@ -1024,15 +1048,15 @@ impl Library {
             Ok(n.clone())
         }).collect::<Result<_, _>>()?;
         if let Some(id) = created { self.next_node = id + 1; }
-        Ok(LibraryPlan { receipt: LibraryReceipt { changed: !edit.is_empty() || settings.iter().any(|w| w.before.as_ref() != Some(&w.after)), affected,
+        Ok(LibraryPlan { copies: None, receipt: LibraryReceipt { changed: !edit.is_empty() || settings.iter().any(|w| w.before.as_ref() != Some(&w.after)), affected,
             created, page }, before_page: current, preload: page.is_some() && (current != page || !loaded),
             fallback, growth, page_orders, edit, settings, guards, reveal: created.or(reveal) })
     }
 
-    fn plan_setting(&self, out: &mut Vec<SettingWrite>, key: &'static str, after: String) -> Result<(), LibraryError> {
+    pub(crate) fn plan_setting(&self, out: &mut Vec<SettingWrite>, key: &str, after: String) -> Result<(), LibraryError> {
         let before = self.settings.get(key);
         if before.is_some_and(|v| v.len() > MAX_LIBRARY_ROW_BYTES) || after.len() > MAX_LIBRARY_ROW_BYTES { return Err(LibraryError::Budget); }
-        out.push(SettingWrite { key, before: before.cloned(), after });
+        out.push(SettingWrite { key: key.to_owned(), before: before.cloned(), after });
         Ok(())
     }
 }
@@ -1042,6 +1066,7 @@ mod tests {
     use super::*;
     mod navigation;
     mod subpages;
+    mod shortcuts;
     mod search;
     mod paper;
 
@@ -1157,6 +1182,32 @@ mod tests {
         l.apply(&e);
         assert_eq!(names(&l, s), "bcd");
     }
+    #[test]
+    fn new_blank_pages_store_black_even_from_white_templates_and_settings() {
+        let (mut l, _, section) = setup();
+        let parent = page(&l, "d");
+        let white = PageStyle::decode("paper=FFFFFF;lines=dotted;spacing=24;future=x");
+        l.nodes.get_mut(&parent).unwrap().style = white.clone();
+        l.settings.insert("page_style".into(), white.encode());
+        let first = page(&l, "a");
+        for action in [
+            LibraryAction::NewPageIn { section },
+            LibraryAction::NewPage,
+            LibraryAction::NewSubpage { parent },
+            LibraryAction::Create { kind: LibraryKind::Page, parent: Some(section),
+                name: String::new(), placement: Placement::Before(first) },
+        ] {
+            let plan = l.plan(action, Some(parent), true).unwrap();
+            l.apply(&plan.edit);
+            let style = &l.nodes[&plan.receipt.created.unwrap()].style;
+            assert_eq!(style.look().paper, [0; 3]);
+            assert_eq!(style.encode().split(';').filter(|p| p.starts_with("paper=")).collect::<Vec<_>>(), ["paper=000000"]);
+            assert_eq!((style.look().lines, style.look().spacing), (Lines::Dotted, 24.));
+        }
+        assert_eq!(l.nodes[&parent].style, white);
+        assert_eq!(l.settings["page_style"], white.encode());
+    }
+
     #[test]
     fn a_new_page_gets_the_paper_but_not_what_is_about_another_page() {
         let (mut l, _, s) = setup();

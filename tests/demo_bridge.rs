@@ -1886,7 +1886,7 @@ fn pdf_collection_enforces_the_point_budget_across_pages() {
     let reason = bridge.try_pdf_collection(tag, 100, 2).unwrap().plan().err().unwrap();
     assert_eq!(reason, format!("PDF limit: {MAX_TOTAL_SAMPLES} ink points; export pages separately"));
     let reason = bridge.try_pdf_collection(tag, book, 3).unwrap().plan().err().unwrap();
-    assert_eq!(reason, "PDF limit: 1048576 ink points; export sections separately");
+    assert_eq!(reason, format!("PDF limit: {MAX_TOTAL_SAMPLES} ink points; export sections separately"));
     clean_close(bridge, owner, 4);
 }
 

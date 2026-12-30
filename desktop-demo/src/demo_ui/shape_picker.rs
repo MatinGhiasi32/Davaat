@@ -16,11 +16,13 @@ impl Shape {
 
 impl Browser {
     pub(crate) fn leave_shapes(&mut self, life: &mut Life<impl Port>) {
+        self.paper_open = false;
         self.shapes_open = false;
         life.shape = None;
     }
 
     pub(crate) fn take_tool(&mut self, life: &mut Life<impl Port>, action: Act) {
+        self.paper_open = false;
         let open = match action {
             Act::PickShape(shape) => { self.last_shape = Some(shape); false }
             // The tiny Tools row opens a chooser, not a drawing mode. Back
@@ -37,6 +39,10 @@ impl Browser {
             _ => {
                 self.shapes_open = false;
                 action.select_tool(life);
+                if life.lasso.in_room() && !self.room_seen {
+                    self.room_seen = true;
+                    self.status = super::Status::Info("Pull down to make room, up to close it");
+                }
                 return;
             }
         };

@@ -311,27 +311,18 @@ fn menu_hit_uses_the_painted_width_and_dpi_not_zoom_and_shows_the_new_side() {
     }
     assert_eq!(browser.geometry(m, g.client().w, g.client().h, false), Some(g));
     let tag = get_frame(&mut life);
-    let mut labels = Vec::new();
-    let mut hit = None;
-    for page in 0..8 {
-        browser.panel_page = page;
-        let scene = scene(&browser, &mut life);
-        for c in &scene.cells {
-            if c.rect.y >= g.canvas.y && matches!(c.action, Some(Act::History(History::SwitchStart(_) | History::CycleSpacing | History::CyclePaper))) {
-                labels.push(c.text.clone());
-            }
-            if c.text == "Writing starts: Left" {
-                let (x, y) = (f64::from(c.rect.x + c.rect.w / 2), f64::from(c.rect.y + c.rect.h / 2));
-                let index = scene.hit(x, y).unwrap();
-                assert!(scene.cells[index].action == Some(Act::History(History::SwitchStart(144))));
-                hit = Some((page, x, y, PaintHit { export: false, tag, index, lost: 0 }));
-            }
-        }
-        if !scene.cells.iter().any(|c| c.action == Some(Act::PanelPage(page + 1))) { break; }
-    }
-    assert_eq!(labels, ["Paper", "Writing starts: Left", "Spacing: Normal"]);
-    let (page, x, y, hit) = hit.unwrap();
-    browser.panel_page = page;
+    browser.panel_page = 0;
+    let tools = scene(&browser, &mut life);
+    assert!(tools.cells.iter().any(|c| c.rect.y >= g.canvas.y && c.action == Some(Act::Paper)));
+    assert!(browser.route_at(g, Act::Paper, false, None).is_none());
+    let chooser = scene(&browser, &mut life);
+    let c = chooser.cells.iter().find(|c| c.text == "Starts right").unwrap();
+    assert!(chooser.cells.iter().any(|c| c.text == "Starts left" && c.selected));
+    assert!(chooser.cells.iter().any(|c| c.text == "Normal" && c.selected));
+    let (x, y) = (f64::from(c.rect.x + c.rect.w / 2), f64::from(c.rect.y + c.rect.h / 2));
+    let index = chooser.hit(x, y).unwrap();
+    assert!(chooser.cells[index].action == Some(Act::History(History::SwitchStart(144))));
+    let hit = PaintHit { ok: None, restore: None, export: false, tag, index, lost: 0 };
     for (tick, kind) in [(21, Kind::Down), (22, Kind::Up)] {
         life.pump_before(Before::default());
         let mut p = mouse(kind, tick, x);
@@ -353,7 +344,8 @@ fn menu_hit_uses_the_painted_width_and_dpi_not_zoom_and_shows_the_new_side() {
     let message = nav.applied(limits, start).unwrap();
     browser.status = crate::demo_ui::Status::Info(message);
     let updated = scene(&browser, &mut life);
-    assert_eq!(updated.cells[updated.hit(x, y).unwrap()].text, "Writing starts: Right");
+    let selected = updated.cells.iter().find(|c| c.text == "Starts right").unwrap();
+    assert!(selected.rect.contains(x, y) && selected.selected && updated.hit(x, y).is_none());
     assert!(updated.cells.iter().any(|c| c.text == "Writing starts at the right"));
     quit(life, owner);
 }
@@ -500,5 +492,60 @@ fn picture_on_a_custom_sheet_is_fixed_during_direction_changes() {
     assert_eq!(start(&mut life), WritingStart::LEFT);
     assert_eq!(life.transport().images(false)[0].rect, rect);
     assert_eq!(stored(&t.path()), saved);
+    quit(life, owner);
+}
+
+#[test]
+fn paper_column_keeps_writing_and_one_undo_per_choice() {
+    use nightink::model::Lines;
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let version = life.transport().library_version().unwrap().clone();
+    let mut b = Browser::default();
+    b.follow(version.clone(), true);
+    b.route(Act::Paper, false, None);
+    let g = b.geometry(Metrics::new(96), 520, 510, false).unwrap();
+    let draw = |life: &mut Life<BridgePort>| {
+        let (tag, ink, _) = frame_for(life, g.canvas.w as u32, g.canvas.h as u32);
+        paint(life, tag, false);
+        ink
+    };
+    let scene = |life: &mut Life<BridgePort>, b: &Browser| {
+        let look = life.transport().paper();
+        b.scene(g, Default::default(), Some(&version.palette), look, life.eraser, life.lasso, None, 0, None)
+    };
+    draw(&mut life);
+    genuine_lift(&mut life, 10);
+    settle(&mut life);
+    let ink = draw(&mut life);
+    assert_eq!(ink.len(), 1);
+    for (i, (label, lines, spacing)) in [
+        ("Dots", Lines::Dotted, 33.12), ("Wide", Lines::Dotted, 42.),
+        ("Columns", Lines::Columns, 42.), ("Undo", Lines::Dotted, 42.),
+        ("Undo", Lines::Dotted, 33.12), ("Undo", Lines::Ruled, 33.12),
+    ].into_iter().enumerate() {
+        let menu = scene(&mut life, &b);
+        let cell = menu.cells.iter().find(|c| c.text == label).unwrap();
+        let r = cell.rect;
+        let index = menu.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).unwrap();
+        let Some(Act::History(command)) = menu.command(index) else { panic!("{label}") };
+        assert!(life.history(command));
+        life.drive();
+        settle_at(&mut life, 3000 + 1000 * i as i64);
+        assert_eq!(draw(&mut life), ink);
+        let paper = life.transport().paper();
+        assert_eq!((paper.lines, paper.spacing), (lines, spacing));
+        assert_eq!(life.transport().library_version().unwrap().revision, version.revision);
+        assert!(b.dismissal() == Some(Act::ClosePaper));
+        if label != "Undo" { assert!(scene(&mut life, &b).cells.iter().any(|c| c.text == label && c.selected)); }
+    }
+    assert!(b.escape(&mut life));
+    assert!(b.dismissal().is_none());
+    b.route(Act::Paper, false, None);
+    b.take_tool(&mut life, Act::Lasso);
+    assert!(b.dismissal().is_none());
+    b.route(Act::Paper, false, None);
+    b.route(Act::OpenExport, false, None);
+    assert!(b.dismissal() == Some(Act::CloseExport));
     quit(life, owner);
 }

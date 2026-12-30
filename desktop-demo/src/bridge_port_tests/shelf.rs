@@ -406,8 +406,7 @@ fn shelf_more_reaches_utilities_and_all_fallback_pens_without_management_menu() 
             Act::EditPen,
             Act::Eraser,
             Act::Lasso,
-            Act::History(History::CyclePaper),
-            Act::History(History::CycleSpacing),
+            Act::Paper,
             Act::Jump(Jump::Top),
             Act::Jump(Jump::Last),
             Act::Jump(Jump::Normal),
@@ -726,10 +725,19 @@ fn rtl_shelf_list_forms_bin_and_compact_tools_keep_the_same_page() {
         check(&mut d, &mut nav);
         for page in 0..8 {
             let scene = d.scene();
-            if scene.cells.iter().any(|c| c.text == "Writing starts: Right" && c.action == Some(Act::History(History::SwitchStart(96)))) { break; }
+            if scene.cells.iter().any(|c| c.action == Some(Act::Paper)) {
+                d.choose(Act::Paper);
+                let chooser = d.scene();
+                assert!(chooser.cells.iter().any(|c| c.text == "Starts right" && c.selected));
+                assert!(chooser.cells.iter().any(|c| c.text == "Starts left" && c.action == Some(Act::History(History::SwitchStart(96)))));
+                break;
+            }
             d.choose(Act::PanelPage(page + 1));
             assert!(page < 7, "missing direction row at width {width}");
         }
     }
     quit(life, owner);
 }
+
+#[path = "backup_flow.rs"]
+mod backup_checks;

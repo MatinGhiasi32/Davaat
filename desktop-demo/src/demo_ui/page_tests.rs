@@ -21,7 +21,7 @@ impl Sample {
                     parent,
                     kind,
                     name: format!("Name {i}"),
-                    name_truncated: false,
+                    starred: false, name_truncated: false,
                     color: [47, 167, 181],
                     level: (i % 3) as i64,
                     deleted: None,
@@ -356,6 +356,7 @@ fn subpage_and_fold_targets_fit_both_lists_at_every_scale() {
     let id = a.pages.page.unwrap();
     a.pages.page_list = Some(PageList {
         complete: true, focus: None, offset: 0, total: 5, any_folded: true, new_subpage: Some(id),
+        move_descendants: Default::default(),
         groups: vec![PageGroup { id, descendants: 12, folded: true, can_indent: false, can_outdent: false }],
     });
     for dpi in [96, 120, 144, 192, 240, 288] {
@@ -385,7 +386,52 @@ fn subpage_and_fold_targets_fit_both_lists_at_every_scale() {
     }
     a.pages.page_list.as_mut().unwrap().new_subpage = None;
     let g = Geometry::new(Metrics::new(96), 720, 880).unwrap();
-    assert!(a.scene(g, None).cells.iter().any(|c| c.nav == Some(Nav::Subpage) && c.action.is_none()));
+    let compact = a.panel().browser_rows(true, Some(a.position.section.0), 96, false);
+    let cells: Vec<_> = compact.into_iter().flat_map(|row| row.cells).collect();
+    assert!(cells.iter().any(|c| c.nav == Some(Nav::Subpage) && c.action.is_none()));
+    assert!(cells.iter().any(|c| c.action == Some(Act::Page(LibraryAction::NewPage))));
+    let painted = a.scene(g, None);
+    assert!(painted.cells.iter().any(|c| c.nav == Some(Nav::Subpage) && c.action.is_none()));
+    assert!(painted.cells.iter().any(|c| c.action == Some(Act::Page(LibraryAction::NewPage))));
+}
+
+#[test]
+fn both_move_lists_exclude_the_source_and_its_projected_descendants() {
+    let g = Geometry::new(Metrics::new(96), 720, 880).unwrap();
+    for folded in [false, true] {
+        for off_window in [false, true] {
+            let mut a = Sample::new(4, 2, 1);
+            let source = a.pages.rows[0].clone();
+            let before = Placement::Before(a.pages.rows[3].id);
+            if folded { a.pages.rows.remove(1); } // Only the active grandchild stays visible.
+            if off_window { a.pages.rows.remove(0); }
+            let list = a.pages.page_list.as_mut().unwrap();
+            list.offset = if off_window { 64 } else { 0 };
+            list.total = list.offset + a.pages.rows.len();
+            list.any_folded = folded;
+            let first = usize::from(!off_window);
+            list.move_descendants.insert(source.id, first..a.pages.rows.len() - 1);
+            let offset = list.offset;
+
+            let mut panel = a.panel();
+            panel.moving = Some((source.id, source.parent));
+            panel.moving_here = true;
+            let compact: Vec<_> = panel.browser_rows(true, source.parent, 96, false).into_iter()
+                .flat_map(|row| row.cells)
+                .filter_map(|cell| match cell.action { Some(Act::Place(p)) => Some(p), _ => None })
+                .collect();
+            assert_eq!(compact, [Placement::End, before]);
+
+            let shelf = super::shelf::Shelf { moving: Some(source), ..Default::default() };
+            let mut lists = a.lists();
+            lists.pages.as_mut().unwrap().offset = offset;
+            let scene = a.panel().workspace(g, &lists, &Widths::default(), Some(offset), false, &shelf);
+            let full: Vec<_> = scene.cells.into_iter()
+                .filter_map(|cell| match cell.action { Some(Act::Put(_, p)) => Some(p), _ => None })
+                .collect();
+            assert_eq!(full, [before, Placement::End]);
+        }
+    }
 }
 
 #[test]

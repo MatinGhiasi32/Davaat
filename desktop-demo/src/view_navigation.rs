@@ -71,11 +71,12 @@ pub(crate) struct Limits {
     pub slop: f64,
     shelf: f64,
     right: bool,
+    min: (f64, f64),
 }
 impl Limits {
     pub(crate) fn new(width: i32, height: i32, normal: f64) -> Self {
         Self { width: f64::from(width), height: f64::from(height), normal,
-            shelf: 0.0, right: false, slop: (normal * 4.0).clamp(4.0, 20.0) }
+            shelf: 0.0, right: false, min: (0., 0.), slop: (normal * 4.0).clamp(4.0, 20.0) }
     }
 
     pub(crate) fn with_shelf(mut self, width: i32) -> Self {
@@ -83,15 +84,26 @@ impl Limits {
         self
     }
 
+    pub(crate) fn with_content(mut self, min: (f64, f64)) -> Self {
+        self.min = min;
+        self
+    }
+
     // Shelf pixels crop the left edge of the page, not its logical origin.
     // Never persist that crop in a page bookmark or apply it a second time.
     pub(crate) fn uncovered(view: Viewport, left: i32) -> Viewport {
-        let x = (view.scroll_x_pt() - f64::from(left) / view.scale()).max(0.0);
+        let x = view.scroll_x_pt() - f64::from(left) / view.scale();
         Viewport::with_offset(view.scale(), x, view.scroll_y_pt()).expect("smaller scroll")
     }
 
+    fn reflow_x(self, view: Viewport, left: i32, scale: f64) -> f64 {
+        let x = Self::uncovered(view, left).scroll_x_pt();
+        if self.min == (0., 0.) { x.max(0.) + self.shelf / scale }
+        else { (x + self.shelf / scale).max(self.min.0) }
+    }
+
     pub(crate) fn reframe(self, view: Viewport, left: i32) -> Viewport {
-        let x = Self::uncovered(view, left).scroll_x_pt() + self.shelf / view.scale();
+        let x = self.reflow_x(view, left, view.scale());
         Viewport::with_offset(view.scale(), x, view.scroll_y_pt()).expect("bounded page width")
     }
 
@@ -104,13 +116,13 @@ impl Limits {
     pub(crate) fn bound(self, scale: f64, x: f64, y: f64) -> Viewport {
         let scale = self.scale(scale);
         let page_width = PAGE_WIDTH_PT.max((self.width + self.shelf) / self.normal);
-        // The covered width remains available even when zoomed farther out
-        // than the paper. Only a left bookmark must exclude it at the low end.
+        // On ordinary pages keep the shelf crop. On an extended page the
+        // full left edge must be reachable in the *uncovered* canvas.
         let covered = self.shelf / scale;
-        let min_x = if self.right { 0. } else { covered };
+        let min_x = if self.right || self.min != (0., 0.) { self.min.0 } else { covered };
         let max_x = (page_width - self.width / scale).max(covered);
         let max_y = (f64::from(DEMO_COORD_PT) - self.height / scale).max(0.0);
-        Viewport::with_offset(scale, x.clamp(min_x, max_x), y.clamp(0.0, max_y)).expect("bounded view")
+        Viewport::with_offset(scale, x.clamp(min_x, max_x), y.clamp(self.min.1, max_y)).expect("bounded view")
     }
 
     pub(crate) fn restore(self, saved: Viewport) -> Viewport {
@@ -125,7 +137,7 @@ impl Limits {
             return self.bound(view.scale(), f64::from(x) - self.width * 0.5 / view.scale(),
                 f64::from(y) - self.height * (2.0 / 3.0) / view.scale());
         }
-        self.bound(view.scale(), 0.0, 0.0)
+        self.bound(view.scale(), self.min.0, self.min.1)
     }
 
     fn anchor(self, view: Viewport, before: Point, after: Point, scale: f64) -> Viewport {
@@ -160,9 +172,19 @@ pub(crate) struct Touch {
     pub time: u32,
 }
 #[derive(Clone, Copy)]
-struct Finger { id: u32, at: Point, from: Point }
+struct Finger { id: u32, at: Point, from: Point, page_hit: Option<PaintHit>, down: u32, last: u32 }
+impl Finger {
+    fn continues_tap(&mut self, event: Touch) -> bool {
+        use crate::input_epoch::older;
+        if matches!(event.phase, TouchPhase::Down) || older(event.time, self.down) || older(event.time, self.last) {
+            return false;
+        }
+        self.last = event.time;
+        true
+    }
+}
 #[derive(Clone, Copy)]
-struct Tap { finger: Finger, hit: PaintHit }
+struct Tap { finger: Finger, hit: PaintHit, study: bool }
 
 // A moving frame is only a projection of the last verified bitmap. Crop the
 // source as well as the destination: even a large zoom never spills into the
@@ -248,6 +270,9 @@ pub(crate) struct Navigation {
     pub view_left: i32,
     fingers: [Option<Finger>; 2],
     tap: Option<Tap>,
+    // Vetoed Study buttons still occupy their contacts. Keep only IDs, never
+    // a reusable hit or a page finger that could join a pan or pinch.
+    study_holds: std::collections::BTreeSet<u32>,
     moved: bool,
     pen: Option<u32>,
     last_pen: Option<u32>,
@@ -260,6 +285,11 @@ pub(crate) struct Navigation {
 }
 
 impl Navigation {
+    /// A fresh duplicate keeps the applied canvas, including its shelf and signed pan.
+    pub(crate) fn duplicated(&mut self, source: Scope, view: Viewport, normal: f64) {
+        self.pages.insert(source.page, self.place(view, normal, self.start));
+    }
+
     /// Called only after change_scope succeeds. Activation changes, page ID does not.
     pub(crate) fn switched(&mut self, old: Option<Scope>, view: Viewport, normal: f64, next: Scope,
         start: nightink::model::WritingStart,
@@ -269,7 +299,18 @@ impl Navigation {
         self.open(start, saved);
     }
 
-    pub(crate) fn holding_control(&self) -> bool { self.tap.is_some() }
+    pub(crate) fn holding_control(&self) -> bool { self.tap.is_some() || !self.study_holds.is_empty() }
+    pub(crate) fn blocks_loss_key(&self) -> bool { self.active() || self.holding_control() }
+    pub(crate) fn interrupt_ok(&mut self) {
+        if self.tap.is_some_and(|t| t.hit.ok.is_some()) { self.tap = None; }
+    }
+    pub(crate) fn check_ok_touch(&mut self, event: &mut Touch, hit: Option<PaintHit>, focused: bool,
+        life: &crate::demo_lifecycle::Life<impl crate::demo_adapter::DesktopPort>) {
+        if hit.is_some_and(|h| h.ok.is_some() && (!focused || !life.ok_current(h))) {
+            self.interrupt_ok();
+            event.phase = TouchPhase::Cancel;
+        }
+    }
     pub(crate) fn holding_export(&self) -> bool { self.tap.is_some_and(|tap| tap.hit.export) }
     pub(crate) fn active(&self) -> bool { self.fingers[0].is_some() || self.fingers[1].is_some() }
     pub(crate) fn pen_near(&mut self, id: u32, time: u32) {
@@ -289,19 +330,25 @@ impl Navigation {
         self.pen = None; // A Leave is not guaranteed after leaving the foreground.
     }
     pub(crate) fn cancel(&mut self) {
-        self.fingers = [None; 2];
         self.tap = None;
+        self.study_holds.clear();
+        self.cancel_page();
+    }
+    fn cancel_page(&mut self) {
+        self.fingers = [None; 2];
         self.moved = false;
         self.motion = None;
         self.target = None;
         self.request = None;
     }
     pub(crate) fn capture_lost(&mut self, id: u32) {
-        if self.fingers.iter().flatten().any(|f| f.id == id) { self.cancel(); }
+        self.study_holds.remove(&id);
+        if self.fingers.iter().flatten().any(|f| f.id == id) { self.cancel_page(); }
         if self.tap.is_some_and(|t| t.finger.id == id) { self.tap = None; }
     }
     pub(crate) fn knows(&self, id: u32) -> bool {
         self.fingers.iter().flatten().any(|f| f.id == id) || self.tap.is_some_and(|t| t.finger.id == id)
+            || self.study_holds.contains(&id)
     }
     pub(crate) fn set_target(&mut self, view: Viewport, exact: Viewport) {
         self.motion = None;
@@ -367,9 +414,17 @@ impl Navigation {
         if self.target == Some(requested) { self.target = None; }
     }
 
+    #[cfg(test)]
     pub(crate) fn touch(
         &mut self, event: Touch, exact: Viewport, limits: Limits, page: bool, hit: Option<PaintHit>,
         pen_contact: bool,
+    ) -> Option<PaintHit> {
+        self.touch_on(event, exact, limits, page, hit, pen_contact, false)
+    }
+
+    pub(crate) fn touch_on(
+        &mut self, event: Touch, exact: Viewport, limits: Limits, page: bool, hit: Option<PaintHit>,
+        pen_contact: bool, study_button: bool,
     ) -> Option<PaintHit> {
         let Touch { id, phase, point, finger, time } = event;
         let slot = self.fingers.iter().position(|f| f.is_some_and(|f| f.id == id));
@@ -381,38 +436,65 @@ impl Navigation {
             self.capture_lost(id);
             return None;
         }
+        if self.study_holds.contains(&id) {
+            if matches!(phase, TouchPhase::Up) { self.study_holds.remove(&id); }
+            return None;
+        }
         if self.tap.is_some_and(|tap| tap.finger.id == id) {
-            let tap = self.tap.unwrap();
-            if tap.finger.from.distance(point) > limits.slop || hit != Some(tap.hit) {
+            let mut tap = self.tap.unwrap();
+            if tap.finger.from.distance(point) > limits.slop || hit != Some(tap.hit)
+                || tap.study && !tap.finger.continues_tap(event)
+                || tap.hit.ok.is_some() && (matches!(phase, TouchPhase::Down)
+                    || time.wrapping_sub(tap.finger.down) >= 1u32 << 31) {
+                if tap.study && !matches!(phase, TouchPhase::Up) { self.study_holds.insert(id); }
                 self.tap = None;
             } else if matches!(phase, TouchPhase::Up) {
                 self.tap = None;
                 return Some(tap.hit);
-            }
+            } else { self.tap = Some(tap); }
             return None;
+        }
+        if let Some(slot) = slot {
+            // Veto only the reveal; retain the finger and all pan/pinch geometry.
+            let f = self.fingers[slot].as_mut().unwrap();
+            if f.page_hit.is_some() && !f.continues_tap(event) { f.page_hit = None; }
         }
         match (phase, slot) {
             (TouchPhase::Down, None) => {
-                let other_tap = self.tap.take().is_some();
-                let f = Finger { id, at: point, from: point };
+                let other_tap = self.holding_control();
+                if let Some(old) = self.tap.take().filter(|tap| tap.study) {
+                    self.study_holds.insert(old.finger.id);
+                }
+                for finger in self.fingers.iter_mut().flatten() { finger.page_hit = None; }
+                // A covered line is a tap candidate, not a control that steals
+                // a pan. Any move, second finger or frame change can veto it.
+                let page_hit = if page && !other_tap && !self.active() { hit } else { None };
+                let f = Finger { id, at: point, from: point, page_hit, down: time, last: time };
                 if page {
                     if let Some(slot) = self.fingers.iter().position(Option::is_none) {
                         self.fingers[slot] = Some(f);
                         if self.fingers.iter().all(Option::is_some) { self.moved = true; }
                     }
                 } else if !other_tap && !self.active() {
-                    self.tap = hit.map(|hit| Tap { finger: f, hit });
+                    self.tap = hit.map(|hit| Tap { finger: f, hit, study: study_button });
+                } else if study_button {
+                    self.study_holds.insert(id);
                 }
             }
             (TouchPhase::Up, Some(slot)) => {
                 // No transform on membership changes. Rebase on the survivor's latest point.
-                self.fingers[slot] = None;
+                let f = self.fingers[slot].take().unwrap();
+                let tap = !self.moved && page && f.page_hit == hit && f.from.distance(point) < limits.slop;
                 if !self.active() { self.moved = false; self.motion = None; }
+                if tap { return hit; }
             }
             (TouchPhase::Move, Some(slot)) => {
                 let f = self.fingers[slot].unwrap();
                 let other = self.fingers[1 - slot];
-                if !self.moved && f.from.distance(point) < limits.slop { return None; }
+                if !self.moved && f.from.distance(point) < limits.slop {
+                    if !page || f.page_hit != hit { self.fingers[slot] = Some(Finger { page_hit: None, ..f }); }
+                    return None;
+                }
                 self.fingers[slot] = Some(Finger { at: point, ..f });
                 self.moved = true;
                 let view = self.target.unwrap_or(exact);
@@ -672,6 +754,98 @@ mod tests {
     }
 
     #[test]
+    fn signed_limits_do_not_change_opening_or_ordinary_page_limits() {
+        use nightink::model::WritingStart;
+        for start in [WritingStart::LEFT, WritingStart::RIGHT] {
+            for normal in [4. / 3., 8. / 3.] {
+                for shelf in [0, 280] {
+                    let plain = Limits::new(900, 600, normal).with_shelf(shelf).for_start(start);
+                    let limits = plain.with_content((-7825., -53.));
+                    let mut nav = Navigation::default();
+                    nav.open(start, None);
+                    let base = Viewport::new(normal, 0.).unwrap();
+                    assert_eq!(nav.reflow(plain, base, normal, start), nav.reflow(limits, base, normal, start));
+                    for zoom in [0.25, 0.5, 1., 2., 4.] {
+                        let scale = normal * zoom;
+                        let min = if start.right() { 0. } else { f64::from(shelf) / scale };
+                        assert_eq!(plain.with_content((0., 0.)).bound(scale, -9000., -500.),
+                            Viewport::with_offset(scale, min, 0.).unwrap());
+                        assert_eq!(plain.bound(scale, 1e6, 1e6), limits.bound(scale, 1e6, 1e6));
+                        let view = limits.bound(scale, -9000., -500.);
+                        assert_eq!(view, Viewport::with_offset(scale, -7825., -53.).unwrap());
+                        let first = limits.page_jump(base, Jump::Top, Some((-7800., -28.)), start);
+                        let x = if start.right() { start.edge() - limits.width / normal } else { 0. };
+                        assert_eq!(first, limits.bound(normal, x, -53.));
+                        let top = limits.page_jump(first, Jump::Top, Some((-7800., -28.)), start);
+                        assert_eq!(top, limits.bound(normal, -9000., -500.));
+                        assert_eq!(limits.page_jump(view, Jump::Last, Some((-7800., -28.)), start), view);
+                        let nonzero = limits.bound(scale, -7600., -10.);
+                        nav.wheel(nonzero, limits, Wheel::Horizontal(-500), None);
+                        nav.wheel(nonzero, limits, Wheel::Vertical(120), None);
+                        assert_eq!(nav.target, Some(view));
+                        nav.cancel();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_shelf_reflow_and_top_reach_off_axis_marks_without_a_blank_corner() {
+        use nightink::model::{PageStyle, WritingStart};
+        let plain = Limits::new(1200, 900, 1.);
+        let closed = plain.with_content((-7825., -53.));
+        let shelf = Limits::new(920, 900, 1.).with_shelf(280).with_content(closed.min);
+        let short = PageStyle::decode("dir=rtl;edge=180").look().start;
+        for start in [WritingStart::LEFT, WritingStart::RIGHT, short] {
+            let mut nav = Navigation::default();
+            nav.open(start, None);
+            let base = Viewport::new(1., 0.).unwrap();
+            assert_eq!(nav.reflow(plain, base, 1., start), nav.reflow(closed, base, 1., start));
+            nav.applied(closed, start);
+            let mark = (-7800., 43000.);
+            let jump = |l: Limits, v| l.for_start(start).page_jump(v, Jump::Top, Some(mark), start);
+            let first = jump(closed, base);
+            assert_eq!(first.scroll_y_pt(), -53.);
+            let top = jump(closed, first);
+            let (x, y) = top.to_view(mark.0, mark.1).unwrap();
+            assert_eq!((x, y), (25., 450.));
+            let open = nav.reflow(shelf, top, 1., start);
+            nav.applied(shelf, start);
+            assert_eq!(nav.reflow(closed, open, 1., start), top);
+            let first = jump(shelf, open);
+            assert_eq!(first.scroll_y_pt(), -53.);
+            assert_eq!(jump(shelf, first), top);
+            // A mere left overhang far down must not hijack a return to the top.
+            let left = closed.with_content((-26., 0.)).for_start(start);
+            let tip = Some((-1., 43000.));
+            let start_view = left.page_jump(open, Jump::Top, tip, start);
+            assert_eq!(start_view, left.page_jump(base, Jump::Top, None, start));
+            assert_eq!(start_view.scroll_y_pt(), 0.);
+            let found = left.page_jump(start_view, Jump::Top, tip, start);
+            assert_eq!(found.to_view(-1., 43000.).unwrap(), (25., 450.));
+        }
+    }
+
+    #[test]
+    fn finger_pan_and_zoom_cross_zero_but_never_move_an_active_pen() {
+        let limits = Limits::new(900, 600, 1.).with_content((-7825., -53.));
+        let exact = Viewport::new(1., 0.).unwrap();
+        let mut nav = Navigation::default();
+        for down in [true, false] {
+            nav.touch(event(1, Down, 40., 20.), exact, limits, true, None, down);
+            nav.touch(event(1, Move, 140., 40.), exact, limits, true, None, down);
+            if down { assert!(nav.target.is_none()); }
+        }
+        let pan = nav.target.unwrap();
+        assert_eq!(pan, Viewport::with_offset(1., -100., -20.).unwrap());
+        let zoom = limits.wheel(pan, 120, Some(Point { x: 80., y: 10. }));
+        assert_eq!(zoom.to_page(80., 10.), pan.to_page(80., 10.));
+        nav.pen_near(7, 1002);
+        assert!(nav.target.is_none() && !nav.active());
+    }
+
+    #[test]
     fn drag_and_pinch_keep_the_midpoint_and_continue_on_either_survivor() {
         for (lift, keep, x) in [(1, 2, 460.0), (2, 1, 160.0)] {
             let mut n = Navigation::default();
@@ -733,7 +907,7 @@ mod tests {
     fn hovering_pen_and_grace_period_block_controls_on_both_edges() {
         for (x,y) in [(1350., 280.), (86., 22.)] {
             let mut n = Navigation::default();
-            let hit = PaintHit { export: false, tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
+            let hit = PaintHit { ok: None, restore: None, export: false, tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
             let send = |n: &mut Navigation, phase, time, contact| n.touch(
                 Touch { time, ..event(5, phase, x, y) }, Viewport::new(2.,0.).unwrap(),
                 Limits::new(1200,772,2.), false, Some(hit), contact);
@@ -756,9 +930,48 @@ mod tests {
     }
 
     #[test]
+    fn loss_touch_cannot_install_after_fold_or_survive_interruption() {
+        for mode in ["fold", "focus", "later", "reissue"] {
+            let mut life = crate::pump_tests::closing_loss();
+            let tag = PaintTag { generation: life.desired().unwrap(), raster: 7 };
+            life.show(tag.generation);
+            let (b, scene, pp, hit) = crate::demo_ui::paint::ok_fixture(&life, tag);
+            let mut nav = Navigation::default();
+            let limits = Limits::new(640, 400, 1.);
+            let mut down = Touch { time: 300, ..event(5, Down, 8., 80.) };
+            life.pump_before(Default::default());
+            assert!(life.ok_current(hit));
+            if mode == "fold" { life.interrupt_ok(); } // different-id loss or transient disable
+            nav.check_ok_touch(&mut down, Some(hit), mode != "focus", &life);
+            assert!(nav.touch(down, life.viewport(), limits, false, Some(hit), false).is_none());
+            assert_eq!(nav.blocks_loss_key(), matches!(mode, "later" | "reissue"));
+            if mode == "later" { life.interrupt_ok(); nav.interrupt_ok(); }
+            life.pump_after(Default::default());
+            if mode == "reissue" {
+                pp.withdraw();
+                let r = scene.geometry.client();
+                let damage = crate::demo_ui::paint::Damage::new(crate::guide_paint::PaintRect {
+                    left: 0, top: 0, right: r.w, bottom: r.h }, scene.geometry, true);
+                assert_eq!(pp.painted(damage, Some(tag)), Some(tag));
+                pp.presented_commands(&scene, || 500);
+            }
+            let up_hit = pp.published_ok(&scene, b.control_hit(&scene, 0, tag).unwrap(), 701, 705).unwrap();
+            life.pump_before(Default::default());
+            let mut up = Touch { time: 701, ..event(5, Up, 8., 80.) };
+            nav.check_ok_touch(&mut up, Some(up_hit), true, &life);
+            assert!(nav.touch(up, life.viewport(), limits, false, Some(up_hit), false).is_none());
+            assert!(!nav.blocks_loss_key());
+            life.pump_after(Default::default());
+            assert!(life.loss_needs_ack());
+            nav.touch(event(6, Down, 50., 100.), life.viewport(), limits, true, None, false);
+            assert!(nav.blocks_loss_key());
+        }
+    }
+
+    #[test]
     fn only_a_short_tap_on_the_same_painted_button_acts() {
         let mut n = Navigation::default();
-        let hit = PaintHit { export: false, tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
+        let hit = PaintHit { ok: None, restore: None, export: false, tag: PaintTag { generation: 1, raster: 2 }, index: 1, lost: 0 };
         let mut send = |phase, x, hit, contact| n.touch(event(5, phase, x, 20.0),
             Viewport::new(2.0, 0.0).unwrap(), Limits::new(900, 600, 2.0), false, Some(hit), contact);
         assert_eq!(send(Down, 10.0, hit, false), None);

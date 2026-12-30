@@ -244,7 +244,7 @@ fn repeated_lasso_taps_toggle_only_when_in_hand() {
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
     for (tool, slot) in
-        [("Lasso", "Free"), ("Free", "Rectangle"), ("Eraser", "Whole"), ("Lasso", "Rectangle"), ("Lasso", "Free")]
+        [("Lasso", "Free"), ("Free", "Rectangle"), ("Eraser", "Whole"), ("Lasso", "Rectangle"), ("Lasso", "Room"), ("Room", "Free")]
     {
         d.tap(|c| c.text == tool);
         assert!(d.scene().cells.iter().any(|c| c.text == slot));
@@ -426,7 +426,7 @@ fn pen_column_done_is_the_only_owner_write_including_close_and_escape() {
         let before = d.scene();
         assert!(before.cells.iter().any(|c| c.action == Some(Act::EditPen)));
         d.browser.form(FormKind::Pen(original.clone()), "");
-        for name in ["Add", "+", "Marker", "Left", "Fine colour", "+16", "Right"] {
+        for name in ["Add", "+", "Marker", "Left", "Fine colour", "-16", "Right"] {
             let scene = d.scene();
             let cell = scene.cells.iter().find(|c| c.text == name).unwrap();
             let hit = scene.hit(cell.rect.x.into(), cell.rect.y.into()).unwrap();
@@ -526,9 +526,9 @@ fn find_retries_busy_and_never_uses_retired_or_uncertain_results() {
         b.shelf.search.as_mut().unwrap().edit(unit);
     }
     let send = |b: &mut Browser, life: &mut Life<BridgePort>| {
-        b.send_find(|revision, text, window| life.transport().try_find_names(revision, text, window))
+        b.send_find(|revision, text, window| life.transport().try_find(revision, text, window))
     };
-    let busy = life.transport().try_find_names(b.revision, "Clay", NameWindow::First).unwrap();
+    let busy = life.transport().try_find(b.revision, nightink::library::FindQuery::Names("Clay".into()), NameWindow::First).unwrap();
     assert!(!send(&mut b, &mut life));
     assert!(!b.querying_search);
     assert_eq!(owner_list_reply(&mut life).key, busy);
@@ -567,7 +567,7 @@ fn wide_find_activation_keeps_both_rows_and_reseeks_a_displaced_mark() {
         let life = &mut *d.life;
         assert!(d.browser.send_find(|revision, text, window| {
             assert_eq!(window, expected);
-            life.transport().try_find_names(revision, text, window)
+            life.transport().try_find(revision, text, window)
         }));
         let reply = owner_list_reply(life);
         assert_eq!(reply.key.revision, d.browser.revision);
@@ -641,8 +641,8 @@ fn wide_find_activation_keeps_both_rows_and_reseeks_a_displaced_mark() {
     let send = |d: &mut Desk<'_>, expected| {
         let life = &mut *d.life;
         assert!(d.browser.send_find(|revision, text, window| {
-            assert_eq!((text, window), ("topic", expected));
-            life.transport().try_find_names(revision, text, window)
+            assert_eq!((&text, window), (&nightink::library::FindQuery::Names("topic".into()), expected));
+            life.transport().try_find(revision, text, window)
         }));
     };
     send(&mut d, NameWindow::After(anchor));
@@ -658,8 +658,112 @@ fn wide_find_activation_keeps_both_rows_and_reseeks_a_displaced_mark() {
     d.browser.receive_find(late);
     assert!(visible(&mut d).is_empty());
     assert!(!d.browser.send_find(|_, text, window| {
-        assert_eq!((text, window), ("topicx", NameWindow::First));
+        assert_eq!((text, window), (nightink::library::FindQuery::Names("topicx".into()), NameWindow::First));
         Err(TryError::Busy)
     }));
     quit(life, owner);
+}
+
+#[test]
+fn shortcuts_use_the_proved_menu_and_keep_wide_results_still_until_reopened() {
+    fn overview(d: &mut Desk<'_>) {
+        d.browser.open_find();
+        let life = &mut *d.life;
+        assert!(d.browser.send_find(|revision, q, window| {
+            assert_eq!(q, nightink::library::FindQuery::Shortcuts);
+            life.transport().try_find(revision, q, window)
+        }));
+        d.browser.receive_find(owner_list_reply(life));
+    }
+    let t = Temp::new();
+    let (mut life, owner, opened) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    let first = opened.scope.page;
+    let second = d.commit(A::NewPage).created.unwrap();
+    let open = d.scene().cells.into_iter().find(|c|
+        matches!(&c.action, Some(Act::OpenPageMenu(r)) if r.id == second)).unwrap();
+    d.choose(open.action.unwrap());
+    for starred in [true, false, true] {
+        let star = Act::Star { id: second, starred };
+        let scene = d.scene();
+        let r = scene.cells.iter().find(|c| c.action.as_ref() == Some(&star)).unwrap().rect;
+        assert_eq!((r.x - scene.geometry.panel.x, r.w, r.h), (142, 40, 44));
+        let action = d.tap(|c| c.action.as_ref() == Some(&star)).unwrap();
+        assert_eq!(action, A::SetStarred { id: second, starred });
+        assert!(d.commit(action).changed);
+        assert_eq!(d.browser.shelf.picked.as_ref().unwrap().starred, starred);
+        assert!(d.browser.route_at(scene.geometry, star, false, None).is_none());
+    }
+    d.life.transport().set_test_time(5001);
+    d.commit(A::SelectPage { id: first });
+    d.life.transport().set_test_time(10002);
+    let third = d.commit(A::NewPage).created.unwrap();
+    overview(&mut d);
+    let visible = |d: &mut Desk<'_>| d.current_scene().cells.into_iter().filter_map(|cell| match cell.action {
+        Some(Act::Found(id)) => Some((id, cell.selected)), _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(visible(&mut d), [(second, false), (first, true)]);
+    d.life.transport().set_test_time(15003);
+    let a = d.tap(|c| c.action == Some(Act::Found(first))).unwrap();
+    assert_eq!(d.commit(a).page, Some(first));
+    assert_eq!(visible(&mut d), [(second, false), (first, true)]);
+    overview(&mut d);
+    assert_eq!(visible(&mut d), [(second, false), (third, true)]);
+    let a = d.tap(|c| c.action == Some(Act::Found(second))).unwrap();
+    assert_eq!(d.commit(a).page, Some(second));
+    quit(life, owner);
+}
+
+#[test]
+fn shortcuts_manage_star_is_scoped_to_the_current_page_row() {
+    let t = Temp::new();
+    let (mut life, owner, opened) = open(&t.path());
+    let mut d = Desk::new(&mut life, 420);
+    d.choose(Act::TogglePanel);
+    let id = opened.scope.page;
+    for (starred, label) in [(true, "Add star"), (false, "Remove star")] {
+        let menu = d.scene();
+        if !menu.cells.iter().any(|c| matches!(&c.action, Some(Act::Pick(r)) if r.id == id)) {
+            d.tap(|c| c.text == "More");
+        }
+        d.tap(|c| matches!(&c.action, Some(Act::Pick(r)) if r.id == id));
+        let menu = d.scene();
+        let star = Act::Star { id, starred };
+        assert!(menu.cells.iter().any(|c| c.action == Some(star.clone()) && c.text == label));
+        assert!(d.browser.route_at(menu.geometry, Act::Star { id: id + 1, starred }, false, None).is_none());
+        let action = d.tap(|c| c.action.as_ref() == Some(&star)).unwrap();
+        assert_eq!(action, A::SetStarred { id, starred });
+        assert!(d.commit(action).changed);
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn empty_find_enter_reopens_starred_previous_page_through_owner() {
+    use crate::demo_lifecycle::PaintTag;
+    for width in [480, 1440] {
+        let t = Temp::new();
+        let (mut life, owner, opened) = open(&t.path());
+        let mut d = Desk::new(&mut life, width);
+        let previous = opened.scope.page;
+        d.commit(A::SetStarred { id: previous, starred: true });
+        d.life.transport().set_test_time(6000);
+        let current = d.commit(A::NewPage).created.unwrap();
+        assert_ne!(previous, current);
+        d.browser.open_find();
+        let port_life = &mut *d.life;
+        assert!(d.browser.send_find(|revision, q, window| port_life.transport().try_find(revision, q, window)));
+        d.browser.receive_find(owner_list_reply(port_life));
+        let scene = d.current_scene();
+        d.browser.note_band_drawn(&scene);
+        let version = d.life.transport().library_version().unwrap().clone();
+        let tag = PaintTag { generation: d.life.desired().unwrap(), raster: 1 };
+        let mark = d.browser.marked_result(&scene, tag, &version).unwrap();
+        assert_eq!(mark.id, previous);
+        let act = d.browser.stage_command(&scene, mark.hit, d.life).unwrap();
+        assert!(mark.rechecked(d.browser.marked_result(&scene, tag, &version), mark.hit, Some(&act)));
+        let action = d.browser.route_at(scene.geometry, act, false, None).unwrap();
+        assert_eq!(d.commit(action).page, Some(previous));
+        quit(life, owner);
+    }
 }

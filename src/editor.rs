@@ -24,6 +24,7 @@ use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 
 mod history;
+mod restore;
 mod images;
 use history::PageHistory;
 
@@ -37,6 +38,9 @@ pub const MAX_STROKE_SAMPLES: usize = 16_384;
 const MAX_OUTSTANDING_OPS: usize = 256;
 // One verified transaction, not 4,096 outstanding queue entries.
 pub(crate) const MAX_ATOMIC_ITEMS: usize = 4096;
+// Only a room pull can originate a larger edit. No new rows, fragments or
+// assets; still 8 MiB each way, including before any geometry is copied.
+pub(crate) const MAX_ROOM_ITEMS: usize = 8192;
 const MAX_OUTSTANDING_BYTES: usize = 8 * 1024 * 1024;
 // One complete Held lift always fits once the earlier shadow has drained.
 const _: () = assert!(std::mem::size_of::<Op>() + std::mem::size_of::<Item>()
@@ -111,6 +115,7 @@ pub enum EditError {
     StaleContact,
     AlreadyFinalized,
     InvalidInk,
+    PageTooLong,
     StrokeFull,
     SaveBlocked,
     QueueFull,
@@ -240,6 +245,8 @@ pub struct Editor {
     store: Store,
     library: Library,
     page: Option<Page>,
+    visit_started: i64,
+    wrote: bool,
     history: PageHistory,
     // Shared immutable originals, never flattened display geometry. Image items
     // reference the same stored asset as history, retained until clean close.
@@ -329,7 +336,7 @@ impl Editor {
         };
         let reload = read_error.is_some() && page.is_some();
         let mut editor = Self {
-            store, library, page, history: PageHistory::default(), clipboard: Vec::new(), cut_source: None, opened,
+            store, library, page, visit_started: now, wrote: false, history: PageHistory::default(), clipboard: Vec::new(), cut_source: None, opened,
             // Store reserved 2^32 IDs before returning Contents. Never step into another block.
             remaining_ids: u32::MAX,
             session, contact: None, now, next_flush: None, next_backup: now,
@@ -370,10 +377,10 @@ impl Editor {
         let before = self.library.settings.get(key).map(String::as_str);
         if before.is_some_and(|s| s == value || s.len() > crate::library::MAX_LIBRARY_ROW_BYTES) { return; }
         let plan = Arc::new(LibraryPlan {
-            settings: vec![crate::library::SettingWrite { key, before: before.map(str::to_owned), after: value }],
+            settings: vec![crate::library::SettingWrite { key: key.into(), before: before.map(str::to_owned), after: value }],
             receipt: LibraryReceipt { page: Some(id), changed: true, affected: vec![], created: None },
             before_page: Some(id), preload: false, fallback: false, growth: None,
-            edit: vec![], guards: vec![], page_orders: vec![], reveal: None,
+            edit: vec![], guards: vec![], page_orders: vec![], reveal: None, copies: None,
         });
         let _ = self.call_store(|store| store.apply_library(plan));
     }
@@ -397,10 +404,10 @@ impl Editor {
         Some(Ink { id: i.id, z: i.z, stroke: i.stroke()? })
     }
     pub fn can_undo(&self) -> bool {
-        self.can_edit() && matches!(self.history_head(true), Ok(Some((_, e))) if self.history_targets_available(e, true))
+        self.can_edit() && matches!(self.history_head(true), Ok(Some((_, e, _))) if self.history_targets_available(e, true))
     }
     pub fn can_redo(&self) -> bool {
-        self.can_edit() && matches!(self.history_head(false), Ok(Some((_, e))) if self.history_targets_available(e, false))
+        self.can_edit() && matches!(self.history_head(false), Ok(Some((_, e, _))) if self.history_targets_available(e, false))
     }
 
     /// Displayable current-page ink in storage stacking order. The viewport can decide how to paint it.
@@ -456,9 +463,14 @@ impl Editor {
         self.library.bounded_snapshot(query, self.page_id())
     }
 
-    pub(crate) fn find_names(&self, text: &str, window: crate::library::NameWindow) -> Result<crate::library::NameResults, LibraryError> {
+    fn leaving_page(&self) -> Option<String> {
+        if !self.wrote && self.now.saturating_sub(self.visit_started) < 5_000 { return None; }
+        self.library.leaving_page(self.page_id()?)
+    }
+
+    pub fn find(&self, query: &crate::library::FindQuery, window: crate::library::NameWindow) -> Result<crate::library::NameResults, LibraryError> {
         self.allow_library_read()?;
-        self.library.find_names(text, window)
+        self.library.find(query, window, self.page_id())
     }
 
     fn allow_library_read(&self) -> Result<(), LibraryError> {
@@ -490,14 +502,24 @@ impl Editor {
         let current = self.page_id();
         let loaded = self.loaded_current_page().is_some();
         let open_created = matches!(action, LibraryAction::NewPage | LibraryAction::NewPageIn { .. } | LibraryAction::NewSubpage { .. });
-        let plan = Arc::new(self.library.plan(action, current, loaded)?);
-        self.pending_library = Some(LibraryHold { plan: plan.clone(), proof: None, why: "library action did not return a disposition".into() });
-        let outcome = self.call_store(|store| store.apply_library(plan)).unwrap_or_else(|| LibraryWriteResult::Uncertain {
-            proof: None, why: "the original Store did not confirm the action's disposition".into(),
-        });
-        let mut receipt = self.finish_library_action(outcome)?;
+        if let LibraryAction::BringBack(ready) = action {
+            return self.restore_one(ready, current, loaded, now);
+        }
+        let open_created = open_created || matches!(action, LibraryAction::Duplicate { .. });
+        let mut plan = match action {
+            LibraryAction::Duplicate { .. } => self.library.copy_plan(action, current, loaded, &self.store, &mut self.remaining_ids)?,
+            _ => self.library.plan(action, current, loaded)?,
+        };
+        if current != plan.receipt.page {
+            // Same background transaction and proof as the active page. Never
+            // submit a write on a stroke, timer tick, or a leaf-through visit.
+            if let Some(value) = self.leaving_page() {
+                self.library.plan_setting(&mut plan.settings, crate::library::RECENT, value)?;
+            }
+        }
+        let mut receipt = self.commit_library_plan(plan)?;
         if open_created {
-            // One owner request, two proved writes. A refused switch leaves the created
+            // One owner request, separately proved writes. A refused switch leaves the created
             // page in the list and the old page active. Never retry an uncertain write.
             let id = receipt.created.expect("new page receipt");
             match self.apply_library_action(LibraryAction::SelectPage { id }, now) {
@@ -507,6 +529,15 @@ impl Editor {
             }
         }
         Ok(receipt)
+    }
+
+    fn commit_library_plan(&mut self, plan: LibraryPlan) -> Result<LibraryReceipt, LibraryError> {
+        let plan = Arc::new(plan);
+        self.pending_library = Some(LibraryHold { plan: plan.clone(), proof: None, why: "library action did not return a disposition".into() });
+        let outcome = self.call_store(|store| store.apply_library(plan)).unwrap_or_else(|| LibraryWriteResult::Uncertain {
+            proof: None, why: "the original Store did not confirm the action's disposition".into(),
+        });
+        self.finish_library_action(outcome)
     }
 
     /// Ask the original writer to re-read the exact evidence. No action is issued again, and
@@ -531,6 +562,10 @@ impl Editor {
                     hold.why = "the original Store returned an incomplete active page proof".into();
                     return Err(LibraryError::Uncertain(hold.why.clone()));
                 }
+                if current != plan.receipt.page {
+                    self.visit_started = self.now;
+                    self.wrote = false;
+                }
                 if let Some(items) = items { self.page = Some(loaded_page(&self.store, plan.receipt.page.expect("checked page"), items)); }
                 // A move to the existing slot still has an order witness, but
                 // no revision change. Its accepted list must remain identical.
@@ -538,7 +573,7 @@ impl Editor {
                     self.library.apply(&plan.edit);
                     self.library.update_folds(&plan.page_orders, plan.reveal);
                 }
-                for setting in &plan.settings { self.library.settings.insert(setting.key.into(), setting.after.clone()); }
+                for setting in &plan.settings { self.library.settings.insert(setting.key.clone(), setting.after.clone()); }
                 let receipt = plan.receipt.clone();
                 self.pending_library = None;
                 Ok(receipt)
@@ -660,6 +695,8 @@ impl Editor {
         let mut used = 0u32;
         let pasting = matches!(action, crate::page_edit::PageEdit::Paste { .. });
         let cutting = matches!(action, crate::page_edit::PageEdit::Cut { .. });
+        let cap = if matches!(action, crate::page_edit::PageEdit::Room(_)) { MAX_ROOM_ITEMS } else { MAX_ATOMIC_ITEMS };
+        let (left, top) = page.scroll_min();
         let allocate = || {
             let id = first.saturating_add(i64::from(used));
             used += 1;
@@ -682,7 +719,7 @@ impl Editor {
         for c in &edit {
             if let Change::Item { before, after, .. } = c {
                 for item in before.iter().chain(after) {
-                    if pasting && (item.bounds.x0 < 0. || item.bounds.y0 < 0.
+                    if pasting && (item.bounds.x0 < left as f32 || item.bounds.y0 < top as f32
                         || item.bounds.x1 > crate::demo_view::PAGE_WIDTH_PT as f32 || item.bounds.y1 > MAX_COORD)
                     { return Err(EditError::InvalidInk); }
                     if let Body::Image { rect, .. } = item.body {
@@ -702,9 +739,9 @@ impl Editor {
                 page, id: item.id, before: Some(item.clone()), after: None,
             }));
         }
-        check_atomic_ink(&crate::store::undo_ops_of(&edit))?;
+        check_atomic_ink(&crate::store::undo_ops_of(&edit), cap)?;
         let mut ops = ops_of(&edit);
-        check_atomic_ink(&ops)?;
+        check_atomic_ink(&ops, cap)?;
         let removal = edit.split_off(inserted);
         let deletes = ops.split_off(inserted);
         // Remember/Cut and no-op selections never need a second copy of the page.
@@ -749,7 +786,8 @@ impl Editor {
                 Err(e) => return Err(e), // Uncertain commit: editing is blocked, never retry.
             }
         }
-        self.history.push(edit);
+        self.wrote = true;
+        self.history.push_with_limit(edit, cap);
         Ok((true, copies))
     }
 
@@ -768,10 +806,10 @@ impl Editor {
     pub fn undo(&mut self, now: i64) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
-        let Some((index, source)) = self.history_head(true)? else { return Ok(false); };
+        let Some((index, source, cap)) = self.history_head(true)? else { return Ok(false); };
         let edit = self.history_for_write(source.iter().rev().map(Change::reversed))?;
         let ops = ops_of(&edit);
-        self.apply_history(&edit, ops)?;
+        self.apply_history(&edit, ops, cap)?;
         self.history.finish(index, true);
         Ok(true)
     }
@@ -779,10 +817,10 @@ impl Editor {
     pub fn redo(&mut self, now: i64) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
-        let Some((index, source)) = self.history_head(false)? else { return Ok(false); };
+        let Some((index, source, cap)) = self.history_head(false)? else { return Ok(false); };
         let edit = self.history_for_write(source.iter().cloned())?;
         let ops = ops_of(&edit);
-        self.apply_history(&edit, ops)?;
+        self.apply_history(&edit, ops, cap)?;
         self.history.finish(index, false);
         Ok(true)
     }
@@ -950,6 +988,9 @@ impl Editor {
         if !self.submitted.is_empty() || self.contact_status().is_some_and(|c| matches!(c.phase, ContactPhase::Held | ContactPhase::Pending)) {
             self.flush(self.now);
         }
+        if let Some(value) = self.leaving_page() {
+            self.remember_setting(crate::library::RECENT, value);
+        }
         self.finish_close()
     }
 
@@ -1103,6 +1144,7 @@ impl Editor {
             page.log.clear();
             self.history.push(e);
         }
+        self.wrote = true;
         c.status.phase = ContactPhase::Durable;
         c.whole = None;
     }
@@ -1206,10 +1248,10 @@ impl Editor {
         queue_bytes(self.submitted.len(), self.submitted_bytes, ops)
     }
 
-    fn apply_history(&mut self, edit: &Edit, ops: Vec<Op>) -> Result<(), EditError> {
+    fn apply_history(&mut self, edit: &Edit, ops: Vec<Op>, cap: usize) -> Result<(), EditError> {
+        check_atomic_ink(&ops, cap)?;
         if images::touches_picture(edit) { return self.replay_picture(edit, ops); }
         if ops.len() > 1 {
-            check_atomic_ink(&ops)?;
             self.commit_ink(ops, vec![])?;
             self.apply_changes(edit);
         } else {
@@ -1267,8 +1309,8 @@ impl Editor {
     }
 }
 
-fn check_atomic_ink(ops: &[Op]) -> Result<(), EditError> {
-    if ops.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
+fn check_atomic_ink(ops: &[Op], cap: usize) -> Result<(), EditError> {
+    if ops.len() > cap { return Err(EditError::QueueFull); }
     // Same 8 MiB estimate per direction as queued work, priced independently of the queue.
     checked_bytes(0, ops).map(|_| ())
 }
@@ -1280,7 +1322,7 @@ fn queue_bytes(existing_ops: usize, existing_bytes: usize, ops: &[Op]) -> Result
     checked_bytes(existing_bytes, ops)
 }
 
-fn checked_bytes(existing_bytes: usize, ops: &[Op]) -> Result<usize, EditError> {
+pub(crate) fn checked_bytes(existing_bytes: usize, ops: &[Op]) -> Result<usize, EditError> {
     if existing_bytes > MAX_OUTSTANDING_BYTES { return Err(EditError::QueueFull); }
     ops.iter().try_fold(existing_bytes, |total, op|
         total.checked_add(estimated_op_bytes(op)).filter(|&n| n <= MAX_OUTSTANDING_BYTES).ok_or(EditError::QueueFull))
@@ -1341,7 +1383,7 @@ fn valid_sample(p: &Sample) -> bool {
 }
 fn valid_width(width: f32) -> bool { width > 0.0 && width <= MAX_WIDTH }
 
-fn display_ink(item: &Item) -> Option<&Stroke> {
+pub(crate) fn display_ink(item: &Item) -> Option<&Stroke> {
     item.stroke().filter(|s| valid_width(s.width_pt) && !s.samples.is_empty() && s.samples.iter().all(valid_sample))
 }
 
@@ -1360,6 +1402,7 @@ fn loaded_page(store: &Store, id: Id, items: Vec<Item>) -> Page {
 #[cfg(test)]
 mod tests {
     mod pictures;
+    mod room;
     use super::*;
     use crate::model::Rect;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1396,7 +1439,7 @@ mod tests {
             let before = encode_ink(clipboard[i].stroke().unwrap());
             assert_eq!(&before[..5], &[1, i as u8, 0, 79, 139]);
             let stroke = page.items[id].stroke().unwrap();
-            assert_eq!(CURRENT.stroke(stroke), if i == 0 { [117, 191, 255] } else { raw });
+            assert_eq!(CURRENT.stroke(stroke), raw);
             assert_eq!(encode_ink(stroke), before);
         }
     }

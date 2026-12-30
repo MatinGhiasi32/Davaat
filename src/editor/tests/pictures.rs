@@ -506,3 +506,5 @@ fn cut_on_same_page_moves_once_and_replacing_clipboard_cancels_the_move() {
     assert_eq!(rows(&mut e).len(), 4);
     assert!(closed(e).clean());
 }
+
+mod copies;

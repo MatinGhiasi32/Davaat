@@ -148,6 +148,10 @@ pub enum Lines {
     Blank,
     Ruled,
     Grid,
+    Dotted,
+    Keywords,
+    Columns,
+    Checklist,
 }
 
 /// How a page looks, as far as this version can tell.
@@ -188,6 +192,12 @@ impl Look {
             Lines::Blank => "blank",
             Lines::Ruled => "ruled",
             Lines::Grid => "grid",
+            // Build 30 keeps an unknown value verbatim and shows ruled paper. Don't
+            // claim "dots": old libraries already use that as an unknown token.
+            Lines::Dotted => "dotted",
+            Lines::Keywords => "keywords",
+            Lines::Columns => "columns",
+            Lines::Checklist => "checklist",
         };
         [
             ("paper", hex(self.paper)),
@@ -207,6 +217,10 @@ impl Look {
                 "blank" => Lines::Blank,
                 "ruled" => Lines::Ruled,
                 "grid" => Lines::Grid,
+                "dotted" => Lines::Dotted,
+                "keywords" => Lines::Keywords,
+                "columns" => Lines::Columns,
+                "checklist" => Lines::Checklist,
                 _ => self.lines,
             },
             "spacing" => self.spacing = v.parse().ok().filter(good_spacing).unwrap_or(self.spacing),

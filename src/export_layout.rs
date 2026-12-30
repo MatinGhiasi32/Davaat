@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 pub const MAX_LOGICAL_PAGES: usize = 256;
 pub const MAX_SHEETS: usize = 1_024;
-pub const MAX_ITEMS: usize = 32_768;
+pub const MAX_ITEMS: usize = 65_536;
 pub const MAX_SAMPLES_PER_STROKE: usize = 16_384;
-pub const MAX_TOTAL_SAMPLES: usize = 1_048_576; // 30 dense A4 heights at ~33k samples each
+pub const MAX_TOTAL_SAMPLES: usize = 2_097_152; // 24 MiB of packed Sample values
 pub const MAX_COORD_PT: f32 = 16_777_216.0;
 pub const MAX_WIDTH_PT: f32 = 512.0; // same upper bound as the editor
 pub const MIN_WIDTH_PT: f32 = 0.001; // reject unrepresentably fine ink rather than silently dropping it
@@ -128,6 +128,26 @@ pub struct ExportPageInput<'a> {
 #[derive(Clone)]
 pub struct ExportDocument {
     pages: Arc<[Page]>,
+    picture_area: Option<PictureArea>,
+}
+
+/// A Save As confirmation belongs to this immutable allocation. A weak
+/// identity does not retain the page's ink or decoded assets across the dialog.
+pub struct PictureCapture {
+    pages: std::sync::Weak<[Page]>,
+    pub area: Option<PictureArea>,
+}
+
+impl ExportDocument {
+    pub fn picture_capture(&self) -> PictureCapture {
+        PictureCapture { pages: Arc::downgrade(&self.pages), area: self.picture_area }
+    }
+}
+
+impl PictureCapture {
+    pub fn matches(&self, document: &ExportDocument) -> bool {
+        self.pages.ptr_eq(&Arc::downgrade(&document.pages))
+    }
 }
 
 impl fmt::Debug for ExportDocument {
@@ -174,6 +194,8 @@ struct Page {
 /// and resolve it against their pinned snapshot as the encoder reaches the page.
 #[derive(Debug)]
 pub(crate) struct PlannedImage {
+    id: Id,
+    z: i64,
     pub rect: crate::model::Rect,
     pub asset: Id,
     pub picture: Option<Arc<Picture>>,
@@ -306,7 +328,7 @@ impl DocumentBuilder {
                             || ![rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD_PT)
                         { return Err(invalid); }
                         by_id.insert(item_id, Bounds { x0: rect.x0.into(), y0: rect.y0.into(), x1: rect.x1.into(), y1: rect.y1.into() });
-                        images.push(PlannedImage { asset: *asset, rect: *rect, picture });
+                        images.push(PlannedImage { id: item.id, z: item.z, asset: *asset, rect: *rect, picture });
                         continue;
                     }
                     Body::Unknown { .. } => {
@@ -398,7 +420,20 @@ impl DocumentBuilder {
         if self.pages.is_empty() {
             return Err(ExportError::EmptyScope);
         }
-        Ok(ExportDocument { pages: self.pages.into() })
+        // Cache complete bounds on the producer, before any A4 cuts. Never
+        // scan ink, plan sheets or load pictures in the Save As event path.
+        let picture_area = match self.pages.as_slice() {
+            [page] if page.images.iter().all(|image| image.picture.is_some()) => {
+                let (left, right) = page.look.start.sheet(points(page.size).0);
+                page.protected.iter().copied().reduce(Bounds::union).map(|b| PictureArea {
+                    // The brush is at least 0.75 px even at one pixel per point.
+                    left: left.min(b.x0 - 0.75), right: right.max(b.x1 + 0.75),
+                    top: 0.0_f64.min(b.y0 - 0.75), bottom: 0.0_f64.max(b.y1 + 36.),
+                })
+            }
+            _ => None,
+        };
+        Ok(ExportDocument { pages: self.pages.into(), picture_area })
     }
 }
 
@@ -446,6 +481,9 @@ impl SheetLayout {
 #[derive(Debug)]
 struct Sheet {
     layout: SheetLayout,
+    // The paper edge may be blank, especially on a short RTL sheet. Keep
+    // the leftmost actual mark for signed navigation without a tap-time scan.
+    content_left: Option<f64>,
     page_index: usize,
     ink: Vec<usize>,
     images: Vec<usize>,
@@ -455,6 +493,7 @@ struct Sheet {
 /// access to the exact layout used for the right edge and numbered end guides.
 #[derive(Debug)]
 pub struct ExportPlan {
+    picture_area: Option<PictureArea>,
     document: ExportDocument,
     mode: ExportMode,
     pages: Vec<LogicalPage>,
@@ -463,7 +502,49 @@ pub struct ExportPlan {
     warnings: Vec<ExportWarning>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PictureArea {
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub bottom: f64,
+}
+
+/// Borrow a complete, validated page without duplicating stroke or RGB data.
+/// Unlike a PDF collection, this view never permits deferred image reads.
+pub struct PictureSheet<'a> {
+    pub layout: &'a SheetLayout,
+    pub paper: Look,
+    pub images: Vec<crate::image_asset::PlacedImage>,
+    pub strokes: Vec<&'a Stroke>,
+}
+
 impl ExportPlan {
+    /// Even a navigation prefix owns the entire validated document, not just its sheet items.
+    pub(crate) fn document(&self) -> &ExportDocument {
+        &self.document
+    }
+
+    /// Only for an already admitted, single-page snapshot (never an Overview map).
+    pub fn picture_area(&self) -> Option<PictureArea> {
+        self.picture_area
+    }
+
+    pub fn picture_sheet(&self) -> Option<PictureSheet<'_>> {
+        let [sheet] = self.sheets.as_slice() else { return None };
+        let [page] = self.document.pages.as_ref() else { return None };
+        if self.mode != ExportMode::Continuous || sheet.ink.len() != page.ink.len()
+            || sheet.images.len() != page.images.len() || page.images.len() > crate::image_asset::PAGE_IMAGES
+        {
+            return None;
+        }
+        let (layout, paper, ink) = self.sheet_parts(0);
+        let images = self.sheet_images(0).map(|p| Some(crate::image_asset::PlacedImage {
+            id: p.id, asset: p.asset, z: p.z, rect: p.rect, picture: p.picture.clone()?,
+        })).collect::<Option<_>>()?;
+        Some(PictureSheet { layout, paper, images, strokes: ink.collect() })
+    }
+
     /// Reuse the complete validated snapshot, without changing the displayed A4 guides.
     pub fn replan(&self, mode: ExportMode) -> Result<Self, ExportError> {
         plan(&self.document, mode)
@@ -483,6 +564,10 @@ impl ExportPlan {
     }
     pub fn warnings(&self) -> &[ExportWarning] {
         &self.warnings
+    }
+
+    pub(crate) fn content_left(&self, index: usize) -> Option<f64> {
+        self.sheets[index].content_left
     }
 
     pub(crate) fn sheet_parts(
@@ -524,6 +609,7 @@ impl ExportPlan {
         }
         self.sheets.push(Sheet {
             layout,
+            content_left: None,
             page_index,
             ink: Vec::new(),
             images: Vec::new(),
@@ -534,7 +620,16 @@ impl ExportPlan {
 
 /// Plan single/section/notebook export identically: physical sheets never mix logical pages.
 pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, ExportError> {
+    plan_checked(document, mode, false).map(|(plan, _)| plan)
+}
+
+/// The guide worker alone may keep the first MAX_SHEETS for navigation. Never
+/// pass a truncated result to the encoder or present it as a complete guide.
+pub(crate) fn plan_checked(document: &ExportDocument, mode: ExportMode, allow_prefix: bool)
+    -> Result<(ExportPlan, bool), ExportError> {
+    let mut truncated = false;
     let mut out = ExportPlan {
+        picture_area: None,
         document: document.clone(),
         mode,
         pages: Vec::new(),
@@ -555,7 +650,10 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
         match mode {
             ExportMode::A4 => {
                 let hints = safe_hints(page, &mut out.warnings);
-                paginate(&mut out, page, page_index, a4_w, a4_h, span_top, &hints)?;
+                match paginate(&mut out, page, page_index, a4_w, a4_h, span_top, &hints) {
+                    Err(ExportError::Limit(Limit::Sheets)) if allow_prefix && document.pages.len() == 1 => truncated = true,
+                    result => result?,
+                }
                 let planned_end = out.sheets.last().unwrap().layout.end_y_pt;
                 for &y_pt in hints.iter().filter(|&&y| y > planned_end) {
                     out.warnings.push(ExportWarning::IgnoredBreak {
@@ -600,13 +698,17 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
         for (i, image) in page.images.iter().enumerate() {
             let b = image.rect;
             let idx = sheets.partition_point(|s| s.layout.end_y_pt <= f64::from(b.y0));
+            if truncated && idx == sheets.len() { continue; }
             let s = sheets.get_mut(idx).ok_or(ExportError::InvalidPage { page_id: page.id })?;
             if f64::from(b.y1) > s.layout.end_y_pt { return Err(ExportError::InvalidPage { page_id: page.id }); }
+            let left = f64::from(b.x0);
+            s.content_left = Some(s.content_left.map_or(left, |x| x.min(left)));
             s.images.push(i);
         }
         for (i, ink) in page.ink.iter().enumerate() {
             let b = ink.bounds;
             let idx = sheets.partition_point(|s| s.layout.end_y_pt <= b.y0);
+            if truncated && idx == sheets.len() { continue; }
             let s = sheets
                 .get_mut(idx)
                 .ok_or(ExportError::InvalidPage { page_id: page.id })?;
@@ -618,6 +720,7 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
             {
                 return Err(ExportError::InvalidPage { page_id: page.id });
             }
+            s.content_left = Some(s.content_left.map_or(b.x0, |x| x.min(b.x0)));
             s.ink.push(i);
         }
         out.pages.push(LogicalPage {
@@ -626,7 +729,9 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
             sheet_range: first..past,
         });
     }
-    Ok(out)
+    // A navigation prefix is never itself an export source.
+    if !truncated { out.picture_area = document.picture_area; }
+    Ok((out, truncated))
 }
 
 fn points(size: Size) -> (f64, f64) {
@@ -742,4 +847,59 @@ fn paginate(
         }
         top = bottom;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn b33_png_single_complete_sheet_only_including_signed_pictures() {
+    use crate::model::Rect;
+    let style = PageStyle::decode("dir=rtl;edge=300;size=120x180");
+    let items = [Item::image(17, 7, 9, Rect::new((-330., -40.), (450., 123.)))];
+    let build = |pictures| DocumentBuilder::default().push_page(11, &style, &items, pictures).unwrap().finish().unwrap();
+    let deferred = plan(&build(None), ExportMode::Continuous).unwrap();
+    assert!(deferred.picture_sheet().is_none() && deferred.picture_area().is_none());
+    let mut tga = [0u8; 22];
+    tga[2] = 10;
+    tga[12] = 1;
+    tga[14] = 1;
+    tga[16] = 24;
+    tga[17] = 0x20;
+    tga[18..].copy_from_slice(&[0, 3, 5, 7]);
+    let pixels = Arc::new(Picture::decode(&tga, 1).unwrap());
+    let pictures = HashMap::from([(9, pixels.clone())]);
+    let doc = build(Some(&pictures));
+    let a4 = plan(&doc, ExportMode::A4).unwrap();
+    assert!(a4.picture_sheet().is_none());
+    let area = a4.picture_area().unwrap();
+    assert!(area.left <= -330. && area.top <= -40. && area.right >= 450. && area.bottom >= 159.);
+    let long = a4.replan(ExportMode::Continuous).unwrap();
+    let sheet = long.picture_sheet().unwrap();
+    assert_eq!(sheet.images.len(), 1);
+    let image = &sheet.images[0];
+    assert_eq!((image.id, image.z, image.asset), (17, 7, 9));
+    assert!(Arc::ptr_eq(&pixels, &image.picture));
+    let multi = ExportDocument::try_new(&[
+        ExportPageInput { page_id: 1, style: &style, items: &[] },
+        ExportPageInput { page_id: 2, style: &style, items: &[] },
+    ]).unwrap();
+    let many = plan(&multi, ExportMode::Continuous).unwrap();
+    assert!(many.picture_sheet().is_none() && many.picture_area().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn b33_png_overview_prefix_has_no_preflight_area() {
+    let style = PageStyle::default();
+    let items = [Item::ink(10, 4, Stroke {
+        samples: vec![crate::ink::Sample { x: 7., y: 920_000., p: 0.5 }],
+        width_pt: 2., color: [0; 3], highlighter: false,
+    })];
+    let document = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &items }]).unwrap();
+    let (overview, prefix) = plan_checked(&document, ExportMode::A4, true).unwrap();
+    assert!(prefix && overview.picture_area().is_none() && overview.picture_sheet().is_none());
+    let captured = document.picture_capture();
+    assert!(captured.area.unwrap().bottom >= 920_000.);
+    assert!(captured.matches(&overview.document().clone()));
+    let replacement = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &items }]).unwrap();
+    assert!(!captured.matches(&replacement));
 }

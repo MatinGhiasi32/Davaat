@@ -8,7 +8,7 @@ use crate::tool::PenButtons;
 use crate::demo_view::Selection;
 use crate::shape_tool::Shape;
 use nightink::model::{Rect, Xform};
-use nightink::page_edit::PageEdit;
+use nightink::page_edit::{PageEdit, Room};
 use nightink::demo_bridge::{Frame, FrameTag, VisibleInk};
 use std::sync::Arc;
 
@@ -28,12 +28,16 @@ struct PasteFollow {
 
 enum AfterEdit {
     Clear,
+    Room,
     Recolor,
     Remember(Clipboard),
     Cut(Clipboard),
     SelectCopies(Clipboard, Xform),
 }
 
+pub(crate) const ROOM_FULL: &str = "Too much writing below. Nothing moved.";
+pub(crate) const ROOM_UNSAFE: &str = "Cannot move this writing safely. Nothing moved.";
+pub(crate) const PAGE_FULL: &str = "Page cannot get longer. Nothing moved.";
 pub(crate) const NOTHING_TO_PASTE: &str = "Nothing to paste";
 pub(crate) const SAVE_UNCONFIRMED: &str = "Save not confirmed. Keep Davaat open. Do not retry.";
 pub const DEMO_COORD_PT: f32 = 1_000_000.0;
@@ -92,6 +96,7 @@ pub trait Port {
     fn ink_basis(&self) -> Option<InkBasis> { None }
     fn whole_eraser(&self) -> bool { true }
     fn remember_eraser_on_close(&mut self, _whole: bool) {}
+    fn scroll_frame(&self) -> Option<&Frame> { None }
     fn erase_frame(&self, _view: crate::demo_adapter::Visible) -> Option<&Frame> { None }
     fn reservation_ready(&self, _token: Token) -> bool { false }
     fn retire_contact(&mut self, _token: Token) {}
@@ -102,6 +107,9 @@ pub trait Port {
     fn revoke_presentation(&mut self) {}
     /// Volatile bridge discard may still be in flight after Life has no active contact.
     fn owner_needs_settlement(&self) -> bool { false }
+    /// Terminal owner failure, not a recoverable save warning or a drawing limit.
+    fn failed(&self) -> bool { false }
+    fn library_action_in_flight(&self) -> bool { false }
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit;
     fn try_drain(&mut self);
     fn try_ack(&mut self) -> Option<Ack>;
@@ -169,12 +177,26 @@ fn redundant(a: ViewSample, p: ViewSample, b: ViewSample) -> bool {
     (x - t * dx).powi(2) + (y - t * dy).powi(2) <= 0.25
 }
 
+/// Selection or run identity must survive the entire Down / Up sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreHit { Bring(u64), Cancel(u64) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OkTarget {
+    pub id: LossId,
+    pub paused: Option<u64>,
+    pub revision: u64,
+}
+
 /// Identity of a target in the exact successfully painted native scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PaintHit {
     pub tag: PaintTag, pub index: usize,
+    pub restore: Option<RestoreHit>,
     /// A proved PDF intent can wait for settlement. It never authorizes an edit.
     pub export: bool,
+    // A proposed OK has serial zero. Down and Up require the same accepted publication.
+    pub ok: Option<(OkTarget, u64)>,
     /// Number shown by the acknowledgement button; zero for all other controls.
     pub lost: usize,
 }
@@ -183,12 +205,25 @@ pub(crate) struct PaintHit {
 #[derive(Clone, Copy)]
 pub(crate) enum Surface { Canvas, Controls(Option<PaintHit>) }
 
+pub(crate) struct PenEdges {
+    pub outside: bool,
+    exit: Option<usize>, // First chronological exit in newest-first, still untrusted history.
+    outside_history: [bool; MAX_PEN_HISTORY],
+    crossed_controls: bool,
+}
+impl Default for PenEdges {
+    fn default() -> Self {
+        Self { outside: false, exit: None, outside_history: [false; MAX_PEN_HISTORY], crossed_controls: false }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Binding { Canvas { token: Option<Token>, waiting: bool }, Eraser, Control(PaintHit) }
 #[derive(Clone, Copy)]
 struct Bound {
     binding: Binding, start: Packet, last: Packet, last_turn: u64,
     occurrence_counter: u64, // Admitted Down / accepted Move only; zero means absent proof.
+    clipped: bool, // Ink geometry has ended, not the physical occurrence.
 }
 
 /// Sent callback notifications carry an ID, not native sample/occurrence proof.
@@ -258,6 +293,86 @@ pub enum Missed { FrameNotReady, EditorBusy, Closing, CaptureUnverified, ClockUn
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loss { Contact, PenEvidence }
 
+/// What was lost, not proof it was communicated to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LossId {
+    generation: u64,
+    count: usize,
+    reason: Loss,
+    refusal: Option<Notice>,
+    scope: Scope,
+    closing: bool,
+}
+
+// Shell context for wording only. This is not a receipt for a key or a painted button.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TitleAdvice {
+    pub(crate) escape: bool,
+    pub(crate) library_uncertain: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LossTitle(Option<(LossId, u64)>);
+
+// One retrieved Esc, never persisted or reused on another dispatch.
+pub(crate) struct LossKey {
+    title: LossTitle,
+    id: LossId,
+    queued: u32,
+    retrieved: u64,
+    turn: u64,
+}
+
+impl LossTitle {
+    pub(crate) fn invalidate(&mut self) { self.0 = None; }
+
+    fn elapsed(self, current: Option<LossId>, now: u64) -> Option<(LossId, u64)> {
+        let (id, shown) = self.0?;
+        let elapsed = now.checked_sub(shown)?;
+        (current == Some(id) && elapsed < u64::from(HALF)).then_some((id, elapsed))
+    }
+
+    // Equal text cannot prove a new loss, refocus or close. A stable title keeps its floor.
+    pub(crate) fn prepare(&mut self, changed: bool, target: Option<LossId>, now: u64) -> bool {
+        if !changed && self.elapsed(target, now).is_some() { return false; }
+        self.invalidate();
+        changed || target.is_some()
+    }
+
+    pub(crate) fn published(&mut self, target: LossId, success: bool, after: Option<LossId>, now: u64) {
+        self.0 = (success && after == Some(target)).then_some((target, now));
+    }
+
+    pub(crate) fn escape(self, current: Option<LossId>, queued: u32, now: u64,
+                        repeat: bool, focused: bool, interrupted: bool) -> Option<LossId> {
+        if repeat || !focused || interrupted { return None; }
+        let (id, elapsed) = self.elapsed(current, now)?;
+        // shown < queued <= now. A future stamp projects to a large age.
+        let age = (now as u32).wrapping_sub(queued);
+        (u64::from(age) < elapsed).then_some(id)
+    }
+}
+
+// Require exactly one synchronous caption notification on the expected window.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum CaptionWrite {
+    #[default] Unknown, Expect(usize), Seen, Current,
+}
+impl CaptionWrite {
+    pub(crate) fn begin(hwnd: usize, old: &mut LossTitle) -> Self {
+        old.invalidate();
+        Self::Expect(hwnd)
+    }
+    pub(crate) fn observed(self, hwnd: usize) -> Self {
+        if self == Self::Expect(hwnd) { Self::Seen } else { Self::Unknown }
+    }
+    pub(crate) fn ended(self, ok: bool) -> Self {
+        if ok && self == Self::Seen { Self::Current } else { Self::Unknown }
+    }
+    pub(crate) fn current(self) -> bool { self == Self::Current }
+}
+
+
 /// The platform supplies presentation proof only after its current successful paint and clear
 /// damage. The model tests drive this same boundary, not a bypass of the pump.
 #[derive(Clone, Copy, Debug, Default)]
@@ -289,10 +404,16 @@ struct EraserTrail {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Lasso { pub selected: bool, pub rectangle: bool }
+pub(crate) struct Lasso { pub selected: bool, pub rectangle: bool, pub room: bool }
 impl Lasso {
+    pub(crate) fn in_room(self) -> bool { self.selected && self.room }
     pub(crate) fn select(&mut self) {
-        if self.selected { self.rectangle = !self.rectangle; }
+        if self.selected {
+            // Rectangle remains the barrel mode while the third tool is active.
+            if self.room { self.room = false; self.rectangle = false; }
+            else if self.rectangle { self.room = true; }
+            else { self.rectangle = true; }
+        }
         self.selected = true;
     }
 }
@@ -312,7 +433,9 @@ pub struct Life<P: Port> {
     eraser_trail: Option<EraserTrail>,
     pub(crate) lasso: Lasso,
     pub(crate) selection: Option<Selection>,
-    lasso_lift: Option<Vec<(f32, f32)>>,
+    lasso_lift: Option<(Vec<(f32, f32)>, Device)>,
+    room_pull: bool,
+    room_reply: bool,
     clipboard: Option<Clipboard>,
     clipboard_succeeded: bool,
     after_edit: AfterEdit,
@@ -328,9 +451,13 @@ pub struct Life<P: Port> {
     lift_in_dispatch: Option<Device>,
     history_in_dispatch: bool,
     control_in_dispatch: Option<(Option<Device>, PaintHit)>,
+    ok_interrupted: bool,
     closing: bool,
     loss: Option<Loss>,
     lost_strokes: usize,
+    loss_generation: Option<u64>, // exhaustion is permanent
+    // Keep the refusal detail separate from transient notices and any earlier pen evidence loss.
+    refused_ink: Option<Notice>,
     incomplete_cancelled: bool,
     handoff: bool,
     pending: Option<Pending>,
@@ -362,11 +489,12 @@ impl<P: Port> Life<P> {
         Self {
             port, scope, recovery_opening, seq: 0, edit_cut: 0, view: DemoView::new(viewport), contact: None, fence: None,
             shape: None, shape_preview: None, pixels_per_dip: 1., eraser, eraser_trail: None,
-            lasso: Lasso::default(), selection: None, lasso_lift: None, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
+            lasso: Lasso::default(), selection: None, lasso_lift: None, room_pull: false, room_reply: false, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
             paste_follow: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, history_in_dispatch: false, control_in_dispatch: None,
-            closing: false, loss: None, lost_strokes: 0, incomplete_cancelled: false,
+            ok_interrupted: false, loss_generation: Some(0),
+            closing: false, loss: None, lost_strokes: 0, refused_ink: None, incomplete_cancelled: false,
             handoff: false, pending: None, waiting: Vec::new(), ink_run: None, accepted: [None; MAX_ACCEPTED], wanted: Some(1),
             shown: None, provisional: None, save_failed: false, navigation_limited: false, notice: Notice::NotReady, missed: None,
         }
@@ -382,6 +510,13 @@ impl<P: Port> Life<P> {
         self.view.set_pen(pen).is_ok()
     }
     pub(crate) fn bound_to_control(&self) -> bool { self.contact.is_some_and(|b| matches!(b.binding, Binding::Control(_))) }
+    // Study binds a control in client pixels, not a writing tool. The shell
+    // supplies the verified control Up position even for a pressureless lift.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn study_tap(&self, point: ViewSample) -> bool {
+        self.contact.is_none_or(|bound| matches!(bound.binding, Binding::Control(_))
+            && bound.start.point.is_some_and(|p| (p.x - point.x).hypot(p.y - point.y) < 8. * self.pixels_per_dip))
+    }
     /// Keep a just-staged lift visible to callback loss until its dispatch settles. Clearing at
     /// packet completion would prevent a matching sent loss from vetoing this unoffered edit.
     pub fn callback_pen_id(&self) -> Option<u32> {
@@ -391,21 +526,41 @@ impl<P: Port> Life<P> {
         }
     }
     pub fn notice(&self) -> Notice {
+        if let Some(reason) = self.refused_ink { return reason; }
         if self.notice == Notice::NotReady && self.is_current() { Notice::Idle } else { self.notice }
     }
     pub fn missed(&self) -> Option<Missed> { self.missed }
     pub fn loss_needs_ack(&self) -> bool { self.loss.is_some() }
     pub(crate) fn lost_strokes(&self) -> usize { self.lost_strokes }
     pub fn loss_reason(&self) -> Option<Loss> { self.loss }
+    pub(crate) fn refusal(&self) -> Option<Notice> { self.refused_ink }
+    pub(crate) fn loss_id(&self) -> Option<LossId> {
+        if self.lost_strokes == 0 { return None; }
+        Some(LossId {
+            generation: self.loss_generation?, count: self.lost_strokes,
+            reason: self.loss?, refusal: self.refused_ink, scope: self.scope?, closing: self.closing,
+        })
+    }
+    fn advance_loss(&mut self, n: usize) {
+        self.loss_generation = self.loss_generation.and_then(|g| g.checked_add(u64::try_from(n).ok()?));
+    }
+    fn charge_loss(&mut self, n: usize) {
+        self.advance_loss(n);
+        self.lost_strokes = self.lost_strokes.saturating_add(n);
+    }
     pub fn desired(&self) -> Option<u64> { self.wanted }
     pub fn shown(&self) -> Option<u64> { self.shown }
     pub fn is_current(&self) -> bool { self.wanted.is_some() && self.wanted == self.shown }
     pub(crate) fn edit_cut(&self) -> u64 { self.edit_cut }
     pub fn save_failed(&self) -> bool { self.save_failed }
+    pub(crate) fn loss_save_failed(&self) -> bool {
+        self.save_failed || self.port.failed() || self.pending().is_some_and(|p| matches!(p.hold, Hold::Rejected | Hold::Uncertain))
+    }
     pub fn pending(&self) -> Option<&Pending> { self.pending.as_ref().or(self.waiting.first()) }
     pub fn accepted(&self) -> impl Iterator<Item = Ticket> + '_ { self.accepted.iter().flatten().copied() }
     pub fn idle_for_edit(&self) -> bool {
-        self.scope.is_some() && self.idle_for_gesture() && self.accepted.iter().any(Option::is_none)
+        self.scope.is_some() && self.refused_ink.is_none() && self.idle_for_gesture()
+            && self.accepted.iter().any(Option::is_none)
     }
     fn idle_for_gesture(&self) -> bool {
         !self.closing && self.contact.is_none() && self.pending().is_none() && self.is_current()
@@ -477,17 +632,30 @@ impl<P: Port> Life<P> {
         if !self.lasso.selected { self.selection = None; }
         self.eraser.selected = false;
         self.lasso.select();
+        if self.lasso.in_room() { self.selection = None; }
     }
+    pub(crate) fn cancel_room_pull(&mut self) -> bool {
+        if !self.room_pull { return false; }
+        self.lose_contact();
+        true
+    }
+    pub(crate) fn room_preview(&self, paper: nightink::model::Look, pt_per_dip: f32) -> Option<Room> {
+        if !self.room_pull { return None; }
+        let path = &self.view.lasso_trail()?.samples;
+        Some(Room::pull(paper, path.first()?.y, path.last()?.y, pt_per_dip))
+    }
+    pub(crate) fn take_room_reply(&mut self) -> bool { std::mem::take(&mut self.room_reply) }
     pub(crate) fn editing_overlay(&self) -> bool { self.eraser_trail.is_some() || self.view.lasso_trail().is_some() }
 
     /// Only the moving outline is painted while moving/resizing, never speculative ink.
     pub(crate) fn selection_box(&self, pt_per_dip: f32) -> Option<(Rect, bool)> {
+        if self.room_pull { return None; }
         if let Some(trail) = self.view.lasso_trail() {
             let a = trail.samples.first()?;
             let b = trail.samples.last()?;
             let ends = [(a.x, a.y), (b.x, b.y)];
             if let Some(selected) = &self.selection {
-                if let Some(by) = selected.drag(&ends, pt_per_dip) {
+                if let Some(by) = selected.drag_in(&ends, pt_per_dip, self.scroll_min()) {
                     return Some((by.rect(selected.bounds).grow(12.0 * pt_per_dip), true));
                 }
             }
@@ -527,6 +695,21 @@ impl<P: Port> Life<P> {
     }
 
     fn admit_hit(&self, hit: PaintHit) -> bool {
+        if hit.lost != 0 || hit.ok.is_some() {
+            let Some((ok, serial)) = hit.ok else { return false };
+            return serial != 0 && !self.ok_interrupted && !hit.export && hit.restore.is_none()
+                && hit.lost == ok.id.count && self.loss_id() == Some(ok.id)
+                && !self.port.failed() && !self.port.library_action_in_flight()
+                && self.idle_for_control(hit.lost);
+        }
+        // The only non-editing request allowed across a pending page write is
+        // to stop *after* that page. It still needs idle ink and a live paint.
+        if matches!(hit.restore, Some(RestoreHit::Cancel(_))) && self.port.library_action_in_flight() {
+            return !hit.export && hit.lost == 0 && self.lost_strokes == 0 && !self.closing && !self.handoff
+                && !self.discard_retrieved && self.contact.is_none() && self.is_current() && !self.save_failed
+                && self.pending().is_none() && self.accepted().next().is_none() && self.scope.is_some()
+                && self.shown == Some(hit.tag.generation);
+        }
         if !hit.export { return self.idle_for_control(hit.lost); }
         hit.lost == 0 && self.lost_strokes == 0 && !self.closing && !self.handoff
             && !self.discard_retrieved && self.contact.is_none() && self.is_current()
@@ -567,7 +750,13 @@ impl<P: Port> Life<P> {
     }
 
     pub fn invalidate(&mut self) {
-        self.cancel_following();
+        if self.port.failed() {
+            // Retire authority, not completed unoffered payloads. Still cancel unfinished ink.
+            self.lose_contact();
+            self.ink_run = None;
+        } else {
+            self.cancel_following();
+        }
         self.retire_frame();
     }
     /// Adoption and withdrawal of its preview change only the ink, not the input mapping.
@@ -612,12 +801,36 @@ impl<P: Port> Life<P> {
             && self.loss.is_none() && !self.discard_retrieved && !self.save_failed
     }
 
+    // geometry_signal latches focus, touch, modal and presentation interruptions
+    // in ok_interrupted even when draining them also released the last contact.
+    // Like scrolling, leaving Study must not need a front after a frame failure.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn study_escape_ready(&self, focused: bool, touch_busy: bool) -> bool {
+        focused && !touch_busy && self.dispatching && !self.ok_interrupted && self.can_scroll_page()
+            && !self.handoff && !self.control_needs_recheck() && self.lost_strokes == 0
+            && !self.port.library_action_in_flight()
+    }
+
+    pub(crate) fn scroll_min(&self) -> (f64, f64) {
+        // A layout retry can temporarily have no frame. Hold the current pan,
+        // never borrow another page's limits. Edits take effect on the next pan.
+        self.port.scroll_frame().map_or_else(|| {
+            let v = self.viewport();
+            (v.scroll_x_pt().min(0.), v.scroll_y_pt().min(0.))
+        }, |f| f.scroll_min)
+    }
+
     pub(crate) fn scroll_page(&mut self, delta_pt: f64) -> bool {
         if self.dispatching || !self.can_scroll_page() || !delta_pt.is_finite() { return false; }
         let old = self.viewport();
+        // An idle pump is not a request to snap back after removing the last overhang.
+        if delta_pt == 0. && (old.scroll_x_pt() < 0. || old.scroll_y_pt() < 0.) { return false; }
+        let (left, top) = self.scroll_min();
+        let x = old.scroll_x_pt().max(left);
         let max_y = f64::from(DEMO_COORD_PT) - f64::from(crate::demo_bitmap::MAX_DIMENSION) / old.scale();
-        let y = (old.scroll_y_pt() + delta_pt).clamp(0.0, max_y);
-        y != old.scroll_y_pt() && Viewport::with_offset(old.scale(), old.scroll_x_pt(), y).is_ok_and(|view| self.set_viewport(view))
+        let y = (old.scroll_y_pt() + delta_pt).clamp(top, max_y);
+        (x != old.scroll_x_pt() || y != old.scroll_y_pt())
+            && Viewport::with_offset(old.scale(), x, y).is_ok_and(|view| self.set_viewport(view))
     }
 
     /// One bounded preflight per actually retrieved event, including queued input. A ready A ack
@@ -689,6 +902,7 @@ impl<P: Port> Life<P> {
         let next = self.turn.checked_add(1);
         if let Some(turn) = next { self.turn = turn; }
         self.dispatching = true;
+        self.ok_interrupted = false;
         self.packet_used = false;
         self.lift_in_dispatch = None;
         self.history_in_dispatch = false;
@@ -711,6 +925,7 @@ impl<P: Port> Life<P> {
         self.control_in_dispatch = None;
     }
     fn signals(&mut self, close: bool, lost: bool) {
+        if close || lost { self.interrupt_ok(); }
         self.closing |= close;
         if lost || close { self.control_in_dispatch = None; }
         if lost {
@@ -729,16 +944,34 @@ impl<P: Port> Life<P> {
         Close::Clean
     }
 
-    /// Escape can also cancel a live contact. The panel button never calls lose_contact.
-    pub fn acknowledge_cancel(&mut self) {
+    pub(crate) fn cancel_without_ack(&mut self) {
+        self.lose_contact();
+        if !self.loss_needs_ack() { self.clear_cancellation(); }
+    }
+
+    // Older isolated lifecycle fixture teardown only, never an input route.
+    #[cfg(test)]
+    pub(crate) fn acknowledge_cancel(&mut self) {
         self.lose_contact();
         self.clear_cancellation();
     }
-    pub(crate) fn acknowledge_loss(&mut self, count: usize) {
-        if count != 0 && self.dispatching && self.idle_for_control(count) { self.clear_cancellation(); }
+    pub(crate) fn interrupt_ok(&mut self) {
+        self.ok_interrupted = true;
+        if self.contact.is_some_and(|b| matches!(b.binding, Binding::Control(h) if h.ok.is_some())) {
+            self.contact = None;
+        }
+        if self.control_in_dispatch.is_some_and(|(_, h)| h.ok.is_some()) {
+            self.control_in_dispatch = None;
+        }
     }
     fn clear_cancellation(&mut self) {
+        if self.loss.is_some() { self.advance_loss(1); }
+        if self.refused_ink.is_some() && matches!(self.missed, Some(Missed::FrameNotReady | Missed::EditorBusy)) {
+            self.missed = None;
+            if self.notice == Notice::Busy { self.notice = Notice::Idle; }
+        }
         self.lost_strokes = 0;
+        self.refused_ink = None;
         self.selection = None;
         self.lasso.selected = false;
         self.loss = None;
@@ -768,16 +1001,40 @@ impl<P: Port> Life<P> {
         self.pen_retrieved_surface(message, outcome, candidate, Surface::Canvas);
     }
 
+    /// Only a matching freehand tail owns the canvas past its edges. Inspect
+    /// raw client pixels before translation, zoom, scrolling or history thinning.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn map_pen(&self, g: crate::demo_ui::Geometry, p: &mut Packet, history: &mut [Packet]) -> PenEdges {
+        let mut edges = PenEdges::default();
+        if let Some(q) = &mut p.point {
+            let freehand = matches!(p.device, Device::Pen { .. }) && p.kind != Kind::Down
+                && self.bound() == Some(p.device) // A button on this packet cannot bypass the edge.
+                && self.shape.is_none() && self.view.draft().is_some();
+            if freehand {
+                edges.outside = !g.canvas.contains(q.x, q.y);
+                for (i, h) in history.iter().take(MAX_PEN_HISTORY).enumerate() {
+                    if h.point.is_some_and(|s| !g.canvas.contains(s.x, s.y)) {
+                        edges.outside_history[i] = true;
+                        edges.exit = Some(i);
+                    }
+                }
+            }
+            g.to_canvas(q);
+            edges.crossed_controls = g.map_history(history) && !freehand;
+        }
+        edges
+    }
+
     pub(crate) fn wants_pen_history(&self, p: Packet) -> bool {
         matches!(p.device, Device::Pen { .. }) && p.kind == Kind::Move && p.point.is_some()
             && p.buttons == PenButtons::default()
-            && self.contact.is_some_and(|b| b.last.device == p.device && b.last.buttons == p.buttons)
+            && self.contact.is_some_and(|b| !b.clipped && b.last.device == p.device && b.last.buttons == p.buttons)
             && self.view.draft().is_some_and(|d| d.error.is_none() && d.stroke.samples.len() < MAX_DRAFT_SAMPLES / 2)
     }
 
     /// Only the authoritative packet advances the epoch, contact and tool. The
     /// entire optional sequence must fit strictly between the last point and it.
-    fn checked_history(&self, bound: Bound, current: Packet, history: &[Packet]) -> Option<Vec<Sample>> {
+    fn checked_history(&self, bound: Bound, current: Packet, history: &[Packet], edges: &PenEdges) -> Option<Vec<Sample>> {
         if !(2..=MAX_PEN_HISTORY).contains(&history.len()) || history[0] != current
             || !self.wants_pen_history(current) { return None; }
         let mut previous = bound.last;
@@ -798,9 +1055,17 @@ impl<P: Port> Life<P> {
                 || p.device != current.device || p.kind != Kind::Move || p.buttons != current.buttons
                 || p.queued_ms != current.queued_ms || !(0.0..=1.0).contains(&q.pressure)
             { return None; }
+            // A discarded off-canvas position is evidence of exit, never a page sample.
+            if edges.outside_history[i] {
+                if !q.x.is_finite() || !q.y.is_finite() { return None; }
+                previous = p;
+                continue;
+            }
             let (x, y) = self.viewport().to_page(q.x, q.y).ok()?;
             if x.abs() > DEMO_COORD_PT || y.abs() > DEMO_COORD_PT { return None; }
-            if i != 0 && !redundant(anchor, q, history[i - 1].point?) {
+            // Validate even the discarded suffix. Never thin the last inside point.
+            let endpoint = edges.exit.map_or(0, |j| j + 1);
+            if i > endpoint && !redundant(anchor, q, history[i - 1].point?) {
                 earlier.push(Sample { x, y, p: q.pressure });
                 anchor = q;
             }
@@ -833,11 +1098,11 @@ impl<P: Port> Life<P> {
     }
 
     pub(crate) fn pen_batch(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto, surface: Surface, history: &[Packet]) {
-        self.pen_batch_on(message, outcome, candidate, surface, history.len().max(1) as u32, history, false);
+        self.pen_batch_on(message, outcome, candidate, surface, history.len().max(1) as u32, history, PenEdges::default());
     }
 
     pub(crate) fn pen_batch_on(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto,
-        surface: Surface, count: u32, history: &[Packet], crossed_controls: bool) {
+        surface: Surface, count: u32, history: &[Packet], edges: PenEdges) {
         if !self.dispatching || self.packet_used { return; }
         let bound = self.contact.filter(|b| matches!(b.start.device, Device::Pen { id, .. } if id == message.id));
         let outcome = match outcome {
@@ -859,7 +1124,7 @@ impl<P: Port> Life<P> {
                     // A missing batch is not evidence that the tip stayed still. Keep
                     // all ordinary routing, ink and cancellation semantics unchanged.
                     let skipped = count > 1 && (p.kind != Kind::Move || history.len() != count as usize);
-                    self.consume_packet(p, surface, history, crossed_controls, skipped);
+                    self.consume_packet(p, surface, history, edges, skipped);
                 }
             }
             PenRead::KnownNonPen => {
@@ -895,11 +1160,11 @@ impl<P: Port> Life<P> {
 
     pub(crate) fn packet_on(&mut self, p: Packet, surface: Surface) {
         if !self.dispatching || self.packet_used { return; }
-        self.consume_packet(p, surface, &[], false, false);
+        self.consume_packet(p, surface, &[], PenEdges::default(), false);
     }
 
     // Both entry points have checked the one-packet-per-dispatch guard.
-    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet], crossed_controls: bool, skipped: bool) {
+    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet], edges: PenEdges, skipped: bool) {
         self.packet_used = true;
         let prior_floor = self.fence;
         if self.discard_retrieved {
@@ -962,12 +1227,12 @@ impl<P: Port> Life<P> {
             self.lose_with(if mouse { Loss::Contact } else { Loss::PenEvidence });
             return;
         }
-        let earlier = if matches!(surface, Surface::Canvas) {
-            self.checked_history(bound, p, history)
+        let earlier = if !skipped && matches!(surface, Surface::Canvas) {
+            self.checked_history(bound, p, history, &edges)
         } else { None };
         // Invalid optional history cannot cancel authoritative ink. The shell checked
         // all raw points against the actual control edges, not the thinned path.
-        if earlier.is_some() && crossed_controls {
+        if earlier.is_some() && edges.crossed_controls {
             self.during_dispatch(false, true);
             return;
         }
@@ -1005,9 +1270,22 @@ impl<P: Port> Life<P> {
             return;
         }
         let Binding::Canvas { token, waiting } = bound.binding else { return };
-        if waiting && p.buttons != PenButtons::default() { self.lose_contact(); return; }
-        if mouse || skipped || (!history.is_empty() && earlier.is_none()) { self.view.keep_freehand(); }
-        if let Some(point) = p.point {
+        // A barrel press, including a late press, permanently switches this
+        // contact to the last ordinary lasso. Releasing it must not move ink.
+        if p.buttons.barrel || p.buttons.eraser { self.room_pull = false; }
+        // Freeze at the first trusted exit; re-entry cannot draw a chord or start a tool.
+        // Keep advancing the real packet's evidence until a verified Up (or cancellation).
+        let exit = earlier.as_ref().and(edges.exit);
+        let clipped = bound.clipped || edges.outside || exit.is_some();
+        if (waiting || clipped) && p.buttons != PenButtons::default() { self.lose_contact(); return; }
+        if clipped && p.point.is_some_and(|q| !q.x.is_finite() || !q.y.is_finite() || !(0.0..=1.0).contains(&q.pressure)) {
+            self.lose_contact(); self.notice = Notice::Invalid; return;
+        }
+        if clipped || mouse || skipped || (!history.is_empty() && earlier.is_none()) { self.view.keep_freehand(); }
+        let point = if bound.clipped { None }
+            else if let Some(i) = exit { history.get(i + 1).and_then(|q| q.point) }
+            else if edges.outside { None } else { p.point };
+        if let Some(point) = point {
             if !same_sample(p, bound.last) {
                 match self.view.update_with_history(point, p.buttons, f64::from(age), earlier.as_deref().unwrap_or_default()) {
                     Ok(progress) => self.progress(progress),
@@ -1018,7 +1296,7 @@ impl<P: Port> Life<P> {
         if p.kind != Kind::Up {
             self.epochs.record_tail(p);
             let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
-            self.contact = Some(Bound { last: p, last_turn: self.turn, occurrence_counter, ..bound });
+            self.contact = Some(Bound { clipped, last: p, last_turn: self.turn, occurrence_counter, ..bound });
             return;
         }
         // Straightening must not remove evidence of an out-of-range draft.
@@ -1029,7 +1307,7 @@ impl<P: Port> Life<P> {
                 self.contact = None;
                 if let Some(token) = token { self.port.retire_contact(token); }
                 self.lift_in_dispatch = Some(p.device);
-                self.lasso_lift = Some(path);
+                self.lasso_lift = Some((path, p.device));
                 self.notice = Notice::Idle;
             }
             Ok(Lift::Finished(stroke)) => {
@@ -1128,7 +1406,7 @@ impl<P: Port> Life<P> {
             let Some(control) = hit.filter(|hit| Some(hit.tag.generation) == self.shown) else { return };
             if self.provisional.is_some() || p.buttons.barrel || p.buttons.eraser { return; }
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-            self.contact = Some(Bound { binding: Binding::Control(control), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.contact = Some(Bound { clipped: false, binding: Binding::Control(control), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
             self.missed = None;
             return;
         }
@@ -1138,7 +1416,7 @@ impl<P: Port> Life<P> {
             self.eraser_trail = Some(EraserTrail::default());
             if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-            self.contact = Some(Bound { binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.contact = Some(Bound { clipped: false, binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
             self.missed = None;
             self.notice = Notice::Drawing;
             return;
@@ -1159,7 +1437,8 @@ impl<P: Port> Life<P> {
                     return;
                 }
                 if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-                self.contact = Some(Bound { binding: Binding::Canvas { token, waiting }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+                self.room_pull = self.lasso.in_room() && self.selection.is_none() && !p.buttons.barrel;
+                self.contact = Some(Bound { clipped: false, binding: Binding::Canvas { token, waiting }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
                 self.missed = None;
                 self.progress(progress);
             }
@@ -1186,7 +1465,11 @@ impl<P: Port> Life<P> {
     fn progress(&mut self, p: Progress) {
         if let Some(shape) = self.shape {
             self.view.keep_freehand(); // Never apply hold-to-straighten to shape input.
-            self.shape_preview = self.view.draft().and_then(|d| shape.outline(d.stroke, self.viewport().scale() / self.pixels_per_dip));
+            let view = self.viewport();
+            let (left, top) = self.scroll_min();
+            let min = (left.min(view.scroll_x_pt()), top.min(view.scroll_y_pt()));
+            self.shape_preview = self.view.draft().and_then(|d|
+                shape.outline_in(d.stroke, view.scale() / self.pixels_per_dip, min));
         }
         self.notice = match p { Progress::Draft | Progress::Lasso => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
     }
@@ -1194,7 +1477,7 @@ impl<P: Port> Life<P> {
         self.ink_run = None;
         if matches!(self.contact.map(|b| b.binding), Some(Binding::Canvas { waiting: true, .. })) { self.lose_contact(); }
         if !self.waiting.is_empty() {
-            self.lost_strokes = self.lost_strokes.saturating_add(self.waiting.len());
+            self.charge_loss(self.waiting.len());
             self.waiting.clear();
             self.loss.get_or_insert(Loss::Contact);
             self.notice = Notice::Cancelled;
@@ -1202,6 +1485,7 @@ impl<P: Port> Life<P> {
     }
     fn lose_contact(&mut self) { self.lose_with(Loss::Contact); }
     fn lose_with(&mut self, reason: Loss) {
+        self.room_pull = false;
         let preview = self.contact.take();
         if self.eraser_trail.take().is_some() || self.lasso_lift.take().is_some() {
             self.lift_in_dispatch = None;
@@ -1220,14 +1504,17 @@ impl<P: Port> Life<P> {
         // still vetoes it, but never touches an older completed or in-flight stroke.
         let lost_lift = self.dispatching && self.lift_in_dispatch.take().is_some();
         let lost_history = self.dispatching && std::mem::take(&mut self.history_in_dispatch);
-        if lost_history || (lost_lift && self.waiting.pop().is_none()) {
+        if lost_lift && self.port.failed() {
+            // Still charge this vetoed Up once, but retain it as rejected evidence.
+            self.quarantine_lift();
+        } else if lost_history || (lost_lift && self.waiting.pop().is_none()) {
             if let Some(pending) = self.pending.take() {
                 if lost_lift { self.ink_run = None; self.port.retire_contact(pending.ticket.token); }
                 if lost_history { self.port.cancel_history(pending.ticket.token); }
             }
         }
         if lost_preview || lost_lift {
-            self.lost_strokes = self.lost_strokes.saturating_add(1);
+            self.charge_loss(1);
             // Keep a specific explanation until explicit acknowledgement, across later dispatches.
             if self.loss != Some(Loss::PenEvidence) { self.loss = Some(reason); }
             self.notice = Notice::Cancelled;
@@ -1275,6 +1562,7 @@ impl<P: Port> Life<P> {
         adopted
     }
     fn offer(&mut self) {
+        if self.port.failed() && self.pending().is_some_and(|p| matches!(p.edit, Edit::Ink(_))) { return; }
         if self.accepted.iter().all(Option::is_some) { return; }
         if self.pending.is_none() {
             let Some(first) = self.waiting.first() else { return };
@@ -1299,16 +1587,23 @@ impl<P: Port> Life<P> {
                 use crate::demo_bitmap::Error;
                 self.pending = None;
                 self.cancel_following();
-                self.notice = match why {
+                // The refused primary is not in the queue counted by cancel_following.
+                self.charge_loss(1);
+                self.loss.get_or_insert(Loss::Contact);
+                self.notice = Notice::Cancelled;
+                self.refused_ink = Some(match why {
                     Error::SampleLimit | Error::WorkLimit => Notice::RasterLimit,
                     _ => Notice::RasterUnverified,
-                };
+                });
             }
             Submit::InkNotDrawable(_) => self.reject(),
         }
     }
     fn ack(&mut self, ack: Ack) {
         match ack {
+            // The owned Room edit changed only content, never the input
+            // mapping. Preserve queued pen samples, not paint authority.
+            Ack::FrameRetired if matches!(self.after_edit, AfterEdit::Room) => self.retire_frame(),
             Ack::FrameRetired => self.invalidate(),
             Ack::DrainFailed(ticket) if self.accepted().any(|t| t == ticket) => self.save_failed = true,
             Ack::Durable(ticket) => {
@@ -1358,16 +1653,20 @@ impl<P: Port> Life<P> {
         }
     }
 
+    fn quarantine_lift(&mut self) {
+        if let Some(last) = self.waiting.last_mut() {
+            last.hold = Hold::Rejected;
+        } else if let Some(p) = &mut self.pending {
+            self.port.retire_contact(p.ticket.token);
+            p.hold = Hold::Rejected;
+        }
+    }
+
     pub fn into_owner(mut self, reason: ExitReason) -> Owner<P> {
         // The native lane may fail between complete Up and its final recheck. Keep that whole
         // local candidate as explicitly not offered; it cannot be redeemed or retried as ink.
         if self.dispatching && self.lift_in_dispatch.take().is_some() {
-            if let Some(last) = self.waiting.last_mut() {
-                last.hold = Hold::Rejected;
-            } else if let Some(p) = &mut self.pending {
-                self.port.retire_contact(p.ticket.token);
-                p.hold = Hold::Rejected;
-            }
+            self.quarantine_lift();
         }
         self.lose_contact();
         self.closing = true;
@@ -1387,6 +1686,9 @@ pub struct Owner<P: Port> { pub reason: ExitReason, life: Life<P> }
 impl<P: Port> Owner<P> {
     /// Evidence of a cancelled incomplete occurrence, not an already completed lift or an ack.
     pub(crate) fn incomplete_cancelled(&self) -> bool { self.life.incomplete_cancelled }
+    pub(crate) fn unacknowledged(&self) -> Option<(usize, Loss, Option<Notice>)> {
+        Some((self.life.lost_strokes, self.life.loss?, self.life.refused_ink))
+    }
     pub fn pending(&self) -> Option<&Pending> { self.life.pending() }
     pub fn accepted(&self) -> impl Iterator<Item = Ticket> + '_ { self.life.accepted() }
     pub fn drive_without_resubmitting(&mut self) { self.life.progress_port(false); }
@@ -1398,36 +1700,109 @@ impl<P: Port> Owner<P> {
 }
 
 impl<P: crate::demo_adapter::DesktopPort> Life<P> {
+    /// Custody only. A title acknowledgment never needs paint authority.
+    pub(crate) fn settled_loss(&self) -> Option<LossId> {
+        let id = self.loss_id()?;
+        if self.handoff || self.discard_retrieved || self.contact.is_some()
+            || self.lift_in_dispatch.is_some() || self.history_in_dispatch
+            || self.control_in_dispatch.is_some() || self.provisional.is_some()
+            || self.pending().is_some() || self.accepted().next().is_some()
+            || self.has_local_overlay() || self.editing_overlay() || self.lasso_lift.is_some()
+            || self.save_failed || self.port.failed() || self.port.owner_needs_settlement()
+            || self.port.library_action_in_flight() || self.port.has_unverified_ink() || self.port.scope() != Some(id.scope)
+        { return None; }
+        Some(id)
+    }
+
+    pub(crate) fn loss_key_before(&self, title: LossTitle, queued: u32, now: u64,
+                                 repeat: bool, focused: bool, blocked: bool) -> Option<LossKey> {
+        if self.dispatching { return None; }
+        let id = title.escape(self.settled_loss(), queued, now, repeat, focused, blocked)?;
+        Some(LossKey { title, id, queued, retrieved: now, turn: self.turn.checked_add(1)? })
+    }
+
+    pub(crate) fn finish_loss_key(&mut self, live: &mut LossTitle, key: LossKey,
+                                  now: u64, focused: bool, blocked: bool) -> bool {
+        let exact = self.dispatching && self.turn == key.turn && !self.packet_used
+            && *live == key.title && now >= key.retrieved
+            && live.escape(self.settled_loss(), key.queued, now, false, focused, blocked) == Some(key.id);
+        live.invalidate();
+        exact && self.consume_loss(key.id)
+    }
+
+    pub(crate) fn ok_current(&self, hit: PaintHit) -> bool {
+        hit.ok.is_some_and(|(ok, _)| self.settled_loss() == Some(ok.id))
+            && self.shown == Some(hit.tag.generation) && self.admit_hit(hit)
+    }
+
+    /// Only after validating the independently retained notification or press.
+    pub(crate) fn consume_loss(&mut self, expected: LossId) -> bool {
+        if !self.dispatching || self.settled_loss() != Some(expected) { return false; }
+        self.clear_cancellation();
+        true
+    }
+
     /// Keep save progress out of the panel. A lift is not saved until its durable reply.
     pub(crate) fn window_title(&self, readiness: &str, library: &str, pdf: &str) -> String {
+        self.title_notice(readiness, library, pdf, TitleAdvice::default()).0
+    }
+
+    pub(crate) fn title_notice(&self, readiness: &str, library: &str, pdf: &str,
+                               advice: TitleAdvice) -> (String, Option<LossId>) {
+        let mut action = None;
         let pending = self.pending(); // includes completed strokes waiting behind the first one
         let accepted = self.accepted().next().is_some();
         let saving = pending.is_some() || accepted || self.port.has_unverified_ink() || self.port.owner_needs_settlement();
+        let mut previous_hint = None;
         let warning = match pending.map(|p| p.hold) {
             Some(Hold::Rejected) => Some("Change not saved. Keep Davaat open."),
             Some(Hold::Uncertain) => Some(SAVE_UNCONFIRMED),
             _ if self.save_failed || self.port.failed() => Some(self.port.save_warning().unwrap_or(SAVE_UNCONFIRMED)),
             // Until adoption the port may still carry a hint about the previous edit.
             _ if saving && !accepted => None,
+            // After settlement, a prior edit hint belongs after the loss and how to acknowledge it.
+            _ if self.lost_strokes != 0 && !saving => {
+                previous_hint = self.port.save_warning();
+                None
+            }
             _ => self.port.save_warning(),
         };
         let mut parts = Vec::new();
         if let Some(message) = warning { parts.push(message); }
+        let can_retry = !self.closing && !advice.library_uncertain && !self.loss_save_failed();
         let loss;
         if self.lost_strokes != 0 {
-            loss = if self.lost_strokes == 1 { "1 stroke was not saved.".into() }
-                else { format!("{} strokes were not saved.", self.lost_strokes) };
+            loss = match self.lost_strokes {
+                1 if self.refused_ink.is_some() => "Stroke not saved.".into(),
+                1 => "1 stroke was not saved.".into(),
+                n => format!("{n} strokes were not saved."),
+            };
             parts.push(&loss);
-            if self.contact.is_none() && warning.is_none() {
-                parts.push(if self.closing { "Tap OK or press Esc to continue closing." }
-                    else { "Tap OK or press Esc. Rewrite the missing ink." });
+            match self.refused_ink {
+                Some(Notice::RasterLimit) => parts.push("Too much ink in this view."),
+                Some(Notice::RasterUnverified) => parts.push("Could not check if it fits."),
+                _ => {}
             }
+            if let Some(id) = self.settled_loss().filter(|_| advice.escape && self.turn != u64::MAX && warning.is_none()) {
+                action = Some(id);
+                parts.push(if advice.library_uncertain { "Press Esc to acknowledge." }
+                    else if self.closing { "Press Esc to continue closing." }
+                    else if self.refused_ink == Some(Notice::RasterLimit) {
+                        "Press Esc. Then write in an emptier place."
+                    }
+                    else { "Press Esc. Rewrite the missing ink." });
+            }
+            if let Some(hint) = previous_hint { parts.push(hint); }
         }
-        if let Some(missed) = self.missed {
+        // A missed input is separate from the loss. Don't append a conflicting retry.
+        let retry_input = can_retry && !self.loss_needs_ack();
+        if let Some(missed) = self.missed.filter(|m| self.refused_ink.is_none()
+            || !matches!(m, Missed::FrameNotReady | Missed::EditorBusy)) {
             parts.push(match missed {
                 Missed::Closing => "Stroke missed while closing.",
-                Missed::FrameNotReady | Missed::EditorBusy => "Stroke missed. Wait, then write it again.",
-                Missed::CaptureUnverified | Missed::ClockUnverified | Missed::PenUnreadable(_) => "Input missed. Try again.",
+                Missed::FrameNotReady | Missed::EditorBusy => if retry_input { "Stroke missed. Wait, then write it again." } else { "Stroke missed." },
+                Missed::CaptureUnverified | Missed::ClockUnverified | Missed::PenUnreadable(_) =>
+                    if retry_input { "Input missed. Try again." } else { "Input missed." },
             });
         }
         if !readiness.is_empty() { parts.push(readiness); }
@@ -1437,11 +1812,9 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             _ => {}
         }
         match self.notice() {
-            Notice::RasterLimit => parts.push("Stroke not saved. Too much ink in this view."),
-            Notice::RasterUnverified => parts.push("Stroke not saved. Could not check if it fits."),
             Notice::Unsupported => parts.push("Tool not supported. No ink added."),
             Notice::Invalid if warning.is_none() && self.loss.is_none() => parts.push("Change not saved."),
-            Notice::Busy if self.missed.is_none() => parts.push("Busy. Try again shortly."),
+            Notice::Busy if self.missed.is_none() => parts.push(if retry_input { "Busy. Try again shortly." } else { "Busy." }),
             Notice::Cut => parts.push("Cut. Paste to move."),
             Notice::PasteTooWide => parts.push("Selection does not fit the page."),
             Notice::HandoffBlocked if self.loss.is_none() => parts.push("Finish the stroke first."),
@@ -1459,16 +1832,14 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                 else if self.navigation_limited { "Too much ink to show at this zoom." } else { "Saved" });
         }
         parts.push("— Davaat");
-        parts.join(" ")
+        (parts.join(" "), action)
     }
 
     /// On terminal snapshot rejection, withdraw authority without treating completed
     /// waiting lifts as lost geometry. They stay unoffered for owner handoff.
     pub(crate) fn withdraw_failed_snapshot(&mut self) -> bool {
         if !self.port.failed() { return false; }
-        self.lose_contact();
-        self.ink_run = None;
-        self.retire_frame();
+        self.invalidate();
         true
     }
 
@@ -1490,8 +1861,10 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         if let Some(result) = self.port.take_page_edit_reply() {
             let effect = std::mem::replace(&mut self.after_edit, AfterEdit::Clear);
             let follow = self.paste_follow.take();
+            self.room_reply = matches!(effect, AfterEdit::Room);
+            if self.room_reply && !matches!(&result, Ok(r) if r.changed) { self.lasso.selected = true; }
             // No clipboard or selection change on a refused save.
-            if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal }) = result {
+            if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal, .. }) = result {
                 self.clipboard_succeeded |= matches!(effect, AfterEdit::Remember(_) | AfterEdit::Cut(_) | AfterEdit::SelectCopies(..));
                 match effect {
                     AfterEdit::Remember(clip) => self.clipboard = Some(clip),
@@ -1519,13 +1892,34 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                         self.eraser.selected = false;
                         self.selection = None;
                     }
+                    AfterEdit::Room => {},
                     AfterEdit::Clear => self.selection = None,
                 }
             }
         }
-        let Some(path) = self.lasso_lift.take() else { return };
+        let Some((path, device)) = self.lasso_lift.take() else { return };
+        let room = std::mem::take(&mut self.room_pull);
         if self.closing || !self.is_current() { return; }
-        if let Some(by) = self.selection.as_ref().and_then(|s| s.drag(&path, pt_per_dip)) {
+        if room {
+            if let (Some(a), Some(b)) = (path.first(), path.last()) {
+                let pull = Room::pull(self.port.paper(), a.1, b.1, pt_per_dip);
+                if pull.distance() != 0. {
+                    let basis = self.port.ink_basis();
+                    self.submit_page_edit(PageEdit::Room(pull), AfterEdit::Room);
+                    if matches!(self.after_edit, AfterEdit::Room) {
+                        // As after an ink lift, keep up to two following pen
+                        // lifts locally. Their reservations still require a
+                        // new committed, presented frame and the same mapping.
+                        self.lasso.selected = false;
+                        if let Device::Pen { native_device, .. } = device {
+                            self.ink_run = basis.filter(|_| native_device != 0).map(|b| (native_device, b));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(by) = self.selection.as_ref().and_then(|s| s.drag_in(&path, pt_per_dip, self.scroll_min())) {
             if by != Xform::ID { self.selection_action(SelectionAction::Transform(by)); }
         } else if let Some(g) = self.shown {
             let corners;
@@ -1536,7 +1930,11 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                 &corners[..]
             } else { &path };
             match self.port.lasso(g, polygon) {
-                Ok(selection) => { self.selection = selection; self.invalidate(); }
+                Ok(selection) => {
+                    if selection.is_some() { self.lasso.room = false; }
+                    self.selection = selection;
+                    self.invalidate();
+                }
                 Err(_) => self.notice = Notice::Busy,
             }
         }
@@ -1673,6 +2071,7 @@ pub(crate) mod control_list {
 
     pub(crate) fn library_error(error: &LibraryError) -> &'static str {
         match error {
+            LibraryError::Copy(message) => message,
             LibraryError::LastPage => "Keep at least one usable page",
             LibraryError::InvalidName => "Name is empty, too long, or invalid",
             LibraryError::InvalidParent | LibraryError::InvalidPosition => "Choose a valid destination or position",
@@ -1779,4 +2178,118 @@ pub(crate) mod control_list {
                 && rows.rows.is_empty() && rows.next_offset.is_none() && !rows.truncated).then_some((kind, parent))
         }
     }
+}
+
+#[test]
+fn saturated_count_still_changes_identity_and_generation_never_wraps() {
+    let mut life = crate::pump_tests::closing_loss();
+    life.lost_strokes = usize::MAX;
+    let before = life.loss_id().unwrap();
+    life.charge_loss(2);
+    let after = life.loss_id().unwrap();
+    assert_eq!(after.count, usize::MAX);
+    assert_eq!(after.generation, before.generation + 2);
+    life.loss_generation = Some(u64::MAX);
+    let last = life.loss_id().unwrap();
+    life.charge_loss(1);
+    life.charge_loss(1);
+    assert!(life.loss_id().is_none());
+    life.begin_dispatch(false, false);
+    assert!(!life.consume_loss(last));
+    life.end_dispatch(true, false);
+    assert_eq!(life.close(), Close::ConfirmCancellation);
+}
+
+#[test]
+fn changed_or_nested_caption_revokes_the_previous_success() {
+    let id = crate::pump_tests::closing_loss().settled_loss().unwrap();
+    let mut old = LossTitle(Some((id, 100)));
+    let attempt = CaptionWrite::begin(7, &mut old);
+    assert!(old.0.is_none());
+    let seen = attempt.observed(7);
+    assert!(!seen.ended(false).current());
+    assert!(!attempt.ended(true).current());
+    assert!(!attempt.observed(8).ended(true).current());
+    assert!(!seen.observed(7).ended(true).current());
+    assert!(!seen.ended(true).observed(7).current());
+    assert!(seen.ended(true).current());
+}
+
+#[test]
+fn title_advice_requires_an_available_escape_route_but_not_a_front() {
+    let mut life = crate::pump_tests::closing_loss();
+    let mut browser = crate::demo_ui::browser::Browser::default();
+    let advice = TitleAdvice { escape: true, library_uncertain: false };
+    assert!(life.shown().is_none());
+    assert!(browser.loss_route(&mut life).is_some());
+    let (closing, id) = life.title_notice("", "", "", advice);
+    assert!(closing.contains("Press Esc to continue closing.") && !closing.contains("OK"));
+    let id = id.unwrap();
+    let mut receipt = LossTitle::default();
+    receipt.published(id, true, life.settled_loss(), 100);
+    for (pending, menu, focused) in [(true, false, true), (false, true, true), (false, false, false)] {
+        browser.action_pending = pending;
+        browser.overview.open = menu;
+        let escape = focused && browser.loss_route(&mut life).is_some();
+        let (blocked, target) = life.title_notice("", "", "", TitleAdvice { escape, ..advice });
+        assert!(blocked.contains("1 stroke was not saved."));
+        assert!(!blocked.contains("Esc") && !blocked.contains("OK") && target.is_none());
+        receipt.prepare(blocked != closing, target, 101);
+        assert_eq!(receipt, LossTitle::default());
+        assert_eq!(life.settled_loss(), Some(id));
+    }
+    assert!(receipt.prepare(true, Some(id), 105));
+    receipt.published(id, true, life.settled_loss(), 105);
+    assert!(life.loss_key_before(receipt, 104, 110, false, true, false).is_none());
+    assert!(life.loss_key_before(receipt, 106, 110, false, true, false).is_some());
+    life.turn = u64::MAX;
+    assert!(life.title_notice("", "", "", advice).1.is_none());
+}
+
+#[test]
+fn loss_failure_changes_while_ok_stays_unavailable() {
+    let mut life = crate::pump_tests::closing_loss();
+    life.closing = false;
+    let id = life.loss_id().unwrap();
+    let ticket = Ticket { token: Token { scope: id.scope, serial: 2 }, attempt: 1 };
+    life.waiting.push(Pending { ticket, edit: Edit::History(History::Undo), hold: Hold::Retryable });
+    let advice = TitleAdvice { escape: true, library_uncertain: false };
+    for (hold, failed) in [(Hold::Retryable, false), (Hold::InFlight, false), (Hold::Uncertain, true), (Hold::Rejected, true)] {
+        life.waiting[0].hold = hold;
+        assert_eq!(life.loss_save_failed(), failed);
+        assert_eq!(life.loss_id(), Some(id));
+        assert!(life.settled_loss().is_none());
+        let (title, target) = life.title_notice("", "", "", advice);
+        assert!(target.is_none() && !title.contains("Esc") && !title.contains("OK"));
+        assert!(title.contains("1 stroke was not saved."));
+        if failed { assert!(title.contains("Keep Davaat open.")); }
+    }
+    life.signals(true, false);
+    assert_ne!(life.loss_id(), Some(id));
+    assert!(life.loss_save_failed() && life.settled_loss().is_none());
+}
+
+#[test]
+fn missed_and_refused_ink_keep_their_reasons_without_unsafe_retry_advice() {
+    let mut life = crate::pump_tests::closing_loss();
+    let advice = TitleAdvice { escape: true, library_uncertain: false };
+    for missed in [Missed::FrameNotReady, Missed::EditorBusy, Missed::CaptureUnverified] {
+        life.missed = Some(missed);
+        for closing in [true, false] {
+            life.closing = closing;
+            life.save_failed = !closing;
+            let (title, target) = life.title_notice("", "", "", advice);
+            assert_eq!(target.is_some(), closing);
+            assert!(title.contains("missed.") && !title.contains("again") && !title.contains("write"));
+            if !closing { assert!(title.starts_with(SAVE_UNCONFIRMED) && !title.contains("Esc")); }
+        }
+    }
+    life.save_failed = false;
+    life.refused_ink = Some(Notice::RasterLimit);
+    let (title, target) = life.title_notice("", "", "", advice);
+    assert!(target.is_some() && title.contains("Too much ink in this view. Press Esc. Then write in an emptier place."));
+    let uncertain = TitleAdvice { library_uncertain: true, ..advice };
+    let (title, target) = life.title_notice("", SAVE_UNCONFIRMED, "", uncertain);
+    assert!(target.is_some() && title.contains("Press Esc to acknowledge.") && title.contains(SAVE_UNCONFIRMED));
+    assert!(!title.contains("write") && !title.contains("again"));
 }

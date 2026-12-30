@@ -305,11 +305,13 @@ fn changing_lasso_shape_preserves_the_selection_only_while_active() {
     life.selection = Some(crate::demo_view::Selection {
         ids: vec![27], bounds: nightink::model::Rect::new((10., 10.), (20., 20.)), has_picture: false,
     });
-    for rectangle in [true, false] {
-        life.select_lasso();
-        assert_eq!(life.lasso.rectangle, rectangle);
-        assert_eq!(life.selection.as_ref().unwrap().ids, [27]);
-    }
+    life.select_lasso();
+    assert!(life.lasso.rectangle);
+    assert_eq!(life.selection.as_ref().unwrap().ids, [27]);
+    life.select_lasso();
+    assert!(life.lasso.in_room() && life.selection.is_none());
+    life.select_lasso();
+    assert!(!life.lasso.in_room() && !life.lasso.rectangle);
     life.lasso.selected = false;
     life.eraser.selected = true;
     life.select_lasso();

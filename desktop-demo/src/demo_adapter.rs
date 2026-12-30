@@ -52,7 +52,7 @@ pub trait DesktopPort: Port {
     fn remember_on_close(&mut self, _scope: Scope, _view: Viewport) {}
     fn library_version(&self) -> Option<&LibraryVersion> { None }
     /// Return the exact issued key so independent display lists can retire old replies.
-    fn try_find_names(&mut self, _revision: u64, _text: &str, _window: nightink::library::NameWindow) -> Result<LibraryKey, TryError> { Err(TryError::NotReady) }
+    fn try_find(&mut self, _revision: u64, _query: nightink::library::FindQuery, _window: nightink::library::NameWindow) -> Result<LibraryKey, TryError> { Err(TryError::NotReady) }
     fn try_library_query(&mut self, _revision: u64, _query: LibraryQuery) -> Result<LibraryKey, TryError> { Err(TryError::NotReady) }
     fn try_library_action(&mut self, _revision: u64, _generation: u64, _action: LibraryAction) -> Result<(), TryError> {
         Err(TryError::NotReady)
@@ -68,8 +68,15 @@ pub trait DesktopPort: Port {
     fn try_snapshot<R>(&mut self, wanted: Visible, consume: impl FnOnce(Visible, &[&Stroke]) -> R) -> Snapshot<R>;
     /// Title only, for Save As when the open page is outside the list window.
     fn presented_page_name(&self, _generation: u64) -> Option<&str> { None }
+    /// A proved page activation is available even while fresh sheet cuts are pending.
+    fn overview_scope(&self, _generation: u64) -> Option<Scope> { None }
+    fn overview(&self, _generation: u64) -> Option<Result<crate::demo_view::SheetMap, &'static str>> { None }
     /// Only a settled and presented page may supply its immutable full-page guide plan.
     fn pdf_page(&self, _generation: u64) -> Result<(String, std::sync::Arc<nightink::export_layout::ExportPlan>), &'static str> {
+        Err("No page ready to export")
+    }
+    /// Same settled frame as pdf_page, but no A4 sheets cross this boundary.
+    fn pdf_document(&self, _generation: u64) -> Result<(String, nightink::export_layout::ExportDocument), &'static str> {
         Err("No page ready to export")
     }
     fn pdf_collection(&mut self, _generation: u64, _root: nightink::demo_bridge::PdfTarget) -> Result<nightink::demo_bridge::PdfCollection, &'static str> {
@@ -92,8 +99,6 @@ pub trait DesktopPort: Port {
     fn try_unverified<R>(&self, _wanted: Visible, _lift: Option<&Stroke>,
         _consume: impl FnOnce(&[&Stroke], &Stroke) -> R) -> Option<R> { None }
     fn has_unverified_ink(&self) -> bool { false }
-    /// Terminal owner failure, not a recoverable save warning or a drawing limit.
-    fn failed(&self) -> bool { false }
     fn save_warning(&self) -> Option<&'static str> { None }
 
 }

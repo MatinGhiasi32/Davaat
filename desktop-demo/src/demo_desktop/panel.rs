@@ -134,3 +134,11 @@ pub(super) fn draw(
     let mut native = Native { hdc, brush, font: None, metrics: chrome.geometry.metrics, area, covered };
     chrome.draw(&mut native, cache)
 }
+
+pub(super) fn room(hdc: HDC, brush: HBRUSH, area: RECT, covered: bool, chrome: &Chrome,
+    cache: &mut painter::Cache, label: (i32, i32),
+) -> Result<(), ()> {
+    if unsafe { SetBkMode(hdc, TRANSPARENT) } == 0 { return Err(()); }
+    let mut native = Native { hdc, brush, font: None, metrics: chrome.geometry.metrics, area, covered };
+    painter::room_label(&mut native, cache, chrome.geometry, label)
+}

@@ -7,6 +7,9 @@
 //! The same thread reads pages, so a page is always read after the edits made to it before.
 
 pub(crate) mod pdf;
+pub(crate) mod copy;
+#[cfg(test)]
+mod room_test;
 
 use crate::backup;
 use crate::image_asset::{Picture, MIME};
@@ -142,6 +145,7 @@ enum Request {
     AtomicInk { ops: Vec<Op>, required: Vec<Op>, reply: Sender<Result<bool>> },
     Open { page: Id, ticket: u64, top: f32, bottom: f32 },
     ReadPage { page: Id, reply: Sender<Result<Vec<Item>>> },
+    ReadSheet(Box<Node>, Sender<Result<copy::Sheet>>),
     ReadContents(Sender<Result<Contents>>),
     ApplyLibrary { plan: Arc<LibraryPlan>, reply: Sender<LibraryWriteResult> },
     VerifyLibrary { proof: Arc<LibraryProof>, reply: Sender<LibraryWriteResult> },
@@ -874,6 +878,7 @@ pub(crate) enum LibraryWriteResult {
 
 /// Exact scoped witness from the original connection; it is not replayable.
 pub(crate) struct LibraryProof {
+    copies: Option<Arc<copy::Copies>>,
     rows: Vec<NodeWitness>,
     settings: Vec<SettingWitness>,
     before_page: Option<Id>,
@@ -889,7 +894,7 @@ pub(crate) struct LibraryProof {
 enum ProofStage { Committed, CommitUnknown, NoCommit }
 
 struct NodeWitness { id: Id, before: Option<RawNode>, after: Option<RawNode> }
-struct SettingWitness { key: &'static str, before: Option<Vec<u8>>, after: Vec<u8> }
+struct SettingWitness { key: String, before: Option<Vec<u8>>, after: Vec<u8> }
 
 /// SQLite storage, not a decoded Node: opaque/case-sensitive bytes and untouched timestamps
 /// participate in readback, and are not rewritten to the model's normalized representation.
@@ -968,11 +973,11 @@ fn prepared_library_proof(db: &Db, plan: &LibraryPlan) -> Result<LibraryProof> {
         rows.push(NodeWitness { id: n.id, before: Some(before.clone()), after: Some(before) });
     }
     let settings = plan.settings.iter().map(|w| {
-        let before = read_raw_setting(db, w.key)?;
+        let before = read_raw_setting(db, &w.key)?;
         if before.as_deref() != w.before.as_ref().map(|t| t.as_bytes()) {
             return Err(library_db_error("stored setting does not match the editor's action precondition"));
         }
-        Ok(SettingWitness { key: w.key, before, after: w.after.as_bytes().to_vec() })
+        Ok(SettingWitness { key: w.key.clone(), before, after: w.after.as_bytes().to_vec() })
     }).collect::<Result<_>>()?;
     // An in-memory None is not authority that the disk is page-less. Check it on the writer
     // before allowing even a recovery step that leaves the opening page-less.
@@ -985,7 +990,10 @@ fn prepared_library_proof(db: &Db, plan: &LibraryPlan) -> Result<LibraryProof> {
     if !library_page_orders_match(db, &plan.page_orders, false)? {
         return Err(library_db_error("stored page order or levels disagree with the action precondition"));
     }
-    Ok(LibraryProof { rows, settings, before_page: plan.before_page, page: plan.receipt.page,
+    if let Some(copies) = &plan.copies {
+        if !copies.matches(db, false)? { return Err(library_db_error("the copy destination is not empty or the library changed")); }
+    }
+    Ok(LibraryProof { copies: plan.copies.clone(), rows, settings, before_page: plan.before_page, page: plan.receipt.page,
         preload: plan.preload, fallback: plan.fallback, growth: plan.growth,
         page_orders: plan.page_orders.clone(), stage: ProofStage::NoCommit })
 }
@@ -1007,7 +1015,7 @@ fn apply_library_writes(db: &Db, plan: &LibraryPlan, proof: &LibraryProof) -> Re
     }
     for w in &plan.settings {
         if w.before.as_ref() == Some(&w.after) { continue; }
-        db.run("INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", &[w.key.into(), w.after.as_str().into()])?;
+        db.run("INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", &[w.key.as_str().into(), w.after.as_str().into()])?;
     }
     Ok(())
 }
@@ -1019,11 +1027,12 @@ fn library_images_match(db: &Db, proof: &LibraryProof, committed: bool) -> Resul
     }
     for w in &proof.settings {
         let wanted = if committed { Some(w.after.as_slice()) } else { w.before.as_deref() };
-        if read_raw_setting(db, w.key)?.as_deref() != wanted { return Ok(false); }
+        if read_raw_setting(db, &w.key)?.as_deref() != wanted { return Ok(false); }
     }
     if let Some(growth) = proof.growth {
         if !library_growth_matches(db, growth, committed)? { return Ok(false); }
     }
+    if let Some(copies) = &proof.copies { if !copies.matches(db, committed)? { return Ok(false); } }
     library_page_orders_match(db, &proof.page_orders, committed)
 }
 
@@ -1134,7 +1143,8 @@ fn apply_library_atomic_with(db: &Db, plan: &LibraryPlan, mut checkpoint: impl F
         let changes = |db: &Db| db.int("SELECT total_changes()", &[])?.ok_or_else(|| library_db_error("missing action write count"));
         let before = changes(db)?;
         apply_library_writes(db, plan, &proof)?;
-        let expected = plan.edit.len() + plan.settings.iter().filter(|w| w.before.as_ref() != Some(&w.after)).count();
+        let added = proof.copies.as_ref().map(|c| c.write(db)).transpose()?.unwrap_or(0);
+        let expected = added + plan.edit.len() + plan.settings.iter().filter(|w| w.before.as_ref() != Some(&w.after)).count();
         if changes(db)?.checked_sub(before) != Some(expected as i64) {
             return Err(library_db_error("the action did not write exactly its intended rows"));
         }
@@ -1557,6 +1567,7 @@ fn worker(db: Db, rx: Receiver<Request>, tx: Sender<Event>, wake: impl Fn(), wai
             Ok(Request::ReadPage { page, reply }) => {
                 let _ = reply.send(read_full_page(&db, page));
             }
+            Ok(Request::ReadSheet(node, reply)) => { let _ = reply.send(copy::Sheet::read(&db, *node, &mut copy::Budget::default())); }
             Ok(Request::ReadContents(reply)) => { let _ = reply.send(read_contents(&db)); }
             Ok(Request::ApplyLibrary { plan, reply }) => {
                 let outcome = if unsaved.is_empty() && refused.is_empty() { apply_library_atomic(&db, &plan) }

@@ -1,0 +1,197 @@
+//! Screen-space paper only. Work depends on the bitmap, never the length of the page.
+use super::*;
+use crate::defaults::{CHECK_GAP_PT, CHECK_SIZE_PT, DOT_RADIUS_PT, SCREEN_CHECK, SCREEN_DOT};
+
+fn distance(px: f64, step: f64) -> f64 {
+    let phase = px.rem_euclid(step);
+    phase.min(step - phase)
+}
+
+impl<const SCREEN: bool> PageBand<'_, SCREEN> {
+    pub(super) fn dots(&mut self, view: Viewport, rows: &GuideRows) -> usize {
+        let scale = view.scale();
+        let step = f64::from(self.paper.rule_spacing_pt()) * scale
+            * if self.layout.sparse_dots { 2. } else { 1. };
+        // Even a crossing on the corner of four pixels covers a pixel centre.
+        let radius = (DOT_RADIUS_PT * scale).max(MIN_PIXEL_RADIUS);
+        let left = view.scroll_x_pt() * scale;
+        let origin = RowOrigin::new(view);
+        // As with Grid, drop even the thinned pattern below four physical pixels.
+        // At most one distance test per column, then only candidate columns in
+        // candidate rows. The same absolute phases work for entering scroll strips.
+        let mut columns = Vec::new();
+        if step >= 4. {
+            for x in 0..self.layout.w as usize {
+                let dx = distance(left + x as f64 + 0.5, step);
+                if dx <= radius { columns.push((x, dx * dx)); }
+            }
+        }
+        let mut candidates = 0;
+        let dot = bgrx(SCREEN_DOT);
+        for (i, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
+            let y = self.rows.start + i;
+            let pixels = row.as_chunks_mut::<4>().0;
+            pixels.fill(bgrx(self.paper.paper));
+            let dy = distance(origin.phase + (origin.row + y) as f64 + 0.5, step);
+            if dy <= radius {
+                candidates += columns.len();
+                let limit = radius * radius - dy * dy;
+                for &(x, d2) in &columns {
+                    if d2 <= limit { pixels[x] = dot; }
+                }
+            }
+            if SCREEN && rows.contains(y) { dash_row(row); }
+        }
+        candidates
+    }
+}
+
+pub(super) struct Check {
+    outer: Range<usize>,
+    left: Range<usize>,
+    right: Range<usize>,
+    gap: f64,
+    size: f64,
+    stroke: f64,
+    step: f64,
+}
+
+impl Check {
+    pub(super) fn new(paper: Look, view: Viewport, width: u32) -> Self {
+        let scale = view.scale();
+        let size = CHECK_SIZE_PT * scale;
+        let stroke = (f64::from(RULE_WIDTH_PT) * scale).max(1.).min(size);
+        let a = (paper.check_center_x() - view.scroll_x_pt()) * scale - size / 2.;
+        let b = a + size;
+        Self {
+            outer: pixels(a, b, width), left: pixels(a, a + stroke, width),
+            right: pixels(b - stroke, b, width), gap: CHECK_GAP_PT * scale,
+            size, stroke, step: f64::from(paper.rule_spacing_pt()) * scale,
+        }
+    }
+
+    pub(super) fn paint(&self, row: &mut [[u8; 4]], y: f64) {
+        let above = (-(y + self.gap)).rem_euclid(self.step);
+        if above > self.size { return; }
+        let color = bgrx(SCREEN_CHECK);
+        if above <= self.stroke || (self.size - above).rem_euclid(self.step) <= self.stroke {
+            row[self.outer.clone()].fill(color);
+        } else {
+            row[self.left.clone()].fill(color);
+            row[self.right.clone()].fill(color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nightink::model::WritingStart;
+
+    fn frame(paper: Look, view: Viewport, dpi_scale: f64) -> Bitmap {
+        let mut r = Renderer { paper, px_per_dip: dpi_scale, ..Default::default() };
+        r.render_with_rows(360, 216, view, &[], None, &GuideRows::default()).unwrap();
+        r.front.take().unwrap()
+    }
+
+    fn color_at(b: &Bitmap, x: usize, y: usize) -> [u8; 4] {
+        b.bytes.as_chunks::<4>().0[y * b.width() as usize + x]
+    }
+
+    #[test]
+    fn dots_align_with_grid_crossings_at_zoom_pan_and_right_edge() {
+        for (scale, x, y) in [(0.5, 3.125, 12.5), (1., 0., 0.), (4. / 3., 12., 1_000_000.3125),
+            (2., 2892., 15_000.25), (3.25, 3000.125, 47.375)] {
+            let v = Viewport::with_offset(scale, x, y).unwrap();
+            for spacing in [24., 33.12, 42.] {
+                let mut p = Look { lines: Lines::Dotted, spacing, start: WritingStart::RIGHT, ..Look::default() };
+                let dots = frame(p, v, 1.);
+                p.lines = Lines::Grid;
+                let grid = frame(p, v, 1.);
+                let mut n = 0;
+                for i in 0..400 {
+                    let col = ((f64::from(spacing) * i as f64 - x) * scale).floor();
+                    if !(1.0..359.).contains(&col) { continue; }
+                    let row = (((y / f64::from(spacing)).ceil() * f64::from(spacing) - y) * scale).floor();
+                    let (u, w) = (col as usize, row as usize);
+                    assert_eq!(color_at(&dots, u, w), bgrx(SCREEN_DOT));
+                    assert_eq!(color_at(&grid, u, w), bgrx(SCREEN_RULE));
+                    assert_eq!(color_at(&grid, u, w + 4), bgrx(SCREEN_RULE));
+                    assert_eq!(color_at(&dots, u, w + 4), bgrx(PAGE));
+                    n += 1;
+                }
+                assert!(n > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn distant_dense_dots_thin_in_dips_then_stop_like_the_grid() {
+        let p = Look { lines: Lines::Dotted, spacing: 8., ..Look::default() };
+        let far = Viewport::new(1., 16_000_000.).unwrap();
+        let full = frame(p, far, 1.);
+        let sparse = frame(p, far, 2.);
+        assert_eq!(color_at(&full, 8, 8), bgrx(SCREEN_DOT));
+        assert_eq!(color_at(&sparse, 8, 8), bgrx(PAGE));
+        assert_eq!(color_at(&sparse, 16, 16), bgrx(SCREEN_DOT));
+        assert_eq!(sparse.bytes, frame(p, Viewport::new(1., 0.).unwrap(), 2.).bytes);
+        let mut layout = Layout::checked(2048, 1024).unwrap();
+        layout.sparse_dots = true;
+        let mut bitmap = Bitmap::new(layout).unwrap();
+        let mut band = Band { layout, rows: 0..1024, paper: Look { spacing: 2., ..p },
+            bytes: &mut bitmap.bytes, ink_rows: &mut bitmap.ink_rows };
+        for scroll in [0., 16_000_000.] {
+            let calls = band.dots(Viewport::new(1., scroll).unwrap(), &GuideRows::default());
+            assert_eq!(calls, 2048 * 1024 / 4); // 2 candidate columns and rows in each 4x4 cell.
+        }
+        assert_eq!(band.dots(Viewport::new(0.5, 16_000_000.).unwrap(), &GuideRows::default()), 0);
+        let tiny = frame(p, Viewport::new(0.125, 16_000_000.).unwrap(), 1.);
+        assert!(tiny.bytes.as_chunks::<4>().0.iter().all(|pixel| *pixel == bgrx(PAGE)));
+    }
+
+    #[test]
+    fn signed_pan_continues_rules_and_dots_but_never_repeats_a_margin() {
+        for start in [WritingStart::LEFT, WritingStart::RIGHT] {
+            for left in [-7820., start.margin() - 150.5] {
+                let view = Viewport::with_offset(1., left, -4104.).unwrap();
+                let mut look = Look { lines: Lines::Ruled, spacing: 32., start, ..Look::default() };
+                let ruled = frame(look, view, 1.);
+                look.lines = Lines::Dotted;
+                let dotted = frame(look, view, 1.);
+                for x in 0..360 {
+                    let page_x = left + x as f64 + 0.5;
+                    let margin = page_x == start.margin();
+                    for y in [8, 40, 72] {
+                        let rule = if margin { SCREEN_MARGIN } else { SCREEN_RULE };
+                        assert_eq!(color_at(&ruled, x, y), bgrx(rule));
+                        assert_eq!(color_at(&ruled, x, y + 6), bgrx(if margin { SCREEN_MARGIN } else { PAGE }));
+                        let dot = (page_x - (page_x / 32.).round() * 32.).abs() == 0.5;
+                        assert_eq!(color_at(&dotted, x, y), bgrx(if dot { SCREEN_DOT } else { PAGE }));
+                        assert_eq!(color_at(&dotted, x, y + 6), bgrx(PAGE));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn template_rules_and_boxes_mirror_but_not_ink_coordinates() {
+        for start in [WritingStart::LEFT, WritingStart::RIGHT] {
+            let x = if start.right() { 3072. - 360. } else { 0. };
+            let v = Viewport::with_offset(1., x, 0.).unwrap();
+            let at = |i| if start.right() { 359 - i } else { i };
+            for lines in [Lines::Keywords, Lines::Columns, Lines::Checklist] {
+                let b = frame(Look { lines, start, spacing: 24., ..Look::default() }, v, 1.);
+                assert_eq!(color_at(&b, 200, 24), bgrx(SCREEN_RULE));
+                let m = if lines == Lines::Keywords { 150 } else { 37 };
+                assert_eq!(color_at(&b, at(m), 10), bgrx(SCREEN_MARGIN));
+                if lines == Lines::Columns { assert_eq!(color_at(&b, at(297), 10), bgrx(SCREEN_MARGIN)); }
+                if lines == Lines::Checklist {
+                    for y in [6, 18, 30, 42] { assert_eq!(color_at(&b, at(18), y), bgrx(SCREEN_CHECK)); }
+                    assert_eq!(color_at(&b, at(12), 10), bgrx(SCREEN_CHECK));
+                    assert_eq!(color_at(&b, at(18), 10), bgrx(PAGE));
+                }
+            }
+        }
+    }
+}

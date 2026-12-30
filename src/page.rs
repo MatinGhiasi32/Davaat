@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 mod paper;
-pub use paper::{PaperChoice, Spacing};
+pub use paper::{PaperChoice, PaperGuides, Spacing};
 
 /// Height of one index band, in pt.
 pub const BAND: f32 = 400.0;
@@ -47,6 +47,8 @@ pub struct Page {
     pub extent: Option<Rect>,
     // Unlike extent, this must shrink on erase/move. Never scan the whole page on a pan.
     lowest: Option<(f32, Id)>,
+    // Only negative edges matter. Keep the owning IDs for removal and Top.
+    outside: [Option<(f32, Id)>; 2],
     pub loaded: bool,
     /// What changed since the renderer last looked: (band, z, id, still there).
     pub log: Vec<(i32, i64, Id, bool)>,
@@ -88,6 +90,27 @@ impl Page {
 
     pub(crate) fn lowest_item(&self) -> Option<&Arc<Item>> { self.items.get(&self.lowest?.1) }
 
+    fn include_edges(lowest: &mut Option<(f32, Id)>, outside: &mut [Option<(f32, Id)>; 2], i: &Item) {
+        let Some(bottom) = Self::bottom(i) else { return };
+        if Some(bottom) > *lowest { *lowest = Some(bottom); }
+        for (edge, value) in outside.iter_mut().zip([i.bounds.x0, i.bounds.y0]) {
+            if value < 0. && value.is_finite() && edge.is_none_or(|old| (value, i.id) < old) {
+                *edge = Some((value, i.id));
+            }
+        }
+    }
+
+    /// Room to reach and circle the outermost marks. No extra space on an ordinary axis.
+    pub(crate) fn scroll_min(&self) -> (f64, f64) {
+        let [x, y] = self.outside.map(|edge| edge.map_or(0., |(p, _)|
+            (f64::from(p) - 24.).max(-f64::from(crate::editor::MAX_COORD))));
+        (x, y)
+    }
+
+    pub(crate) fn first_outside(&self) -> Option<&Arc<Item>> {
+        self.items.get(&self.outside[1].or(self.outside[0])?.1)
+    }
+
     // Frame-only scratch pages used for lasso/erase neither load nor allocate z.
     // Avoid maintaining a second index while constructing them from visible items.
     fn stack_index(&self) -> &BTreeSet<(i64, i32)> {
@@ -114,8 +137,7 @@ impl Page {
     }
 
     fn insert(&mut self, i: Arc<Item>) {
-        let bottom = Self::bottom(&i);
-        if bottom > self.lowest { self.lowest = bottom; }
+        Self::include_edges(&mut self.lowest, &mut self.outside, &i);
         if !locatable(i.bounds) { self.unlocatable += 1; }
         let b = band_of(&i.bounds);
         self.update_band(b, |band| { band.insert((i.z, i.id)); });
@@ -136,13 +158,14 @@ impl Page {
 
     pub fn apply(&mut self, e: &[Change]) {
         let mut changed = false;
-        let mut removed_lowest = false;
+        let mut removed_edge = false;
         for c in e {
             if let Change::Item { page, id, after, .. } = c {
                 if *page == self.id {
                     changed = true;
                     if !self.seen.contains(id) { Arc::make_mut(&mut self.seen).insert(*id); }
-                    removed_lowest |= self.lowest.is_some_and(|(_, last)| last == *id);
+                    removed_edge |= self.lowest.is_some_and(|(_, last)| last == *id)
+                        || self.outside.iter().flatten().any(|&(_, owner)| owner == *id);
                     self.remove(*id);
                     if let Some(i) = after {
                         self.insert(i.clone());
@@ -150,8 +173,11 @@ impl Page {
                 }
             }
         }
-        if removed_lowest {
-            self.lowest = self.items.values().filter_map(|i| Self::bottom(i)).reduce(|a, b| if a > b { a } else { b });
+        // One repair per committed edit/replay that touched an extreme, never on a view query.
+        if removed_edge {
+            self.lowest = None;
+            self.outside = [None; 2];
+            for i in self.items.values() { Self::include_edges(&mut self.lowest, &mut self.outside, i); }
         }
         if changed { self.guide_stamp = Arc::new(()); }
     }
@@ -281,6 +307,22 @@ mod tests {
     }
 
     #[test]
+    fn outside_edges_follow_live_ink_and_pictures_not_historical_extent() {
+        let image = Item::image(3, 3, 1, Rect::new((-7800., 40.), (-7700., 70.)));
+        let mut p = page(vec![line(1, 120., 1000., 5.), line(2, 60., -28., 6.), image]);
+        assert_eq!(p.scroll_min(), (-7824., -52.5));
+        assert_eq!(p.first_outside().unwrap().id, 2);
+        let ordinary = Arc::new(line(2, 60., 55., 6.));
+        p.apply(&[p.change(2, Some(ordinary))]);
+        assert_eq!(p.scroll_min(), (-7824., 0.));
+        assert_eq!(p.first_outside().unwrap().id, 3);
+        p.apply(&[p.change(3, None)]);
+        assert_eq!(p.scroll_min(), (0., 0.));
+        assert!(p.first_outside().is_none());
+        assert_eq!(p.extent.unwrap().x0, -7800.);
+    }
+
+    #[test]
     fn finds_what_is_near_including_tall_things() {
         let tall = line(3, 0.0, 0.0, 10.0).transformed(Xform { sx: 1.0, sy: 1.0, dx: 0.0, dy: 100.0 });
         let mut tall_ink = tall.stroke().unwrap().clone();
@@ -349,6 +391,7 @@ mod tests {
         assert_eq!(preview.items, reference.items);
         assert_eq!(preview.bands, reference.bands);
         assert_eq!(preview.lowest, reference.lowest);
+        assert_eq!(preview.outside, reference.outside);
         Ok((preview, edit))
     }
 

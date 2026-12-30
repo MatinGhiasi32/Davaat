@@ -178,7 +178,7 @@ fn startup_to_unpaged_targets_and_tools() {
             let mut next = None;
             for cell in &tools.cells {
                 match cell.action {
-                    Some(Act::History(History::CyclePaper)) => paper = true,
+                    Some(Act::Paper) => paper = true,
                     Some(Act::History(History::SwitchStart(n))) if n == dpi => start = true,
                     Some(Act::Pen(n)) => {
                         pens.insert(n);
@@ -190,7 +190,14 @@ fn startup_to_unpaged_targets_and_tools() {
             let Some(n) = next else { break };
             d.browser.panel_page = n;
         }
-        assert!(paper && start, "{w}x{h}@{dpi}");
+        assert!(paper, "{w}x{h}@{dpi}");
+        let tools = fit(&mut d, dpi, w, h, false, A4);
+        assert_eq!(start, tools.geometry.panel.h < m.px(316));
+        d.browser.route(Act::Paper, false, None);
+        let chooser = fit(&mut d, dpi, w, h, false, A4);
+        assert!(chooser.cells.iter().any(|c| c.text == "Dots"));
+        assert_eq!(chooser.cells.iter().any(|c| c.action == Some(Act::History(History::SwitchStart(dpi)))), !start);
+        d.browser.route(Act::ClosePaper, false, None);
         // The active pen itself can be EditPen instead of Pen(i).
         pens.insert(version.palette.selected());
         assert_eq!(pens.len(), version.palette.presets().len(), "{w}x{h}@{dpi}");

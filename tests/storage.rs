@@ -2667,7 +2667,9 @@ fn upgrade_from(old: i64) {
     let l = Library::new(c);
     let look = Look { lines: Lines::Grid, spacing: 14.17, margin: false, paper: [1, 2, 3], ..Default::default() };
     assert_eq!([l.nodes[&3].style.look(), l.nodes[&4].style.look(), l.default_style().look()], [&look; 3]);
-    assert_eq!(l.nodes[&1].style, PageStyle::default());
+    let legacy = "paper=201F1E;lines=ruled;spacing=33.12;line=133B57;margin=1;margin_color=910000";
+    assert_eq!(l.nodes[&1].style.encode(), legacy);
+    assert_eq!(l.nodes[&1].style.look().paper, [32, 31, 30]);
     let style = &l.nodes[&3].style;
     assert_eq!((style.size(), style.breaks(), style.groups()), (Size::A4, vec![], vec![]));
     assert_eq!(l.nodes[&3].name, "it's a page; یادداشت");
@@ -2868,16 +2870,20 @@ fn what_a_newer_version_wrote_in_a_page_survives() {
     let mut l = run([first, second].concat());
     assert_eq!(style()[0], grid.replace("lines=grid", "lines=ruled"));
 
-    // A new page, after this one or as the first in its section, looks the same as far as this version knows. A key
-    // it does not know could be about the other page only.
+    // Inherit known formatting but not the background or unknown page-specific keys.
     let section = l.nodes[&page].parent;
     let book = l.nodes[&section.unwrap()].parent;
-    let mut e = l.create(Kind::Page, section, "after", 1).1;
+    let (after, mut e) = l.create(Kind::Page, section, "after", 1);
     let (empty, e2) = l.create(Kind::Section, book, "empty", 1);
     e.extend(e2);
-    e.extend(l.create(Kind::Page, Some(empty), "first", 0).1);
-    run(e);
-    let known = "paper=0A0B0C;lines=ruled;spacing=12mm;line=133B57;margin=left;margin_color=910000";
+    let (first, e3) = l.create(Kind::Page, Some(empty), "first", 0);
+    e.extend(e3);
+    let reopened = run(e);
+    assert_eq!(reopened.nodes[&after].style.look().paper, [0; 3]);
+    assert_eq!(reopened.nodes[&first].style.look().paper, [0; 3]);
+    assert_eq!(style()[0], grid.replace("lines=grid", "lines=ruled"));
+    assert_eq!(setting(), newer);
+    let known = "paper=000000;lines=ruled;spacing=12mm;line=133B57;margin=left;margin_color=910000";
     assert_eq!(style()[1..], [known.to_string(), known.replace("lines=ruled", "lines=grid;lines=dots")]);
 }
 

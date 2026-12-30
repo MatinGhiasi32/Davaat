@@ -10,6 +10,12 @@ fn card_count(m: Metrics, room: i32) -> i32 {
     if room >= m.px(98) + m.px(44) { 3 } else { 2 }
 }
 
+// The chooser may omit trailing cards. Bind both layout and read-time
+// validation to the same ordered destinations, never to the captions.
+fn card_roots(p: &PagePosition) -> [Option<Id>; 3] {
+    [None, Some(p.section.0), Some(p.notebook.0)]
+}
+
 pub(super) fn format_choice(mode: ExportMode) -> (&'static str, ExportMode) {
     match mode {
         ExportMode::A4 => ("PDF: A4", ExportMode::Continuous),
@@ -34,9 +40,14 @@ pub(crate) struct Choice {
 
 impl Browser {
     pub(super) fn row_choice(&self, g: Geometry, id: Id, mode: ExportMode, blocked: bool) -> Option<RowChoice> {
+        if blocked || self.reading_lists() { return None; }
+        self.row_slot(g, id, mode)
+    }
+
+    fn row_slot(&self, g: Geometry, id: Id, mode: ExportMode) -> Option<RowChoice> {
         let scope = self.scope?;
-        if blocked || scope.page.is_none() || self.export_open || self.action_pending || self.section_pending.is_some()
-            || self.querying_search || self.querying_lists || self.list.awaiting_reply() || self.form.is_some() || self.trash || self.strip
+        if scope.page.is_none() || self.export_open || self.action_pending || self.section_pending.is_some()
+            || self.form.is_some() || self.trash || self.strip
             || self.moving.is_some() || self.shelf.moving.is_some() || self.shelf.tools
         {
             return None;
@@ -88,14 +99,16 @@ impl Browser {
     }
 
     fn choice(&self, g: Geometry, mode: ExportMode, ink_selected: bool, root: Option<Id>) -> Option<Choice> {
+        if ink_selected || self.reading_lists() { return None; }
+        self.choice_slot(g, mode, root)
+    }
+
+    fn choice_slot(&self, g: Geometry, mode: ExportMode, root: Option<Id>) -> Option<Choice> {
         let scope = self.scope?;
         let p = self.position.as_ref()?;
         if !self.export_open
             || self.action_pending
             || self.section_pending.is_some()
-            || ink_selected
-            || self.querying_search || self.querying_lists
-            || self.list.awaiting_reply()
             || self.form.is_some()
             || scope.page.is_none()
             || !self.normal()
@@ -179,7 +192,7 @@ impl Browser {
                 inset + card_count(m, g.panel.h - inset) * m.px(40)
             };
             let h = m.px(22).min(g.panel.h - needed);
-            let line = Box2 { y: g.panel.y + g.panel.h - h, h, ..g.panel }.inset(m.px(8), 0);
+            let line = Box2 { y: g.panel.y + g.panel.h - h, h, ..g.panel }.inset(m.px(12), 0);
             out.add(line, status, if warning { Role::Warning } else { Role::Info }, None).nav = Some(Nav::Message);
         }
         out
@@ -232,12 +245,13 @@ impl Browser {
         let bottom = out.chooser_bottom();
         let room = bottom - g.panel.y - inset;
         let cards = card_count(m, g.panel.h - inset);
-        for (i, (text, name, root, chip)) in [
-            ("Export current page", page_name, None, None),
-            ("Export whole section", section, Some(p.section.0), chip),
-            ("Export notebook", p.notebook.1.clone(), Some(p.notebook.0), None),
+        for (i, ((text, name, chip), root)) in [
+            ("Export current page", page_name, None),
+            ("Export whole section", section, chip),
+            ("Export notebook", p.notebook.1.clone(), None),
         ]
         .into_iter()
+        .zip(card_roots(p))
         .enumerate()
         {
             // Below the normal minimum height, notebook is still in Tools.
@@ -261,11 +275,19 @@ impl Browser {
             c.nav = Some(Nav::ExportChoice { chip });
             c.subtitle = Some(name.into_boxed_str());
         }
+        let picture = bottom - g.panel.y >= m.px(424);
+        if picture {
+            let rect = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + m.px(292),
+                w: m.px(228) - m.px(12), h: m.px(336) - m.px(292) };
+            let command = action(None).map(|_| Act::SavePicture { chooser: true, revision: self.revision });
+            let role = if command.is_some() { Role::Button } else { Role::Disabled };
+            out.add(rect, "Save page as picture", role, command).nav = Some(Nav::SavePicture);
+        }
         if tall
             && self.listed_section().is_some_and(|r| r.id != p.section.0)
             && pages.as_ref().is_some_and(|r| r.offset == 0 && r.snapshot.rows.is_empty())
         {
-            let note = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + m.px(282), w: g.panel.w - m.px(24), h: m.px(28) };
+            let note = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + m.px(if picture { 340 } else { 282 }), w: g.panel.w - m.px(24), h: m.px(28) };
             if note.y + note.h <= bottom {
                 out.add(note, "No pages in this section", Role::Info, None);
             }
@@ -276,7 +298,7 @@ impl Browser {
 
 impl Chrome {
     // Cards, shape tiles and PDF receipts share the same lower edge.
-    pub(super) fn chooser_bottom(&self) -> i32 {
+    pub(crate) fn chooser_bottom(&self) -> i32 {
         let col = self.geometry.panel;
         self.cells.iter().find(|c| c.nav == Some(Nav::Message) && c.rect.y >= col.y)
             .map_or(col.y + col.h, |c| c.rect.y)
@@ -284,8 +306,13 @@ impl Chrome {
 }
 
 impl Act {
+    pub(crate) fn export_format(&self) -> crate::pdf_export::Format {
+        use crate::pdf_export::Format;
+        if matches!(self, Self::SavePicture { .. }) { Format::Png } else { Format::Pdf }
+    }
+
     pub(crate) fn pdf_intent(&self) -> bool {
-        matches!(self, Self::OpenExport | Self::ExportCurrent(_) | Self::ExportPdf(_) | Self::ExportTool(_) | Self::ExportRow(_) | Self::SetPdfMode(_))
+        matches!(self, Self::OpenExport | Self::SavePicture { .. } | Self::ExportCurrent(_) | Self::ExportPdf(_) | Self::ExportTool(_) | Self::ExportRow(_) | Self::SetPdfMode(_))
     }
 }
 
@@ -302,16 +329,37 @@ impl Browser {
         -> Option<crate::demo_lifecycle::PaintHit>
     {
         let action = scene.cells.get(index)?.action.as_ref()?;
+        if !self.study_allows(action) { return None; }
         let export = action.pdf_intent();
-        if self.action_pending || self.reading_lists() && !export { return None; }
-        let lost = if let Act::Acknowledge(n) = action { *n } else { 0 };
-        Some(crate::demo_lifecycle::PaintHit { tag, index, lost, export })
+        if matches!(action, Act::Backup(c) if !self.accepts_backup(*c)) { return None; }
+        if (self.transferring() && !matches!(action, Act::Acknowledge(_)) || self.action_pending) && !self.cancel_backup(action) { return None; }
+        if self.reading_lists() && !export && !self.cancel_backup(action) { return None; }
+        let (lost, ok) = if let Act::Acknowledge(n) = action {
+            let target = scene.targets.ok?;
+            if target.revision != self.revision || index != 0 || *n == 0 || self.ok_run()? != target.paused
+                || scene.targets.scope != self.scope || scene.cells[index].role != Role::Loss { return None; }
+            (*n, Some((target, 0)))
+        } else { (0, None) };
+        Some(crate::demo_lifecycle::PaintHit { tag, index, lost, ok, export, restore: self.restore_hit(action) })
     }
 
     pub(crate) fn stage_command(&self, scene: &Chrome, hit: crate::demo_lifecycle::PaintHit,
                                 life: &mut crate::demo_lifecycle::Life<impl crate::demo_adapter::DesktopPort>) -> Option<Act> {
-        let action = scene.command(hit.index)?;
-        if hit.export != action.pdf_intent() { return None; }
+        let action = scene.command(hit.index).or_else(|| self.study_reveal(scene, life.viewport(), hit.index))?;
+        if !self.study_allows(&action) { return None; }
+        if hit.export != action.pdf_intent() || hit.restore != self.restore_hit(&action) { return None; }
+        if hit.ok.is_some() || hit.lost != 0 || matches!(action, Act::Acknowledge(_)) {
+            let (ok, _) = hit.ok?;
+            let proposal = crate::demo_lifecycle::PaintHit { ok: Some((ok, 0)), ..hit };
+            return (life.ok_current(hit) && self.control_hit(scene, hit.index, hit.tag) == Some(proposal)
+                && action == Act::Acknowledge(hit.lost)).then_some(action);
+        }
+        if matches!(action, Act::Backup(c) if !self.accepts_backup(c)) { return None; }
+        if self.cancel_backup(&action) {
+            return (!super::interaction::busy(life) && !life.save_failed() && life.lost_strokes() == 0
+                && life.close() == crate::demo_lifecycle::Close::Open).then_some(action);
+        }
+        if self.transferring() && !matches!(action, Act::Acknowledge(_)) { return None; }
         if !hit.export && !matches!(action, Act::Acknowledge(_)) && !self.can_change(life) { return None; }
         Some(action)
     }
@@ -325,29 +373,64 @@ impl Browser {
     }
 
     pub(crate) fn displayed_pdf(&self, action: &Act, g: Geometry, v:&LibraryVersion, mode:ExportMode) -> bool {
+        if self.studying() { return false; }
         if !self.reading_lists() {return self.pdf_target(action,g,v,mode).is_some();}
-        // A read may have started after the command was painted. Its exact
-        // intent may still open Save As, never acquire a snapshot here.
-        if self.form.is_some() || self.section_pending.is_some() || self.trash {return false;}
-        match action {
-            Act::ExportCurrent(c) => self.export_open && self.normal() && c.scope==v.scope
-                && c.revision==v.revision && c.mode==mode,
-            Act::ExportRow(c) => !self.export_open && c.mode==mode && c.scope==v.scope
-                && matches!(c.target,PdfTarget::Row{id,kind,parent,revision} if revision==v.revision &&
-                    self.selected.as_ref().or(self.shelf.picked.as_ref()).is_some_and(|r| r.id==id && r.kind==kind && r.parent==Some(parent))),
-            _=>self.pdf_target(action,g,v,mode).is_some(),
+        // A read may disable hits after the tap. Rebind the same target
+        // without granting a hit or allowing snapshot acquisition.
+        if self.form.is_some() || self.section_pending.is_some() || self.trash
+            || self.scope != Some(v.scope) || self.revision != v.revision || self.position != v.position
+        {
+            return false;
         }
+        match *action {
+            Act::ExportCurrent(c) => self.choice_slot(g, mode, c.root) == Some(c),
+            Act::ExportRow(c) => matches!(c.target, PdfTarget::Row { id, .. } if self.row_slot(g, id, mode) == Some(c)),
+            _ => self.pdf_target(action, g, v, mode).is_some(),
+        }
+    }
+
+    // After displayed_pdf has rebound the target, require its own slot in
+    // the fitted scene. A selected row can survive paging off its actions.
+    pub(crate) fn has_pdf_slot(&self, scene: &Chrome, action: &Act) -> bool {
+        if self.reading_lists() {
+            let disabled = |c: &CellPaint| self.receipt.is_none() && c.action.is_none() && c.role == Role::Disabled;
+            match *action {
+                Act::ExportRow(row) => {
+                    let tile = Nav::Shelf(shelf::Tile::Export { compact: self.browsing });
+                    return matches!(row.target, PdfTarget::Row { id, .. } if scene.targets.selected == Some(id))
+                        && scene.cells.iter().any(|c| c.nav == Some(tile) && disabled(c));
+                }
+                Act::ExportCurrent(choice) => {
+                    let Some(p) = &self.position else { return false };
+                    return scene.targets.chooser && scene.cells.iter()
+                        .filter(|c| matches!(c.nav, Some(Nav::ExportChoice { .. })))
+                        .zip(card_roots(p))
+                        .any(|(c, root)| root == choice.root && disabled(c));
+                }
+                _ => {}
+            }
+        }
+        scene.cells.iter().any(|c| c.action.as_ref() == Some(action))
     }
 
     pub(crate) fn pdf_target(&self, action: &Act, g: Geometry, v: &LibraryVersion, mode: ExportMode)
         -> Option<Option<PdfTarget>>
     {
+        if self.studying() { return None; }
         if let Act::ExportTool(choice) = action {
             if choice.scope != v.scope || choice.revision != v.revision || self.position != v.position
                 || self.tool_choice(g,choice.id,mode).as_ref()!=Some(choice) {return None;}
             return Some(Some(PdfTarget::Collection(choice.id)));
         }
         match *action {
+            Act::SavePicture { chooser, revision } => {
+                let source = if chooser { self.choice(g, mode, false, None).is_some() }
+                    else { !self.chooser_open() && self.selected.is_none() && !g.strip };
+                (source && self.picture_available && self.scope == Some(v.scope) && v.scope.page.is_some()
+                    && revision == v.revision && self.revision == revision && self.position == v.position
+                    && self.form.is_none() && !self.trash && !self.action_pending && self.section_pending.is_none()
+                    && self.moving.is_none() && self.shelf.moving.is_none()).then_some(None)
+            }
             Act::ExportCurrent(choice) => self.export_root(choice, g, v, mode, false).map(|id| id.map(PdfTarget::Collection)),
             Act::ExportRow(choice) => self.export_row(choice, g, v, mode, false).map(Some),
             Act::ExportPdf(root) if self.form.is_none() && !self.export_open => {

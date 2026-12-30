@@ -145,8 +145,7 @@ fn every_build_15_action_keeps_its_destination_on_both_sides_of_more() {
             Act::TogglePanel,
             Act::History(History::Undo),
             Act::History(History::Redo),
-            Act::History(History::CyclePaper),
-            Act::History(History::CycleSpacing),
+            Act::Paper,
             Act::Jump(Jump::Top),
             Act::Jump(Jump::Last),
             Act::Jump(Jump::Normal),
@@ -195,7 +194,8 @@ fn every_build_15_action_keeps_its_destination_on_both_sides_of_more() {
                         p.pdf_mode = ExportMode::Continuous;
                     }
                     "move" => {
-                        p.moving = Some((2, Some(23)));
+                        // Source outside this window: every displayed Before is legal.
+                        p.moving = Some((ROWS as Id + 1, Some(23)));
                         p.moving_here = true;
                     }
                     "trash" => p.trash = true,
@@ -255,7 +255,7 @@ fn half_screen_ink_replaces_only_the_three_command_cells() {
                     }
                     // Read the actual slots from the right, including the 64-DIP
                     // Export target on the short band and any wider spacing.
-                    let normal = [Act::TogglePanel, Act::OpenExport, Act::PasteInk, Act::History(History::CyclePaper)];
+                    let normal = [Act::TogglePanel, Act::OpenExport, Act::PasteInk, Act::Paper];
                     let mut editing = normal[..slots.min(4)].to_vec();
                     if slots >= 3 {
                         editing.truncate(slots - 3);
@@ -717,7 +717,7 @@ fn tiny_shape_mode_is_visible_and_write_is_a_guarded_pen_hit() {
             b.note_band_drawn(&active);
         }
         b.toggle_strip();
-        for (pick, label) in [(b.last_shape, "Shapes: Triangle (active)"), (None, "Shapes: Triangle (last)")] {
+        for (pick, label) in [(b.last_shape, "Shapes: Triangle"), (None, "Choose a shape")] {
             let (available, _) = actions(|i| {
                 b.panel_page = i;
                 let shown = scene(&b, 320, 232, pick);
@@ -732,5 +732,103 @@ fn tiny_shape_mode_is_visible_and_write_is_a_guarded_pen_hit() {
         b.toggle_strip();
         let hidden = scene(&b, 320, 232, b.last_shape);
         assert!(hidden.cells.iter().any(|c| c.selected && c.text == "Write"));
+    }
+}
+
+#[test]
+fn room_sign_and_centered_readout_at_both_scales_including_the_hidden_band() {
+    struct Badge(Box2, i32, bool, &'static str);
+    impl Surface for Badge {
+        fn fill(&mut self, _: Box2, _: Rgb) -> Result<(), ()> { Ok(()) }
+        fn patch(&mut self, _: Box2, _: &[u8]) -> Result<(), ()> { Ok(()) }
+        fn label(&mut self, b: Box2, text: &str, _: Rgb, size: i32, weight: i32, align: painter::Align) -> Result<(), ()> {
+            assert_eq!(text, self.3);
+            assert_eq!((size, weight), (14, 600));
+            assert!(matches!(align, painter::Align::Center));
+            assert!((2 * b.x + b.w - 2 * self.0.x - self.0.w).abs() <= 1);
+            assert_eq!(b.y + b.h / 2, self.0.y + self.1);
+            self.2 = true;
+            Ok(())
+        }
+    }
+    let s = fixture();
+    for dpi in [96, 192] {
+        let m = Metrics::new(dpi);
+        for (width, height) in [(320, 800), (480, 250), (720, 800), (1440, 800)] {
+            let g = Geometry::new(m, m.px(width), m.px(height)).unwrap();
+            let mut p = normal(&s);
+            p.paper.start = nightink::model::WritingStart::RIGHT;
+            for _ in 0..3 { p.lasso.select(); }
+            let scene = p.scene(g, 0);
+            validate(&scene);
+            assert!(scene.cells.iter().any(|c| c.selected && c.action == Some(Act::Lasso) && c.art == Some(Art::Tool(Tool::Room))));
+            assert_eq!(scene.cells.iter().any(|c| c.text == "Room"), width == 1440);
+            let mut cache = Cache::default();
+            scene.draw(&mut Drawing { page: g.canvas, patches: vec![] }, &mut cache).unwrap();
+            for (lines, full, compact) in [
+                (-1, "up to 1 line less", "≤1 less"), (-5, "up to 5 lines less", "≤5 less"),
+                (1, "1 line", "1 line"), (5, "5 lines", "5 lines"),
+            ] {
+                let mut probe = Badge(g.canvas, m.px(60), false, if width == 320 { compact } else { full });
+                painter::room_label(&mut probe, &mut cache, g, (m.px(60), lines)).unwrap();
+                assert!(probe.2);
+            }
+        }
+    }
+}
+
+#[test]
+fn paper_picker_has_seven_targets_across_sizes_dpi_warnings_and_rtl() {
+    use nightink::model::WritingStart;
+    let palette = fixture().pens;
+    for dpi in [96, 120, 144, 192, 288] {
+        let m = Metrics::new(dpi);
+        for (width, height) in [(320,180), (320,232), (480,300), (480,408), (480,423), (480,424), (720,880), (1440,880)] {
+            for strip in [false, true] {
+                let mut b = browser::Browser::default();
+                b.position = Some(PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
+                    index: 0, total: 1, previous: None, next: None });
+                b.strip = strip;
+                b.status = Status::Warning("Check the destination");
+                let geometry = |b: &browser::Browser| b.geometry(m, m.px(width), m.px(height), false).unwrap();
+                let old = geometry(&b);
+                b.route_at(old, Act::Paper, false, None);
+                let g = geometry(&b);
+                assert_eq!((g.panel.w, g.canvas.y), (m.px(240), old.canvas.y));
+                assert!(b.dismissal() == Some(Act::ClosePaper));
+                for (start, lines) in [(WritingStart::LEFT, Lines::Blank), (WritingStart::RIGHT, Lines::Keywords)] {
+                    let paper = Look { lines, start, spacing: 14.17, ..Look::default() };
+                    let scene = |lost| b.scene(g, Default::default(), Some(&palette), paper,
+                        Default::default(), Default::default(), None, lost, None);
+                    let open = scene(0);
+                    validate(&open);
+                    let tiles: Vec<_> = open.cells.iter().filter(|c| matches!(c.art, Some(Art::PaperTile(..)))).collect();
+                    assert_eq!(tiles.len(), 7);
+                    for c in tiles {
+                        let Some(Art::PaperTile(kind, right)) = c.art else { panic!() };
+                        assert_eq!(right, start.right());
+                        assert_eq!(c.selected, kind == lines);
+                        assert_eq!(c.action.is_none(), c.selected);
+                        if let Some(action) = &c.action {
+                            let Act::History(History::SetPaper(choice)) = action else { panic!() };
+                            assert_eq!((choice.lines, choice.spacing), (kind, None));
+                        }
+                    }
+                    assert!(open.cells.iter().any(|c| c.action == Some(Act::ClosePaper)));
+                    let tall = g.panel.h >= m.px(316);
+                    assert_eq!(open.cells.iter().any(|c| c.text == "Starts right"), tall);
+                    let spacing = open.cells.iter().filter(|c| matches!(c.text.as_str(), "Spacing" | "Narrow" | "Normal" | "Wide"));
+                    assert_eq!(spacing.clone().count(), if tall { 3 } else { 1 });
+                    for c in spacing { assert!(!c.selected && c.disabled(false) == (lines == Lines::Blank)); }
+                    let mut pixels = Drawing { page: g.canvas, patches: vec![] };
+                    open.draw(&mut pixels, &mut Cache::default()).unwrap();
+                    let loss = scene(1);
+                    validate(&loss);
+                    assert!(loss.cells.iter().filter(|c| matches!(c.action, Some(Act::History(_)))).all(|c| c.disabled(true)));
+                }
+                b.route_at(g, Act::ClosePaper, false, None);
+                assert_eq!(geometry(&b), old);
+            }
+        }
     }
 }

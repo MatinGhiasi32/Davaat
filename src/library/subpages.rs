@@ -56,6 +56,24 @@ pub struct PageList {
     pub any_folded: bool,
     pub new_subpage: Option<Id>,
     pub groups: Vec<PageGroup>,
+    /// Descendant ranges in this snapshot's rows, keyed by group root (possibly off-window).
+    pub move_descendants: HashMap<Id, std::ops::Range<usize>>,
+}
+
+impl LibrarySnapshot {
+    /// Before needs an anchor that remains after removing the moving group.
+    /// The planner still checks the resulting order and all write limits.
+    pub fn is_move_anchor(&self, source: Id, parent: Option<Id>, anchor: Id) -> bool {
+        if source == anchor {
+            return false;
+        }
+        let Some(i) = self.rows.iter().position(|r| r.id == anchor && r.parent == parent) else {
+            return false;
+        };
+        self.rows[i].kind != LibraryKind::Page || self.page_list.as_ref().is_some_and(|list| {
+            list.complete && !list.move_descendants.get(&source).is_some_and(|range| range.contains(&i))
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +163,7 @@ impl Library {
                     any_folded: false,
                     new_subpage: None,
                     groups: vec![],
+                    move_descendants: HashMap::new(),
                 });
                 return Ok(raw);
             }
@@ -161,7 +180,13 @@ impl Library {
             if i < hidden_until && !active {
                 continue;
             }
-            if active && (0..=1).contains(&n.level) {
+            // Appending a child grows this group and every containing group,
+            // including folded ancestors outside the requested window.
+            if active
+                && (0..=1).contains(&n.level)
+                && all.len() < MAX_ORDERED_SIBLINGS
+                && ends[..=i].iter().enumerate().all(|(j, &end)| end <= i || end - j < MAX_LIBRARY_WRITES)
+            {
                 new_subpage = page;
             }
             let descendants = ends[i] - i - 1;
@@ -184,11 +209,22 @@ impl Library {
                 },
                 |i| i / limit * limit,
             );
-        let (rows, groups) = visible
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(i, folded)| {
+        let window = &visible[offset..total.min(offset + limit)];
+        // Project physical (root, end) intervals onto the returned rows. A fold
+        // can leave just the open descendant visible, even without its root.
+        let mut move_descendants = HashMap::new();
+        for (root, &end) in ends.iter().enumerate() {
+            if end > root + 1 {
+                let first = window.partition_point(|&(i, _)| i <= root);
+                let last = window.partition_point(|&(i, _)| i < end);
+                if first < last {
+                    move_descendants.insert(all[root].id, first..last);
+                }
+            }
+        }
+        let (rows, groups) = window
+            .iter()
+            .map(|&(i, folded)| {
                 let n = all[i];
                 let size = ends[i] - i;
                 let group = &all[i..ends[i]];
@@ -201,7 +237,7 @@ impl Library {
                         .is_some_and(|j| all[j].level == n.level && ends[j] - j + size <= MAX_LIBRARY_WRITES);
                 let can_outdent = size <= MAX_LIBRARY_WRITES && group.iter().all(|p| (1..=2).contains(&p.level));
                 (
-                    LibraryRow::display(n),
+                    self.display_row(n),
                     PageGroup {
                         id: n.id,
                         descendants: if (0..=1).contains(&n.level) { size - 1 } else { 0 },
@@ -221,6 +257,7 @@ impl Library {
                 offset,
                 total,
                 groups,
+                move_descendants,
                 new_subpage,
                 any_folded: hidden_until != 0,
             }),
