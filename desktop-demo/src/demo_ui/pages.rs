@@ -26,9 +26,10 @@ pub(super) enum Nav {
     List,
     Message,
     New,
-    RowGap,
-    Lifted(usize),
-    Insertion(Rgb, Placement),
+    RowGap(Option<Placement>),
+    Lifted(Id, usize),
+    LiftedTab(Id, Rgb),
+    DropInto(Id),
     RowMenu,
     Fold { folded: bool, raised: bool },
     Page { indent: i32, flag: Rgb, starred: bool },
@@ -117,7 +118,7 @@ impl Widths {
         }
         Ok(Self { tabs: widths, ..Self::default() })
     }
-    fn get(&self, id: Id) -> i32 {
+    pub(super) fn get(&self, id: Id) -> i32 {
         self.tabs.iter().find(|r| r.0 == id).map_or(0, |r| r.1)
     }
 }
@@ -313,7 +314,8 @@ impl Panel<'_> {
         let Some(page) = pages.and_then(|r| r.snapshot.rows.iter().find(|row| Some(row.id) == r.snapshot.page)) else {
             return;
         };
-        let left = m.px(112);
+        let Some(redo) = out.cells.iter().find(|c| c.action == Some(Act::History(History::Redo))) else { return };
+        let left = redo.rect.x + redo.rect.w;
         let Some(right) = out.cells.iter().find(|c| matches!(c.action, Some(Act::Lasso))).map(|c| c.rect.x) else {
             return;
         };
@@ -356,7 +358,7 @@ impl Panel<'_> {
         out.nav(Box2 { x: w - m.px(96), w: m.px(44), ..row }, "", Nav::Down, p.next.map(page), false);
         out.nav(Box2 { x: w - m.px(48), w: m.px(40), ..row }, "", Nav::List, Some(Act::ToggleList), g.panel.w > 0);
         let reserve = if w >= m.px(1000) { m.px(216) } else { 0 };
-        let message = if self.ink_selected && !warning { "Tap a pen to recolour" } else { self.status };
+        let message = self.status;
         if !message.is_empty() && (warning || reserve > 0) {
             let left = if reserve == 0 { m.px(12) } else { steps - reserve };
             let cell = out.add(

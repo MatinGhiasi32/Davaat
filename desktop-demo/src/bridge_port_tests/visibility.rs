@@ -108,7 +108,7 @@ fn check_hold(old: Chrome, next: Geometry, scope: LibraryScope, same: bool) -> C
         assert!(live.is_none());
         assert_eq!(held.0.geometry, g);
         assert_eq!(held.0.has_bitmap, same);
-        assert!(held.0.cells.iter().any(|c| c.text == "Eraser"));
+        assert!(held.0.cells.iter().any(|c| c.text == "Undo"));
         held.assert_display_only();
         assert_eq!(panel.get(), None);
         assert!(!panel.permits(probe(tag, false), tag, Some(tag.generation)));
@@ -244,17 +244,20 @@ fn quick_new_page_keeps_navigation() {
 fn revision(create: bool) {
     let (_t, mut life, owner, _, _) = fixture();
     let mut d = Desk::new(&mut life, 1440);
+    let old = d.scene();
     if create {
         let book = d.browser.position.as_ref().unwrap().notebook.0;
-        d.choose(Act::NewSection(book));
-        d.browser.form.as_mut().unwrap().text = "Fresh".encode_utf16().collect();
+        let action = d.tap(|c| c.action == Some(Act::NewSection(book))).unwrap();
+        accept(&mut d, action);
+        let pending = d.current_scene();
+        assert!(pending.cells.iter().any(|c| c.text == "New section" && c.selected));
+        assert!(pending.cells.iter().all(|c| c.action != Some(Act::Confirm)));
+        assert!(d.scene().cells.iter().any(|c| c.action == Some(Act::Confirm)));
+    } else {
+        accept(&mut d, A::SelectPen { slot: 1 });
+        let exact = delayed_lists(&mut d, old);
+        assert!(exact.cells.iter().any(|c| c.text == "Clay"));
     }
-    let old = d.scene();
-    let action = if create { d.tap(|c| c.action == Some(Act::Confirm)).unwrap() } else { A::SelectPen { slot: 1 } };
-    accept(&mut d, action);
-    let exact = delayed_lists(&mut d, old);
-    let label = if create { "No pages yet" } else { "Clay" };
-    assert!(exact.cells.iter().any(|c| c.text == label));
     quit(life, owner);
 }
 
@@ -263,9 +266,11 @@ fn new_section_open_cancel_and_sibling_layout_changes_keep_display_only() {
     let (_t, mut life, owner, _, _) = fixture();
     let mut d = Desk::new(&mut life, 1440);
     let book = d.browser.position.as_ref().unwrap().notebook.0;
+    let action = d.tap(|c| c.action == Some(Act::NewSection(book))).unwrap();
+    accept(&mut d, action);
     for act in [
-        Act::NewSection(book),
         Act::Cancel,
+        Act::Shelf,
         Act::Shelf,
         Act::ToggleList,
         Act::ToggleList,
@@ -403,25 +408,24 @@ fn narrow_section_closes_before_owner_reply_then_retires_only_old_paper() {
 }
 
 #[test]
-fn narrow_new_section_closes_on_reply_without_switching_paper() {
+fn narrow_new_section_switches_paper_without_opening_the_shelf() {
     let (_t, mut life, owner, _, _) = fixture();
     let mut d = Desk::new(&mut life, 900);
     let book = d.browser.position.as_ref().unwrap().notebook.0;
-    d.choose(Act::NewSection(book));
-    d.browser.form.as_mut().unwrap().text = "Fresh".encode_utf16().collect();
     let old = d.scene();
     let prior = scope(&mut d);
     let (_, tag) = ready(&mut d);
     paint(d.life, tag, false);
-    let action = d.tap(|c| c.action == Some(Act::Confirm)).unwrap();
+    let action = d.tap(|c| c.action == Some(Act::NewSection(book))).unwrap();
     send(&mut d, action, tag);
-    assert!(d.browser.shelf.open && d.browser.shelf.close_after_edit);
+    assert!(!d.browser.shelf.open && !d.browser.shelf.close_after_edit);
     assert_eq!(old.geometry, d.current_scene().geometry);
     receive(&mut d);
-    assert!(!d.browser.shelf.open && scope(&mut d) == prior);
+    let next = scope(&mut d);
+    assert!(!d.browser.shelf.open && next != prior);
     let g = d.current_scene().geometry;
-    assert_ne!(old.geometry, g);
-    check_hold(old, g, prior, true);
+    assert_eq!(g.canvas.x, 0);
+    check_hold(old, g, next, false);
     quit(life, owner);
 }
 
@@ -548,19 +552,11 @@ fn lasting_controls_survive_page_section_and_creation_holds() {
         }
         let book = d.browser.position.as_ref().unwrap().notebook.0;
         for step in 0..4 {
-            if step == 3 {
-                // The compact strip has no New section form. Exercise the
-                // actual tab-plus confirmation and its same-scope relayout.
-                if width < 584 {
-                    break;
-                }
-                d.choose(Act::NewSection(book));
-                d.browser.form.as_mut().unwrap().text = "Fresh".encode_utf16().collect();
-            }
+            if step == 3 && width < 584 { break; }
             let before = d.scene();
             let old = d.current_scene();
             if step != 3 {
-                assert!(old.cells.iter().any(|c| c.action == Some(Act::OpenExport)));
+                assert_eq!(old.cells.iter().any(|c| c.action == Some(Act::Toolbar(Tab::Page))), width >= 480);
                 assert_eq!(old.cells.iter().any(|c| c.action == Some(Act::Utilities)), width >= 1100);
             }
             let action = match step {
@@ -571,12 +567,12 @@ fn lasting_controls_survive_page_section_and_creation_holds() {
                 0 => A::SelectPage { id: sibling },
                 1 => A::SelectSection { id: other, preferred: None },
                 2 => A::NewPage,
-                _ => d.tap(|c| c.action == Some(Act::Confirm)).unwrap(),
+                _ => d.tap(|c| c.action == Some(Act::NewSection(book))).unwrap(),
             };
             let prior = scope(&mut d);
             accept(&mut d, action);
             let next = scope(&mut d);
-            assert_eq!(prior == next, step == 3);
+            assert_ne!(prior, next);
             let fresh = d.scene();
             let held = check_hold(old, fresh.geometry, next, prior == next);
             lasting_controls(&before, &held, &fresh);
@@ -614,6 +610,7 @@ fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
         for mode in ["New section", "New page", "Rename", "Move"] {
             let (_t, mut life, owner, _, _) = fixture();
             let mut d = Desk::new(&mut life, width);
+            d.choose(Act::Toolbar(Tab::Page));
             if d.scene().geometry.panel.w == 0 { d.choose(Act::ToggleList); }
             d.browser.widths = Widths::measure(&Lists::from_owner(&d.browser.lists), |_| Ok(54)).unwrap();
             let before = d.scene();
@@ -623,7 +620,8 @@ fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
                     if !before.cells.iter().any(|c| c.action == Some(Act::NewSection(p.notebook.0))) {
                         d.choose(Act::Sections(p.notebook.0));
                     }
-                    d.choose(Act::NewSection(p.notebook.0));
+                    let create = d.tap(|c| c.action == Some(Act::NewSection(p.notebook.0))).unwrap();
+                    accept(&mut d, create);
                 }
                 "New page" => {
                     if width < 1100 { d.choose(Act::OpenExport); }
@@ -658,8 +656,8 @@ fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
                     }
                 }
             }
-            for name in ["Export", "Tools"] {
-                let y = if name == "Export" { 0 } else { 68 };
+            for name in ["Draw", "Page", "Export", "Tools"] {
+                let y = if name == "Tools" { 68 } else { 0 };
                 let button = |scene: &Chrome| scene.cells.iter().position(|c| c.rect.y == y && c.text == name);
                 if name == "Tools" && width < 1100 {
                     assert!([&before, &during, &pending, &fresh].into_iter().all(|s| button(s).is_none()));
@@ -668,6 +666,12 @@ fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
                 let r = before.cells[button(&before).unwrap()].rect;
                 let c = &during.cells[button(&during).expect("missing modal button")];
                 assert_eq!(c.rect, r);
+                if mode == "New section" {
+                    assert!(c.action.is_none());
+                    let save = during.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).unwrap();
+                    assert!(during.cells[save].action == Some(Act::Confirm));
+                    continue;
+                }
                 assert!(c.role == Role::Disabled && c.action.is_none());
                 super::export_ui::assert_dimmed(&during, c);
                 assert!(during.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).is_none());
@@ -678,7 +682,7 @@ fn modal_tab_row_keeps_disabled_slots_and_never_overlaps_retained_tabs() {
                 }
             }
             if mode != "Move" {
-                assert!(during.cells.iter().any(|c| c.text == "Fresh" && c.rect.w >= 200));
+                assert!(during.cells.iter().any(|c| c.text == "Fresh" && c.rect.w >= if mode == "New section" { 160 } else { 200 }));
             }
             quit(life, owner);
         }

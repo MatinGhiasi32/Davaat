@@ -448,7 +448,79 @@ fn only_the_last_successful_clip_accepts_a_new_action_and_typing_keeps_its_age()
     ));
     let typed = rename("another name");
     let next = new.repairs(&typed, None, None).unwrap();
-    assert_eq!(next, [g.panel]);
+    assert_eq!(next, [name_field(&typed)]);
     assert!(proof.present_repairs(&typed, &next, |_| true, || panic!("typing reset an unchanged command")));
     hit(&proof, &typed, x, y, index, false);
+}
+
+fn name_field(scene: &Chrome) -> Box2 {
+    scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Shelf(shelf::Tile::Field(_))))).unwrap().rect
+}
+
+#[test]
+fn typing_repaints_only_the_shelf_field_and_matches_a_full_draw() {
+    use super::super::painter::{Align, Cache, Rgb, Surface};
+    // Like a painting DC, accept writes only inside the current damage clip.
+    // Use fixed advances and opaque blocks for labels rather than a system font.
+    struct Pixels { stride: i32, clip: Box2, data: Vec<Rgb> }
+    impl Pixels {
+        fn write(&mut self, r: Box2, color: impl Fn(usize) -> Rgb) {
+            let b = self.clip;
+            for y in b.y.max(r.y)..(b.y + b.h).min(r.y + r.h) {
+                for x in b.x.max(r.x)..(b.x + b.w).min(r.x + r.w) {
+                    self.data[(y * self.stride + x) as usize] = color(((y - r.y) * r.w + x - r.x) as usize);
+                }
+            }
+        }
+    }
+    impl Surface for Pixels {
+        fn fill(&mut self, r: Box2, c: Rgb) -> Result<(), ()> { self.write(r, |_| c); Ok(()) }
+        fn patch(&mut self, r: Box2, bytes: &[u8]) -> Result<(), ()> {
+            self.write(r, |i| [bytes[4*i+2], bytes[4*i+1], bytes[4*i]]);
+            Ok(())
+        }
+        fn label(&mut self, r: Box2, text: &str, c: Rgb, _: i32, _: i32, a: Align) -> Result<(), ()> {
+            let w = (text.chars().count() as i32 * 8).min(r.w);
+            self.fill(Box2 { x: if a.rtl(text) { r.x+r.w-w } else { r.x }, w, ..r }, c)
+        }
+    }
+    let a = sample(0);
+    let mut cache = Cache::default();
+    for (dpi, width) in [(96, 1440), (144, 900)] {
+        let m = Metrics::new(dpi);
+        let g = Geometry::new(m, m.px(width), m.px(880)).unwrap();
+        for row in [&a.books.rows[0], &a.sections.rows[0]] {
+            for new in [true, false] {
+                let mut shelf = Shelf { open: true, ..Shelf::default() };
+                let mut form = if new {
+                    shelf.creating = Some(row.kind);
+                    Form::new(FormKind::New(row.kind, row.parent), "")
+                } else {
+                    shelf.picked = Some(row.clone());
+                    Form::new(FormKind::Rename(row.id), "نام")
+                };
+                let scene = |f: &Form| draw(&a, g, &shelf, Some(f), None);
+                let mut old = scene(&form);
+                let bar = Box2 { x: 0, w: old.geometry.canvas.x, ..g.canvas };
+                let blank = || Pixels { stride: bar.w, clip: bar, data: vec![[0; 3]; (bar.w * (bar.y+bar.h)) as usize] };
+                let mut shown = blank();
+                old.draw(&mut shown, &mut cache).unwrap();
+                for key in ['ب' as u16, 'x' as u16, 8] {
+                    assert!(form.edit_name(key, true));
+                    let next = scene(&form);
+                    let field = name_field(&next);
+                    assert!(field.x >= 0 && field.x + field.w <= bar.w);
+                    let clips = old.repairs(&next, None, None).unwrap();
+                    assert_eq!(clips, [field]);
+                    let mut full = blank();
+                    next.draw(&mut full, &mut cache).unwrap();
+                    assert!(shown.data != full.data);
+                    shown.clip = clips[0];
+                    next.draw(&mut shown, &mut cache).unwrap();
+                    assert!(shown.data == full.data, "pixels outside the field changed or the clip missed text");
+                    old = next;
+                }
+            }
+        }
+    }
 }

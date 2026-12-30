@@ -58,6 +58,7 @@ mod tests {
     #[test]
     fn page_cuts_toggle_uses_the_wide_toolbar_and_reports_planning_long_and_refusal() {
         let mut b = Browser::default();
+        b.toolbar = crate::demo_ui::Tab::Page;
         b.position = Some(PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
             index: 0, total: 1, previous: None, next: None });
         let pens = fixture().pens;
@@ -69,7 +70,7 @@ mod tests {
             let hit = ui.cells.iter().find(|c| c.action == Some(Act::PageCuts)).unwrap();
             let paper = ui.cells.iter().find(|c| c.action == Some(Act::Paper)).unwrap();
             assert_eq!(hit.text, "Page cuts");
-            assert_eq!(hit.rect.x + hit.rect.w, paper.rect.x);
+            assert_eq!(paper.rect.x + paper.rect.w, hit.rect.x);
             assert!(hit.rect.w >= m.px(44) && hit.rect.h >= m.px(44));
             assert_eq!(hit.selected, b.page_cuts);
         };

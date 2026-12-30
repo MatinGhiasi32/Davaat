@@ -147,6 +147,8 @@ pub fn ink_bounds(s: &Stroke) -> Rect {
 pub enum Lines {
     Blank,
     Ruled,
+    Horizontal,
+    Vertical,
     Grid,
     Dotted,
     Keywords,
@@ -183,7 +185,80 @@ impl Default for Look {
     }
 }
 
+// Relative luminance in linear sRGB. Evaluated once per guide colour per
+// band or PDF sheet, not for individual rows, dots or ink samples.
+fn guide_contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let luminance = |rgb: [u8; 3]| {
+        let [r, g, b] = rgb.map(|c| {
+            let x = f32::from(c) / 255.;
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    a.max(b) / a.min(b)
+}
+
+impl Lines {
+    pub fn horizontal(self) -> bool {
+        matches!(self, Self::Ruled | Self::Horizontal | Self::Grid)
+    }
+    pub fn vertical(self) -> bool {
+        matches!(self, Self::Vertical | Self::Grid)
+    }
+    pub fn axes(horizontal: bool, vertical: bool) -> Self {
+        match (horizontal, vertical) {
+            (true, true) => Self::Grid,
+            (true, false) => Self::Horizontal,
+            (false, true) => Self::Vertical,
+            (false, false) => Self::Blank,
+        }
+    }
+}
+
+/// The three old presets must round-trip exactly; all other steps are metric.
+pub const DISTANCES_MM10: [u16; 10] = [50, 60, 70, 85, 100, 117, 130, 148, 170, 200];
+pub fn distance_pt(mm10: u16) -> f32 {
+    match mm10 {
+        85 => defaults::NARROW_SPACING_PT,
+        117 => defaults::RULE_SPACING_PT,
+        148 => defaults::WIDE_SPACING_PT,
+        _ => f32::from(mm10) * 72. / 254.,
+    }
+}
+
 impl Look {
+    /// PageStyle always writes the historical line and margin defaults. Treat those
+    /// as automatic, not as overrides. Never write the display mix back to storage.
+    pub fn guide_color(&self, original: [u8; 3]) -> [u8; 3] {
+        use defaults::*;
+        let margin = original == SCREEN_MARGIN;
+        if margin && self.margin_color != MARGIN { return self.margin_color; }
+        if !margin && self.line_color != RULE { return self.line_color; }
+        // Black needs about 30% rather than 22% for a fine line. Keep its
+        // established colours, as well as dark gray's, byte for byte.
+        if self.paper == NEW_PAGE_PAPER || self.paper == [0; 3] { return original; }
+        let [r, g, b] = self.paper.map(u32::from);
+        let light = (21 * r + 72 * g + 7 * b) >= 12800;
+        let (target, mut percent) = match (light, margin) {
+            (true, true) => ([145, 0, 0], 35),
+            (false, true) => ([160, 112, 112], 45),
+            (true, false) => ([42, 74, 88], 22),
+            (false, false) => ([159, 196, 212], 16),
+        };
+        if matches!(original, SCREEN_DOT | SCREEN_CHECK) { percent *= 2; }
+        let mix = |to: [u32; 3], share: u32| std::array::from_fn(|i| {
+            ((u32::from(self.paper[i]) * (100 - share) + to[i] * share + 50) / 100) as u8
+        });
+        let color = mix(target, percent);
+        // A middle tone or saturated custom paper can be almost the tint
+        // itself. Fall back only if contrast drops below the fine-line floor.
+        if guide_contrast(self.paper, color) >= 1.4 { return color; }
+        let lighter = mix([255; 3], percent.max(30));
+        let darker = mix([0; 3], percent.max(30));
+        if guide_contrast(self.paper, lighter) > guide_contrast(self.paper, darker) { lighter } else { darker }
+    }
+
     /// A Look can also be constructed directly. Never step a drawing loop by unchecked data.
     pub fn rule_spacing_pt(&self) -> f32 {
         if good_spacing(&self.spacing) { self.spacing } else { defaults::RULE_SPACING_PT }
@@ -201,6 +276,8 @@ impl Look {
         let lines = match self.lines {
             Lines::Blank => "blank",
             Lines::Ruled => "ruled",
+            Lines::Horizontal => "horizontal",
+            Lines::Vertical => "vertical",
             Lines::Grid => "grid",
             // Build 30 keeps an unknown value verbatim and shows ruled paper. Don't
             // claim "dots": old libraries already use that as an unknown token.
@@ -226,6 +303,8 @@ impl Look {
             "lines" => self.lines = match v {
                 "blank" => Lines::Blank,
                 "ruled" => Lines::Ruled,
+                "horizontal" => Lines::Horizontal,
+                "vertical" => Lines::Vertical,
                 "grid" => Lines::Grid,
                 "dotted" => Lines::Dotted,
                 "keywords" => Lines::Keywords,
@@ -354,6 +433,17 @@ impl PageStyle {
         let value = self.look.known().into_iter().find(|k| k.0 == key).expect("one of the known keys").1;
         self.put(key, Some(&value));
     }
+    /// Only these fields belong to the Background & lines panel. Direction,
+    /// page size and any future keys stay with their own destination.
+    pub(crate) fn copy_paper(&mut self, source: Look) {
+        self.set_paper(source.paper);
+        self.set_lines(source.lines);
+        self.set_spacing(source.spacing);
+        self.set_line_color(source.line_color);
+        self.set_margin(source.margin);
+        self.set_margin_color(source.margin_color);
+    }
+
     pub fn set_paper(&mut self, v: [u8; 3]) {
         self.choose("paper", |l| l.paper = v);
     }
@@ -872,6 +962,53 @@ mod tests {
             s.set_lines(Lines::Ruled);
             assert!(s.encode().starts_with("lines=ruled;") && !s.encode().contains("dots"));
         }
+    }
+
+    #[test]
+    fn paper_axes_distances_and_unknown_keys_round_trip() {
+        for (h, v, lines) in [(false, false, Lines::Blank), (true, false, Lines::Horizontal),
+            (false, true, Lines::Vertical), (true, true, Lines::Grid)] {
+            assert_eq!(Lines::axes(h, v), lines);
+            assert_eq!((lines.horizontal(), lines.vertical()), (h, v));
+            for n in DISTANCES_MM10 {
+                let mut style = PageStyle::decode("dir=rtl;future=keep;breaks=415;rule_offset=12");
+                style.set_lines(lines);
+                style.set_spacing(distance_pt(n));
+                style.set_paper([62, 17, 136]);
+                assert_eq!(PageStyle::decode(&style.encode()), style);
+                assert!(style.encode().starts_with("dir=rtl;future=keep;breaks=415;rule_offset=12;"));
+                assert_eq!(style.for_new_page().look().lines, lines);
+            }
+        }
+        assert_eq!([85, 117, 148].map(distance_pt), [24., 33.12, 42.]);
+        for kind in [Lines::Keywords, Lines::Columns, Lines::Checklist, Lines::Dotted] {
+            assert!(!kind.horizontal() && !kind.vertical());
+        }
+    }
+
+    #[test]
+    fn paper_guide_contrast_and_custom_overrides() {
+        use defaults::*;
+        let black = Look::default();
+        let proposal = guide_contrast([0; 3], [35, 43, 47]); // 22% toward #9FC4D4
+        let actual = guide_contrast([0; 3], black.guide_color(SCREEN_RULE));
+        assert!((1.45..1.47).contains(&proposal) && (1.84..1.85).contains(&actual));
+        for original in [SCREEN_RULE, SCREEN_DOT, SCREEN_CHECK, SCREEN_MARGIN] {
+            let gray = Look { paper: NEW_PAGE_PAPER, ..black };
+            assert_eq!(gray.guide_color(original), original);
+            for r in (0..=255).step_by(17) {
+                for g in (0..=255).step_by(17) {
+                    for b in (0..=255).step_by(17) {
+                        let look = Look { paper: [r, g, b], ..black };
+                        let guide = look.guide_color(original);
+                        assert!(guide_contrast(look.paper, guide) >= 1.4, "{:?} {:?}", look.paper, guide);
+                    }
+                }
+            }
+        }
+        let custom = PageStyle::decode("line=9C1A28;margin_color=FF11BB;paper=FFFFFF");
+        assert_eq!(custom.look().guide_color(SCREEN_RULE), [156, 26, 40]);
+        assert_eq!(custom.look().guide_color(SCREEN_MARGIN), [255, 17, 187]);
     }
 
     #[test]

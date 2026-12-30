@@ -156,7 +156,7 @@ fn dispatch(width: i32, key: bool, full: bool) {
 }
 #[test]
 fn changed_geometry_commands() {
-    dispatch(888, false, false); // First width with a painted Paste command.
+    dispatch(932, false, false); // First width with a painted Paste command.
 }
 #[test]
 fn unchanged_geometry_commands() {
@@ -254,6 +254,7 @@ fn strip_exit(route: &str) {
         } else {
             d.choose(Act::CloseExport);
         }
+        d.choose(Act::Toolbar(crate::demo_ui::Tab::Draw));
         let prior = (d.browser.strip, d.browser.prefer_strip);
         assert_eq!(prior.0, route == "Hidden");
         let before = edit(&mut d);

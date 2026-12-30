@@ -250,13 +250,13 @@ fn persian_names_preserve_direction_half_spaces_and_logical_ellipsis() {
     }
     assert!(!name_is_rtl("Studio ۲ طرح"));
     let a = Sample::new(3, 0, 1);
-    let g = Geometry::layout(Metrics::new(96), 1440, 880, true).unwrap();
+    let g = Geometry::layout(Metrics::new(96), 1680, 880, true).unwrap();
     let lists = a.lists();
     let mut widths = Widths::measure(&lists, |_| Ok(70)).unwrap();
     widths.path = [80, 42];
     let scene = a.panel().notebook(g, &lists, &widths, None, false);
     let arrow = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Separator))).unwrap();
-    assert_eq!(arrow.rect.x, 112 + 28 + 42 + 2);
+    assert_eq!(arrow.rect.x, 224 + 28 + 42 + 2);
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn subpage_and_fold_targets_fit_both_lists_at_every_scale() {
     a.pages.page_list = Some(PageList {
         complete: true, focus: None, offset: 0, total: 5, any_folded: true, new_subpage: Some(id),
         move_descendants: Default::default(),
-        groups: vec![PageGroup { id, descendants: 12, folded: true, can_indent: false, can_outdent: false }],
+        groups: vec![PageGroup { id, max_level: 1, descendants: 12, folded: true, can_indent: false, can_outdent: false }],
     });
     for dpi in [96, 120, 144, 192, 240, 288] {
         let m = Metrics::new(dpi);
@@ -461,4 +461,41 @@ fn manage_fold_and_edit_anchors_never_move_the_active_column_to_a_different_sect
     b.follow(version(4),false);
     assert_eq!(b.first,None);
     assert!(matches!(b.query(),LibraryQuery::PageList {section:100,offset:0,..}));
+}
+
+#[test]
+fn row_hold_cards_and_gaps_stay_in_chrome_at_fractional_and_high_dpi() {
+    use super::painter::{Align, Cache, Rgb, Surface, CHROME, PRESS, RIM, TEXT};
+    struct Paint { g: Geometry, fills: Vec<Rgb>, labels: Vec<String> }
+    impl Paint {
+        fn check(&self, r: Box2) {
+            let c = self.g.canvas;
+            assert!(r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0);
+            assert!(r.x + r.w <= self.g.client().w && r.y + r.h <= self.g.client().h);
+            assert!(r.x >= c.x + c.w || r.y + r.h <= c.y || r.x + r.w <= c.x);
+        }
+    }
+    impl Surface for Paint {
+        fn fill(&mut self, r: Box2, color: Rgb) -> Result<(), ()> { self.check(r); self.fills.push(color); Ok(()) }
+        fn patch(&mut self, r: Box2, _: &[u8]) -> Result<(), ()> { self.check(r); Ok(()) }
+        fn label(&mut self, r: Box2, text: &str, _: Rgb, _: i32, _: i32, _: Align) -> Result<(), ()> {
+            self.check(r); self.labels.push(text.to_string()); Ok(())
+        }
+    }
+    for dpi in [96, 120, 144, 192, 288] {
+        let m = Metrics::new(dpi);
+        let g = Geometry::new(m, m.px(720), m.px(880)).unwrap();
+        let mut scene = Sample::new(4, 0, 3).scene(g, None);
+        let row = Box2 { y: g.panel.y + m.px(68), h: m.px(44), ..g.panel }.inset(m.px(8), 0);
+        let tab = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Tab { .. }))).unwrap().rect;
+        scene.cells.clear();
+        scene.nav(row, "", Nav::RowGap(Some(Placement::End)), None, false);
+        scene.nav(row, "برگه", Nav::Lifted(1, 3), None, false);
+        scene.nav(tab, "Section", Nav::LiftedTab(2, [47, 167, 181]), None, false);
+        scene.nav(tab, "", Nav::DropInto(2), None, false);
+        let mut paint = Paint { g, fills: vec![], labels: vec![] };
+        scene.draw(&mut paint, &mut Cache::default()).unwrap();
+        for color in [CHROME, PRESS, RIM, TEXT] { assert!(paint.fills.contains(&color)); }
+        assert_eq!(paint.labels, ["+3", "برگه", "Section"]);
+    }
 }

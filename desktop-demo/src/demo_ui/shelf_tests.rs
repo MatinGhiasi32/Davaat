@@ -605,20 +605,13 @@ fn overflow_preserves_the_toggle_and_selected_pen_beside_guarded_edits() {
                 assert!(edit.cells.iter().any(|c| c.action == Some(Act::Pen(15))));
                 let toggle = |scene: &Chrome| scene.cells.iter().find(|c| c.action == Some(Act::TogglePanel)).unwrap().rect;
                 assert_eq!(toggle(&plain), toggle(&edit));
-                if width < 584 {
-                    assert!(!edit.cells.iter().any(|c| matches!(c.action, Some(Act::DeleteInk | Act::CutInk))));
-                    continue; // Selection actions live in Tools here.
-                }
+                assert!(!edit.cells.iter().any(|c| matches!(c.action, Some(Act::DeleteInk | Act::CutInk | Act::CopyInk))));
                 let proof = PanelPaint::default();
                 proof.presented_commands(&plain, || 100);
                 proof.presented_commands(&edit, || 500);
-                for action in [Act::CopyInk, Act::CutInk, Act::DeleteInk] {
-                    let (i, c) = edit.cells.iter().enumerate().find(|(_, c)| c.action.as_ref() == Some(&action)).unwrap();
-                    let r = c.rect;
-                    let hit = |t| proof.command_hit(&edit, (r.x + r.w / 2).into(), (r.y + r.h / 2).into(), Some(t), || 750);
-                    assert!(hit(499).is_none() && hit(699).is_none());
-                    assert_eq!(hit(700), Some(i));
-                }
+                let p = edit.cells.iter().find(|c| c.action == Some(Act::Pen(15))).unwrap().rect;
+                let hit = |t| proof.command_hit(&edit, (p.x + 10).into(), 12., Some(t), || 750);
+                assert!(hit(499).is_none() && hit(699).is_none() && hit(700).is_some());
             }
         }
     }

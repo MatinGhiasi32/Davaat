@@ -10,17 +10,19 @@ use crate::shape_tool::Shape;
 use crate::ruler::{Drag, Edge, Ruler};
 use nightink::model::{Rect, Xform};
 use nightink::page_edit::{PageEdit, Room};
-use nightink::demo_bridge::{Frame, FrameTag, VisibleInk};
+use nightink::demo_bridge::{Frame, FrameTag, SelectedInk, VisibleInk};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SelectionAction {
+    MenuColor([u8; 3]),
+    MenuCut(u32),
     Duplicate,
     Remember(u32), Cut(u32), Delete, Recolor([u8; 3]), Transform(Xform) }
 
 // Only geometry and the Windows sequence live here. The Editor owns the originals.
 #[derive(Clone, Copy)]
-struct Clipboard { sequence: u32, bounds: Rect, has_picture: bool }
+struct Clipboard { sequence: u32, bounds: Rect, has_picture: bool, ink: SelectedInk }
 
 // A deliberate move cancels this; layout reflow alone keeps the landing eligible.
 struct PasteFollow {
@@ -41,7 +43,8 @@ enum AfterEdit {
     Room,
     Recolor,
     Remember(Clipboard),
-    Cut(Clipboard),
+    Cut(Clipboard, bool),
+    MenuColor([u8; 3]),
     SelectCopies(Clipboard, Xform),
 }
 
@@ -68,7 +71,12 @@ pub struct Token { pub scope: Scope, pub serial: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket { pub token: Token, pub attempt: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum History { Undo, Redo, CyclePaper, CycleSpacing, SwitchStart(u32), SetPaper(nightink::page::PaperChoice) }
+pub enum History {
+    Undo, Redo, CyclePaper, CycleSpacing, SwitchStart(u32), SetPaper(nightink::page::PaperChoice),
+    Background([u8; 3]),
+    Distance(u16),
+    UseForNewPages,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Edit { Ink(Stroke), History(History), Paste(std::sync::Arc<nightink::image_asset::Picture>) }
@@ -429,7 +437,7 @@ pub(crate) struct Lasso { pub selected: bool, pub rectangle: bool, pub room: boo
 impl Lasso {
     pub(crate) fn in_room(self) -> bool { self.selected && self.room }
     pub(crate) fn select(&mut self) {
-        if self.selected && !self.room { self.rectangle = !self.rectangle; }
+        self.rectangle = false;
         self.room = false;
         self.selected = true;
     }
@@ -442,6 +450,7 @@ pub struct Life<P: Port> {
     seq: u64,
     edit_cut: u64, // new local edits only, not owner adoption or paint generations
     view: DemoView,
+    draft_reset: u64,
     contact: Option<Bound>,
     pub(crate) shape: Option<Shape>,
     shape_preview: Vec<Stroke>,
@@ -454,6 +463,9 @@ pub struct Life<P: Port> {
     eraser_trail: Option<EraserTrail>,
     pub(crate) lasso: Lasso,
     pub(crate) selection: Option<Selection>,
+    pub(crate) selected_ink: SelectedInk,
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) selection_menu: crate::demo_ui::selection_menu::State,
     lasso_lift: Option<Vec<(f32, f32)>>,
     room_pull: bool,
     room_reply: bool,
@@ -509,9 +521,12 @@ impl<P: Port> Life<P> {
     fn new_inner(scope: Option<Scope>, recovery_opening: Option<(u64,u64)>, viewport: Viewport, port: P) -> Self {
         let eraser = Eraser { selected: false, whole: port.whole_eraser() };
         Self {
-            port, scope, recovery_opening, seq: 0, edit_cut: 0, view: DemoView::new(viewport), contact: None, fence: None,
+            port, scope, recovery_opening, seq: 0, edit_cut: 0, draft_reset: 0, view: DemoView::new(viewport), contact: None, fence: None,
             ruler: None, ruler_staged: None, ruler_shown: None,
             shape: None, shape_preview: Vec::new(), shape_lift: None, pixels_per_dip: 1., eraser, eraser_trail: None,
+            selected_ink: SelectedInk::default(),
+            #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+            selection_menu: Default::default(),
             lasso: Lasso::default(), selection: None, lasso_lift: None, room_pull: false, room_reply: false, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
             paste_follow: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
@@ -599,7 +614,9 @@ impl<P: Port> Life<P> {
     /// Bridge transport is accessible to the frame/transport driver, outside WndProc only.
     pub fn transport(&mut self) -> &mut P { &mut self.port }
     pub fn snapshot<R>(&mut self, work: impl FnOnce(&mut P, Option<&Stroke>, &[&Stroke]) -> R) -> R {
-        let draft = live_preview(&self.view, self.shape, self.shape_preview.first());
+        // A selection is a screen overlay, never a stroke in the queued ink layers.
+        let draft = live_preview(&self.view, self.shape, self.shape_preview.first())
+            .filter(|_| self.view.lasso_trail().is_none());
         // Compound shapes have no concurrent ink reservation. Borrow all parts
         // of the same draft, never the path actually traced by the hand.
         if self.compound_drag() && draft.is_some() {
@@ -637,6 +654,16 @@ impl<P: Port> Life<P> {
         trail.preview = Some((frame.tag, len, ink.clone()));
         Some(ink)
     }
+    /// Only freehand pen drafts grow by appending to an immutable prefix. Shapes,
+    /// selection paths and completed lifts must use the ordinary complete raster.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn live_pen(&self) -> Option<(Token, u64)> {
+        let bound = self.contact?;
+        let Binding::Canvas { token: Some(token), .. } = bound.binding else { return None };
+        (matches!(bound.start.device, Device::Pen { .. }) && self.shape.is_none()
+            && self.view.draft()?.error.is_none()).then_some((token, self.draft_reset))
+    }
+
     pub fn preview(&self) -> Option<&Stroke> {
         live_preview(&self.view, self.shape, self.shape_preview.first())
     }
@@ -714,7 +741,7 @@ impl<P: Port> Life<P> {
                     return Some((by.rect(selected.bounds).grow(12.0 * pt_per_dip), true));
                 }
             }
-            if self.lasso.rectangle { return Some((Rect::new(ends[0], ends[1]), true)); }
+            return None; // A fresh loop or rectangle has no resize handle.
         }
         Some((self.selection.as_ref()?.outline(pt_per_dip), false))
     }
@@ -722,7 +749,12 @@ impl<P: Port> Life<P> {
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     pub(crate) fn paint_selection(&self, bitmap: &mut crate::demo_bitmap::Renderer,
         query: crate::demo_adapter::Visible, outline: Option<(Rect, bool)>, px: f64) {
-        let Some((r, moving)) = outline else { return };
+        let Some((r, moving)) = outline else {
+            if let Some(trail) = self.view.lasso_trail().filter(|_| !self.room_pull) {
+                bitmap.lasso_line(query.viewport, &trail.samples, self.lasso.rectangle, px);
+            }
+            return;
+        };
         if !moving {
             if let (Some(s), Some(frame)) = (&self.selection, self.port.visible_frame(query)) {
                 bitmap.settled_selection(query.viewport, r, px, &s.ids, frame);
@@ -1429,6 +1461,11 @@ impl<P: Port> Life<P> {
                     Some(edge) => self.ruler.as_ref().unwrap().project(point, edge),
                     None => point,
                 };
+                // At the existing limit DemoView can reclaim optional history slots.
+                // The next preview then needs a new prefix, even at the same length.
+                if self.view.draft().is_some_and(|d| d.stroke.samples.len() == MAX_DRAFT_SAMPLES) {
+                    self.draft_reset = self.turn;
+                }
                 match self.view.update_with_history(point, p.buttons, f64::from(age), earlier.as_deref().unwrap_or_default()) {
                     Ok(progress) => {
                         if progress == Progress::Lasso { edge = None; }
@@ -2081,8 +2118,8 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             let follow = self.paste_follow.take();
             self.room_reply = matches!(effect, AfterEdit::Room);
             // No clipboard or selection change on a refused save.
-            if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal, selection, .. }) = result {
-                self.clipboard_succeeded |= matches!(effect, AfterEdit::Remember(_) | AfterEdit::Cut(_) | AfterEdit::SelectCopies(..));
+            if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal, selection, selected_ink, .. }) = result {
+                self.clipboard_succeeded |= matches!(effect, AfterEdit::Remember(_) | AfterEdit::Cut(..) | AfterEdit::SelectCopies(..));
                 // Paste and Duplicate share the checked landing, not the clipboard effect.
                 if let (Some(mut follow), Some(landing)) = (follow, reveal) {
                     if self.scope != Some(follow.scope) { return; }
@@ -2100,16 +2137,25 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                         self.shape = None;
                         self.eraser.selected = false;
                         self.lasso.room = false;
+                        self.selected_ink = selected_ink;
                         self.selection = Some(selected);
+                        self.reset_selection_menu();
                     },
                     AfterEdit::Remember(clip) => self.clipboard = Some(clip),
-                    AfterEdit::Cut(clip) => {
+                    AfterEdit::Cut(clip, close) => {
+                        if close { self.selection = None; }
                         self.clipboard = Some(clip);
                         self.notice = Notice::Cut;
                     }
                     AfterEdit::SelectCopies(clip, by) => {
                         self.clipboard = Some(clip);
+                        self.selected_ink = clip.ink;
                         self.selection = Some(Selection { ids, bounds: by.rect(clip.bounds), has_picture: clip.has_picture });
+                        self.reset_selection_menu();
+                    }
+                    AfterEdit::MenuColor(color) => {
+                        self.selected_ink = SelectedInk::Solid(color);
+                        self.reset_selection_menu();
                     }
                     AfterEdit::Recolor => {
                         self.lasso.selected = false;
@@ -2146,7 +2192,14 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             match self.port.lasso(g, polygon) {
                 Ok(selection) => {
                     if selection.is_some() { self.lasso.room = false; }
+                    if let (Some(s), Some(frame)) = (&selection, self.port.scroll_frame()) {
+                        // Lasso selects only from this exact frame; do not clone samples.
+                        let ids: std::collections::HashSet<_> = s.ids.iter().copied().collect();
+                        self.selected_ink = SelectedInk::from_colors(frame.ink.iter()
+                            .filter(|item| ids.contains(&item.id())).map(|item| item.stroke().color));
+                    }
                     self.selection = selection;
+                    self.reset_selection_menu();
                     self.invalidate();
                 }
                 Err(_) => self.notice = Notice::Busy,
@@ -2158,10 +2211,15 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         self.submit_page_edit(PageEdit::SelectAll, AfterEdit::Select);
     }
 
+    fn reset_selection_menu(&mut self) {
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        { self.selection_menu = Default::default(); }
+    }
+
     pub(crate) fn selection_action(&mut self, action: SelectionAction) {
         let Some(selected) = &self.selection else { return };
         let ids = selected.ids.clone();
-        let clip = |sequence| Clipboard { sequence, bounds: selected.bounds, has_picture: selected.has_picture };
+        let clip = |sequence| Clipboard { sequence, bounds: selected.bounds, has_picture: selected.has_picture, ink: self.selected_ink };
         let (edit, effect) = match action {
             SelectionAction::Duplicate => {
                 // Leave the originals in place and the new group ready to drag.
@@ -2172,7 +2230,9 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                 (PageEdit::Duplicate { ids, dx, dy }, AfterEdit::Select)
             }
             SelectionAction::Remember(seq) => (PageEdit::Remember { ids }, AfterEdit::Remember(clip(seq))),
-            SelectionAction::Cut(seq) => (PageEdit::Cut { ids }, AfterEdit::Cut(clip(seq))),
+            SelectionAction::Cut(seq) | SelectionAction::MenuCut(seq) =>
+                (PageEdit::Cut { ids }, AfterEdit::Cut(clip(seq), matches!(action, SelectionAction::MenuCut(_)))),
+            SelectionAction::MenuColor(color) => (PageEdit::Recolor { ids, color }, AfterEdit::MenuColor(color)),
             SelectionAction::Delete => (PageEdit::Delete { ids }, AfterEdit::Clear),
             SelectionAction::Recolor(color) => (PageEdit::Recolor { ids, color }, AfterEdit::Recolor),
             SelectionAction::Transform(by) => (PageEdit::Transform { ids, by }, AfterEdit::Clear),

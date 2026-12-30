@@ -315,12 +315,14 @@ fn menu_hit_uses_the_painted_width_and_dpi_not_zoom_and_shows_the_new_side() {
     let tag = get_frame(&mut life);
     browser.panel_page = 0;
     let tools = scene(&browser, &mut life);
-    assert!(tools.cells.iter().any(|c| c.rect.y >= g.canvas.y && c.action == Some(Act::Paper)));
+    assert!(!tools.cells.iter().any(|c| c.rect.y >= g.canvas.y && c.action == Some(Act::Paper)));
+    assert!(browser.route_at(g, Act::Toolbar(crate::demo_ui::Tab::Page), false, None).is_none());
+    assert!(scene(&browser, &mut life).cells.iter().any(|c| c.rect.y == 0 && c.action == Some(Act::Paper)));
     assert!(browser.route_at(g, Act::Paper, false, None).is_none());
     let chooser = scene(&browser, &mut life);
     let c = chooser.cells.iter().find(|c| c.text == "Starts right").unwrap();
     assert!(chooser.cells.iter().any(|c| c.text == "Starts left" && c.selected));
-    assert!(chooser.cells.iter().any(|c| c.text == "Normal" && c.selected));
+    assert!(chooser.cells.iter().any(|c| c.text == "11.7 mm" && !c.disabled(false)));
     let (x, y) = (f64::from(c.rect.x + c.rect.w / 2), f64::from(c.rect.y + c.rect.h / 2));
     let index = chooser.hit(x, y).unwrap();
     assert!(chooser.cells[index].action == Some(Act::History(History::SwitchStart(144))));
@@ -547,15 +549,20 @@ fn paper_column_keeps_writing_and_one_undo_per_choice() {
         let look = life.transport().paper();
         b.scene(g, Default::default(), Some(&version.palette), look, life.eraser, life.lasso, None, 0, None)
     };
+    let menu = scene(&mut life, &b);
+    if let Some(lines) = menu.cells.iter().find(|c| c.text == "Lines").and_then(|c| c.action.clone()) {
+        b.route_at(g, lines, false, None);
+    }
     draw(&mut life);
     genuine_lift(&mut life, 10);
     settle(&mut life);
     let ink = draw(&mut life);
     assert_eq!(ink.len(), 1);
     for (i, (label, lines, spacing)) in [
-        ("Dots", Lines::Dotted, 33.12), ("Wide", Lines::Dotted, 42.),
+        ("Dots", Lines::Dotted, 33.12), ("+", Lines::Dotted, 13. * 72. / 25.4),
+        ("+", Lines::Dotted, 42.),
         ("Columns", Lines::Columns, 42.), ("Undo", Lines::Dotted, 42.),
-        ("Undo", Lines::Dotted, 33.12), ("Undo", Lines::Ruled, 33.12),
+        ("Undo", Lines::Dotted, 13. * 72. / 25.4), ("Undo", Lines::Dotted, 33.12), ("Undo", Lines::Ruled, 33.12),
     ].into_iter().enumerate() {
         let menu = scene(&mut life, &b);
         let cell = menu.cells.iter().find(|c| c.text == label).unwrap();
@@ -570,7 +577,10 @@ fn paper_column_keeps_writing_and_one_undo_per_choice() {
         assert_eq!((paper.lines, paper.spacing), (lines, spacing));
         assert_eq!(life.transport().library_version().unwrap().revision, version.revision);
         assert!(b.dismissal() == Some(Act::ClosePaper));
-        if label != "Undo" { assert!(scene(&mut life, &b).cells.iter().any(|c| c.text == label && c.selected)); }
+        if label == "+" {
+            let mm = if spacing == 42. { "14.8 mm" } else { "13 mm" };
+            assert!(scene(&mut life, &b).cells.iter().any(|c| c.text == mm));
+        } else if label != "Undo" { assert!(scene(&mut life, &b).cells.iter().any(|c| c.text == label && c.selected)); }
     }
     assert!(b.escape(&mut life));
     assert!(b.dismissal().is_none());
@@ -580,5 +590,62 @@ fn paper_column_keeps_writing_and_one_undo_per_choice() {
     b.route(Act::Paper, false, None);
     b.route(Act::OpenExport, false, None);
     assert!(b.dismissal() == Some(Act::CloseExport));
+    quit(life, owner);
+}
+
+#[test]
+fn paper_background_axes_and_default_use_real_history_and_preserve_every_ink_byte() {
+    use nightink::model::Lines::*;
+    use nightink::page::PaperChoice;
+    use History::*;
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let first = frame(&mut life).0;
+    paint(&mut life, first, false);
+    genuine_lift(&mut life, 10);
+    settle(&mut life);
+    let (mut tag, ink, _) = frame(&mut life);
+    let initial = life.transport().paper();
+    let changed = [24, 112, 98];
+    let same_ink = ink[0].color;
+    let set = |lines| SetPaper(PaperChoice { lines, spacing: None });
+    for (i, (cmd, color, lines, spacing, used)) in [
+        (Background(same_ink), same_ink, Ruled, 33.12, false),
+        (Undo, initial.paper, Ruled, 33.12, false),
+        (Background(changed), changed, Ruled, 33.12, false),
+        (set(Blank), changed, Blank, 33.12, false),
+        (set(Vertical), changed, Vertical, 33.12, false),
+        (set(Grid), changed, Grid, 33.12, false),
+        (Undo, changed, Vertical, 33.12, false),
+        (Redo, changed, Grid, 33.12, false),
+        (set(Horizontal), changed, Horizontal, 33.12, false),
+        (Distance(148), changed, Horizontal, 42., false),
+        (Undo, changed, Horizontal, 33.12, false),
+        (Redo, changed, Horizontal, 42., false),
+        (UseForNewPages, changed, Horizontal, 42., true),
+        (Undo, changed, Horizontal, 42., false),
+        (Redo, changed, Horizontal, 42., true),
+    ].into_iter().enumerate() {
+        paint(&mut life, tag, false);
+        assert!(life.history(cmd));
+        life.drive();
+        settle_at(&mut life, 3000 + 1000 * i as i64);
+        let (fresh, strokes, _) = frame(&mut life);
+        tag = fresh;
+        assert_eq!(ink, strokes);
+        let look = life.transport().paper();
+        assert_eq!((look.paper, look.lines, look.spacing), (color, lines, spacing));
+        let view = query(&life);
+        let hints = life.transport().visible_frame(view).unwrap().paper_hints;
+        assert_eq!(hints.used_for_new_pages, used);
+        if i == 0 { assert!(hints.faint_ink); }
+    }
+    quit(life, owner);
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(frame(&mut life).1, ink);
+    let look = life.transport().paper();
+    assert_eq!((look.paper, look.lines, look.spacing), (changed, Horizontal, 42.));
+    let view = query(&life);
+    assert!(life.transport().visible_frame(view).unwrap().paper_hints.used_for_new_pages);
     quit(life, owner);
 }

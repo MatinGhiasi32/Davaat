@@ -2607,9 +2607,47 @@ fn whole_eraser_crosses_a_picture_and_undo_restores_pen_and_highlighter_together
 }
 
 #[test]
+fn lasso_preview_is_only_a_screen_overlay_for_both_modes() {
+    use crate::demo_ui::Act;
+    for (mode, rectangle) in [(Act::Lasso, false), (Act::SelectRectangle, true)] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let (tag, _, _) = frame(&mut life);
+        paint(&mut life, tag, false);
+        mode.select_tool(&mut life);
+        for (tick, kind, x, y) in [(10, Kind::Down, 12., 12.5), (11, Kind::Move, 72., 52.5)] {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind, tick, x);
+            p.point.as_mut().unwrap().y = y;
+            life.packet(p);
+            life.pump_after(After::default());
+        }
+        assert!(life.editing_overlay() && life.has_local_overlay());
+        life.snapshot(|_, ink, rest| assert!(ink.is_none() && rest.is_empty()));
+        let mut r = Renderer::default();
+        r.render(96, 96, life.viewport(), &[], None).unwrap();
+        let before = r.front().unwrap().bytes().to_vec();
+        life.paint_selection(&mut r, query(&life), life.selection_box(1.), 1.);
+        let after = r.front().unwrap().bytes();
+        let changed = |x: usize, y: usize| {
+            let i = (96 * y + x) * 4;
+            before[i..i+3] != after[i..i+3]
+        };
+        assert_eq!(changed(24, 12), rectangle); // top edge, dash
+        assert!(!changed(29, 12)); // gap
+        assert_eq!(changed(22, 19), !rectangle); // diagonal, second dash
+        life.pump_before(Before::default());
+        life.packet(mouse(Kind::Up, 12, 72.));
+        life.pump_after(After::default());
+        life.finish_lasso(1.);
+        assert!(frame(&mut life).1.is_empty());
+        quit(life, owner);
+    }
+}
+
+#[test]
 fn rectangle_drag_in_every_direction_and_cut_paste_on_the_same_page() {
     use crate::demo_lifecycle::{Notice, SelectionAction};
-    use nightink::model::Rect;
     fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
         settle(life);
         life.finish_lasso(1.);
@@ -2622,8 +2660,7 @@ fn rectangle_drag_in_every_direction_and_cut_paste_on_the_same_page() {
     display(&mut life);
     genuine_lift(&mut life, 10);
     let ink = display(&mut life);
-    life.lasso.select();
-    life.lasso.select();
+    crate::demo_ui::Act::SelectRectangle.select_tool(&mut life);
     let mut tick = 20;
     for (x, y) in [(2., 12.), (42., 12.), (42., 29.), (2., 29.)] {
         life.selection = None;
@@ -2636,7 +2673,8 @@ fn rectangle_drag_in_every_direction_and_cut_paste_on_the_same_page() {
             life.pump_after(After::default());
             life.finish_lasso(1.);
             if kind == Kind::Move {
-                assert_eq!(life.selection_box(1.), Some((Rect::new((2., 12.), (42., 29.)), true)));
+                assert!(life.selection_box(1.).is_none()); // No resize handle before lift.
+                life.snapshot(|_, ink, rest| assert!(ink.is_none() && rest.is_empty()));
             }
             tick += 1;
         }
@@ -2730,8 +2768,7 @@ fn lasso_side_and_panel_copy_move_resize_recolor_delete_and_undo() {
     assert_eq!(colored[1], moved[1]);
     assert!(!life.lasso.selected && life.selection.is_none());
     // A held side button uses the last kind even after switching back to a pen.
-    life.lasso.select();
-    life.lasso.select();
+    crate::demo_ui::Act::SelectRectangle.select_tool(&mut life);
     life.lasso.selected = false;
     gesture(&mut life, 80, &[circle[0], circle[2]], true, false);
     display(&mut life);
@@ -2938,7 +2975,7 @@ fn quick_lifts_keep_both_panels_static_and_undo_one_save_at_a_time() {
             let paper = life.transport().paper();
             let lost = life.lost_strokes();
             let v = life.transport().library_version().unwrap();
-            Panel { receipt_row: None, eraser, lasso, shape: None, first_pen: 0, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
+            Panel { toolbar: crate::demo_ui::Tab::Draw, receipt_row: None, eraser, lasso, shape: None, first_pen: 0, ink_selected, lost, paper, palette: Some(&v.palette), position: v.position.as_ref(),
                 snapshot: list.snapshot(), title: String::new(), pdf_mode: Default::default(), status: "",
                 unavailable: None, form: None, trash: false, create: v.position.as_ref().map(|p| (nightink::library::LibraryKind::Page, Some(p.section.0))), prior_items: false,
                 moving: None, moving_here: false, selected: None }.scene(g, 0)
@@ -3579,7 +3616,7 @@ fn quick_draft_must_not_replace_newly_saved_ink_with_a_stale_base() {
 }
 
 #[test]
-fn saved_base_is_prefetched_under_the_next_pen_without_packet_rate_rasters() {
+fn saved_base_is_prefetched_then_every_pen_batch_extends_the_preview() {
     for period in [1u32, 15] {
         let tmp = Temp::new();
         let (mut life, owner, _) = open(&tmp.path());
@@ -3599,16 +3636,24 @@ fn saved_base_is_prefetched_under_the_next_pen_without_packet_rate_rasters() {
             life.pump_before(Before::default());
             quick_packet(&mut life, Kind::Move, ms + 4, 30. + f64::from(ms) / 10.);
             life.pump_after(After::default());
-            if crate::bridge_port::pen_frame_due(&mut life, Some((96, 96)), ms - last >= 34) {
+            let due = ms - last >= 34 || bitmap.new_pen_samples(&life);
+            if crate::bridge_port::pen_frame_due(&mut life, Some((96, 96)), due) {
+                let token = life.live_pen().unwrap();
                 life.snapshot(|port, draft, rest| {
                     assert!(draft.is_some());
                     let frame = port.try_snapshot(q, |actual, base| {
                         assert_eq!(actual, q);
                         assert_eq!(base.len(), 1);
-                        bitmap.render_with_preview(96, 96, q.viewport, base, draft, rest, &Default::default()).unwrap();
+                        let tail = bitmap.render_pen(q, Some(token), false, base, draft, rest, &Default::default()).unwrap();
+                        assert_eq!(tail.is_some(), !shown.is_empty()); // just one full rebase
+                        let mut reference = Renderer::default();
+                        reference.paper = bitmap.paper;
+                        reference.render_with_preview(96, 96, q.viewport, base, draft, rest, &Default::default()).unwrap();
+                        assert!(bitmap.front().unwrap().bytes() == reference.front().unwrap().bytes(), "{period} ms packets at {ms}");
                     });
                     assert!(matches!(frame, Snapshot::Ready(())));
                 });
+                assert!(!bitmap.new_pen_samples(&life)); // a save poll is not another pen batch
                 shown.push(ms);
                 last = ms;
             }
@@ -3618,7 +3663,7 @@ fn saved_base_is_prefetched_under_the_next_pen_without_packet_rate_rasters() {
                 await_result(|| { life.drive(); life.transport().visible_frame(q).map(|_| ()) });
             }
         }
-        assert_eq!(shown, [if period == 1 { 34 } else { 45 }]);
+        assert_eq!(shown, (2 * period..=60).step_by(period as usize).collect::<Vec<_>>());
         assert!(!life.is_current()); // drawing a draft never mints a receipt
         life.begin_dispatch(false, false);
         quick_packet(&mut life, Kind::Up, 65, 36.);
@@ -3690,4 +3735,265 @@ fn three_lists_through_the_port_keep_tab_memory_but_not_stale_replies_or_proofs(
         assert!(lists.follow(life.transport().library_version().unwrap()));
     }
     quit(life, owner);
+}
+
+#[cfg(test)]
+mod selection_menu {
+    use super::*;
+    use crate::demo_lifecycle::{PenDownVeto, PenMessage, PenRead, Surface};
+    use crate::demo_ui::{Act, Chrome, Geometry, Metrics, Role, Swatch, browser::Browser, paint::{Damage, PanelPaint}};
+    use crate::demo_ui::selection_menu::{Command, Picker};
+    use crate::guide_paint::PaintRect;
+    use crate::view_navigation::{Limits, Navigation, Point, Touch, TouchPhase};
+    use nightink::demo_bridge::SelectedInk;
+    use nightink::model::{Pen, PenKind};
+
+    fn show(life: &mut Life<BridgePort>) -> (PaintTag, Vec<Stroke>) {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame_for(life, 640, 532);
+        paint(life, tag, false);
+        (tag, ink)
+    }
+
+    fn menu(life: &mut Life<BridgePort>) -> (Browser, Chrome) {
+        let mut b = Browser::default();
+        let v = life.transport().library_version().unwrap().clone();
+        b.follow(v.clone(), true);
+        let g = Geometry::layout(Metrics::new(96), 640, 600, true).unwrap();
+        let selection = life.selection.as_ref().map(|s| s.ids.as_slice());
+        let mut scene = b.scene(g, Default::default(), Some(&v.palette), Default::default(), life.eraser, life.lasso, selection, 0, None);
+        scene.selection_menu(life, &v.palette, life.selection_box(1.));
+        (b, scene)
+    }
+
+    fn action(life: &mut Life<BridgePort>, label: &str, seq: u32) {
+        let (_, scene) = menu(life);
+        let a = scene.cells.iter().find(|c| c.menu_cell() && c.text == label)
+            .unwrap_or_else(|| panic!("missing menu action: {label}")).action.clone().unwrap();
+        match a {
+            Act::SelectionMenu(command) => command.apply(life, || seq),
+            _ => a.edit_ink(life, || seq),
+        }
+    }
+
+    fn picture() -> nightink::image_asset::Picture {
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40; dib[4] = 4; dib[8] = 4; dib[12] = 1; dib[14] = 32;
+        for _ in 0..16 { dib.extend([1, 2, 3, 0]); }
+        nightink::image_asset::parse_dib(&dib).unwrap()
+    }
+
+    #[test]
+    fn select_all_custom_fine_changes_only_rgb_on_handwriting_shape_and_marker_in_one_undo() {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        show(&mut life);
+        assert!(life.paste(picture()));
+        show(&mut life);
+        life.select_all();
+        show(&mut life);
+        let (_, only) = menu(&mut life);
+        assert_eq!(life.selected_ink, SelectedInk::Pictures);
+        assert_eq!(only.cells.iter().filter(|c| c.menu_cell() && c.action.is_some()).count(), 4);
+        let image = life.transport().images(false)[0].clone();
+        life.cancel_without_ack();
+        show(&mut life);
+        for (i, kind) in [PenKind::Pen, PenKind::Highlighter, PenKind::Pen].into_iter().enumerate() {
+            assert!(life.set_pen(Pen { kind, width_mm: [0.35, 5., 1.25][i], color: [15 + i as u8, 41, 98] }));
+            if i == 2 { life.select_shape(crate::shape_tool::Shape::Arrow); }
+            genuine_lift(&mut life, 10 + i as u32 * 10);
+            life.finish_shape();
+            show(&mut life);
+        }
+        life.select_all();
+        let (_, original) = show(&mut life);
+        assert_eq!(original.len(), 3);
+        assert!(original[1].highlighter && !original[0].highlighter);
+        assert_eq!(life.selected_ink, SelectedInk::Mixed);
+        action(&mut life, "Custom", 0);
+        action(&mut life, "Fine colour", 0);
+        action(&mut life, "-16", 0);
+        action(&mut life, "-1", 0);
+        let (_, fine) = menu(&mut life);
+        let color = fine.cells.iter().find_map(|c| match c.action {
+            Some(Act::SelectionMenu(Command::Apply(rgb))) => Some(rgb), _ => None,
+        }).unwrap();
+        assert_eq!(color, [238, 255, 255]);
+        assert_eq!(show(&mut life).1, original);
+        action(&mut life, "Done", 0);
+        let (_, ink) = show(&mut life);
+        let mut expected = original.clone();
+        for stroke in &mut expected { stroke.color = color; }
+        assert_eq!(ink, expected);
+        let unchanged = &life.transport().images(false)[0];
+        assert_eq!((unchanged.id, unchanged.rect, &unchanged.picture), (image.id, image.rect, &image.picture));
+        assert!(menu(&mut life).1.menu_rect().is_some());
+        assert_eq!(life.selected_ink, SelectedInk::Solid(color));
+        assert!(life.history(History::Undo));
+        assert_eq!(show(&mut life).1, original);
+        assert!(menu(&mut life).1.menu_rect().is_none());
+        quit(life, owner);
+    }
+
+    #[test]
+    fn menu_copy_duplicate_delete_cut_then_paste_and_undo() {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        show(&mut life);
+        genuine_lift(&mut life, 10);
+        let original = show(&mut life).1;
+        life.select_all();
+        show(&mut life);
+        let ids = life.selection.as_ref().unwrap().ids.clone();
+        action(&mut life, "Copy", 14);
+        assert_eq!(show(&mut life).1, original);
+        assert!(life.paste_internal(14) && menu(&mut life).1.menu_rect().is_some());
+        action(&mut life, "Duplicate", 0);
+        assert_eq!(show(&mut life).1.len(), 2);
+        assert_ne!(ids, life.selection.as_ref().unwrap().ids);
+        assert!(life.paste_internal(14));
+        action(&mut life, "Delete", 0);
+        assert_eq!(show(&mut life).1, original);
+        assert!(menu(&mut life).1.menu_rect().is_none());
+        assert!(life.history(History::Undo));
+        let both = show(&mut life).1;
+        assert_eq!(both.len(), 2);
+        life.select_all();
+        show(&mut life);
+        action(&mut life, "Cut", 16);
+        assert_eq!(show(&mut life).1, both);
+        assert!(life.paste_internal(16) && menu(&mut life).1.menu_rect().is_none());
+        life.paste_selection();
+        let moved = show(&mut life).1;
+        assert_eq!(moved.len(), 2);
+        assert_ne!(moved, both);
+        assert!(menu(&mut life).1.menu_rect().is_some());
+        assert!(life.history(History::Undo));
+        assert_eq!(show(&mut life).1, both);
+        quit(life, owner);
+    }
+
+    #[test]
+    fn lasso_menu_hides_when_dragging_resizing_or_scrolled_away_then_reanchors() {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        show(&mut life);
+        genuine_lift(&mut life, 10);
+        show(&mut life);
+        life.select_lasso();
+        for (i, (kind, x, y)) in [(Kind::Down, 3., 10.), (Kind::Move, 48., 10.), (Kind::Move, 48., 39.),
+            (Kind::Move, 3., 39.), (Kind::Up, 3., 39.)].into_iter().enumerate() {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind, 20 + i as u32, x);
+            p.point.as_mut().unwrap().y = y;
+            life.packet(p);
+            life.pump_after(After::default());
+            life.finish_lasso(1.);
+        }
+        let (_, original) = show(&mut life);
+        assert_eq!(life.selected_ink, SelectedInk::Solid(original[0].color));
+        let at = menu(&mut life).1.menu_rect().unwrap();
+        assert!(life.set_viewport(Viewport::new(1., 700.).unwrap()));
+        show(&mut life);
+        assert!(menu(&mut life).1.menu_rect().is_none());
+        assert!(life.set_viewport(Viewport::new(2., 0.).unwrap()));
+        show(&mut life);
+        assert_ne!(menu(&mut life).1.menu_rect().unwrap(), at);
+        for (tick, handle) in [(50, false), (70, true)] {
+            let (r, _) = life.selection_box(1.).unwrap();
+            let (x, y) = if handle { life.viewport().to_view(r.x1, r.y1).unwrap() } else { (40., 44.) };
+            for (kind, time, dx) in [(Kind::Down, tick, 0.), (Kind::Move, tick + 1, 30.)] {
+                life.pump_before(Before::default());
+                let mut p = mouse(kind, time, x + dx);
+                p.point.as_mut().unwrap().y = y;
+                life.packet(p);
+                life.pump_after(After::default());
+                assert!(life.selection_box(1.).unwrap().1);
+                assert!(menu(&mut life).1.menu_rect().is_none());
+            }
+            life.pump_before(Before::default());
+            life.pump_after(After { lost: true, ..After::default() });
+            show(&mut life);
+            assert!(menu(&mut life).1.menu_rect().is_some());
+        }
+        quit(life, owner);
+    }
+
+    #[test]
+    fn pen_touch_and_mouse_preset_taps_only_recolor_never_draw() {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        show(&mut life);
+        genuine_lift(&mut life, 10);
+        show(&mut life);
+        life.select_all();
+        for (i, input) in ["pen", "touch", "mouse"].into_iter().enumerate() {
+            let (tag, mut expected) = show(&mut life);
+            let (b, scene) = menu(&mut life);
+            let proof = PanelPaint::default();
+            let damage = Damage::new(PaintRect { left: 0, top: 0, right: 640, bottom: 600 }, scene.geometry, true);
+            assert_eq!(proof.painted(damage, Some(tag)), Some(tag));
+            let now = 1000 + i as u32 * 1000;
+            proof.presented_commands(&scene, || u64::from(now - 300));
+            let c = scene.cells.iter().filter(|c| c.role == Role::SelectionButton && c.swatch.is_some()).nth(i+1).unwrap();
+            let Some(Swatch::Tile(rgb)) = c.swatch else { unreachable!() };
+            let (x, y) = (f64::from(c.rect.x+22), f64::from(c.rect.y+22));
+            let mut nav = Navigation::default();
+            let mut accepted = None;
+            for (kind, time) in [(Kind::Down, now), (Kind::Up, now+1)] {
+                life.pump_before(Before::default());
+                assert!(proof.menu_input(x, y, false, time));
+                let index = proof.command_hit(&scene, x, y, (kind == Kind::Down).then_some(time), || u64::from(time)).unwrap();
+                let hit = b.control_hit(&scene, index, tag).unwrap();
+                let surface = Surface::Controls(Some(hit));
+                let mut p = mouse(kind, time, x);
+                p.point.as_mut().unwrap().y = y;
+                match input {
+                    "touch" => {
+                        let phase = if kind == Kind::Down { TouchPhase::Down } else { TouchPhase::Up };
+                        let event = Touch { id: 3, point: Point { x, y }, phase, time, finger: true };
+                        if let Some(tap) = nav.touch(event, life.viewport(), Limits::new(640, 532, 1.), false, Some(hit), false) {
+                            life.stage_touch_control(tap);
+                        }
+                    }
+                    "mouse" => life.packet_on(p, surface),
+                    _ => {
+                        p.device = Device::Pen { id: 7, native_device: 9 };
+                        p.captured_mouse = false;
+                        p.frame = time;
+                        p.counter = time.into();
+                        if kind == Kind::Up { p.point = None; }
+                        life.pen_retrieved_surface(PenMessage { id: 7, kind, queued_ms: time }, PenRead::Decoded(p),
+                            PenDownVeto::default(), surface);
+                    }
+                }
+                if kind == Kind::Up { accepted = life.finish_control(proof.get()); }
+                life.pump_after(After::default());
+                assert!(life.preview().is_none() && !life.editing_overlay() && life.pending().is_none());
+            }
+            let action = b.stage_command(&scene, accepted.unwrap(), &mut life).unwrap();
+            let Act::SelectionMenu(cmd) = action else { panic!("wrong target") };
+            cmd.apply(&mut life, || unreachable!());
+            expected[0].color = rgb;
+            assert_eq!(show(&mut life).1, expected, "{input}");
+            let updated = menu(&mut life).1;
+            assert!(updated.cells.iter().any(|c| c.menu_cell() && c.selected && c.swatch == Some(Swatch::Tile(rgb))));
+        }
+        action(&mut life, "Custom", 0);
+        let (_, custom) = menu(&mut life);
+        assert!(custom.cells.iter().any(|c| matches!(c.action, Some(Act::SelectionMenu(Command::Show(Picker::Fine(_)))))));
+        action(&mut life, "Back", 0);
+        assert!(menu(&mut life).1.cells.iter().any(|c| c.menu_cell() && c.text == "Copy"));
+        action(&mut life, "Custom", 0);
+        let color = [0xBD, 0xC1, 0xC8]; // not a default preset
+        let (_, grid) = menu(&mut life);
+        let command = grid.cells.iter().find_map(|cell| match cell.action {
+            Some(Act::SelectionMenu(cmd @ Command::Apply(c))) if c == color => Some(cmd), _ => None,
+        }).unwrap();
+        command.apply(&mut life, || unreachable!());
+        assert_eq!(show(&mut life).1[0].color, color);
+        assert!(menu(&mut life).1.cells.iter().any(|c| c.menu_cell() && c.text == "Copy"));
+        quit(life, owner);
+    }
 }

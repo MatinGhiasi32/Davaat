@@ -15,12 +15,16 @@ use std::thread;
 
 mod paper;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod live;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
 pub(crate) mod page_png;
 mod room;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod cuts;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod ruler;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod lasso;
 use crate::ruler::Ruler;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 pub(crate) mod study;
@@ -57,6 +61,7 @@ struct Layout {
     stride: usize,
     bytes: usize,
     sparse_dots: bool, // Part of the scroll and picture-cache keys.
+    live_marker: usize, // Nonzero only when seeding an active highlighter mask.
     mark_ink: bool, // Only for a settled screen selection. X=255 protects all ink, even markers.
 }
 
@@ -70,7 +75,7 @@ impl Layout {
         if w > MAX_DIMENSION || h > MAX_DIMENSION || bytes > MAX_FRAME_BYTES {
             return Err(Error::SizeLimit);
         }
-        Ok(Self { w, h, stride, bytes, sparse_dots: false, mark_ink: false })
+        Ok(Self { w, h, stride, bytes, sparse_dots: false, live_marker: 0, mark_ink: false })
     }
 }
 
@@ -287,8 +292,8 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
         let check = (self.paper.lines == Lines::Checklist && step >= 4.)
             .then(|| paper::Check::new(self.paper, view, w));
         let paper = bgrx(self.paper.paper);
-        let rule = bgrx(SCREEN_RULE);
-        let margin_color = bgrx(SCREEN_MARGIN);
+        let rule = bgrx(self.paper.guide_color(SCREEN_RULE));
+        let margin_color = bgrx(self.paper.guide_color(SCREEN_MARGIN));
         let on_rule = |scroll: f64, pixel: usize| {
             if SCREEN {
                 let pt = scroll + (pixel as f64 + 0.5) / scale;
@@ -304,14 +309,14 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
                 (center - line).abs() <= half_line
             }
         };
-        let columns: Vec<usize> = if self.paper.lines == Lines::Grid {
+        let columns: Vec<usize> = if self.paper.lines.vertical() {
             (0..w as usize).filter(|&x| on_rule(view.scroll_x_pt(), x)).collect()
         } else { Vec::new() };
         let origin = RowOrigin::new(view);
         let offset = self.paper.rule_offset_pt();
         for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + y;
-            let ruled = self.paper.lines != Lines::Blank && if SCREEN {
+            let ruled = !matches!(self.paper.lines, Lines::Blank | Lines::Vertical) && if SCREEN {
                 on_rule(origin.phase / scale - offset, origin.row + y)
             } else {
                 on_rule(view.scroll_y_pt() - offset, y)
@@ -410,7 +415,12 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
                stroke.samples.iter().all(|p| y(p) > self.rows.end as f64 + r) { return Ok(()); }
         }
         let mut brush = Brush { color: bgrx(stroke.color), coverage };
-        if SCREEN && self.layout.mark_ink { brush.color[3] = 255; }
+        // The live marker may never blend twice or cover opaque ink, even
+        // where that ink happens to match the paper. Earlier markers are fair game.
+        let marker = self.layout.live_marker;
+        if SCREEN && (self.layout.mark_ink || marker != 0 && brush.coverage.as_ref().is_none_or(|(_, stamp)| *stamp == marker)) {
+            brush.color[3] = 255;
+        }
         let mut stationary = false;
         segments(view, stroke, false, |a, b| {
             // Consecutive stationary segments share the same dot. Charge them all but paint once.
@@ -452,12 +462,18 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
 }
 
 fn segments(
-    view: Viewport, stroke: &Stroke, committing: bool, mut visit: impl FnMut(Dot, Dot) -> Result<(), Error>,
+    view: Viewport, stroke: &Stroke, committing: bool, visit: impl FnMut(Dot, Dot) -> Result<(), Error>,
+) -> Result<(), Error> {
+    segments_from(view, stroke, committing, 0, visit)
+}
+
+fn segments_from(
+    view: Viewport, stroke: &Stroke, committing: bool, first: usize, mut visit: impl FnMut(Dot, Dot) -> Result<(), Error>,
 ) -> Result<(), Error> {
     if !(0.0 < stroke.width_pt && stroke.width_pt <= MAX_INK_WIDTH_PT) {
         return Err(Error::InvalidStroke);
     }
-    let (first, rest) = stroke.samples.split_first().ok_or(Error::InvalidStroke)?;
+    let (first, rest) = stroke.samples[first..].split_first().ok_or(Error::InvalidStroke)?;
     let mut a = Dot::checked(view, stroke, first, committing)?;
     if rest.is_empty() { return visit(a, a); }
     for sample in rest {
@@ -755,18 +771,18 @@ impl PictureLayer {
     }
 }
 
-// Screen selection styling in DIPs. A moving or fallback outline keeps the original contrast.
+// Screen selection styling in DIPs. Only the glow uses the accent.
 const ACCENT: [u8; 3] = [91, 211, 255];
 const GLOW_DIP: f64 = 3.25;
 const GLOW_OPACITY: f64 = 0.81;
-const RESTING_DASH: (f64, f64, f64, u8) = (1., 12., 5., 135); // width, period, length, alpha
-const ACTIVE_DASH: (f64, f64, f64, u8) = (1.5, 12., 7., 255);
+const RESTING_DASH: (f64, f64, f64) = (1., 12., 5.); // width, period, length
+const ACTIVE_DASH: (f64, f64, f64) = (1.5, 12., 7.);
 const HANDLE_DIP: f64 = 6.;
 const GLOW_WORK: usize = 1024 * 1024; // candidate pixels + rows + samples, independent of page size
 
-fn accent(pixel: &mut [u8], alpha: u8) {
+fn tint(pixel: &mut [u8], color: [u8; 3], alpha: u8) {
     let a = u16::from(alpha);
-    for (dst, src) in pixel[..3].iter_mut().zip(bgrx(ACCENT)) {
+    for (dst, src) in pixel[..3].iter_mut().zip(bgrx(color)) {
         *dst = ((u16::from(src) * a + u16::from(*dst) * (255 - a) + 127) / 255) as u8;
     }
 }
@@ -835,7 +851,7 @@ impl Bitmap {
             let pixel = &mut pixels[i as usize];
             let alpha = std::mem::take(&mut pixel[3]);
             if result.is_ok() {
-                accent(pixel, alpha);
+                tint(pixel, ACCENT, alpha);
                 self.ink_rows.insert(i as usize / layout.w as usize);
             }
         }
@@ -856,6 +872,11 @@ pub struct Renderer {
     front: Option<Bitmap>,
     scratch: Option<Bitmap>,
     coverage: Vec<CoverageWord>,
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    live: Option<live::Prefix>,
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    last_pen: Option<(crate::demo_lifecycle::Token, u64)>,
+    native_left: Option<usize>,
 }
 
 impl Renderer {
@@ -875,6 +896,7 @@ impl Renderer {
         self.outline(view, r, px, glow);
     }
 
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     fn outline(&mut self, view: Viewport, r: Rect, px_per_dip: f64, quiet: bool) {
         let Some(b) = self.front.as_mut() else { return };
         b.scroll = None;
@@ -883,25 +905,29 @@ impl Renderer {
         let (y0, y1) = (y0.round() as i32, y1.round() as i32);
         let (w, h) = (b.width() as i32, b.height() as i32);
         let px = |dip: f64| (dip * px_per_dip).round().max(1.0) as i32;
-        let (line, period, dash, alpha) = if quiet { RESTING_DASH } else { ACTIVE_DASH };
+        let (line, period, dash) = if quiet { RESTING_DASH } else { ACTIVE_DASH };
         let (line, period, dash, handle) = (px(line), px(period), px(dash), px(HANDLE_DIP));
-        let mut fill = |x: i32, y: i32, width: i32, height: i32, alpha: u8| {
+        let paper = self.paper.paper;
+        let neutral = crate::demo_ui::selection_color(paper);
+        let mut fill = |x: i32, y: i32, width: i32, height: i32, color| {
             for row in y.max(0)..(y + height).min(h) {
                 let offset = row as usize * b.stride();
                 for col in x.max(0)..(x + width).min(w) {
                     let i = offset + col as usize * 4;
-                    accent(&mut b.bytes[i..i+4], alpha);
+                    b.bytes[i..i+4].copy_from_slice(&bgrx(color));
                     b.ink_rows.insert(row as usize);
                 }
             }
         };
         for x in x0.max(0)..x1.min(w) {
-            if (x - x0) % period < dash { fill(x, y0, 1, line, alpha); fill(x, y1, 1, line, alpha); }
+            if (x - x0) % period < dash { fill(x, y0, 1, line, neutral); fill(x, y1, 1, line, neutral); }
         }
         for y in y0.max(0)..y1.min(h) {
-            if (y - y0) % period < dash { fill(x0, y, line, 1, alpha); fill(x1, y, line, 1, alpha); }
+            if (y - y0) % period < dash { fill(x0, y, line, 1, neutral); fill(x1, y, line, 1, neutral); }
         }
-        fill(x1 - handle, y1 - handle, 2 * handle, 2 * handle, 255);
+        fill(x1 - handle, y1 - handle, 2 * handle, 2 * handle, paper);
+        let inner = handle - px(1.);
+        fill(x1 - inner, y1 - inner, 2 * inner, 2 * inner, neutral);
     }
 
     /// Committed strokes must already be culled and ordered back-to-front by the caller. Markers
@@ -958,6 +984,8 @@ impl Renderer {
     /// A frame/tag check is the caller's responsibility; never change any potential ink row.
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     pub(crate) fn commit_late_guides(&mut self, rows: &GuideRows) {
+        // The same idle page is still a valid base for the first pen point.
+        if let Some(prefix) = self.live.as_mut() { prefix.rows.clone_from(rows); }
         if let Some(front) = self.front.as_mut() { front.page_ends(rows); }
     }
 
@@ -966,21 +994,25 @@ impl Renderer {
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
         rows: &GuideRows,
     ) -> Result<usize, Error> {
-        self.prepare(width, height, view, committed, overlay, rows, None, false)
+        self.prepare(width, height, view, committed, overlay, rows, None, false, false)
     }
 
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     pub(crate) fn raster_selected(&mut self, width: u32, height: u32, view: Viewport,
         committed: &[&Stroke], rows: &GuideRows) -> Result<usize, Error> {
-        self.prepare(width, height, view, committed, None, rows, None, true)
+        self.prepare(width, height, view, committed, None, rows, None, true, false)
     }
 
     /// Only the exact navigation path may supply `previous`: the bridge guarantees
     /// the same presented, immutable page, including its padded visibility query.
     fn prepare(
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
-        rows: &GuideRows, previous: Option<Viewport>, mark_ink: bool,
+        rows: &GuideRows, previous: Option<Viewport>, mark_ink: bool, live_marker: bool,
     ) -> Result<usize, Error> {
+        // Even a failed prepare can reuse the coverage buffer.
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        { self.live = None; }
+        self.native_left = None;
         let mut layout = Layout::checked(width, height)?;
         layout.sparse_dots = self.paper.lines == Lines::Dotted
             && f64::from(self.paper.rule_spacing_pt()) * view.scale() < 6. * self.px_per_dip.max(1.);
@@ -988,6 +1020,9 @@ impl Renderer {
         let strokes = || committed.iter().copied().chain(overlay);
         let plan = raster_plan(layout, view, strokes().map(|s| (s, false)))?;
         layout.mark_ink = mark_ink && matches!(plan, RasterPlan::Native { .. });
+        if live_marker && matches!(plan, RasterPlan::Native { .. }) {
+            layout.live_marker = strokes().filter(|s| s.highlighter).count();
+        }
         let target = match &mut self.scratch {
             Some(frame) => { frame.resize(layout)?; frame }
             None => self.scratch.insert(Bitmap::new(layout)?),
@@ -1019,6 +1054,7 @@ impl Renderer {
                 } else { 1 };
                 let cached = PictureLayer::prepare(&mut self.background, layout, view, self.paper, rows, &self.images);
                 let work = Self::draw(target, &mut self.coverage, view, strokes(), budget, rows, bands, self.paper, &self.images, cached, self.ruler.as_ref())?;
+                self.native_left = Some(budget - work);
                 if plain { target.scroll = Some((view, self.paper, rows.clone())); }
                 Ok(work)
             }
@@ -1053,7 +1089,7 @@ impl Renderer {
     pub(crate) fn raster_navigation(&mut self, width: u32, height: u32, old: Viewport, view: Viewport,
         committed: &[&Stroke], rows: &GuideRows,
     ) -> Result<usize, Error> {
-        self.prepare(width, height, view, committed, None, rows, Some(old), false)
+        self.prepare(width, height, view, committed, None, rows, Some(old), false, false)
     }
 
     fn mask(coverage: &mut Vec<CoverageWord>, bytes: usize, needed: bool) -> Result<&mut [CoverageWord], Error> {
@@ -1113,7 +1149,11 @@ impl Renderer {
             .draw(view, images, strokes, mask, budget, rows, cached, ruler)
     }
 
-    pub(crate) fn publish_prepared(&mut self) { std::mem::swap(&mut self.front, &mut self.scratch); }
+    pub(crate) fn publish_prepared(&mut self) {
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        { self.live = None; } // Includes custom rasters such as Study.
+        std::mem::swap(&mut self.front, &mut self.scratch);
+    }
 }
 
 #[cfg(test)]
@@ -1273,12 +1313,13 @@ mod tests {
         let draw = |r: &mut Renderer| r.render(80, 60, view(0.), &[], None).unwrap();
         draw(&mut r);
         let original = r.front().unwrap().bytes().to_vec();
-        let cyan = bgrx([91, 211, 255]);
+        let neutral = bgrx(crate::demo_ui::selection_color(r.paper.paper));
         r.selection_box(view(0.), nightink::model::Rect::new((-12., 10.), (60., 40.)), 1.);
-        assert_eq!(pixel(&r, 0, 10), cyan);
-        assert_ne!(pixel(&r, 9, 10), cyan);
-        assert_eq!(pixel(&r, 64, 44), cyan);
-        assert_ne!(pixel(&r, 30, 30), cyan);
+        assert_eq!(pixel(&r, 0, 10), neutral);
+        assert_ne!(pixel(&r, 9, 10), neutral);
+        assert_eq!(pixel(&r, 64, 44), neutral);
+        assert_eq!(pixel(&r, 65, 44), bgrx(r.paper.paper));
+        assert_ne!(pixel(&r, 30, 30), neutral);
         draw(&mut r);
         assert_eq!(r.front().unwrap().bytes(), original);
     }
@@ -1333,7 +1374,7 @@ mod tests {
         assert!(!b.glow(v, 2., &[7], [(7, &line)].into_iter(), &[]));
         assert_eq!(b.bytes, before);
         r.selection_box(v, Rect::new((1., 8.), (180., 72.)), 1.);
-        assert_eq!(pixel(&r, 180, 72), bgrx(ACCENT));
+        assert_eq!(pixel(&r, 180, 72), bgrx(crate::demo_ui::selection_color(r.paper.paper)));
     }
 
     #[test]
@@ -1629,7 +1670,7 @@ mod tests {
         }
     }
 
-    fn handwriting(count: usize, samples: usize) -> Vec<Stroke> {
+    pub(super) fn handwriting(count: usize, samples: usize) -> Vec<Stroke> {
         (0..count).map(|i| {
             let band = (i / 9) % 38;
             let col = i % 9;
@@ -2470,3 +2511,7 @@ mod tests {
         assert!(r.front().is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "demo_bitmap/live_tests.rs"]
+mod live_tests;

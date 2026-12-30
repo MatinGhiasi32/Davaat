@@ -12,6 +12,7 @@ pub(crate) mod fallback;
 mod copy;
 mod subpages;
 mod shortcuts;
+mod import_colors;
 mod search;
 pub(crate) use shortcuts::RECENT;
 pub use search::{FindQuery, NameHit, NameResults, NameWindow};
@@ -19,6 +20,8 @@ mod names;
 pub use navigation::{LibraryLists, ListRows};
 pub use subpages::{PageGroup, PageList};
 pub use names::name_is_rtl;
+
+pub(crate) const PAPER_DEFAULT: &str = "davaat.new-paper.v1";
 
 pub struct Library {
     pub nodes: HashMap<Id, Node>,
@@ -30,7 +33,7 @@ pub struct Library {
     next_asset: Id,
 }
 
-const COLORS: [[u8; 3]; 8] = [
+pub const COLORS: [[u8; 3]; 8] = [
     [0x5B, 0x8D, 0xEF], [0x2E, 0xA0, 0x6B], [0xD8, 0x9B, 0x2B], [0xC2, 0x5B, 0xC9],
     [0xE0, 0x5A, 0x5A], [0x2F, 0xA7, 0xB5], [0x8B, 0x7F, 0xE8], [0x9A, 0x8C, 0x7C],
 ];
@@ -130,7 +133,7 @@ impl Library {
     pub fn create(&mut self, kind: Kind, parent: Option<Id>, name: &str, at: usize) -> (Id, Edit) {
         let id = self.next_node;
         self.next_node += 1;
-        // Keep the preceding page's level and ruling, but not its paper colour.
+        // Keep the preceding page's level. Paper may have its own library default.
         let siblings = self.children(parent);
         let at = at.min(siblings.len());
         let like = at.checked_sub(1).and_then(|i| siblings.get(i)).copied().filter(|_| kind == Kind::Page);
@@ -154,9 +157,19 @@ impl Library {
     fn creation_style(&self, kind: Kind, like: Option<&Node>) -> PageStyle {
         let mut style = like.map_or_else(|| self.default_style().for_new_page(), |n| n.style.for_new_page());
         if kind == Kind::Page {
-            style.set_paper(crate::defaults::NEW_PAGE_PAPER);
+            if let Some(default) = self.paper_default() {
+                style.copy_paper(*default.look());
+            } else {
+                style.set_paper(crate::defaults::NEW_PAGE_PAPER);
+            }
         }
         style
+    }
+
+    // Empty is also the undo preimage of a never-written setting. Until the
+    // first explicit choice, retain Build 36's dark gray and inherited ruling.
+    pub(crate) fn paper_default(&self) -> Option<PageStyle> {
+        self.settings.get(PAPER_DEFAULT).filter(|s| !s.is_empty()).map(|s| PageStyle::decode(s))
     }
 
     pub fn default_style(&self) -> PageStyle {
@@ -343,6 +356,9 @@ pub enum LibraryAction {
     Create { kind: LibraryKind, parent: Option<Id>, name: String, placement: Placement },
     Rename { id: Id, name: String },
     Move { id: Id, parent: Option<Id>, placement: Placement },
+    /// A drag takes the level of its surviving right neighbour (zero at end).
+    /// A notebook target means append to its first section, creating one if empty.
+    DropPage { id: Id, target: Id, placement: Placement },
     Indent { id: Id },
     Outdent { id: Id },
     SoftDelete { id: Id },
@@ -350,7 +366,13 @@ pub enum LibraryAction {
     /// From the normal browser, also recover the subpages deleted with this page.
     RestoreGroup { id: Id },
     SelectPage { id: Id },
-    /// A tab tap. The session hint is never authority to select a page outside this section.
+    /// Explicit tab activation only: open an existing page or create the first one.
+    /// A tap on another tab can also finish a pending inline rename.
+    OpenSection { id: Id, preferred: Option<Id>, rename: Option<(Id, String)> },
+    /// Append a section and open its first blank page in the same transaction.
+    NewSection { book: Id },
+    SectionColor { id: Id, color: [u8; 3] },
+    /// Selection without creation. A session hint cannot select outside this section.
     SelectSection { id: Id, preferred: Option<Id> },
     SetPens { pens: PenPalette },
     SelectPen { slot: usize },
@@ -846,11 +868,33 @@ impl Library {
         let mut explicit_page = None;
         let mut growth = None;
         let mut page_orders = vec![];
+        let new_section = matches!(action, LibraryAction::NewSection { .. });
+        // Resolve on the owner, never from a missing, folded or paginated UI window.
+        // PageOrder also proves the empty section to the writer before insertion.
+        let mut open_blank = false;
+        let mut rename_tab = None;
+        let action = match action {
+            LibraryAction::OpenSection { id, preferred, rename } => {
+                rename_tab = rename;
+                match self.section_page(id, preferred)? {
+                    Some(id) => LibraryAction::SelectPage { id },
+                    None => {
+                        open_blank = true;
+                        LibraryAction::NewPageIn { section: id }
+                    }
+                }
+            }
+            LibraryAction::NewSection { book } => LibraryAction::Create {
+                kind: LibraryKind::Section, parent: Some(book), name: "New section".into(), placement: Placement::End,
+            },
+            action => action,
+        };
         let reveal = match action {
             LibraryAction::Indent { id } | LibraryAction::Outdent { id } | LibraryAction::Move { id, .. }
             | LibraryAction::Restore { id } | LibraryAction::RestoreGroup { id } => Some(id),
             _ => None,
         };
+        let mut drag_reveal = None;
         // A legacy disk may already have no living page. Permit explicit recovery steps, but
         // never allow an action to take the last page away from an opening that has one.
         let recover_without_page = current.is_none() && matches!(action, LibraryAction::Create { .. } | LibraryAction::Restore { .. });
@@ -888,7 +932,7 @@ impl Library {
                     (at, like)
                 };
                 let id = self.next_node;
-                let n = Node { id, parent, kind: kind.kind(), name, pos: 0.0, level: like.map_or(0, |n| n.level) + i64::from(subpage),
+                let mut n = Node { id, parent, kind: kind.kind(), name, pos: 0.0, level: like.map_or(0, |n| n.level) + i64::from(subpage),
                     color: COLORS[(id + (id >> 32)) as usize % COLORS.len()], created: unix_ms(), deleted: None,
                     style: self.creation_style(kind.kind(), like) };
                 if !bounded_node(&n) { return Err(LibraryError::Budget); }
@@ -900,8 +944,41 @@ impl Library {
                 if kind == LibraryKind::Notebook && n.name.starts_with(IMPORT_PREFIX) {
                     self.plan_setting(&mut settings, &import_title_key(id), "1".into())?;
                 }
+                if new_section {
+                    if id + 1 >= self.node_limit { return Err(LibraryError::Edit(EditError::IdsExhausted)); }
+                    if let Some(i) = siblings.last().and_then(|left| COLORS.iter().position(|&c| c == left.color)) {
+                        n.color = COLORS[(i + 1) % COLORS.len()];
+                    }
+                }
                 edit = self.placement_edit(parent, &siblings, at, vec![n])?;
+                if new_section {
+                    let page = Node { id: id + 1, parent: Some(id), kind: Kind::Page, name: String::new(),
+                        pos: 0., level: 0, color: COLORS[((id + 1) as usize) % COLORS.len()], created: unix_ms(),
+                        deleted: None, style: self.creation_style(Kind::Page, None) };
+                    if !bounded_node(&page) { return Err(LibraryError::Budget); }
+                    page_orders.push(PageOrder::insert(Some(id), &[], &[], 0, &[&page])?);
+                    explicit_page = Some(page.id);
+                    edit.push(self.put(page));
+                } else if open_blank {
+                    explicit_page = Some(id);
+                }
                 created = Some(id);
+            }
+            LibraryAction::NewSection { .. } | LibraryAction::OpenSection { .. } => unreachable!("resolved above"),
+            LibraryAction::SectionColor { id, color } => {
+                let node = self.checked_node(id, true)?;
+                if node.kind != Kind::Section || !COLORS.contains(&color) { return Err(LibraryError::InvalidState); }
+                if !bounded_node(node) { return Err(LibraryError::Budget); }
+                // Startup can leave migration pending after refusal or page recovery.
+                // Protect this explicit choice in the same transaction, not the other blues.
+                if color == COLORS[0] && !self.settings.contains_key(import_colors::DONE) {
+                    let key = import_colors::keep_key(id);
+                    if self.settings.get(&key).is_none_or(String::is_empty) {
+                        self.plan_setting(&mut settings, &key, "1".into())?;
+                    }
+                }
+                inputs.push(id);
+                edit = self.change(id, |n| n.color = color);
             }
             // Session actions are handled before the editor asks for a write plan.
             LibraryAction::Duplicate { .. } | LibraryAction::BringBack(_) | LibraryAction::SetPageFold { .. } => return Err(LibraryError::InvalidState),
@@ -925,10 +1002,34 @@ impl Library {
                 edit = changes;
                 page_orders.push(order);
             }
-            LibraryAction::Move { id, parent, placement } => {
+            LibraryAction::Move { id, placement, .. } | LibraryAction::DropPage { id, placement, .. } => {
                 let root = self.checked_node(id, true)?;
                 let kind = LibraryKind::from_kind(root.kind).unwrap();
-                self.parent(kind, parent)?;
+                let mut new_home = None;
+                let dropping = matches!(action, LibraryAction::DropPage { .. });
+                let parent = match action {
+                    LibraryAction::Move { parent, .. } => parent,
+                    LibraryAction::DropPage { target, .. } if kind == LibraryKind::Page => {
+                        if self.checked_node(target, true)?.kind == Kind::Notebook {
+                            if placement != Placement::End { return Err(LibraryError::InvalidPosition); }
+                            let sections = self.slots(LibraryKind::Section, Some(target))?;
+                            if let Some(first) = sections.first() { Some(first.id) } else {
+                                // Include the new parent in this very edit. Never leave a blank
+                                // section behind if the writer refuses the page or its children.
+                                let id = self.next_node;
+                                if id <= 0 || id >= self.node_limit { return Err(LibraryError::Edit(EditError::IdsExhausted)); }
+                                new_home = Some(Node { id, parent: Some(target), kind: Kind::Section,
+                                    name: "New section".into(), pos: 0., level: 0,
+                                    color: COLORS[(id + (id >> 32)) as usize % COLORS.len()], created: unix_ms(),
+                                    deleted: None, style: self.creation_style(Kind::Section, None) });
+                                inputs.push(target);
+                                Some(id)
+                            }
+                        } else { Some(target) }
+                    }
+                    _ => return Err(LibraryError::InvalidParent),
+                };
+                if new_home.is_none() { self.parent(kind, parent)?; }
                 let source = self.slots(kind, root.parent)?;
                 let group = self.subpage_group(root, &source)?;
                 let target = if parent == root.parent { source.clone() } else {
@@ -939,8 +1040,20 @@ impl Library {
                 let rest: Vec<_> = target.iter().copied().filter(|n| !group.iter().any(|g| g.id == n.id)).collect();
                 let at = index_of(placement, &rest)?;
                 if group.iter().any(|n| !bounded_node(n)) { return Err(LibraryError::Budget); }
+                let mut moved: Vec<_> = group.iter().copied().cloned().collect();
+                if dropping {
+                    let level = rest.get(at).map_or(0, |n| n.level);
+                    if !(0..=2).contains(&level) || !(0..=2).contains(&root.level) { return Err(LibraryError::InvalidLevel); }
+                    for n in &mut moved {
+                        n.level = n.level.checked_add(level - root.level).filter(|l| (0..=2).contains(l))
+                            .ok_or(LibraryError::InvalidLevel)?;
+                    }
+                    // Reveal through the root even when it was folded before the drag.
+                    drag_reveal = moved.last().map(|n| n.id);
+                }
                 if kind == LibraryKind::Page {
-                    page_orders.push(PageOrder::insert(parent, &target, &rest, at, &group)?);
+                    let refs: Vec<_> = moved.iter().collect();
+                    page_orders.push(PageOrder::insert(parent, &target, &rest, at, &refs)?);
                     if parent != root.parent {
                         let remaining = source.iter().copied().filter(|n| !group.iter().any(|g| g.id == n.id));
                         page_orders.push(PageOrder::checked(root.parent, &source, remaining, &[])?);
@@ -949,7 +1062,17 @@ impl Library {
                 inputs.extend(group.iter().map(|n| n.id));
                 inputs.extend([parent, at.checked_sub(1).map(|i| rest[i].id), rest.get(at).map(|n| n.id)].into_iter().flatten());
                 if parent != root.parent || source.get(at).is_none_or(|n| n.id != id) {
-                    edit = self.placement_edit(parent, &rest, at, group.into_iter().cloned().collect())?;
+                    edit = self.placement_edit(parent, &rest, at, moved)?;
+                } else if dropping && moved[0].level != root.level {
+                    edit = moved.into_iter().map(|n| self.put(n)).collect();
+                }
+                if let Some(section) = new_home {
+                    if edit.len() >= MAX_LIBRARY_WRITES { return Err(LibraryError::Budget); }
+                    // PageOrder witnesses the complete new page list. Use the extra
+                    // sibling-count witness for the notebook's empty section list.
+                    growth = Some(SiblingGrowth::checked(LibraryKind::Section, section.parent, 0, 1)?);
+                    created = Some(section.id);
+                    edit.insert(0, self.put(section));
                 }
             }
             LibraryAction::SoftDelete { id } => {
@@ -1048,6 +1171,15 @@ impl Library {
                 self.plan_setting(&mut settings, PEN_PALETTE_KEY, encoded)?;
             }
         }
+        if let Some((id, name)) = rename_tab {
+            let node = self.checked_node(id, true)?;
+            if node.kind != Kind::Section { return Err(LibraryError::InvalidState); }
+            if !name_ok(&name, LibraryKind::Section) { return Err(LibraryError::InvalidName); }
+            if !bounded_node(node) { return Err(LibraryError::Budget); }
+            inputs.push(id);
+            edit.extend(self.change(id, |n| n.name = name));
+        }
+        if edit.len() > MAX_LIBRARY_WRITES { return Err(LibraryError::Budget); }
         for order in &page_orders { order.check_group_sizes()?; }
         let after = |id| edit.iter().find_map(|c| match c {
             Change::Node { id: changed, after: Some(n), .. } if *changed == id => Some(n.as_ref()), _ => None,
@@ -1076,10 +1208,10 @@ impl Library {
             if !bounded_node(n) { return Err(LibraryError::Budget); }
             Ok(n.clone())
         }).collect::<Result<_, _>>()?;
-        if let Some(id) = created { self.next_node = id + 1; }
+        if let Some(id) = created { self.next_node = id + 1 + i64::from(new_section); }
         Ok(LibraryPlan { copies: None, receipt: LibraryReceipt { changed: !edit.is_empty() || settings.iter().any(|w| w.before.as_ref() != Some(&w.after)), affected,
             created, page }, before_page: current, preload: page.is_some() && (current != page || !loaded),
-            fallback, growth, page_orders, edit, settings, guards, reveal: created.or(reveal).or(page.filter(|_| fallback)) })
+            fallback, growth, page_orders, edit, settings, guards, reveal: drag_reveal.or(created).or(reveal).or(page.filter(|_| fallback)) })
     }
 
     pub(crate) fn plan_setting(&self, out: &mut Vec<SettingWrite>, key: &str, after: String) -> Result<(), LibraryError> {
@@ -1120,6 +1252,86 @@ mod tests {
     }
     fn page(l: &Library, n: &str) -> Id {
         l.nodes.values().find(|p| p.name == n).unwrap().id
+    }
+
+    #[test]
+    fn import_colors_empty_keep_after_undo_does_not_protect_import_blue() {
+        let (mut l, _, id) = setup();
+        let current = page(&l, "a");
+        let original = l.nodes[&id].color;
+        let action = LibraryAction::SectionColor { id, color: COLORS[0] };
+        let plan = l.plan(action.clone(), Some(current), true).unwrap();
+        let [keep] = plan.settings.as_slice() else { panic!("expected one keep setting") };
+        assert_eq!(keep.key, import_colors::keep_key(id));
+        assert!(keep.before.is_none());
+        // Metadata isn't on the page undo stack. Exercise the library model's
+        // inverse of both parts of the choice, including the absent preimage.
+        let mut edit = plan.edit;
+        edit.extend(l.set(&keep.key, keep.after.clone()));
+        l.apply(&edit);
+        let mut history = History::default();
+        history.push(edit);
+        assert_eq!(l.nodes[&id].color, COLORS[0]);
+        assert!(l.import_color_plan(current).unwrap().edit.is_empty());
+        l.apply(&history.undo().unwrap());
+        assert_eq!(l.nodes[&id].color, original);
+        assert!(l.settings[&keep.key].is_empty());
+        l.nodes.get_mut(&id).unwrap().color = COLORS[0];
+        assert_eq!(l.import_color_plan(current).unwrap().receipt.affected, [id]);
+        l.settings.insert(import_colors::DONE.into(), "1".into());
+        assert!(l.plan(action, Some(current), true).unwrap().settings.is_empty());
+    }
+
+    #[test]
+    fn import_colors_limits_are_inclusive_and_never_plan_a_partial_migration() {
+        use import_colors::{MAX_ROWS, MAX_TEXT_BYTES};
+        for bytes in [false, true] {
+            let (mut l, _, section) = setup();
+            let current = page(&l, "a");
+            // Two existing fixed rows. Clone directly rather than doing thousands
+            // of sibling searches or opening a store for a planner boundary test.
+            let mut row = l.nodes[&section].clone();
+            row.color = COLORS[0];
+            let count = if bytes {
+                row.name = "x".repeat(8192 - row.style.encoded_text().len());
+                MAX_TEXT_BYTES / 8192
+            } else { MAX_ROWS - 2 };
+            for i in 0..count {
+                row.id = 100 + i as Id;
+                l.nodes.insert(row.id, row.clone());
+            }
+            let plan = l.import_color_plan(current).unwrap();
+            assert_eq!(plan.edit.len(), count);
+            assert_eq!(plan.settings[0].key, import_colors::DONE);
+            if bytes { row.name.push('x'); } else { row.id += 1; }
+            l.nodes.insert(row.id, row);
+            assert!(l.import_color_plan(current).is_none());
+            assert!(!l.settings.contains_key(import_colors::DONE));
+            assert!(l.nodes.values().filter(|n| n.id >= 100).all(|n| n.color == COLORS[0]));
+        }
+    }
+
+    #[test]
+    fn drop_page_rejects_an_unrepresentable_subtree_and_a_descendant_anchor_before_writing() {
+        let (mut l, _, section) = setup();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|n| page(&l, n));
+        // Two branches, one of them already two levels deep.
+        for (id, level) in [(b, 1), (c, 2)] { l.nodes.get_mut(&id).unwrap().level = level; }
+        let (child, edit) = l.create(Kind::Page, Some(section), "e", 4);
+        l.apply(&edit);
+        l.nodes.get_mut(&child).unwrap().level = 1;
+        let before = l.nodes.clone();
+        for (anchor, error) in [(child, LibraryError::InvalidLevel), (b, LibraryError::InvalidPosition)] {
+            let drop = LibraryAction::DropPage { id: a, target: section, placement: Placement::Before(anchor) };
+            assert_eq!(l.plan(drop, Some(d), true).unwrap_err(), error);
+            assert_eq!(l.nodes, before);
+        }
+        let drop = LibraryAction::DropPage { id: b, target: section, placement: Placement::Before(child) };
+        let plan = l.plan(drop, Some(d), true).unwrap();
+        assert_eq!(plan.page_orders.len(), 1);
+        assert_eq!(plan.page_orders[0].after, [(a, 0), (d, 0), (b, 1), (c, 2), (child, 1)]);
+        assert_eq!(plan.receipt.affected, [b, c]);
+        assert_eq!(plan.receipt.page, Some(d));
     }
 
     #[test]

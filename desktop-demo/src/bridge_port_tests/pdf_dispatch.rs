@@ -106,7 +106,7 @@ fn b28_query_in_flight_must_admit_export_intent() {
         let mut pdf = PdfExport::default();
         let tag = frame(d.life).0;
         paint(d.life, tag, false);
-        let entry = fit(&mut d, 96, width, height, true, A4);
+        let entry = export_entry(&mut d, 96, width, height, A4);
         let q = d.browser.query();
         if height < 530 {
             ask_list(d.life, &mut d.browser.list, q);
@@ -478,7 +478,7 @@ fn b28_toolbar_formats_chooser_and_short_clients_write_exact_pdfs() {
         d.scene();
         let tag = frame(d.life).0;
         paint(d.life, tag, false);
-        let entry = fit(&mut d, 96, w, h, true, A4);
+        let entry = export_entry(&mut d, 96, w, h, A4);
         let target = hit(&d, &entry, tag, "Export");
         dispatch_with(&mut d, &entry, target, &mut pdf, |_| panic!("opening the chooser does not save"));
         assert!(matches!(pdf.advance(d.life, &mut d.browser, Some(entry.geometry), no_save), Change::Controls));
@@ -507,7 +507,7 @@ fn b28_toolbar_formats_chooser_and_short_clients_write_exact_pdfs() {
                         .expect("short chooser has Tools fallback");
                     assert_export(&mut d, tag, &tools.0, &tools.1, &mut pdf, &temp);
                     d.browser.leave_receipt();
-                    let again = fit(&mut d, 96, w, h, false, mode);
+                    let again = export_entry(&mut d, 96, w, h, mode);
                     route(&mut d, &again, "Export");
                     continue;
                 }
@@ -546,6 +546,7 @@ fn b28_open_and_other_page_and_section_receipts_retire_displaced_commands() {
         for (id, kind) in [(active, Page), (sibling, Page), (section, Section), (other, Section)] {
             let mut d = Desk::new(&mut life, w);
             d.browser.listed = Some(true);
+            d.choose(Act::Toolbar(Tab::Page));
             d.scene();
             if kind == Section {
                 d.choose(Act::Shelf);
@@ -661,6 +662,7 @@ fn b28_pass2_seen_result_clears_on_close() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
+    d.choose(Act::Toolbar(Tab::Page));
     let entry = d.scene();
     d.choose(Act::OpenExport);
     let menu = d.scene();
@@ -713,12 +715,12 @@ fn b28_r2_tools_uses_its_displayed_collection_not_a_manage_row() {
     let t = Temp::new();
     seed(&t.path());
     let (mut life, owner, _) = open(&t.path());
-    for (w, h) in [(1440, 880), (320, 232)] {
+    for (w, h) in [(464, 880), (320, 232)] {
         let mut d = Desk::new(&mut life, w);
         let tag = frame(d.life).0;
         paint(d.life, tag, false);
         d.scene();
-        let entry = fit(&mut d, 96, w, h, true, A4);
+        let entry = export_entry(&mut d, 96, w, h, A4);
         route(&mut d, &entry, "Export");
         let chooser = fit(&mut d, 96, w, h, false, A4);
         route(&mut d, &chooser, "Tools");
@@ -893,34 +895,70 @@ fn b33_read_during_setup_requires_the_same_visible_export_slot() {
 }
 
 #[test]
-fn b33_direct_pdf_cannot_use_cached_tools_geometry_before_refit() {
+fn b37_manage_current_page_cannot_use_stale_layout_before_refit() {
+    use crate::pdf_export::modal::Event;
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 320);
+    d.choose(Act::TogglePanel);
+    d.tap(|c| matches!(c.action, Some(Act::Pick(_))));
+    let menu = (0..26).find_map(|part| {
+        d.browser.panel_page = part;
+        let scene = fit(&mut d, 96, 320, 232, false, A4);
+        scene.cells.iter().any(|c| c.action == Some(Act::ExportPdf(None))).then_some(scene)
+    }).expect("direct Manage export");
+    let tag = frame(d.life).0;
+    paint(d.life, tag, false);
+    let target = hit(&d, &menu, tag, "Export current page");
+    assert!(menu.command(target.index) == Some(Act::ExportPdf(None)));
+    let mut pdf = PdfExport::default();
+    let (mut dialog, send, _) = Dialog::new();
+    let setup = dialog.prepare();
+    dispatch_with(&mut d, &menu, target, &mut pdf, |_| Ok(dialog));
+    let sta = std::thread::spawn(move || assert!(!setup.ready()));
+    assert_eq!(await_result(|| pdf.modal_event()), Event::Ready);
+    let layout = picker_layout(&menu);
+    assert!(pdf.ready_to_show(d.life, &d.browser, layout, true));
+    let stale = PickerLayout::checked(Some(menu.geometry), Some(&menu), false, false, true, false);
+    assert!(!pdf.ready_to_show(d.life, &d.browser, stale, true));
+    // Same geometry, different visible commands: even a cached valid layout must fail.
+    d.browser.panel_page = menu.cells.iter().find_map(|c| match c.action {
+        Some(Act::PanelPage(page)) => Some(page), _ => None,
+    }).unwrap();
+    assert!(!pdf.ready_to_show(d.life, &d.browser, layout, true));
+    pdf.reject_setup(&mut d.browser, true);
+    sta.join().unwrap();
+    assert!(send.send(Ok(None)).is_err() && pdf.idle_for_study());
+    quit(life, owner);
+}
+
+#[test]
+fn b33_page_export_cannot_use_cached_chooser_geometry_before_refit() {
     use crate::pdf_export::modal::Event;
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
     d.choose(Act::OpenExport);
-    let menu = d.scene();
-    route(&mut d, &menu, "Tools");
-    let tools = d.scene();
-    let cached = Some(tools.geometry);
-    assert_eq!(d.browser.panel_page, 0);
+    let chooser = d.scene();
+    let cached = Some(chooser.geometry);
     let tag = frame(d.life).0;
     paint(d.life, tag, false);
-    let target = hit(&d, &tools, tag, "Export PDF");
-    assert!(tools.command(target.index) == Some(Act::ExportPdf(None)));
+    let target = hit(&d, &chooser, tag, BOOK);
+    let action = chooser.command(target.index).unwrap();
+    assert!(matches!(action, Act::ExportCurrent(_)));
     let mut pdf = PdfExport::default();
     let (mut dialog, send, _) = Dialog::new();
     let setup = dialog.prepare();
-    dispatch_with(&mut d, &tools, target, &mut pdf, |_| Ok(dialog));
+    dispatch_with(&mut d, &chooser, target, &mut pdf, |_| Ok(dialog));
     let sta = std::thread::spawn(move || assert!(!setup.ready()));
     assert_eq!(await_result(|| pdf.modal_event()), Event::Ready);
-    assert!(pdf.ready_to_show(d.life, &d.browser, picker_layout(&tools), true));
+    assert!(pdf.ready_to_show(d.life, &d.browser, picker_layout(&chooser), true));
 
     // Before geometry_signal: either pending signal vetoes even with the
     // old scene still installed. Recovery can lead or lag the target mode.
-    let recovery = d.browser.scene(tools.geometry, A4, None, Look::default(), Default::default(),
+    let recovery = d.browser.scene(chooser.geometry, A4, None, Look::default(), Default::default(),
         Default::default(), None, 0, Some("Page unavailable"));
-    let live = Some(&tools);
+    let live = Some(&chooser);
     for invalid in [
         PickerLayout::checked(cached, live, false, false, true, false),
         PickerLayout::checked(cached, live, false, false, false, true),
@@ -931,7 +969,7 @@ fn b33_direct_pdf_cannot_use_cached_tools_geometry_before_refit() {
         assert!(!pdf.ready_to_show(d.life, &d.browser, invalid, true));
     }
     // After signal folding: hide removed chrome and the frame, but refresh
-    // has not yet replaced the 1440 x 880 cache or paged the Tools rows.
+    // has not yet replaced the 1440 x 880 cache or resized the chooser.
     d.life.resize_or_presentation_lost();
     assert!(d.life.shown().is_none());
     let hidden = PickerLayout::checked(cached, None, false, false, false, false);
@@ -941,8 +979,8 @@ fn b33_direct_pdf_cannot_use_cached_tools_geometry_before_refit() {
     assert!(send.send(Ok(None)).is_err());
     assert!(pdf.idle_for_study());
     assert!(matches!(d.browser.receipt.take().unwrap().phase, Phase::Failed { .. }));
-    let small = fit(&mut d, 96, 480, 330, false, A4);
-    assert!(small.cells.iter().all(|c| c.action != Some(Act::ExportPdf(None))));
+    let small = fit(&mut d, 96, 480, 180, false, A4);
+    assert!(small.cells.iter().all(|c| c.action.as_ref() != Some(&action)));
     assert!(PickerLayout::checked(cached, Some(&small), false, false, false, false).is_none());
     for g in [Some(small.geometry), cached] {
         assert!(matches!(pdf.advance(d.life, &mut d.browser, g, no_save), Change::None));

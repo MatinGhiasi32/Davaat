@@ -22,7 +22,7 @@ pub(super) fn tile(out: &mut Buffer, offsets: &mut Vec<usize>, s: &SheetLayout, 
     };
     let y = y.rem_euclid(step * scale);
     let color = if look.lines == Lines::Dotted { SCREEN_DOT } else { SCREEN_CHECK };
-    let [r, g, b] = color.map(|v| f64::from(v) / 255.);
+    let [r, g, b] = look.guide_color(color).map(|v| f64::from(v) / 255.);
     let body = format!("{r:.9} {g:.9} {b:.9} RG\n{mark}\n");
     let half = x_step / 2.;
     out.object(offsets)?;

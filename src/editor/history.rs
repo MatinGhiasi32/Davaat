@@ -1,4 +1,4 @@
-//! Only page edits enter this history. A Cut move occupies one slot shared by both pages.
+//! Page edits and one library-wide paper preference. A Cut move occupies one slot shared by both pages.
 use super::*;
 
 struct Entry {
@@ -22,17 +22,20 @@ impl PageHistory {
 
     pub(super) fn push_with_limit(&mut self, edit: Edit, cap: usize) {
         if edit.is_empty() { return; }
-        let pages: BTreeSet<_> = edit.iter().map(|change| match change {
-            Change::Item { page, .. } => *page,
-            Change::Node { id, .. } => *id, // paper
-            Change::Setting { .. } => unreachable!("settings are not page edits"),
+        // An empty footprint is the library-wide paper default, undoable from
+        // any page and independent of page moves, trash and page-local redos.
+        let pages: BTreeSet<_> = edit.iter().filter_map(|change| match change {
+            Change::Item { page, .. } => Some(*page),
+            Change::Node { id, .. } => Some(*id), // paper
+            Change::Setting { key, .. } if key == crate::library::PAPER_DEFAULT => None,
+            Change::Setting { .. } => unreachable!("not a paper preference"),
         }).collect();
         if !self.undone.is_empty() {
             // Walk in replay order. Dropping a move also invalidates later redos
             // on its other page, but not earlier, independent work there.
             let mut changed = pages.clone();
             for i in (0..self.undone.len()).rev() {
-                if !changed.is_disjoint(&self.undone[i].pages) {
+                if (changed.is_empty() && self.undone[i].pages.is_empty()) || !changed.is_disjoint(&self.undone[i].pages) {
                     changed.extend(self.undone.remove(i).pages);
                 }
             }
@@ -62,7 +65,7 @@ impl Editor {
     pub(crate) fn history_head(&self, undo: bool) -> Result<Option<(usize, &[Change], usize)>, EditError> {
         let page = self.page_id().ok_or(EditError::NoPage)?;
         let stack = if undo { &self.history.done } else { &self.history.undone };
-        let Some(i) = stack.iter().rposition(|e| e.pages.contains(&page)) else { return Ok(None) };
+        let Some(i) = stack.iter().rposition(|e| e.pages.is_empty() || e.pages.contains(&page)) else { return Ok(None) };
         let head = &stack[i];
         if head.pages.len() > 1 {
             // A move must be next on BOTH pages. Never skip it to reach an older edit.

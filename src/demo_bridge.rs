@@ -46,6 +46,22 @@ pub struct PageEditResult {
     pub ids: Vec<Id>,
     pub reveal: Option<PasteLanding>,
     pub selection: Option<crate::demo_view::Selection>,
+    pub selected_ink: SelectedInk,
+}
+
+/// The menu must describe the entire group, even after scrolling part of it away.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SelectedInk {
+    #[default]
+    Pictures,
+    Solid([u8; 3]),
+    Mixed,
+}
+impl SelectedInk {
+    pub fn from_colors(mut colors: impl Iterator<Item = [u8; 3]>) -> Self {
+        let Some(first) = colors.next() else { return Self::Pictures };
+        if colors.all(|c| c == first) { Self::Solid(first) } else { Self::Mixed }
+    }
 }
 
 /// Only this exact submitted canvas was preflighted for the checked view.
@@ -101,6 +117,9 @@ pub enum Direction {
     /// Effective DPI of the painted canvas (not the current zoom).
     SwitchStart(u32),
     SetPaper(PaperChoice),
+    Background([u8; 3]),
+    Distance(u16),
+    UseForNewPages,
     Paste,
     PageEdit,
 }
@@ -149,8 +168,15 @@ impl VisibleInk {
         Some(ink.into())
     }
 }
+#[derive(Default, Debug, Clone, Copy)]
+pub struct PaperHints {
+    pub used_for_new_pages: bool,
+    pub faint_ink: bool,
+}
+
 #[derive(Debug)]
 pub struct Frame {
+    pub paper_hints: PaperHints,
     pub tag: FrameTag,
     pub paper: Look,
     pub ink: Vec<VisibleInk>,
@@ -1646,7 +1672,7 @@ fn run_owner(
     };
     let status = editor.flush(now); // Starter and an absent page both require a settled original owner.
     if verified_save(&status) && editor.loaded_current_page().is_some() {
-        editor.rename_imported_notebooks(now);
+        editor.prepare_imported_library(now);
     }
     let scope = LibraryScope { opening: editor.opening_session(), page: editor.page_id(), activation: 1 };
     let snapshot = match editor.library_snapshot(root_library_query()) {
@@ -2261,6 +2287,7 @@ impl Live {
         let mut reply = PageEditResult { changed: applied, reveal, ..Default::default() };
         if select {
             let page = self.editor.loaded_current_page().ok_or(Reject::Stale)?;
+            reply.selected_ink = SelectedInk::from_colors(ids.iter().filter_map(|id| page.items[id].stroke().map(|s| s.color)));
             reply.selection = crate::demo_view::Selection::from_ids(page, ids);
         } else {
             reply.ids = ids;
@@ -2270,6 +2297,31 @@ impl Live {
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         self.begin_history(key, now)?;
         let applied = match key.direction {
+            Direction::Background(rgb) => {
+                let check = admit.ok_or(Reject::Protocol)?;
+                let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                frame.paper.paper = rgb;
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.change_paper(now, |style| {
+                    if style.look().paper != rgb { style.set_paper(rgb); }
+                })
+            }
+            Direction::Distance(mm10) => {
+                let check = admit.ok_or(Reject::Protocol)?;
+                let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                if frame.paper.lines == Lines::Blank || !crate::model::DISTANCES_MM10.contains(&mm10) {
+                    return Err(Reject::Protocol);
+                }
+                frame.paper.spacing = crate::model::distance_pt(mm10);
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.set_spacing(frame.paper.spacing, now)
+            }
+            Direction::UseForNewPages => {
+                let check = admit.ok_or(Reject::Protocol)?;
+                let frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.use_paper_for_new_pages(now)
+            }
             Direction::SetPaper(choice) => {
                 let check = admit.ok_or(Reject::Protocol)?;
                 let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
@@ -2299,7 +2351,7 @@ impl Live {
                 let check = admit.ok_or(Reject::Protocol)?;
                 let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
                 frame.paper.lines = match frame.paper.lines {
-                    Lines::Ruled => Lines::Grid,
+                    Lines::Ruled | Lines::Horizontal | Lines::Vertical => Lines::Grid,
                     Lines::Grid | Lines::Dotted | Lines::Keywords | Lines::Columns | Lines::Checklist => Lines::Blank,
                     Lines::Blank => Lines::Ruled,
                 };
@@ -2459,6 +2511,7 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
     let page = editor.loaded_current_page().ok_or(FrameIssue::Pending)?;
     let paper = *editor.paper().ok_or(FrameIssue::Scope)?.look();
     let mut frame = query_indexed_frame(page, paper, tag, &ItemDelta::new())?;
+    frame.paper_hints.used_for_new_pages = editor.uses_paper_default(&paper);
     frame.lowest = page.lowest_item().cloned();
     frame.outside = page.first_outside().cloned();
     Ok(frame)
@@ -2466,7 +2519,7 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut out = Frame { tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(),
+    let mut out = Frame { paper_hints: PaperHints::default(), tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(),
         lowest: None, scroll_min: page.scroll_min(), outside: None, width_span: None };
     let top = tag.spec.viewport.scroll_y_pt();
     let bottom = top + f64::from(tag.spec.height) / tag.spec.viewport.scale();
@@ -2521,6 +2574,8 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
             return Err(FrameIssue::Unsupported(item.id));
         }
         out.samples += stroke.samples.len();
+        // Same threshold as the pen editor, folded into the bounded frame walk.
+        out.paper_hints.faint_ink |= stroke.color.iter().zip(paper.paper).all(|(&c, p)| c.abs_diff(p) <= 32);
         out.ink.push(VisibleInk(item.clone()));
     }
     out.images.sort_unstable_by_key(|i| (i.z, i.id));

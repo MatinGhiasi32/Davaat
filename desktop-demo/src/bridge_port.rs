@@ -414,7 +414,8 @@ impl BridgePort {
                         Some(Ack::NoChange(ticket))
                     }
                     Err(nightink::demo_bridge::Reject::HistoryNotDrawable) => {
-                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_)) {
+                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_) | Direction::Background(_) | Direction::Distance(_)
+                            | Direction::SetPaper(_) | Direction::UseForNewPages) {
                             "Paper change would exceed this view's drawing limits; nothing changed"
                         } else { "Undo or redo would exceed this view's drawing limits; nothing changed" });
                         self.work = Work::Idle;
@@ -422,7 +423,8 @@ impl BridgePort {
                     }
                     Err(Reject::Editor(nightink::editor::EditError::SaveBlocked)) => {
                         // The writer refused this transaction before moving either history stack.
-                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_)) {
+                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_) | Direction::Background(_) | Direction::Distance(_)
+                            | Direction::SetPaper(_) | Direction::UseForNewPages) {
                             "Paper change not saved; nothing changed"
                         } else { "Undo or redo not saved; nothing changed" });
                         self.work = Work::Idle;
@@ -741,6 +743,9 @@ impl Port for BridgePort {
                             History::CycleSpacing => Direction::CycleSpacing,
                             History::SwitchStart(dpi) => Direction::SwitchStart(*dpi),
                             History::SetPaper(choice) => Direction::SetPaper(*choice),
+                            History::Background(rgb) => Direction::Background(*rgb),
+                            History::Distance(mm10) => Direction::Distance(*mm10),
+                            History::UseForNewPages => Direction::UseForNewPages,
                         };
                         self.bridge.try_history_checked(dir, self.now(), admit_history_frame)
                     }

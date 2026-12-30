@@ -117,6 +117,8 @@ impl<P: DesktopPort> Shell<P> {
         if self.browser.studying() { limits.slop = 8. * self.px_per_dip(); }
         limits.slop = self.row_hold.touch_slop(event.id, (point.x, point.y), limits.slop);
         let page = focused && self.life.can_scroll_page() && !self.browser.action_pending
+            && !self.browser.editing_tab() && !self.row_hold.crossing(Some(event.id))
+            && !CB.with(|cb| cb.chrome_painted.menu_input(point.x, point.y, false, msg.time))
             && (!matches!(event.phase, TouchPhase::Down) || CB.with(|cb| cb.chrome_painted.editor_ready(msg.time, unsafe { GetTickCount64() })))
             && self.browser.form.is_none() && geometry.is_some_and(|(c, _)| c.contains(point.x, point.y));
         if let Some((canvas, _)) = geometry {
@@ -144,6 +146,7 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| {
             cb.painted.set(None);
             cb.motion.set(Some(preview));
+            if let Some(scene) = cb.chrome.borrow_mut().as_mut() { scene.hide_selection_menu(); }
         });
         let copy = Instant::now();
         let painted = invalidate_frame(hwnd, Some(canvas)) && unsafe { UpdateWindow(hwnd) }.as_bool();
@@ -283,6 +286,13 @@ impl<P: DesktopPort> Shell<P> {
     fn copy_sharp(&mut self, hwnd: HWND, tag: PaintTag, canvas: Box2, fresh: Option<(Duration, Duration)>) {
         let damage = CB.with(|cb| {
             cb.motion.set(None);
+            if self.life.selection.is_some() && !self.browser.studying() {
+                let outline = self.life.selection_box(self.pt_per_dip());
+                let palette = self.life.transport().library_version().map(|v| v.palette.clone());
+                if let (Some(scene), Some(pens)) = (cb.chrome.borrow_mut().as_mut(), palette) {
+                    scene.selection_menu(&self.life, &pens, outline);
+                }
+            }
             cb.painted.set(None);
             cb.chrome_painted.navigation(canvas)
         });

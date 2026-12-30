@@ -3,7 +3,7 @@
 mod export_ui;
 
 use super::*;
-use crate::demo_ui::{browser::Browser, Act, CellPaint, Chrome, Geometry, Metrics};
+use crate::demo_ui::{browser::Browser, Act, Tab, CellPaint, Chrome, Geometry, Metrics};
 use nightink::editor::{CloseOutcome, Editor};
 use nightink::library::{
     LibraryAction as A,
@@ -99,13 +99,24 @@ impl<'a> Desk<'a> {
             Act::TogglePanel => self.browser.toggle_strip(),
             Act::ToggleList => self.browser.toggle_list(scene.geometry),
             Act::PanelPage(page) => self.browser.panel_page = page,
-            Act::Eraser | Act::Lasso | Act::InsertSpace => action.select_tool(self.life),
+            Act::Eraser | Act::Lasso | Act::SelectRectangle | Act::InsertSpace => action.select_tool(self.life),
             other => return self.browser.route_at(scene.geometry, other, false, None),
         }
         None
     }
     #[track_caller]
     fn choose(&mut self, action: Act) {
+        if matches!(action, Act::OpenExport | Act::Paper) {
+            if self.width >= 480 {
+                if self.browser.toolbar != Tab::Page { self.choose(Act::Toolbar(Tab::Page)); }
+            } else {
+                if self.browser.strip { self.choose(Act::TogglePanel); }
+                for _ in 0..32 {
+                    if self.scene().cells.iter().any(|c| c.action.as_ref() == Some(&action)) { break; }
+                    self.tap(|c| c.text == "More" && c.action.is_some());
+                }
+            }
+        }
         assert!(self.tap(|c| c.action.as_ref() == Some(&action)).is_none());
     }
 }
@@ -120,25 +131,21 @@ fn overflow_empty_section_new_page_reopens_in_that_section_only() {
     assert!(!desk.scene().cells.iter().any(|c| c.action == Some(Act::Section(target, None))));
     desk.choose(Act::Sections(p.notebook.0));
     let section = desk.tap(|c| c.action == Some(Act::Section(target, None))).unwrap();
-    desk.commit(section);
-    let pending = desk.current_scene();
-    let scene = desk.scene();
-    assert!(scene.cells.iter().any(|c| c.text == "Empty"));
-    assert!(desk.browser.lists.rows(Page).unwrap().snapshot.rows.is_empty());
-    let action = desk.tap(|c| c.text == "New page").unwrap();
-    let tag = frame(&mut life).0;
-    paint(&mut life, tag, false);
-    let rev = life.transport().library_version().unwrap().revision;
-    life.transport().try_library_action(rev, tag.generation, action).unwrap();
-    let bridge::LibraryResult::Action(Ok(receipt)) = owner_list_reply(&mut life).result else { panic!("create") };
+    let receipt = desk.commit(section);
     let made = receipt.created.unwrap();
     assert_eq!(receipt.page, Some(made));
-    let scope = life.transport().scope().unwrap();
-    assert!(life.change_scope(scope, life.viewport()));
+    let pending = desk.current_scene();
+    let scene = desk.scene();
+    assert!(scene.cells.iter().any(|c| c.text == "Empty" && c.selected));
+    assert_eq!(desk.browser.lists.rows(Page).unwrap().snapshot.rows.len(), 1);
+    let again = desk.tap(|c| matches!(c.action, Some(Act::Section(id, _)) if id == target)).unwrap();
+    let repeat = desk.commit(again);
+    assert_eq!((repeat.created, repeat.page), (None, Some(made)));
     quit(life, owner);
     let editor = Editor::open(&t.path(), 5).unwrap();
     assert_eq!(editor.page_id(), Some(made));
     assert_eq!(editor.nodes().find(|n| n.id == made).unwrap().parent, Some(target));
+    assert_eq!(editor.nodes().filter(|n| n.parent == Some(target)).count(), 1);
     let siblings: Vec<_> = editor.nodes().filter(|n| n.parent == Some(p.section.0)).map(|n| n.id).collect();
     assert_eq!(siblings, [opened.scope.page]);
     assert!(pending.cells.iter().all(|c| c.text != "New page" || c.action.is_none()));
@@ -237,12 +244,12 @@ fn repeated_eraser_taps_toggle_only_when_in_hand() {
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
     for (tool, slot) in
-        [("Eraser", "Whole"), ("Whole", "Part"), ("Lasso", "Free"), ("Eraser", "Part"), ("Eraser", "Whole")]
+        [("Eraser", "Whole"), ("Whole", "Part"), ("Lasso", "Lasso"), ("Eraser", "Part"), ("Eraser", "Whole")]
     {
         d.tap(|c| c.text == tool);
         let s = d.scene();
         assert!(s.cells.iter().any(|c| c.text == slot));
-        assert_eq!(d.life.eraser.selected, slot != "Free");
+        assert_eq!(d.life.eraser.selected, slot != "Lasso");
         assert_eq!(d.life.eraser.whole, slot == "Whole");
     }
     quit(life, owner);
@@ -250,17 +257,41 @@ fn repeated_eraser_taps_toggle_only_when_in_hand() {
 
 #[test]
 fn repeated_lasso_taps_toggle_only_when_in_hand() {
+    // Mode switches are now explicit. Repeated taps must not toggle the
+    // remembered barrel mode; returning from Eraser or Space selects the named tool.
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    for (tool, slot, rectangle) in [
+        ("Lasso", "Lasso", false), ("Select", "Rectangle", true), ("Eraser", "Whole", true),
+        ("Select", "Rectangle", true), ("Insert space", "Space", true),
+        ("Lasso", "Lasso", false), ("Lasso", "Lasso", false),
+    ] {
+        d.tap(|c| c.text == tool && c.action.is_some());
+        assert!(d.scene().cells.iter().any(|c| c.text == slot && (slot != "Lasso" || c.action.is_none())));
+        assert_eq!(d.life.lasso.selected, slot != "Whole");
+        assert_eq!(d.life.lasso.in_room(), slot == "Space");
+        assert_eq!(d.life.lasso.rectangle, rectangle);
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn lasso_and_rectangle_buttons_are_separate_and_idempotent() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
     for (tool, slot) in
-        [("Lasso", "Free"), ("Free", "Rectangle"), ("Eraser", "Whole"), ("Lasso", "Rectangle"), ("Insert space", "Space"), ("Lasso", "Rectangle"), ("Lasso", "Free")]
+        [("Lasso", "Lasso"), ("Lasso", "Lasso"), ("Select", "Rectangle"), ("Select", "Rectangle"),
+         ("Eraser", "Whole"), ("Select", "Rectangle"), ("Lasso", "Lasso")]
     {
-        d.tap(|c| c.text == tool);
-        assert!(d.scene().cells.iter().any(|c| c.text == slot));
+        d.tap(|c| c.text == tool && c.action.is_some());
+        let scene = d.scene();
+        assert!(scene.cells.iter().any(|c| c.text == tool && c.selected));
+        assert!(scene.cells.iter().any(|c| c.text == slot && (slot == "Whole" || c.action.is_none())));
         assert_eq!(d.life.lasso.selected, slot != "Whole");
-        assert_eq!(d.life.lasso.in_room(), slot == "Space");
-        assert_eq!(d.life.lasso.rectangle, slot != "Free");
+        assert!(!d.life.lasso.in_room());
+        assert_eq!(d.life.lasso.rectangle, slot != "Lasso");
     }
     quit(life, owner);
 }
@@ -379,9 +410,31 @@ fn tab_plus_still_shows_its_own_new_section() {
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
     let book = d.browser.position.as_ref().unwrap().notebook.0;
-    d.choose(Act::NewSection(book));
-    let section = d.create_section("Optics");
-    assert_eq!(d.tap(|c| c.text == "New page"), Some(A::NewPageIn { section }));
+    let previous = d.browser.shelf.active_color.unwrap();
+    let plus = d.tap(|c| c.action == Some(Act::NewSection(book))).unwrap();
+    let receipt = d.commit(plus);
+    let section = receipt.created.unwrap();
+    let page = receipt.page.unwrap();
+    assert_ne!(previous, d.browser.shelf.active_color.unwrap());
+    assert_eq!(d.browser.position.as_ref().unwrap().section, (section, "New section".into()));
+    assert!(!d.browser.shelf.open);
+    let scene = d.scene();
+    assert!(scene.cells.iter().any(|c| c.text == "New section" && c.selected && c.rect.y < scene.geometry.canvas.y));
+    let f = d.browser.form.as_mut().unwrap();
+    assert!(f.marked);
+    assert!(!f.edit_name(13, true));
+    assert!(f.marked);
+    for unit in "یادداشت‌های روزانه ۲".encode_utf16() { assert!(f.edit_name(unit, true)); }
+    assert_eq!(String::from_utf16(&f.text).unwrap(), "یادداشت‌های روزانه ۲");
+    let scene = d.scene();
+    let index = d.browser.tab_enter(&scene).unwrap();
+    assert!(scene.cells[index].action == Some(Act::Confirm));
+    let action = d.tap(|c| c.action == Some(Act::Confirm)).unwrap();
+    assert!(d.commit(action).affected.contains(&section));
+    assert!(!d.browser.shelf.open && !d.browser.editing_tab());
+    assert_eq!(d.browser.position.as_ref().unwrap().section.1, "یادداشت‌های روزانه ۲");
+    assert_eq!(d.tap(|c| c.text == "New page"), Some(A::NewPage));
+    assert_eq!(d.browser.lists.rows(Page).unwrap().snapshot.rows[0].id, page);
     quit(life, owner);
 }
 

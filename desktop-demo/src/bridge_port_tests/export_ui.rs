@@ -111,6 +111,28 @@ fn fit(d: &mut Desk<'_>, dpi: u32, w: i32, h: i32, startup: bool, mode: ExportMo
         None,
     )
 }
+// Reach the Export entry through the real switch, or through Show and the
+// compact menu. Keep fit() itself neutral for tests of a live resize.
+fn export_entry(d: &mut Desk<'_>, dpi: u32, w: i32, h: i32, mode: ExportMode) -> Chrome {
+    let mut scene = fit(d, dpi, w, h, true, mode);
+    if w >= scene.geometry.metrics.px(480) {
+        route(d, &scene, "Page");
+    } else {
+        if scene.geometry.strip {
+            assert!(find(&scene, "Show").action == Some(Act::TogglePanel));
+            d.browser.toggle_strip();
+        }
+        d.browser.panel_page = 0;
+        for _ in 0..40 {
+            scene = fit(d, dpi, w, h, false, mode);
+            if scene.cells.iter().any(|c| c.action == Some(Act::OpenExport)) { return scene; }
+            let Some(Act::PanelPage(next)) = find(&scene, "More").action else { panic!("missing compact Export") };
+            d.browser.panel_page = next;
+        }
+        panic!("compact menu did not terminate");
+    }
+    fit(d, dpi, w, h, false, mode)
+}
 fn route(d: &mut Desk<'_>, scene: &Chrome, name: &str) {
     let r = find(scene, name).rect;
     let index = scene.hit((r.x + r.w / 2).into(), (r.y + r.h / 2).into()).unwrap();
@@ -151,11 +173,11 @@ fn startup_to_unpaged_targets_and_tools() {
         let m = Metrics::new(dpi);
         let regular = Geometry::fits_lists(m, w, h);
         let mut d = Desk::new(&mut life, if regular { 1440 } else { 320 });
-        let initial = fit(&mut d, dpi, w, h, true, A4);
+        let initial = export_entry(&mut d, dpi, w, h, A4);
         assert!(find(&initial, "Export").action == Some(Act::OpenExport));
         d.scene();
         d.browser.status = Status::Warning("Check the destination");
-        let main = fit(&mut d, dpi, w, h, false, A4);
+        let main = export_entry(&mut d, dpi, w, h, A4);
         visible(&main, &mut cache, &["Export"]);
         let p = d.browser.position.clone().unwrap();
         let version = d.life.transport().library_version().unwrap().clone();
@@ -209,10 +231,22 @@ fn startup_to_unpaged_targets_and_tools() {
         let tools = fit(&mut d, dpi, w, h, false, A4);
         assert_eq!(start, tools.geometry.panel.h < m.px(316));
         d.browser.route(Act::Paper, false, None);
-        let chooser = fit(&mut d, dpi, w, h, false, A4);
+        let mut chooser = fit(&mut d, dpi, w, h, false, A4);
+        for label in ["Lines", "Styles"] {
+            if chooser.cells.iter().any(|c| c.text == label && c.action.is_some()) {
+                route(&mut d, &chooser, label);
+                chooser = fit(&mut d, dpi, w, h, false, A4);
+            }
+        }
         assert!(chooser.cells.iter().any(|c| c.text == "Dots"));
         assert_eq!(chooser.cells.iter().any(|c| c.action == Some(Act::History(History::SwitchStart(dpi)))), !start);
         d.browser.route(Act::ClosePaper, false, None);
+        if w >= m.px(480) {
+            route(&mut d, &tools, "Draw");
+            for cell in &fit(&mut d, dpi, w, h, false, A4).cells {
+                if let Some(Act::Pen(n)) = cell.action { pens.insert(n); }
+            }
+        }
         // The active pen itself can be EditPen instead of Pen(i).
         pens.insert(version.palette.selected());
         assert_eq!(pens.len(), version.palette.presets().len(), "{w}x{h}@{dpi}");
@@ -246,7 +280,7 @@ fn short_chooser_keeps_the_path_and_separate_bidi_names_inside_their_cards() {
         let (w, h) = (m.px(800), m.px(400));
         d.browser.status = Status::Info("Saved");
         d.browser.widths.path = [m.px(1100), m.px(900)];
-        let main = fit(&mut d, dpi, w, h, true, A4);
+        let main = export_entry(&mut d, dpi, w, h, A4);
         route(&mut d, &main, "Export");
         let menu = fit(&mut d, dpi, w, h, false, A4);
         let labels = visible(&menu, &mut Cache::default(), &[PAGE, TAB, BOOK, "Back", "Tools", "PDF: A4"]);
@@ -343,6 +377,7 @@ fn accepted_tab_not_a_browsed_empty_destination_and_no_stale_exports() {
     assert!(matches!(e.close(5), CloseOutcome::Closed(r) if r.clean()));
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
+    d.choose(Act::Toolbar(Tab::Page));
     let main = d.scene();
     assert!(find(&main, tab_name).selected);
     route(&mut d, &main, "Export");
@@ -404,8 +439,9 @@ fn accepted_tab_not_a_browsed_empty_destination_and_no_stale_exports() {
     let r = find(&new, PAGE).rect;
     assert!(proof.command_hit(&new, (r.x + 1).into(), (r.y + 1).into(), Some(1999), || 2300).is_none());
     route(&mut d, &new, "Back");
-    let act = d.tap(|c| c.action == Some(Act::Section(ids[3], None))).unwrap();
-    d.commit(act);
+    // A move destination only browses, unlike a tab tap which now opens
+    // the section and creates its first page if necessary.
+    d.browser.show_section(ids[3]);
     let pending = d.current_scene();
     route(&mut d, &pending, "Export");
     assert!(find(&d.current_scene(), TAB).action.is_none());
@@ -428,6 +464,7 @@ fn loss_selection_modal_and_recovery_cannot_start_a_job() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
+    d.choose(Act::Toolbar(Tab::Page));
     let g = d.scene().geometry;
     let version = d.life.transport().library_version().unwrap().clone();
     let scene = |d: &Desk<'_>, selection, lost, palette| {
@@ -480,18 +517,20 @@ fn half_screen_reserves_the_second_tab_but_not_tools() {
         d.browser.widths =
             Widths::measure(&Lists::from_owner(&d.browser.lists), |t| Ok(m.px(t.chars().count() as i32 * 8))).unwrap();
         for w in [m.px(720), m.px(1100) - 1, m.px(1100)] {
-            let scene = fit(&mut d, dpi, w, m.px(880), true, A4);
+            let scene = export_entry(&mut d, dpi, w, m.px(880), A4);
             visible(&scene, &mut cache, &["Research", "Projects", "Export"]);
             assert_eq!(
                 scene.cells.iter().any(|c| c.text == "Tools" && c.action == Some(Act::Utilities)),
                 w >= m.px(1100)
             );
             if w == 720 && dpi == 96 {
-                for (title, x, w) in [("Research", 136, 104), ("Projects", 244, 104), ("Ideas", 352, 88)] {
+                for (title, x, w) in [("Research", 136, 104), ("Projects", 244, 104), ("Ideas", 352, 52)] {
                     assert_eq!(find(&scene, title).rect, Box2 { x, y: 68, w, h: 40 });
                 }
                 let more = scene.cells.iter().find(|c| c.action == Some(Act::Sections(book))).unwrap();
-                assert_eq!(more.rect, Box2 { x: 444, y: 68, w: 44, h: 40 });
+                assert_eq!(more.rect, Box2 { x: 408, y: 68, w: 44, h: 40 });
+                let plus = scene.cells.iter().find(|c| c.action == Some(Act::NewSection(book))).unwrap();
+                assert_eq!(plus.rect, Box2 { x: 452, y: 68, w: 44, h: 40 });
                 assert_eq!(find(&scene, "Export").rect, Box2 { x: 628, y: 0, w: 44, h: 68 });
             }
         }
@@ -519,7 +558,7 @@ fn hidden_and_shown_export_share_one_slot_and_the_same_pen_bank() {
             let bank = (7 + n as i32) * m.px(44);
             let full = (bank + 6 * m.px(44) + m.px(8)).max(m.px(1020));
             let extra = full + m.px(44);
-            for w in [full - m.px(4), full - 1, full, bank + m.px(96), full + m.px(64), extra - 1, extra] {
+            for w in [full - m.px(4), full - 1, full, (bank + m.px(96)).max(m.px(480)), full + m.px(64), extra - 1, extra] {
                 let h = m.px(880);
                 d.browser.fit_client(m, w, h, true, false);
                 if !d.browser.strip {
@@ -539,13 +578,18 @@ fn hidden_and_shown_export_share_one_slot_and_the_same_pen_bank() {
                         None,
                     )
                 };
+                d.browser.toolbar = Tab::Draw;
+                let draw = scene(&d, false);
+                assert_eq!(pens(&draw), pens(&scene(&d, true)));
+                if w >= full && w >= m.px(8 + (13 + n as i32) * 44) { assert_eq!(pens(&draw).len(), n); }
+                d.browser.toolbar = Tab::Page;
                 let hidden = scene(&d, false);
                 let entry = find(&hidden, "Export");
                 assert!(entry.action == Some(Act::OpenExport));
                 assert_eq!(entry.rect.y, 0);
                 assert_eq!(hidden.cells.iter().filter(|c| c.text == "Export").count(), 1);
                 assert_eq!(pens(&hidden), pens(&scene(&d, true)));
-                if w >= full && w >= m.px(8 + (13 + n as i32) * 44) { assert_eq!(pens(&hidden).len(), n); }
+                assert!(pens(&hidden).is_empty());
                 assert!(find(&hidden, "Show").action == Some(Act::TogglePanel));
                 d.browser.toggle_strip();
                 let shown = scene(&d, false);
@@ -569,6 +613,7 @@ fn manual_strip_without_a_tab_return_keeps_export() {
     let mut d = Desk::new(&mut life, 720);
     d.scene();
     d.browser.toggle_strip();
+    d.browser.toolbar = Tab::Page;
     for (height, browsing) in [(400, false), (529, false), (880, true)] {
         d.browser.browsing = browsing;
         let hidden = fit(&mut d, 96, 720, height, true, A4);
@@ -583,7 +628,7 @@ fn manual_strip_without_a_tab_return_keeps_export() {
 }
 
 #[test]
-fn selected_compact_export_is_either_dim_or_a_guarded_edit_without_moving_pens() {
+fn selected_compact_export_is_dim_and_never_redirects_to_delete() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 320);
@@ -596,7 +641,7 @@ fn selected_compact_export_is_either_dim_or_a_guarded_edit_without_moving_pens()
             if (w, h) == (320, 880) && d.browser.strip {
                 d.browser.toggle_strip();
             }
-            let plain = fit(&mut d, dpi, m.px(w), m.px(h), (w, h) != (320, 880), A4);
+            let plain = export_entry(&mut d, dpi, m.px(w), m.px(h), A4);
             let palette = &d.life.transport().library_version().unwrap().palette;
             let ink = d.browser.scene(
                 plain.geometry,
@@ -611,38 +656,19 @@ fn selected_compact_export_is_either_dim_or_a_guarded_edit_without_moving_pens()
             );
             let labels = visible(&ink, &mut cache, &[]);
             let r = find(&plain, "Export").rect;
-            let swap = matches!(w, 720 | 800);
-            if swap {
-                assert!(ink.cells.iter().any(|c| c.rect == r && c.action == Some(Act::DeleteInk)));
-            } else {
-                let disabled = find(&ink, "Export");
-                assert_eq!(r, disabled.rect);
-                assert!(disabled.role == Role::Disabled && disabled.action.is_none());
-                export_glyph(&labels, m, r, true);
-            }
-            if (dpi, w, h) == (96, 320, 880) {
-                assert!(!ink.geometry.strip);
-                for x in [245., 260.] {
-                    assert!(r.contains(x, 32.) && ink.hit(x, 32.).is_none());
-                }
-            }
+            let disabled = find(&ink, "Export");
+            assert_eq!(r, disabled.rect);
+            assert!(disabled.role == Role::Disabled && disabled.action.is_none());
+            if w >= 480 { export_glyph(&labels, m, r, true); }
             assert_eq!(pens(&plain), pens(&ink));
-            if w == 800 {
-                assert_eq!(pens(&ink).len(), 9);
-                for act in [Act::CopyInk, Act::CutInk, Act::DeleteInk] {
-                    assert!(ink.cells.iter().any(|c| c.rect.y == 0 && c.action.as_ref() == Some(&act)));
-                }
-            }
-            if pens(&plain).len() < palette.presets().len() {
-                assert!(ink.cells.iter().any(|c| c.action == Some(Act::TogglePanel)));
-            }
+            assert!(ink.cells.iter().any(|c| c.action == Some(Act::TogglePanel)));
             let proof = PanelPaint::default();
             let hit =
                 |s, down| proof.command_hit(s, (r.x + r.w / 2).into(), (r.y + r.h / 2).into(), Some(down), || 1300);
             proof.presented_commands(&plain, || 100);
             proof.presented_commands(&ink, || 500);
             assert!(hit(&ink, 499).is_none() && hit(&ink, 699).is_none());
-            assert_eq!(hit(&ink, 700).is_some(), swap);
+            assert!(hit(&ink, 700).is_none());
             proof.presented_commands(&plain, || 1000);
             assert!(hit(&plain, 999).is_none() && hit(&plain, 1199).is_none() && hit(&plain, 1200).is_some());
         }
@@ -656,16 +682,20 @@ fn chooser_back_never_leaks_into_the_compact_pager_or_back_again() {
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 320);
     d.choose(Act::TogglePanel);
-    d.choose(Act::PanelPage(1));
+    while !d.scene().cells.iter().any(|c| c.action == Some(Act::OpenExport)) {
+        d.tap(|c| c.text == "More" && c.action.is_some());
+    }
+    let current = d.browser.panel_page;
+    assert!(current > 0);
     let page = d.scene();
     d.choose(Act::OpenExport);
     let chooser = d.scene();
     route(&mut d, &chooser, "Back");
     let closed = d.scene();
     let index = |scene: &Chrome| scene.hit(126., 138.).unwrap();
-    assert!(page.cells[index(&page)].action == Some(Act::PanelPage(0)));
+    assert!(page.cells[index(&page)].action == Some(Act::PanelPage(current - 1)));
     assert!(chooser.cells[index(&chooser)].action == Some(Act::CloseExport));
-    assert!(closed.cells[index(&closed)].action == Some(Act::PanelPage(0)));
+    assert!(closed.cells[index(&closed)].action == Some(Act::PanelPage(current - 1)));
     for (old, new) in [(&page, &chooser), (&chooser, &closed)] {
         let proof = PanelPaint::default();
         proof.presented_commands(old, || 500);
@@ -681,7 +711,7 @@ fn chooser_back_never_leaks_into_the_compact_pager_or_back_again() {
     for n in 0..8 {
         let scene = d.scene();
         let time = 2000 + n * 25;
-        let action = Act::PanelPage(n as usize % 2);
+        let action = Act::PanelPage(current - 1 + n as usize % 2);
         let i = scene.cells.iter().position(|c| c.action.as_ref() == Some(&action)).unwrap();
         let r = scene.cells[i].rect;
         proof.presented_commands(&scene, || time);
@@ -751,8 +781,9 @@ pub(super) fn assert_dimmed(scene: &Chrome, cell: &CellPaint) {
 fn acknowledged_loss_cannot_turn_a_queued_press_into_an_export() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
-    for width in [1000, 320] {
+    for width in [1000, 480] {
         let mut d = Desk::new(&mut life, width);
+        d.choose(Act::Toolbar(Tab::Page));
         let entry = d.scene();
         d.choose(Act::OpenExport);
         let menu = d.scene();
@@ -790,7 +821,7 @@ fn acknowledged_loss_cannot_turn_a_queued_press_into_an_export() {
                 }
             }
             // Ordinary unchanged band tools still repeat immediately after the warning.
-            let eraser = find(&menu, "Eraser").rect;
+            let eraser = find(&menu, "Undo").rect;
             assert_eq!(loss.hit(eraser.x.into(), eraser.y.into()), menu.geometry.strip.then_some(ack));
             assert_eq!(hit(&menu, eraser, paint as u32 + 1, now).is_some(), !menu.geometry.strip);
         }
@@ -812,6 +843,7 @@ fn chooser_preserves_the_actual_tab_row_instead_of_a_path() {
     let (mut life, owner, _) = open(&t.path());
     for width in [584, 640, 720, 1440] {
         let mut d = Desk::new(&mut life, width);
+        d.choose(Act::Toolbar(Tab::Page));
         let before = d.scene();
         let row = before.geometry.band.h;
         let entry = find(&before, "Export").rect;
@@ -985,29 +1017,24 @@ fn one_fixed_export_button_with_or_without_tabs_and_exact_restoration() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
     let mut cache = Cache::default();
-    for (w, h, paper, paste, x, toggle) in [
-        (1440, 880, Some(1208), Some(1264), 1320, 1376),
-        (976, 400, Some(796), Some(840), 884, 928),
-        (888, 400, None, Some(752), 796, 840),
-        (808, 400, None, None, 716, 760),
-        (800, 400, None, None, 708, 752),
-        (760, 880, None, None, 668, 712),
-        (759, 880, None, None, 667, 711),
-        (720, 880, None, None, 628, 672),
-        (480, 530, None, None, 388, 432),
-        (464, 232, None, None, 380, 420),
-        (463, 232, None, None, 379, 419),
-        (320, 232, None, None, 236, 276),
+    for (w, h, x, toggle) in [
+        (1440, 880, 1320, 1376),
+        (976, 400, 884, 928),
+        (888, 400, 796, 840),
+        (800, 400, 708, 752),
+        (720, 880, 628, 672),
+        (480, 530, 388, 432),
     ] {
         let regular = Geometry::fits_lists(Metrics::new(96), w, h);
         let mut d = Desk::new(&mut life, if regular { 1440 } else { 320 });
         d.scene();
         for strip in [false, true] {
             d.browser.strip = strip;
+            d.browser.toolbar = Tab::Page;
             let before = fit(&mut d, 96, w, h, false, A4);
             let top = |text| before.cells.iter().find(|c| c.text == text && c.rect.y == 0).map(|c| c.rect.x);
-            assert_eq!(top("Paper"), paper);
-            assert_eq!(top("Paste"), paste);
+            assert!(top("Background & lines").or(top("Background")).is_some());
+            assert!(top("Paste").is_none());
             assert_eq!(top(if strip { "Show" } else { "Hide" }), Some(toggle));
             assert_eq!(top("Export"), Some(x));
             assert_eq!(before.cells.iter().filter(|c| c.text == "Export").count(), 1);
@@ -1029,9 +1056,7 @@ fn one_fixed_export_button_with_or_without_tabs_and_exact_restoration() {
             if w == 1440 && !strip {
                 assert_eq!(find(&before, "Tools").rect, Box2 { x: 1156, y: 68, w: 60, h: 40 });
             }
-            if matches!(w, 720 | 800) {
-                assert_eq!(pens(&before), (0..if w == 720 { 7 } else { 9 }).map(|i| Box2 { x: 268 + 44*i, y: 0, w: 44, h: 68 }).collect::<Vec<_>>());
-            }
+            assert!(pens(&before).is_empty());
             for close in ["Back", "Export"] {
                 route(&mut d, &before, "Export");
                 let chooser = fit(&mut d, 96, w, h, false, A4);
@@ -1049,13 +1074,14 @@ fn one_fixed_export_button_with_or_without_tabs_and_exact_restoration() {
 }
 
 #[test]
-fn export_preserves_shelf_and_guards_actual_cut_and_delete_overlaps() {
+fn export_preserves_shelf_and_is_never_replaced_by_a_destructive_edit() {
     let t = Temp::new();
     seed(&t.path());
     let (mut life, owner, _) = open(&t.path());
     for w in [720, 999, 1000, 1440] {
         let mut d = Desk::new(&mut life, w);
         d.choose(Act::Shelf);
+        d.choose(Act::Toolbar(Tab::Page));
         let before = d.scene();
         for close in ["Back", "Export"] {
             d.choose(Act::OpenExport);
@@ -1078,32 +1104,13 @@ fn export_preserves_shelf_and_guards_actual_cut_and_delete_overlaps() {
             let scene = |selection, palette| d.browser.scene(main.geometry, A4, palette, Look::default(),
                 Default::default(), Default::default(), selection, 0, None);
             let recovery = scene(None, None);
-            let disabled = find(&recovery, "Export");
-            assert!(disabled.action.is_none());
-            assert_dimmed(&recovery, disabled);
+            assert!(!recovery.cells.iter().any(|c| c.action == Some(Act::OpenExport)));
             let ink = scene(Some(&[1]), Some(&version.palette));
-            assert_eq!(pens(&main), pens(&ink));
-            if w == 1440 {
-                for (title, x) in [("Copy", 1096), ("Cut", 1152), ("Delete", 1208), ("Paste", 1264), ("Export", 1320)] {
-                    assert_eq!(find(&ink, title).rect.x, x);
-                }
-                assert!(find(&ink, "Export").action.is_none());
-                assert_dimmed(&ink, find(&ink, "Export"));
-            }
-            if w != 720 { continue; }
-            for (name, action) in [("Page cuts", Act::CutInk), ("Export", Act::DeleteInk)] {
-                let r = find(&main, name).rect;
-                assert!(ink.cells.iter().any(|c| c.rect == r && c.action.as_ref() == Some(&action)));
-                let proof = PanelPaint::default();
-                let hit = |scene, down| proof.command_hit(scene, (r.x + r.w / 2).into(), (r.y + r.h / 2).into(), Some(down), || 3000);
-                proof.presented_commands(&main, || 500);
-                for (new, time) in [(&ink, 1000), (&main, 2000)] {
-                    proof.presented_commands(new, || time);
-                    assert!(hit(new, time as u32 - 1).is_none());
-                    assert!(hit(new, time as u32 + 199).is_none());
-                    assert!(hit(new, time as u32 + 200).is_some());
-                }
-            }
+            let disabled = find(&ink, "Export");
+            assert_eq!(disabled.rect, find(&main, "Export").rect);
+            assert!(disabled.action.is_none());
+            assert_dimmed(&ink, disabled);
+            assert!(!ink.cells.iter().any(|c| c.rect.y == 0 && matches!(c.action, Some(Act::CutInk | Act::DeleteInk))));
         }
     }
     quit(life, owner);
@@ -1118,6 +1125,7 @@ fn chooser_list_exit_drops_only_the_hidden_shelf_menu_before_escape() {
         d.choose(Act::Shelf);
         d.tap(|c| matches!(&c.action, Some(Act::ShelfDots(row)) if row.kind == Section));
         let picked = d.browser.shelf.picked.clone().unwrap();
+        d.choose(Act::Toolbar(Tab::Page));
         let before = d.scene();
         for close in ["Back", "Export"] {
             d.choose(Act::OpenExport);
@@ -1137,6 +1145,7 @@ fn chooser_list_exit_drops_only_the_hidden_shelf_menu_before_escape() {
             assert!(!d.browser.shelf.open && list.geometry.canvas.x == 0);
             assert!(d.browser.shelf.picked.is_none(), "hidden section menu at {width} DIP");
             assert!(d.browser.dismissal().is_none());
+            d.choose(Act::Toolbar(Tab::Draw));
             d.choose(Act::Lasso);
             assert!(d.life.lasso.selected);
             assert!(d.browser.escape(d.life));
@@ -1174,7 +1183,12 @@ fn chooser_warnings_survive_back_escape_and_late_arrival_on_short_strips() {
                             assert!(d.life.shape.is_none());
                         } else {
                             let shown = frame(&d.browser, 0);
-                            route(d, &shown, "Export");
+                            if w < 480 {
+                                assert!(d.browser.open_pdf(shown.geometry, &palette));
+                            } else {
+                                route(d, &shown, "Page");
+                                route(d, &frame(&d.browser, 0), "Export");
+                            }
                         }
                     };
                     open(&mut d);

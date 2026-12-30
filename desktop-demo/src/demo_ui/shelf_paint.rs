@@ -43,13 +43,18 @@ impl<S: Surface> Drawing<'_, S> {
 
     // The logical end and caret stay in the field while appending, including
     // mixed names. Do not elide the letters the user has just typed.
-    fn field(&mut self, r: Box2, mut text: &str, color: Rgb, fg: Rgb) -> Result<(), ()> {
+    fn field(&mut self, r: Box2, mut text: &str, color: Rgb, fg: Rgb, tab: Option<bool>) -> Result<(), ()> {
         let m = self.m;
         let rtl = name_is_rtl(text);
-        self.outline(r, 6, 1.6, color, [12, 11, 11])?;
+        if tab.is_some() {
+            self.outline(r, 8, 1.5, TEXT, colors(color).0)?;
+        } else {
+            self.outline(r, 6, 1.6, color, [12, 11, 11])?;
+        }
         let b = r.inset(m.px(10), 0);
         let mut width = self.out.advance(text, m)?;
-        while width > b.w - m.px(6) && !text.is_empty() {
+        let room = if tab.is_some() { (b.w - m.px(6)) * 9 / 10 } else { b.w - m.px(6) };
+        while width > room && !text.is_empty() {
             // Never strand diacritics on the leading edge of a cropped
             // Latin/Persian label. Drop marks and join controls with the base.
             text = text[text.chars().next().unwrap().len_utf8()..].trim_start_matches(|c| {
@@ -61,8 +66,14 @@ impl<S: Surface> Drawing<'_, S> {
             width = self.out.advance(text, m)?;
         }
         let caret = if rtl { b.x + b.w - width - m.px(4) } else { b.x + width + m.px(3) };
-        self.out.label(b, text, fg, 15, 400, Align::Field { rtl })?;
-        self.out.fill(Box2 { x: caret, y: b.y + m.px(9), w: m.px(1), h: m.px(22) }, fg)
+        let weight = if tab.is_some() { 600 } else { 400 };
+        if tab == Some(true) {
+            self.out.fill(b.inset(-m.px(2), m.px(8)), TEXT)?;
+            return self.out.label(b, text, CHROME, 15, weight, Align::Field { rtl });
+        }
+        self.out.label(b, text, fg, 15, weight, Align::Field { rtl })?;
+        let w = if tab.is_some() { (m.px(3) + 1) / 2 } else { m.px(1) };
+        self.out.fill(Box2 { x: caret, y: b.y + m.px(9), w, h: m.px(22) }, fg)
     }
 
     pub(super) fn shelf(&mut self, g: Geometry, cell: &CellPaint, tile: Tile, disabled: bool) -> Result<(), ()> {
@@ -79,7 +90,7 @@ impl<S: Surface> Drawing<'_, S> {
             Tile::FindIcon => self.icon(Glyph::Find, x + r.w / 2, cy, 20, if cell.action.is_none() { OFF } else { soft }, CHROME)?,
             Tile::FindClose => self.icon(Glyph::Cross, x + r.w / 2, cy, 20, soft, CHROME)?,
             Tile::FindField => {
-                self.field(r, text, soft, fg)?;
+                self.field(r, text, soft, fg, None)?;
                 if text.is_empty() {
                     self.out.label(r.inset(m.px(16), 0), "Find by name", OFF, 15, 400, Align::Left)?;
                 }
@@ -302,7 +313,23 @@ impl<S: Surface> Drawing<'_, S> {
                 self.out.label(label, text, c, 14, 400, Align::Left)?;
             }
             Tile::Question => self.out.label(r, text, soft, 14, 400, Align::Left)?,
-            Tile::Field(c) => self.field(r, text, c, fg)?,
+            Tile::Field(c) => self.field(r, text, c, fg, (r.y < g.canvas.y).then_some(open))?,
+            Tile::TabPopup => {
+                self.outline(r, 8, 1., EDGE, RAISED)?;
+                if open {
+                    self.out.fill(Box2 { x: x + m.px(10), y: r.y + m.px(6) + 2 * m.px(44),
+                        w: r.w - m.px(20), h: m.px(1) }, EDGE)?;
+                }
+            }
+            Tile::TabMore => self.icon(Glyph::Dots, x + r.w / 2, cy, 20, fg, RAISED)?,
+            Tile::TabColor(color) => {
+                let circle = |radius| {
+                    let d = m.px(radius);
+                    Box2 { x: x + r.w / 2 - d, y: cy - d, w: 2 * d, h: 2 * d }
+                };
+                if open { self.outline(circle(17), 17, 2., TEXT, RAISED)?; }
+                self.rounded(circle(13), 13, color, RAISED, false)?;
+            }
             Tile::Cancel | Tile::Done(_) | Tile::Confirm | Tile::Recover => {
                 match tile {
                     Tile::Done(c) => self.rounded(r, 8, if disabled { RAISED } else { colors(c).0 }, PAGE, false)?,

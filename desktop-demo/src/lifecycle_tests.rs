@@ -305,7 +305,7 @@ fn changing_lasso_shape_preserves_the_selection_only_while_active() {
     life.selection = Some(crate::demo_view::Selection {
         ids: vec![27], bounds: nightink::model::Rect::new((10., 10.), (20., 20.)), has_picture: false,
     });
-    life.select_lasso();
+    crate::demo_ui::Act::SelectRectangle.select_tool(&mut life);
     assert!(life.lasso.rectangle);
     assert_eq!(life.selection.as_ref().unwrap().ids, [27]);
     life.select_lasso();

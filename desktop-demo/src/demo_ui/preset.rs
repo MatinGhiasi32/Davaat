@@ -19,7 +19,7 @@ const WIDTHS: &[f32] = &[
 // Picker entries are edit targets, not rendered pixels. Keep the existing
 // highlighter choices, including their original RGB values, independent.
 #[rustfmt::skip]
-const PEN_COLORS: [u32; 24] = [
+pub(super) const PEN_COLORS: [u32; 24] = [
     0xFFFFFF, 0x000000, 0xBDC1C8, 0x707680, 0x201F1E,
     0xFFF421, 0xFFBA31, 0xFF8B5E, 0xCC9D75, 0xE71225,
     0xFE22C4, 0xAB008B, 0xFFBDCB, 0xE1B3FF, 0xA882FF,
@@ -34,7 +34,7 @@ const MARKER_COLORS: [u32; 24] = [
     0x8387FF, 0x3E78F8, 0x5FA9FF, 0x75BFFF, 0x34E1E1,
     0x53C8BE, 0x68EFB1, 0x0ED83E, 0xCCF75B,
 ];
-fn rgb(v: u32) -> Rgb {
+pub(super) fn rgb(v: u32) -> Rgb {
     [(v >> 16) as u8, (v >> 8) as u8, v as u8]
 }
 

@@ -215,9 +215,8 @@ fn b33_png_compact_tools_and_column_use_the_free_height_at_both_scales() {
     for (dpi, w, h) in [(96, 480, 330), (96, 720, 660), (192, 960, 660), (192, 1440, 1320)] {
         let m = Metrics::new(dpi);
         let mut d = Desk::new(&mut life, if Geometry::fits_lists(m, w, h) { 1440 } else { 320 });
-        fit(&mut d, dpi, w, h, true, A4);
         d.scene();
-        let home = fit(&mut d, dpi, w, h, false, A4);
+        let home = export_entry(&mut d, dpi, w, h, A4);
         route(&mut d, &home, "Export");
         let menu = fit(&mut d, dpi, w, h, false, A4);
         let panel = menu.geometry.panel;
@@ -283,7 +282,6 @@ fn b33_save_as_grant_requires_the_source_action_on_the_same_settled_page() {
         let mut scene = fit(&mut d, 96, w, h, false, A4);
         let name = match case {
             "shrink" | "generation" => PICTURE,
-            "overview" => "Export PDF",
             _ => "Save as picture",
         };
         if name != PICTURE && case != "compact" {

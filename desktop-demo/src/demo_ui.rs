@@ -15,6 +15,7 @@ pub(crate) mod interaction;
 pub(crate) mod paint;
 pub(crate) mod shelf;
 mod shelf_paint;
+mod sections;
 mod shelf_rows;
 mod row_actions;
 mod subpages;
@@ -23,9 +24,12 @@ mod search;
 pub(crate) mod backups;
 pub(crate) use search::FindEnter;
 mod preset;
+pub(crate) mod selection_menu;
 mod export;
 mod pdf_receipt;
 mod band;
+mod page_tab;
+pub(crate) use page_tab::Tab;
 pub(crate) mod pages;
 mod page_paint;
 mod shapes;
@@ -38,6 +42,19 @@ use crate::shape_tool::Shape;
 pub(crate) mod painter;
 use band::Art;
 use pages::Nav;
+
+pub(crate) fn selection_color(paper: painter::Rgb) -> painter::Rgb {
+    use painter::{CHROME, SOFT, TEXT};
+    // luminance already includes the 0.05 contrast offset.
+    let background = shapes::luminance(paper);
+    let contrast = |color| {
+        let value = shapes::luminance(color);
+        value.max(background) / value.min(background)
+    };
+    let better = |a, b| if contrast(a) >= contrast(b) { a } else { b };
+    let neutral = better(SOFT, [92, 87, 82]);
+    if contrast(neutral) >= 3. { neutral } else { better(TEXT, CHROME) }
+}
 
 pub(crate) fn ruler_colors(paper: painter::Rgb) -> [painter::Rgb; 4] {
     use painter::{CHROME, PRESS, RIM, SOFT, TEXT};
@@ -162,13 +179,19 @@ pub(crate) enum Act {
     History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
     Study(study::Command),
     PageCuts,
+    Toolbar(Tab),
     Overview, CloseOverview, TurnSheets(usize, u64), Sheet(usize, u64),
     OpenExport, CloseExport, DismissReceipt, ExportCurrent(export::Choice), SavePicture { chooser: bool, revision: u64 },
     ExportMenu(LibraryRow), ExportRow(export::RowChoice), ExportTool(export::ToolChoice),
     ToggleList, ReturnToPages, Sections(Id), Section(Id, Option<Id>), NewSection(Id),
+    EditSection(LibraryRow),
     Shelf, ShelfBook(LibraryRow), ShelfDots(LibraryRow), ShelfBin, NewBook, NamedPage(Id), Utilities,
     Find, CloseFind, Found(Id), MoreResults(Id), EarlierResults(Id), AllStars,
     Star { id: Id, starred: bool },
+    SectionColor(Id, painter::Rgb),
+    SectionMore(Id),
+    SectionMoveTo(Id, Id),
+    SectionBooks(usize),
     Backup(backups::Command),
     Fold { id: Id, folded: bool, first: usize },
     PagePart(Part), Put(Option<Id>, Placement),
@@ -177,11 +200,14 @@ pub(crate) enum Act {
     Indent, Outdent, Cancel, Confirm,
     Shapes, OpenShapes, CloseShapes, PickShape(Shape), Paper, ClosePaper,
     InsertSpace,
+    SelectRectangle,
     BrowseShapes(Shape),
+    PaperPane(paper_picker::Pane),
     Ruler,
     Eraser, Lasso, CopyInk, CutInk, PasteInk, DeleteInk,
     SelectAllInk,
     DuplicateInk,
+    SelectionMenu(selection_menu::Command),
     Pen(usize), EditPen, Preset(preset::Edit), SetPdfMode(ExportMode), ExportPdf(Option<Id>), PanelPage(usize),
 }
 #[derive(Clone, Copy)]
@@ -250,10 +276,11 @@ impl Act {
                 life.lasso.selected = true;
                 life.lasso.room = true;
             }
-            Act::Lasso => {
+            Act::Lasso | Act::SelectRectangle => {
                 // A temporary barrel selection already puts the lasso in hand.
                 if life.selection.is_some() { life.lasso.selected = true; }
                 life.select_lasso();
+                life.lasso.rectangle = matches!(self, Act::SelectRectangle);
             }
             _ => unreachable!("not a tool action"),
         }
@@ -275,17 +302,18 @@ impl Act {
 
     /// A canvas-only action must leave the displayed panel unchanged.
     pub(crate) fn panel_status(&self, current: Status) -> Status {
-        if matches!(self, Self::Jump(_) | Self::PageCuts | Self::Overview | Self::CloseOverview | Self::TurnSheets(..) | Self::Sheet(..)
+        if matches!(self, Self::Toolbar(_) | Self::Jump(_) | Self::PageCuts | Self::Overview | Self::CloseOverview | Self::TurnSheets(..) | Self::Sheet(..)
             | Self::OpenExport | Self::CloseExport | Self::ExportPdf(_) | Self::SavePicture { .. }
             | Self::ExportCurrent(_) | Self::ExportRow(_) | Self::Shapes | Self::OpenShapes
             | Self::BrowseShapes(_)
+            | Self::PaperPane(_)
             | Self::Ruler
             | Self::PickShape(_) | Self::CloseShapes | Self::Paper | Self::ClosePaper | Self::Find | Self::CloseFind
             | Self::Found(_) | Self::MoreResults(_) | Self::EarlierResults(_) | Self::AllStars) { current } else { Status::default() }
     }
 }
 pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id) }
-pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, color: painter::Rgb, preset_id: u64, column: preset::State }
+pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, pub marked: bool, color: painter::Rgb, preset_id: u64, column: preset::State }
 
 impl Form {
     fn target(&self) -> paint::Target {
@@ -302,11 +330,15 @@ impl Form {
         !matches!(self.kind, FormKind::ReplaceClipped(_)) || !self.text.is_empty()
     }
     pub(crate) fn new(kind: FormKind, text: &str) -> Self {
-        Self { kind, color: painter::EDGE, text: text.encode_utf16().take(nightink::library::MAX_LIBRARY_NAME_BYTES).collect(), preset_id: 0, column: Default::default() }
+        Self { kind, marked: false, color: painter::EDGE, text: text.encode_utf16().take(nightink::library::MAX_LIBRARY_NAME_BYTES).collect(), preset_id: 0, column: Default::default() }
     }
     pub(crate) fn edit_name(&mut self, unit: u16, focused: bool) -> bool {
         if !focused || !matches!(self.kind, FormKind::New(..) | FormKind::TabSection(_)
             | FormKind::Rename(_) | FormKind::ReplaceClipped(_)) { return false; }
+        if self.marked && (unit == 8 || unit >= 0x20 && unit != 0x7f) {
+            self.text.clear();
+            self.marked = false;
+        }
         if unit == 8 {
             if self.text.pop().is_some_and(|u| (0xdc00..=0xdfff).contains(&u))
                 && self.text.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) { self.text.pop(); }
@@ -331,10 +363,18 @@ impl Form {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Swatch { Tile([u8; 3]) }
+pub(crate) enum Swatch {
+    Tile([u8; 3]),
+    Paper(Option<[u8; 3]>),
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role { Info, Name, Quiet, Button, Page, Pen, Tile, Disabled, DisabledName, Warning, Loss,
     ShapeHeading,
+    SelectionFrame,
+    SelectionButton,
+    SelectionPressed,
+    PaperTitle,
+    PaperHeading,
 }
 impl Role {
     pub(crate) fn size(self) -> i32 {
@@ -399,7 +439,13 @@ impl Chrome {
     }
     pub(crate) fn hit(&self, x: f64, y: f64) -> Option<usize> {
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
-        self.cells.iter().position(|c| c.action.is_some() && !c.disabled(loss) && c.rect.contains(x, y))
+        let hit = |c: &CellPaint| c.action.is_some() && !c.disabled(loss) && c.rect.contains(x, y);
+        if let Some(area) = self.tab_popup() {
+            // Popup controls sit above the page or an already open shelf.
+            if area.contains(x, y) { return self.cells.iter().rposition(hit); }
+            return self.cells.iter().position(hit).or_else(|| self.section_outside(x, y, loss));
+        }
+        self.cells.iter().position(hit)
     }
     fn push(&mut self, x0: i32, y: i32, row: Row) {
         let height = self.geometry.metrics.px(row.height);
@@ -436,7 +482,7 @@ impl Row {
             Some(Act::Open(_)) => Role::Name,
             Some(Act::Acknowledge(_)) => Role::Loss,
             Some(Act::Pen(_)) => Role::Pen,
-            Some(Act::History(History::Undo | History::Redo) | Act::Eraser | Act::Lasso | Act::InsertSpace | Act::TogglePanel
+            Some(Act::History(History::Undo | History::Redo) | Act::Eraser | Act::Lasso | Act::SelectRectangle | Act::InsertSpace | Act::TogglePanel
                 | Act::CopyInk | Act::CutInk | Act::PasteInk | Act::DeleteInk | Act::Confirm | Act::Restore(_)
                 | Act::Place(..) | Act::Preset(_)) => Role::Button,
             _ => Role::Quiet,
@@ -486,6 +532,7 @@ pub(crate) struct Panel<'a> {
     pub lasso: Lasso,
     pub shape: Option<Shape>,
     pub first_pen: usize,
+    pub toolbar: Tab,
     pub ink_selected: bool,
     pub lost: usize,
     pub pdf_mode: ExportMode,
@@ -563,13 +610,16 @@ impl Panel<'_> {
                     extra.push(row);
                 };
                 if !geometry.show_ruler() { moved("Ruler", Act::Ruler, false); }
-                if geometry.band.w < m.px(584) { moved("Page cuts", Act::PageCuts, false); }
                 if geometry.overflow_shapes() {
                     moved("Insert space", Act::InsertSpace, self.lasso.in_room() && !self.ink_selected);
                     moved("Shapes", Act::OpenShapes, false);
                 }
-                let index = rows.iter().position(|r| r.cells.iter().any(|c| c.action == Some(Act::Paper))).unwrap_or(rows.len());
-                rows.splice(index..index, extra);
+                // Keep the Page group together where Paper used to live. On a
+                // wide band these actions already have a home in the Page tab.
+                if let Some(index) = rows.iter().position(|r| r.cells.iter().any(|c| c.action == Some(Act::Paper))) {
+                    self.page_overflow(geometry, &mut extra, tools);
+                    rows.splice(index..=index, extra);
+                }
             }
             if menu { menu_rows(rows) } else { rows }
         };
@@ -774,14 +824,6 @@ impl Panel<'_> {
             rows.push(add);
         }
         self.append_tools(&mut rows,compact,self.palette.unwrap(),None,dpi);
-        if let Some(p)=self.position {
-            for (name,item) in [("Export section",&p.section),("Export notebook",&p.notebook)] {
-                if item.1.is_empty() {continue;}
-                let mut row=Row::new(BUTTON_H);
-                row.put(8,232,format!("{name}: {}",item.1),(!self.ink_selected).then_some(Act::ExportPdf(Some(item.0))));
-                rows.push(row);
-            }
-        }
         rows
     }
 
@@ -808,18 +850,21 @@ impl Panel<'_> {
             duplicate.put(8, 232, "Duplicate", self.ink_selected.then_some(Act::DuplicateInk));
             rows.push(duplicate);
         }
-        let mut pdf = Row::new(BUTTON_H);
-        if self.selected.is_some() && collection.is_none() {
-            // The format switch is beside the managed item. Make the separate
-            // open-page shortcut unambiguous, even when it is on another panel.
-            pdf.put(8, 232, "Export current page", (!self.ink_selected).then_some(Act::ExportPdf(None)));
-        } else {
-            let (label, next) = export::format_choice(self.pdf_mode);
-            pdf.put(8, 112, label, Some(Act::SetPdfMode(next)));
-            let label = if collection.is_some() { "Export page" } else { "Export PDF" };
-            pdf.put(116, 232, label, Some(Act::ExportPdf(None)));
+        // A managed collection is not the Tools menu: keep its export target
+        // distinct from the current page, along with its own format switch.
+        if self.selected.is_some() {
+            let mut pdf = Row::new(BUTTON_H);
+            if collection.is_none() {
+                // The format switch is beside the managed item. Make the separate
+                // open-page shortcut unambiguous, even when it is on another panel.
+                pdf.put(8, 232, "Export current page", (!self.ink_selected).then_some(Act::ExportPdf(None)));
+            } else {
+                let (label, next) = export::format_choice(self.pdf_mode);
+                pdf.put(8, 112, label, Some(Act::SetPdfMode(next)));
+                pdf.put(116, 232, "Export page", Some(Act::ExportPdf(None)));
+            }
+            rows.push(pdf);
         }
-        rows.push(pdf);
         if self.position.is_some() && self.selected.is_none() && self.moving.is_none() && !self.trash {
             let mut picture = Row::new(BUTTON_H);
             picture.put(8, 232, "Save as picture", Some(Act::SavePicture { chooser: false, revision: 0 }));
@@ -830,9 +875,11 @@ impl Panel<'_> {
             export.put(8, 232, "Export PDF", (!self.ink_selected).then_some(Act::ExportPdf(Some(row.id))));
             rows.push(export);
         }
-        let mut paper = Row::new(44);
-        paper.put(8, 232, "Paper", Some(Act::Paper));
-        rows.push(paper);
+        if self.position.is_some() {
+            let mut paper = Row::new(44);
+            paper.put(8, 232, "Background & lines", Some(Act::Paper));
+            rows.push(paper);
+        }
         if self.paper.paper_guides().divider_x_pt.is_some() {
             let mut test = Row::new(BUTTON_H);
             test.put(8, 232, "Test yourself", (!self.ink_selected && self.lost == 0).then_some(Act::Study(study::Command::Start)));
@@ -842,7 +889,7 @@ impl Panel<'_> {
         let label = if self.paper.start.right() { "Writing starts: Right" } else { "Writing starts: Left" };
         start.put(8, 232, label, Some(Act::History(History::SwitchStart(dpi))));
         rows.push(start);
-        if compact {
+        if compact || self.ink_selected {
             // No cycling through colours to reach a hidden slot: with a selection
             // each intermediate tap would otherwise commit a recolour.
             let mut clipboard = Row::new(44);
@@ -851,6 +898,8 @@ impl Panel<'_> {
                 clipboard.put(left, left + 56, name, (self.ink_selected || i == 3).then_some(action));
             }
             rows.push(clipboard);
+        }
+        if compact {
             for (group, pens) in palette.presets().chunks(5).enumerate() {
                 let mut row = Row::new(BUTTON_H);
                 for (col, pen) in pens.iter().enumerate() {
@@ -971,7 +1020,7 @@ mod tests {
         snapshot.page_list = Some(nightink::library::PageList {
             complete: true, offset: 0, focus: None, total: snapshot.rows.len(), any_folded: false, new_subpage: None,
             move_descendants: Default::default(),
-            groups: vec![nightink::library::PageGroup { id, descendants: 0, folded: false, can_indent: true, can_outdent: true }],
+            groups: vec![nightink::library::PageGroup { id, max_level: 0, descendants: 0, folded: false, can_indent: true, can_outdent: true }],
         });
     }
 
@@ -989,6 +1038,7 @@ mod tests {
 
     pub(super) fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
+            toolbar: Tab::Draw,
             eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), shape: None, first_pen: 0, ink_selected: false, lost: 0,
             pdf_mode: ExportMode::default(), receipt_row: None,
             position: None, title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
@@ -1434,32 +1484,72 @@ mod tests {
     }
 
     #[test]
+    fn selector_buttons_are_adjacent_and_hit_their_own_modes_at_all_widths() {
+        let s = fixture();
+        for &(dpi, width, height) in SCREENS {
+            let m = Metrics::new(dpi);
+            let g = Geometry::new(m, width, height).unwrap();
+            let scene = normal(&s).scene(g, 0);
+            let selector = |rect| {
+                let act = if rect { Act::SelectRectangle } else { Act::Lasso };
+                let i = scene.cells.iter().position(|c| c.action.as_ref() == Some(&act)).unwrap();
+                let cell = &scene.cells[i];
+                assert!(cell.art == Some(Art::Tool(band::Tool::Lasso(rect))));
+                let b = cell.rect;
+                assert!(b.w >= m.px(40) && b.h >= m.px(40));
+                assert_eq!(scene.hit((b.x + b.w / 2).into(), (b.y + b.h / 2).into()), Some(i));
+                b
+            };
+            let (lasso, select) = (selector(false), selector(true));
+            assert_eq!(lasso.x + lasso.w, select.x);
+        }
+    }
+
+    #[test]
     fn tool_and_slot_dispatch_the_same_mode_and_only_one_tool_is_lowered() {
         use super::band::Tool;
         let s = fixture();
         // A maximum-size pen bank needs a wider client to retain its readout.
         let g = Geometry::new(Metrics::new(96), 1600,880).unwrap();
-        for whole in [false,true] {
-            for selected in [Tool::Eraser(whole), Tool::Lasso(whole)] {
-                let mut p = normal(&s);
-                let (label, action) = if matches!(selected,Tool::Eraser(_)) {
-                    p.eraser = Eraser { whole, selected: true };
-                    (if whole { "Whole" } else { "Part" }, Act::Eraser)
-                } else {
-                    p.lasso = Lasso { rectangle: whole, selected: true, room: false };
-                    (if whole { "Rectangle" } else { "Free" }, Act::Lasso)
-                };
-                let scene = p.scene(g,0);
-                validate(&scene);
-                let slot = scene.cells.iter().find(|c| matches!(c.art,Some(Art::Slot(..)))).unwrap();
-                assert_eq!(slot.text,label);
-                assert!(slot.action.as_ref() == Some(&action));
-                assert!(slot.art == Some(Art::Slot(selected.clone(), [0; 3])));
-                let lowered: Vec<_> = scene.cells.iter().filter(|c| c.selected && c.art.is_some()).collect();
-                assert_eq!(lowered.len(),1);
-                assert!(lowered[0].action.as_ref()==Some(&action));
-                assert!(lowered[0].art==Some(Art::Tool(selected)));
-            }
+        for whole in [false, true] {
+            let mut p = normal(&s);
+            p.eraser = Eraser { whole, selected: true };
+            let selected = Tool::Eraser(whole);
+            let (label, action) = (if whole { "Whole" } else { "Part" }, Act::Eraser);
+            let scene = p.scene(g,0);
+            validate(&scene);
+            let slot = scene.cells.iter().find(|c| matches!(c.art,Some(Art::Slot(..)))).unwrap();
+            assert_eq!(slot.text,label);
+            assert!(slot.action.as_ref() == Some(&action));
+            assert!(slot.art == Some(Art::Slot(selected.clone(), [0; 3])));
+            let lowered: Vec<_> = scene.cells.iter().filter(|c| c.selected && matches!(c.art, Some(Art::Tool(_)))).collect();
+            assert_eq!(lowered.len(),1);
+            assert!(lowered[0].action.as_ref()==Some(&action));
+            assert!(lowered[0].art==Some(Art::Tool(selected)));
+        }
+    }
+
+    #[test]
+    fn lasso_readout_is_passive_and_only_the_chosen_tool_is_lowered() {
+        use super::band::Tool;
+        let s = fixture();
+        // A maximum-size pen bank needs a wider client to retain its readout.
+        let g = Geometry::new(Metrics::new(96), 1600,880).unwrap();
+        for rectangle in [false, true] {
+            let mut p = normal(&s);
+            p.lasso = Lasso { rectangle, selected: true, room: false };
+            let selected = Tool::Lasso(rectangle);
+            let (label, action) = if rectangle { ("Rectangle", Act::SelectRectangle) } else { ("Lasso", Act::Lasso) };
+            let scene = p.scene(g,0);
+            validate(&scene);
+            let slot = scene.cells.iter().find(|c| matches!(c.art,Some(Art::Slot(..)))).unwrap();
+            assert_eq!(slot.text,label);
+            assert!(slot.action.is_none());
+            assert!(slot.art == Some(Art::Slot(selected.clone(), [0; 3])));
+            let lowered: Vec<_> = scene.cells.iter().filter(|c| c.selected && matches!(c.art, Some(Art::Tool(_)))).collect();
+            assert_eq!(lowered.len(),1);
+            assert!(lowered[0].action.as_ref()==Some(&action));
+            assert!(lowered[0].art==Some(Art::Tool(selected)));
         }
     }
 
@@ -1474,7 +1564,7 @@ mod tests {
             assert_eq!(m.px(Role::Button.size()), ((14 * dpi + 48) / 96) as i32);
             assert_eq!(m.min_client(), (m.px(320), m.px(232)));
             let (all, _) = actions(|i| normal(&snap).scene(geometry, i));
-            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Paper", "Export current page"] {
+            for name in ["Notebooks", "Up", "Recycle bin", "New", "Previous", "Next", "Rename", "Move", "Delete", "Edit preset", "Export current page"] {
                 assert!(all.contains(name), "missing {name} at {dpi} DPI");
             }
             for id in 1..=ROWS {
@@ -1501,7 +1591,7 @@ mod tests {
                     panel.ink_selected = ink_selected;
                     panel.scene(geometry, i)
                 });
-                assert!(clipboard.contains("Paste") && clipboard.contains("Paper"));
+                assert!(clipboard.contains("Paste") && !clipboard.contains("Paper"));
                 for name in ["Copy", "Cut", "Delete items"] { assert_eq!(clipboard.contains(name), ink_selected); }
             }
             let first = normal(&snap).scene(geometry, 0);
@@ -1630,31 +1720,18 @@ mod tests {
                 let mut recovery = normal(&snap);
                 recovery.palette = None;
                 assert!(!recovery.scene(geo, 0).has_bitmap);
-                let m = geo.metrics;
-                let swap = (m.px(584)..m.px(932)).contains(&width);
                 let (buttons, _) = actions(|i| {
                     let mut panel = normal(&snap);
                     panel.position = Some(&p);
                     panel.ink_selected = true;
                     panel.lasso.select();
-                    panel.lasso.select();
+                    panel.lasso.rectangle = true;
                     let scene = panel.scene(geo, i);
                     assert!(scene.retain_bitmap(false, Some(geo)));
-                    let export = scene.cells.iter().find(|c| c.nav == Some(Nav::Export));
-                    assert_eq!(export.is_some(), !swap);
-                    if let Some(c) = export {
-                        assert!(c.role == Role::Disabled && c.action.is_none());
-                        let expected = if width < m.px(480) { 40 }
-                            else if geo.band.h > m.px(44) && width >= m.px(712 + 44 * snap.pens.presets().len() as i32) { 56 }
-                            else { 44 };
-                        assert!((c.rect.w - geo.metrics.px(expected)).abs() <= 1, "{width}px, {dpi} dpi: {:?}", c.rect);
-                    }
+                    assert!(!scene.cells.iter().any(|c| c.nav == Some(Nav::Export)));
                     assert!(scene.cells.iter().any(|c| c.action == Some(Act::TogglePanel)));
-                    if swap {
-                        for act in [Act::CopyInk, Act::CutInk, Act::DeleteInk] {
-                            assert!(scene.cells.iter().any(|c| c.rect.y == 0 && c.action.as_ref() == Some(&act)));
-                        }
-                    }
+                    assert!(!scene.cells.iter().any(|c| c.rect.y == 0 && matches!(c.action,
+                        Some(Act::CopyInk | Act::CutInk | Act::DeleteInk))));
                     for c in scene.cells.iter().filter(|c| c.action.is_some()) {
                         if matches!(c.art, Some(Art::Tool(band::Tool::Lasso(true)))) { assert!(c.selected); }
                         if matches!(c.action, Some(Act::Pen(_))) { assert!(!c.selected); }
@@ -1663,7 +1740,7 @@ mod tests {
                     }
                     scene
                 });
-                for name in ["Lasso", "Eraser", "Undo", "Redo", if swap { "Delete items" } else { "Toggle panel" }] { assert!(buttons.contains(name)); }
+                for name in ["Lasso", "Eraser", "Undo", "Redo", "Toggle panel"] { assert!(buttons.contains(name)); }
                 for name in ["Previous page", "Next page", "New page", "Top", "Last writing", "100%"] {
                     assert_eq!(buttons.contains(name), !strip, "{name} at {dpi} DPI");
                 }
@@ -1834,14 +1911,16 @@ mod tests {
         let palette = fixture().pens;
         b.route(Act::Paper, false, None);
         let geometry = b.geometry(Metrics::new(192), 1440, 620, false).unwrap();
-        for (lines, spacing, label) in [(Lines::Grid, 24., Some("Narrow")),
-            (Lines::Ruled, 42., Some("Wide")), (Lines::Dotted, 14.17, Some("14.17")),
-            (Lines::Blank, 24., None)] {
+        b.route(Act::PaperPane(paper_picker::Pane::Lines), false, None);
+        for (lines, spacing, label) in [(Lines::Grid, 24., "8.5 mm"), (Lines::Ruled, 42., "14.8 mm"),
+            (Lines::Dotted, 14.17, "5.0 mm"), (Lines::Blank, 24., "8.5 mm")] {
             let paper = Look { lines, spacing, ..Look::default() };
             let chrome = b.scene(geometry, Default::default(), Some(&palette), paper,
                 Default::default(), Default::default(), None, 0, None);
-            let button = chrome.cells.iter().find(|c| matches!(c.action, Some(Act::History(History::CycleSpacing))));
-            assert_eq!(button.and_then(|c| c.subtitle.as_deref()), label);
+            let distance = chrome.cells.iter().find(|c| c.text == label).unwrap();
+            assert_eq!(distance.disabled(false), lines == Lines::Blank);
+            assert_eq!(chrome.cells.iter().any(|c| matches!(c.action, Some(Act::History(History::Distance(_))))),
+                lines != Lines::Blank);
         }
     }
 

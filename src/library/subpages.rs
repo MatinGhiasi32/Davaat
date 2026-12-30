@@ -80,6 +80,7 @@ impl LibrarySnapshot {
 pub struct PageGroup {
     pub id: Id,
     pub descendants: usize,
+    pub max_level: i64,
     pub folded: bool,
     pub can_indent: bool,
     pub can_outdent: bool,
@@ -240,6 +241,7 @@ impl Library {
                     self.display_row(n),
                     PageGroup {
                         id: n.id,
+                        max_level: group.iter().take(MAX_LIBRARY_WRITES).map(|p| p.level).max().unwrap_or(n.level),
                         descendants: if (0..=1).contains(&n.level) { size - 1 } else { 0 },
                         folded,
                         can_indent,

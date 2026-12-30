@@ -78,7 +78,7 @@ impl Browser {
     // The left Notebooks shelf can be docked alongside the right page list.
     // Do not steal paper intended for another tool or an editor over that shelf.
     pub(crate) fn page_closes_shelf(&self, g: Geometry) -> bool {
-        g.canvas.x > 0 && self.shelf.open && self.form.is_none() && !self.chooser_open()
+        g.canvas.x > 0 && self.shelf.open && self.tab.is_none() && self.form.is_none() && !self.chooser_open()
             && self.shelf.search.is_none() && self.shelf.backups.is_none() && !self.shelf.bin
             && self.shelf.moving.is_none()
     }
@@ -135,7 +135,7 @@ impl Browser {
     pub(super) fn book(&self) -> Option<Id> {
         self.shelf.book.or_else(|| self.position.as_ref().map(|p| p.notebook.0))
     }
-    fn current_book(&self, id: Id) -> bool {
+    pub(super) fn current_book(&self, id: Id) -> bool {
         self.book() == Some(id)
             && self.lists.rows(Notebook).is_some_and(|b| {
                 b.snapshot.rows.iter().any(|r| r.id == id && r.parent.is_none() && r.deleted.is_none())
@@ -156,7 +156,7 @@ impl Browser {
         row.deleted.is_none() && row.parent.is_some() && row.parent == list.parent
             && list.snapshot.rows.contains(row) && match row.kind {
                 Notebook => false,
-                Section => self.book() == row.parent && self.shelf.open,
+                Section => self.book() == row.parent && (self.shelf.open || self.tab_menu(row.id)),
                 Page => self.position.as_ref().is_some_and(|p| {
                     self.book() == Some(p.notebook.0) && row.parent == Some(p.section.0)
                 }) || self.listed_section().is_some_and(|r| row.parent == Some(r.id)),
@@ -302,11 +302,9 @@ impl Browser {
                     self.close_shelf();
                 }
                 self.shelf.close_row();
-                self.shelf.open = true;
                 self.shelf.tools = false;
                 self.shelf.first = None;
-                self.shelf.creating = Some(Section);
-                self.form(FormKind::TabSection(book), "");
+                return Some(LibraryAction::NewSection { book });
             }
             Act::NewBook => {
                 self.shelf.close_row();
@@ -432,6 +430,9 @@ pub(super) enum Tile {
     Outdent,
     Delete(LibraryKind),
     Field(Rgb),
+    TabPopup,
+    TabColor(Rgb),
+    TabMore,
     Done(Rgb),
     Cancel,
     Question,

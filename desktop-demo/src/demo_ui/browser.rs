@@ -10,6 +10,7 @@ pub(crate) enum PageAnchor {
     Manage { section: Id, offset: usize, focus: Option<Id> },
     Column { section: Id, first: usize },
     Star(LibraryRow),
+    Shelf(usize),
 }
 
 #[derive(Default)]
@@ -20,6 +21,8 @@ pub(crate) struct Browser {
     pub(super) shapes_open: bool,
     pub(super) shape_anchor: Option<Shape>,
     pub(super) paper_open: bool,
+    pub(super) paper_pane: paper_picker::Pane,
+    pub(crate) paper_hints: nightink::demo_bridge::PaperHints,
     pub(crate) study: Option<crate::demo_bitmap::study::Study>,
     pub(super) study_hint: &'static str,
     pub(super) study_paper: bool,
@@ -29,6 +32,7 @@ pub(crate) struct Browser {
     pub(crate) page_cuts: bool,
     pub(super) last_shape: Option<Shape>,
     first_pen: usize,
+    pub(crate) toolbar: Tab,
     pub(crate) receipt: Option<crate::pdf_export::Receipt>,
     chain: Vec<(Id, String)>,
     pub(crate) trash: bool,
@@ -50,12 +54,14 @@ pub(crate) struct Browser {
     pub(crate) browsing: bool,
     pub(crate) section_pending: Option<Id>,
     pub(crate) creating_section: bool,
+    pub(super) tab: Option<sections::Tab>,
     restore_strip: bool,
     pub(crate) pen_redraw: bool, // Wait for a staged outside edit to leave the offer queue.
     pub(crate) action_pending: bool,
     pub(crate) new_page_pending: bool,
     pub(crate) duplicating: bool,
     pub(crate) restore_message: String,
+    pub(crate) moved_to: Option<String>,
     pub(crate) page_anchor: Option<PageAnchor>,
     focus: Option<Id>,
     pub(crate) position: Option<nightink::library::PagePosition>,
@@ -68,6 +74,7 @@ pub(crate) struct Browser {
 impl Browser {
     pub(crate) fn destination(&self, action: &LibraryAction) -> Option<Id> {
         match *action {
+            LibraryAction::OpenSection { id, .. } => Some(id),
             LibraryAction::SelectSection { id, .. } | LibraryAction::NewPageIn { section: id } => Some(id),
             LibraryAction::Create { kind: LibraryKind::Page, parent, .. }
                 if self.shelf.creating == Some(LibraryKind::Page) =>
@@ -78,6 +85,7 @@ impl Browser {
         }
     }
     pub(crate) fn from_tab_plus(&self, action: &LibraryAction) -> bool {
+        if let LibraryAction::NewSection { book } = action { return self.book() == Some(*book); }
         // The narrow utility browser is not a tab, even when browsing is false.
         let Some(Form { kind: FormKind::TabSection(book), .. }) = &self.form else { return false };
         self.book() == Some(*book)
@@ -90,6 +98,7 @@ impl Browser {
         self.finish_find(result);
         let section = self.section_pending.take();
         let new_section = std::mem::take(&mut self.creating_section);
+        if self.tab.is_some() && self.finish_tab(result, section.is_some()) { return; }
         if let LibraryResult::Action(Ok(receipt)) = result {
             if receipt.created.is_some() && self.kind() == LibraryKind::Page && self.shelf.creating.is_none()
                 && !self.trash && !new_section && section.is_none() {
@@ -117,12 +126,13 @@ impl Browser {
                 self.close_shelf();
             }
             self.shelf.close_after_edit = false;
-            // Selecting an empty section leaves the old page, line and tab active.
+            // A new tab and its first page have already been committed together.
             if let Some(id) = if new_section { receipt.created } else { section } {
                 if new_section || self.lists.rows(LibraryKind::Section).is_none() {
                     self.lists.reveal(LibraryKind::Section, id);
                 }
                 self.show_section(id);
+                if new_section { self.edit_created_tab(id); }
             }
         }
     }
@@ -154,7 +164,7 @@ impl Browser {
     pub(crate) fn normal(&self) -> bool {
         !self.browsing
             && self.position.is_some()
-            && (self.form.is_none() || self.pen_open() || self.shelf.editing())
+            && (self.form.is_none() || self.pen_open() || self.shelf.editing() || self.tab.is_some())
             && self.moving.is_none()
             && (!self.trash || self.shelf.bin)
     }
@@ -306,9 +316,9 @@ impl Browser {
             self.chain.last().map_or_else(|| "Notebooks".into(), |(_, name)| name.clone())
         };
         let form = self.form.as_ref().filter(|f| {
-            !controls_only
+            self.tab.is_none() && (!controls_only
                 || matches!(f.kind,
-            FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent)))
+            FormKind::New(kind, Some(parent)) if controls_create == Some((kind, parent))))
         });
         let showing_open = !controls_only
             && !self.trash
@@ -322,12 +332,14 @@ impl Browser {
             self.status
         };
         let (text, warning) = status.panel();
+        let text = if !warning && text == "Library updated" { self.moved_to.as_deref().unwrap_or(text) } else { text };
         let mut panel = Panel {
             position: self.position.as_ref(),
             eraser,
             lasso,
             shape,
             first_pen: self.first_pen,
+            toolbar: self.toolbar,
             ink_selected: selection.is_some(),
             lost,
             pdf_mode,
@@ -357,7 +369,7 @@ impl Browser {
             out
         } else if (self.shapes_open || self.paper_open) && !controls_only && self.form.is_none() {
             let mut out = self.chooser_frame(geometry, panel, warning);
-            if self.paper_open { out.paper_column(paper, lost); } else { out.shape_column(shape, self.shape_anchor.or(shape).or(self.last_shape), lost); }
+            if self.paper_open { out.paper_column(paper, lost, self.paper_pane, self.paper_hints); } else { out.shape_column(shape, self.shape_anchor.or(shape).or(self.last_shape), lost); }
             out
         } else if self.export_open && !controls_only && self.normal() && self.form.is_none() {
             self.export_scene(geometry, panel, warning)
@@ -486,6 +498,13 @@ impl Browser {
                 }
             }
         }
+        if !controls_only && lost == 0 {
+            if self.tab.is_some() {
+                self.paint_tab(&mut scene);
+            } else if self.normal() && (self.form.is_none() || self.pen_open()) && self.shelf.moving.is_none() {
+                self.keep_tab_plus(&mut scene);
+            }
+        }
         // Bind the row only after layout: a bare panel has no authority to
         // start a job. Loss, pending queries and retired rows fail closed.
         for cell in &mut scene.cells {
@@ -514,7 +533,7 @@ impl Browser {
             Some(FormKind::Pen(draft)) => Some(draft.selected()),
             _ => palette.map(|p| p.selected()),
         };
-        if !controls_only && lost == 0 && !self.overview.open { self.show_receipt(&mut scene); }
+        if !controls_only && lost == 0 && !self.overview.open && self.tab.is_none() { self.show_receipt(&mut scene); }
         // Share the pager guard, but do not paint PDF results over the shape tiles.
         scene.targets.chooser |= self.chooser_open();
         let busy = self.receipt.as_ref().is_some_and(|r| r.phase == crate::pdf_export::Phase::Working);
@@ -576,6 +595,9 @@ impl Browser {
             self.clear_list(self.visible_offset());
             return;
         }
+        // A colour has its own owner transaction. Keep the unsubmitted UTF-16
+        // draft (including selection) across its same-page revision refresh.
+        let draft = self.tab.as_ref().and_then(|_| self.form.take());
         self.lists.follow(&version);
         self.shelf.first = None;
         self.shelf.picked = None;
@@ -618,10 +640,15 @@ impl Browser {
                     self.clear_list(0);
                     self.focus = self.scope.and_then(|s|s.page);
                 }
+                Some(PageAnchor::Shelf(first)) => {
+                    self.shelf.first = Some(first);
+                    self.clear_list(0);
+                }
                 _ => self.clear_list(0),
             }
         }
         self.moving = None;
+        if self.tab.is_some() { self.form = draft; }
     }
 
     pub(crate) fn toggle_strip(&mut self) {
@@ -656,6 +683,7 @@ impl Browser {
     pub(super) fn close_chooser(&mut self) {
         self.overview.close();
         self.paper_open = false;
+        self.paper_pane = paper_picker::Pane::default();
         if self.export_open { self.leave_receipt(); }
         self.shapes_open = false;
         self.shape_anchor = None;
@@ -669,7 +697,7 @@ impl Browser {
         if self.export_open { return Some(Act::CloseExport); }
         if let Some(b) = &self.shelf.backups { return Some(Act::Backup(b.dismiss())); }
         if self.shelf.search.is_some() { return Some(Act::CloseFind); }
-        (self.form.is_some() || self.shelf.editing() || self.shelf.moving.is_some() || self.moving.is_some())
+        (self.form.is_some() || self.tab.is_some() || self.shelf.editing() || self.shelf.moving.is_some() || self.moving.is_some())
             .then_some(Act::Cancel)
     }
 
@@ -681,9 +709,16 @@ impl Browser {
         controls_create: Option<(LibraryKind, Id)>,
     ) -> Option<LibraryAction> {
         if self.studying() || matches!(action, Act::Study(_)) { return None; }
+        if let Act::Toolbar(tab) = action {
+            if !controls_only { self.toolbar = tab; }
+            return None;
+        }
         if let Act::Backup(cmd) = action {
             if !controls_only { self.backup_command(cmd); }
             return None;
+        }
+        if !controls_only && (self.tab.is_some() || matches!(action, Act::EditSection(_))) {
+            return self.tab_action(action);
         }
         if action == Act::Find {
             if !controls_only { self.open_find(); }
@@ -751,6 +786,10 @@ impl Browser {
                 self.close_chooser();
                 self.export_open = true;
             }
+            return None;
+        }
+        if let Act::PaperPane(pane) = action {
+            if self.paper_open && !controls_only { self.paper_pane = pane; }
             return None;
         }
         if let Act::BrowseShapes(first) = action {
@@ -835,7 +874,7 @@ impl Browser {
                 if self.shelf.moving.is_some() {
                     self.show_section(id);
                 } else {
-                    mutation = Some(LibraryAction::SelectSection { id, preferred });
+                    mutation = Some(LibraryAction::OpenSection { id, preferred, rename: None });
                 }
             }
             Act::PagePart(Part::Pages { offset, first }) => {
@@ -968,6 +1007,7 @@ impl Browser {
         if !controls_only && !self.trash && self.kind() == LibraryKind::Page {
             let focus = match mutation.as_ref() {
                 Some(LibraryAction::Indent { id } | LibraryAction::Outdent { id } | LibraryAction::Rename { id, .. }
+                    | LibraryAction::DropPage { id, .. }
                     | LibraryAction::Move { id, .. }) => Some(*id),
                 Some(LibraryAction::SoftDelete { .. } | LibraryAction::Create { .. }) => None,
                 _ => return mutation,

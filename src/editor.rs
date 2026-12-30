@@ -350,12 +350,19 @@ impl Editor {
     }
 
     // Only the app owner calls this after its opening flush, before publishing
-    // revision 1. Never touch titles when merely inspecting a library or backup.
-    pub(crate) fn rename_imported_notebooks(&mut self, now: i64) {
+    // revision 1. Never edit when merely inspecting a library or backup.
+    pub(crate) fn prepare_imported_library(&mut self, now: i64) {
         for action in self.library.import_renames() {
             // No retries or speculative model updates. Uncertain actions stay in
             // custody and prevent the opening snapshot, just as on a manual edit.
             if self.apply_library_action(action, now).is_err() { break; }
+        }
+        if self.allow_write().is_ok() && self.submitted.is_empty() && !self.unsettled() {
+            if let Some(plan) = self.page_id().and_then(|page| self.library.import_color_plan(page)) {
+                // A proven refusal leaves the marker absent for the next opening.
+                // An uncertain outcome blocks publication via pending_library.
+                let _ = self.commit_library_plan(plan);
+            }
         }
     }
 
@@ -672,11 +679,36 @@ impl Editor {
         self.change_paper(now, |style| style.set_spacing(spacing))
     }
 
+    pub(crate) fn uses_paper_default(&self, paper: &crate::model::Look) -> bool {
+        self.library.paper_default().is_some_and(|style| {
+            let saved = style.look();
+            saved.paper == paper.paper && saved.lines == paper.lines && saved.spacing == paper.spacing
+                && saved.line_color == paper.line_color && saved.margin == paper.margin && saved.margin_color == paper.margin_color
+        })
+    }
+
+    pub(crate) fn use_paper_for_new_pages(&mut self, now: i64) -> Result<bool, EditError> {
+        self.advance(now);
+        self.allow_edit()?;
+        let paper = self.paper().ok_or(EditError::NoPage)?;
+        if self.uses_paper_default(paper.look()) { return Ok(false); }
+        // Never copy the source page's breaks, groups, writing origin or unknown
+        // content keys into a setting. Preserve the setting's own unknown keys.
+        let mut style = self.library.paper_default().unwrap_or_default();
+        style.copy_paper(*paper.look());
+        let edit = self.library.set(crate::library::PAPER_DEFAULT, style.encode());
+        self.commit_paper_edit(edit)
+    }
+
     pub(crate) fn change_paper(&mut self, now: i64, change: impl FnOnce(&mut PageStyle)) -> Result<bool, EditError> {
         self.advance(now);
         self.allow_edit()?;
         let id = self.page_id().ok_or(EditError::NoPage)?;
         let edit = self.library.change(id, |n| change(&mut n.style));
+        self.commit_paper_edit(edit)
+    }
+
+    fn commit_paper_edit(&mut self, edit: Edit) -> Result<bool, EditError> {
         if edit.is_empty() { return Ok(false); }
         let ops = ops_of(&edit);
         let bytes = self.check_submission(&ops)?;
@@ -847,6 +879,8 @@ impl Editor {
     /// node, and only from the exact expected paper preimage; a rename or reorder survives.
     fn history_targets_available(&self, edit: &[Change], undo: bool) -> bool {
         edit.iter().all(|change| match change {
+            Change::Setting { key, before, after } if key == crate::library::PAPER_DEFAULT =>
+                self.library.settings.get(key).map_or("", String::as_str) == if undo { after } else { before },
             Change::Item { page, .. } => self.library.supports_page(*page),
             Change::Node { id, before: Some(before), after: Some(after) } => self.library.supports_page(*id)
                 && self.library.nodes.get(id).is_some_and(|current| &current.style == if undo { &after.style } else { &before.style }),
@@ -856,6 +890,8 @@ impl Editor {
 
     fn history_for_write(&self, changes: impl Iterator<Item = Change>) -> Result<Edit, EditError> {
         changes.map(|change| match change {
+            Change::Setting { ref key, ref before, .. } if key == crate::library::PAPER_DEFAULT
+                && self.library.settings.get(key).map_or("", String::as_str) == before => Ok(change),
             Change::Item { page, .. } if self.library.supports_page(page) => Ok(change),
             Change::Node { id, before: Some(before), after: Some(after) } if self.library.supports_page(id) => {
                 let current = self.library.nodes.get(&id).ok_or(EditError::UnsupportedPage)?;
@@ -1492,6 +1528,82 @@ mod tests {
             CloseOutcome::Closed(r) => r,
             CloseOutcome::StillOpen { why, .. } => panic!("close unexpectedly retained the Store: {why}"),
         }
+    }
+
+    #[test]
+    fn paper_default_one_undo_redo_and_reopen_ignores_page_content() {
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let source = e.page_id().unwrap();
+        let wanted = PageStyle::decode("paper=88EECC;lines=vertical;spacing=42;dir=rtl;breaks=75;keep=1+2;future=here");
+        assert!(e.change_paper(1, |s| *s = wanted.clone()).unwrap());
+        assert!(e.use_paper_for_new_pages(2).unwrap());
+        assert!(!e.use_paper_for_new_pages(3).unwrap());
+        assert!(e.undo(4).unwrap());
+        assert_eq!(e.paper(), Some(&wanted));
+        assert!(e.library.paper_default().is_none());
+        assert!(e.redo(5).unwrap());
+        assert!(e.uses_paper_default(wanted.look()));
+        assert!(closed(e).clean());
+        let mut e = Editor::open(&t.file(), 6).unwrap();
+        assert_eq!(e.paper(), Some(&wanted));
+        assert!(e.uses_paper_default(wanted.look()));
+        assert!(e.set_lines(Lines::Columns, 7).unwrap());
+        assert!(!e.uses_paper_default(e.paper().unwrap().look()));
+        assert_eq!(e.flush(8).waiting_ops, 0);
+        let new = e.apply_library_action(LibraryAction::NewPage, 9).unwrap().created.unwrap();
+        assert_ne!(new, source);
+        let style = e.paper().unwrap();
+        assert!(e.uses_paper_default(style.look()));
+        assert_eq!(style.look(), wanted.for_new_page().look());
+        assert!(style.breaks().is_empty() && style.groups().is_empty() && !style.encode().contains("future"));
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn new_and_opened_empty_sections_use_the_chosen_new_page_paper() {
+        use crate::library::{LibraryKind, Placement};
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let book = e.page_position().unwrap().notebook.0;
+        let wanted = PageStyle::decode("paper=88EECC;lines=vertical;spacing=42");
+        assert!(e.change_paper(1, |s| *s = wanted.clone()).unwrap());
+        assert!(e.use_paper_for_new_pages(2).unwrap());
+        assert!(e.set_lines(Lines::Columns, 3).unwrap());
+        let empty = e.apply_library_action(LibraryAction::Create {
+            kind: LibraryKind::Section, parent: Some(book), name: "Empty".into(), placement: Placement::End,
+        }, 4).unwrap().created.unwrap();
+        let added = e.apply_library_action(LibraryAction::NewSection { book }, 5).unwrap().created.unwrap();
+        assert_eq!(e.page_position().unwrap().section.0, added);
+        assert_eq!(e.page_position().unwrap().total, 1);
+        assert_eq!(e.paper().unwrap().look(), wanted.look());
+        let first = e.page_id().unwrap();
+        let next = e.apply_library_action(LibraryAction::OpenSection { id: empty, preferred: None, rename: None }, 6).unwrap();
+        assert_ne!(e.page_id(), Some(first));
+        assert_eq!(next.created, e.page_id());
+        assert_eq!(e.page_position().unwrap().section.0, empty);
+        assert_eq!(e.page_position().unwrap().total, 1);
+        assert_eq!(e.paper().unwrap().look(), wanted.look());
+        assert!(closed(e).clean());
+        let e = Editor::open(&t.file(), 7).unwrap();
+        assert_eq!(e.paper().unwrap().look(), wanted.look());
+        assert_eq!(e.node_by_id(first).unwrap().style.look(), wanted.look());
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn paper_preference_replacement_keeps_unknown_setting_fields() {
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let key = crate::library::PAPER_DEFAULT;
+        let old = "future=keep;paper=331100;lines=blank";
+        let edit = e.library.set(key, old.into());
+        assert!(e.commit_paper_edit(edit).unwrap());
+        assert!(e.use_paper_for_new_pages(1).unwrap());
+        assert!(e.library.settings[key].starts_with("future=keep;"));
+        assert!(e.undo(2).unwrap());
+        assert_eq!(e.library.settings[key], old);
+        assert!(closed(e).clean());
     }
 
     #[test]

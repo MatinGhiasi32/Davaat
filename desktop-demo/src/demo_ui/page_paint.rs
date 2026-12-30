@@ -374,8 +374,12 @@ pub(super) fn draw(
         Nav::Message => {
             d.out.label(r, text, if cell.role == Role::Warning { WARNING } else { SOFT }, 14, 400, Align::Right)?
         }
-        Nav::RowGap => d.out.fill(r, super::painter::EDGE)?,
-        Nav::Lifted(count) => {
+        Nav::RowGap(_) => {
+            let edge = super::painter::EDGE;
+            d.rounded(r, 6, edge, CHROME, false)?;
+            d.rounded(r.inset(m.px(1), m.px(1)), 5, CHROME, edge, false)?;
+        }
+        Nav::Lifted(_, count) => {
             d.rounded(r, 6, super::painter::RIM, CHROME, false)?;
             d.rounded(r.inset(m.px(1), m.px(1)), 5, PRESS, super::painter::RIM, false)?;
             let mut label = r.inset(m.px(12), 0);
@@ -386,9 +390,16 @@ pub(super) fn draw(
             }
             d.out.label(label, text, TEXT, 15, 600, Align::Left)?;
         }
-        Nav::Insertion(color, _) => {
-            d.out.fill(Box2 { y: cy - m.px(1), h: m.px(2), ..r }, color)?;
-            d.rounded(Box2 { w: r.h, ..r }, 4, color, CHROME, false)?;
+        Nav::LiftedTab(_, color) => {
+            let edge = (m.px(3) + 1) / 2;
+            d.rounded(r, 6, TEXT, CHROME, false)?;
+            d.rounded(r.inset(edge, edge), 5, colors(color).0, TEXT, false)?;
+            d.out.label(r.inset(m.px(10), 0), text, TEXT, 15, 600, Align::Center)?;
+        }
+        Nav::DropInto(_) => {
+            let edge = m.px(2);
+            for x in [r.x, r.x + r.w - edge] { d.out.fill(Box2 { x, w: edge, ..r }, TEXT)?; }
+            for y in [r.y, r.y + r.h - edge] { d.out.fill(Box2 { y, h: edge, ..r }, TEXT)?; }
         }
         Nav::RowMenu => {
             d.rounded(r, 6, super::painter::EDGE, PAGE, false)?;

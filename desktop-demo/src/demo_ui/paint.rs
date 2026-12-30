@@ -57,6 +57,7 @@ impl Targets {
         {
             return Target::Refused;
         }
+        if c.menu_cell() { return Target::Page(self.scope, self.ink.clone()); }
         match (&c.action, c.intent) {
             (Some(Act::Acknowledge(_)), _) => Target::Loss(self.ok),
             (_, Some(Intent::PageStep(_))) => Target::Item(self.section),
@@ -99,6 +100,8 @@ pub(crate) struct PanelPaint {
     chooser: Cell<bool>,
     study: Cell<Option<bool>>,
     pager_until: RefCell<Option<u64>>,
+    menu: Cell<Option<Box2>>,
+    retired_menu: Cell<Option<(Box2, u32)>>,
 }
 
 struct Command {
@@ -140,13 +143,16 @@ impl PanelPaint {
         let cells = scene.cells.iter().filter(|c| c.action.is_some() || c.intent.is_some())
             .map(|c| (c, scene.targets.of(c)));
         let mut old = self.commands.borrow_mut();
+        // The two floating panels are mutually exclusive. Both must consume
+        // queued taps on the paper they expose when moved or dismissed.
+        let menu = scene.menu_rect().or_else(|| scene.tab_popup());
         let chooser = scene.targets.chooser;
         let editing = matches!(scene.targets.form, Some(Target::Palette(_)))
             .then(|| scene.cells.first().is_some_and(|c| c.role == super::Role::Loss));
         let dirty = editing.is_some() && !scene.targets.clean_pen;
         let next = self.get().zip(scene.targets.ok);
         let renew = self.loss_stamp.get().map(|(tag, ok, _)| (tag, ok)) != next;
-        if !renew && self.study.get() == scene.targets.study
+        if !renew && self.menu.get() == menu && self.study.get() == scene.targets.study
             && self.editor.get() == editing && self.dirty_pen.get() == dirty
             && self.chooser.get() == chooser && old.len() == cells.clone().count()
             && old.iter().zip(cells.clone()).all(|(p, (c, t))| p.same(c, &t)) { return; }
@@ -158,6 +164,9 @@ impl PanelPaint {
             }));
         }
         let deadline = shown.saturating_add(200);
+        if let Some(old) = self.menu.replace(menu).filter(|r| Some(*r) != menu) {
+            self.retired_menu.set(Some((old, deadline as u32)));
+        }
         if self.dirty_pen.replace(dirty) != dirty {
             // Keyboard equivalents have no command cell to carry Refused → Page.
             self.shortcut_until.replace(Some(deadline));
@@ -209,6 +218,17 @@ impl PanelPaint {
             && cell.role == super::Role::Loss && cell.action == Some(Act::Acknowledge(hit.lost))
             && elapsed < (1u64 << 31) && age + 200 <= elapsed
             && self.commands.borrow().iter().any(|c| c.same(cell, &Target::Loss(Some(ok))))
+    }
+
+    /// Consume the whole panel (including gaps) before canvas admission. A queued
+    /// second tap must not start a stroke where a colour or Delete just disappeared.
+    pub(crate) fn menu_input(&self, x: f64, y: f64, captured_canvas: bool, time: u32) -> bool {
+        if captured_canvas { return false; }
+        if let Some((r, until)) = self.retired_menu.get() {
+            if (time.wrapping_sub(until) as i32) >= 0 { self.retired_menu.set(None); }
+            else if r.contains(x, y) { return true; }
+        }
+        self.menu.get().is_some_and(|r| r.contains(x, y))
     }
 
     pub(crate) fn command_hit(

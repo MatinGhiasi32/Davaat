@@ -129,8 +129,7 @@ fn room_never_uses_the_barrel_even_if_pressed_late_or_released_early() {
         display(&mut life);
         genuine_lift(&mut life, 10);
         let before = display(&mut life);
-        life.select_lasso();
-        life.select_lasso(); // Remember Rectangle for the barrel.
+        Act::SelectRectangle.select_tool(&mut life); // Remember Rectangle for the barrel.
         select(&mut life);
         let cut = life.edit_cut();
         for (tick, kind, x, y) in [(21, Kind::Down, 2., 8.), (22, Kind::Move, 45., 48.), (23, Kind::Up, 45., 48.)] {

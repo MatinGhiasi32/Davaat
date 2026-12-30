@@ -114,6 +114,10 @@ impl Chrome {
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
         let captions = self.cells.iter().any(|c| matches!(c.art, Some(Art::Command(Icon::Undo))) && c.rect.w >= m.px(50));
         for cell in &self.cells {
+            if cell.menu_cell() {
+                super::selection_menu::draw(out, cache, m, cell)?;
+                continue;
+            }
             let r = cell.rect;
             let disabled = cell.disabled(loss);
             if cell.divider_after {
@@ -122,9 +126,35 @@ impl Chrome {
                     EDGE,
                 )?;
             }
-            if let Some(nav) = &cell.nav {
+            // The switch's corner art survives a modal panel disabling both
+            // actions and a passive workspace hold stripping their targets.
+            if let Some(Art::Mark(super::page_paint::Mark::Corner { right: outer, inside: fill, .. })) = cell.art {
+                let wide = r.w >= m.px(50);
+                let radius = if wide { 18 } else { 16 };
+                let h = m.px(2 * radius);
+                let pill = Box2 { y: (r.h - h) / 2, h, ..r };
+                // Each half owns its exact rectangle. The outer corners show
+                // chrome, while the inner edge blends into the other half.
+                out.fill(pill, fill)?;
+                let mut d = super::page_paint::Drawing { out, cache, m };
+                let arc = m.px(radius);
+                for right in [false, true] {
+                    let outside = if right == outer { CHROME } else { RAISED };
+                    if outside == fill { continue; }
+                    let x = if right { pill.x + pill.w - arc } else { pill.x };
+                    for bottom in [false, true] {
+                        let y = if bottom { pill.y + pill.h - arc } else { pill.y };
+                        d.mark(Box2 { x, y, w: arc, h: arc }, super::page_paint::Mark::Corner {
+                            right, bottom, inside: fill, outside,
+                        })?;
+                    }
+                }
+                let ink = if disabled { OFF } else if cell.selected { TEXT } else { SOFT };
+                out.label(r, &cell.text, ink, if wide { 14 } else { 12 }, if cell.selected { 600 } else { 400 }, Align::Center)?;
+            } else if let Some(nav) = &cell.nav {
                 super::page_paint::draw(out, cache, g, cell, nav, disabled)?;
             } else if let Some(art) = &cell.art {
+                let captions = captions || r.y == 0 && r.h > m.px(44) && r.w >= m.px(72);
                 let pic = Picture {
                     art: art.clone(),
                     metrics: m,
@@ -181,6 +211,41 @@ impl Chrome {
 fn draw_cell(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &CellPaint, disabled: bool) -> Result<(), ()> {
     let r = cell.rect;
     let selected = cell.selected && !disabled;
+    if matches!(cell.role, Role::PaperHeading | Role::PaperTitle) {
+        let (color, size, weight) = if cell.role == Role::PaperTitle { (TEXT, 15, 600) } else { (SOFT, 12, 400) };
+        return out.label(r, &cell.text, color, size, weight, Align::Left);
+    }
+    if let Some(Swatch::Paper(color)) = cell.swatch {
+        let mut drawing = super::page_paint::Drawing { out, cache, m };
+        let mut tile = r;
+        if selected {
+            drawing.rounded(tile, 6, TEXT, CHROME, false)?;
+            tile = tile.inset(m.px(2), m.px(2));
+            drawing.rounded(tile, 5, CHROME, TEXT, false)?;
+            tile = tile.inset(m.px(2), m.px(2));
+        }
+        drawing.rounded(tile, 6, RIM, CHROME, false)?;
+        tile = tile.inset(m.px(1), m.px(1));
+        drawing.rounded(tile, 5, if disabled { OFF } else { color.unwrap_or(RAISED) }, RIM, false)?;
+        if color.is_none() && !disabled {
+            let side = m.px(26);
+            let bounds = Box2 { x: r.x + (r.w - side) / 2, y: r.y + (r.h - side) / 2, w: side, h: side };
+            let wedges = [[236, 112, 105], [245, 196, 81], [119, 191, 131], [91, 196, 209], [105, 145, 234], [178, 126, 223]];
+            let mut pixels = Vec::with_capacity((side * side * 4) as usize);
+            for y in 0..side {
+                for x in 0..side {
+                    let dx = x as f32 + 0.5 - side as f32 / 2.;
+                    let dy = y as f32 + 0.5 - side as f32 / 2.;
+                    let sector = (dy.atan2(dx) / std::f32::consts::FRAC_PI_3).floor() as i32;
+                    let [r, g, b] = super::shapes::mix(RAISED, wedges[sector.rem_euclid(6) as usize],
+                        side as f32 / 2. + 0.5 - dx.hypot(dy));
+                    pixels.extend_from_slice(&[b, g, r, 0]);
+                }
+            }
+            out.patch(bounds, &pixels)?;
+        }
+        return Ok(());
+    }
     let name = matches!(cell.role, Role::Name | Role::DisabledName);
     let centered = !name && !matches!(cell.role, Role::Info | Role::Warning);
     let mut bounds = r.inset(
@@ -466,7 +531,11 @@ impl Chrome {
     ) -> Option<Vec<Box2>> {
         let g = self.geometry;
         // Selection is baked into the paper bitmap, not the controls.
-        if painted != current || g != next.geometry || !self.has_bitmap || !next.has_bitmap {
+        // A wider section name can shift the popup over the canvas. A field
+        // or header clip alone cannot erase the old popup or prove its new hits.
+        if painted != current || g != next.geometry || !self.has_bitmap || !next.has_bitmap
+            || self.tab_popup() != next.tab_popup()
+        {
             return None;
         }
         let header = Box2 { h: g.canvas.y, ..g.band };
@@ -479,10 +548,24 @@ impl Chrome {
             }
             let inside = |c: &&CellPaint| area.contains(c.rect.x.into(), c.rect.y.into());
             let mut previous = self.cells.iter().filter(inside);
-            let changed =
-                next.cells.iter().filter(inside).any(|cell| previous.next().is_none_or(|old| !old.same_picture(cell)))
-                    || previous.next().is_some();
+            // Clearing a whole arm before drawing its rows flashes an empty shelf on
+            // each keystroke. A fixed name field paints entirely inside its own box.
+            // A clipped-name replacement may also enable or disable its Done button.
+            let start = damage.len();
+            let changed = next.cells.iter().filter(inside).any(|cell| {
+                use super::{Nav, shelf::Tile};
+                let Some(old) = previous.next() else { return true };
+                if old.same_picture(cell) { return false; }
+                if old.rect == cell.rect && old.nav == cell.nav && !old.divider_after && !cell.divider_after
+                    && matches!(cell.nav, Some(Nav::Shelf(Tile::Field(_) | Tile::Done(_))))
+                {
+                    damage.push(cell.rect);
+                    return false;
+                }
+                true
+            }) || previous.next().is_some();
             if loss(self) != loss(next) || area == header && self.section_line != next.section_line || changed {
+                damage.truncate(start);
                 damage.push(area);
             }
         }

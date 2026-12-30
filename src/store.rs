@@ -1002,7 +1002,11 @@ fn prepared_library_proof(db: &Db, plan: &LibraryPlan) -> Result<LibraryProof> {
                 next.level = after.level;
                 next.deleted = after.deleted;
                 if old.name != after.name { next.name = after.name.as_bytes().to_vec(); }
-                next.modified = modified;
+                if old.color != after.color {
+                    next.color = hex(after.color).into_bytes();
+                } else {
+                    next.modified = modified;
+                }
                 next
             }
             _ => return Err(library_db_error("stored node does not match the editor's action precondition")),
@@ -1045,6 +1049,12 @@ fn apply_library_writes(db: &Db, plan: &LibraryPlan, proof: &LibraryProof) -> Re
         let Change::Node { before, after: Some(n), .. } = c else { return Err(library_db_error("invalid library action write")); };
         let modified = row.after.as_ref().expect("prepared node write").modified;
         if let Some(old) = before {
+            // Color edits are independent of naming and ordering. The raw
+            // witness rejects any combined change before commit.
+            if old.color != n.color {
+                db.run("UPDATE node SET color=? WHERE id=?", &[hex(n.color).as_str().into(), n.id.into()])?;
+                continue;
+            }
             db.run("UPDATE node SET parent=?,pos=?,level=?,deleted=?,modified=?,name=CASE WHEN ? THEN ? ELSE name END WHERE id=?", &[
                 n.parent.into(), n.pos.into(), n.level.into(), n.deleted.into(), modified.into(), i64::from(old.name != n.name).into(), n.name.as_str().into(), n.id.into(),
             ])?;

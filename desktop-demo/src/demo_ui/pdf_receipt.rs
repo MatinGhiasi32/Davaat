@@ -106,7 +106,8 @@ impl Browser {
             if receipt.seen {
                 return;
             }
-            if let Some(c) = out.cells.iter_mut().find(|c| c.nav == Some(Nav::Export)) {
+            if let Some(c) = out.cells.iter_mut().find(|c| c.nav == Some(Nav::Export)
+                || (g.band.w < m.px(480) && c.action == Some(Act::OpenExport) && c.text == "Export")) {
                 c.nav = Some(Nav::PdfBadge(phase));
                 c.text = match phase {
                     Phase::Working => "Export",
@@ -386,6 +387,7 @@ fn b33_private_file_receipts_fit_without_reassurance_or_implicit_acknowledgement
                 let mut scene = if width == 240 {
                     // Leaving before the result was painted must keep a badge.
                     browser.leave_receipt();
+                    browser.toolbar = Tab::Page;
                     let badge = render(&browser);
                     let open = badge.cells.iter().find(|c| matches!(c.nav, Some(Nav::PdfBadge(_)))).unwrap();
                     assert!(open.text == "Failed" && open.action == Some(Act::OpenExport));

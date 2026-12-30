@@ -12,7 +12,8 @@ pub(crate) enum Edge { Top, Bottom }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Ruler {
     pub center: XY,
-    pub half: f64,
+    // Anchors the handle and scale zero, never clips the infinite strip.
+    pub control_span: f64,
     pub depth: f64,
     pub px: f64,
     pub axis: XY,
@@ -24,7 +25,7 @@ pub(crate) struct Ruler {
 impl Ruler {
     pub(crate) fn new(w: f64, h: f64, px: f64) -> Self {
         let mut r = Self {
-            center: (w / 2., h / 2.), half: 0., depth: 0., px, size: (w, h),
+            center: (w / 2., h / 2.), control_span: 0., depth: 0., px, size: (w, h),
             raw: 0., degrees: 0., axis: (1., 0.),
         };
         r.fit(w, h, px);
@@ -36,13 +37,13 @@ impl Ruler {
         self.center.1 *= px / self.px;
         self.size = (w, h);
         self.px = px;
-        self.half = (w * 0.46).clamp(90. * px, 240. * px);
+        self.control_span = (w * 0.46).clamp(90. * px, 240. * px);
         self.depth = 36. * px;
         self.place(self.center);
     }
 
     fn place(&mut self, (x, y): XY) {
-        // Keep the pivot reachable even after a resize. The ends may overhang.
+        // Keep the pivot reachable even after a resize.
         let limit = |v: f64, size: f64| {
             let pad = (32. * self.px).min(size / 2.);
             v.clamp(pad, size - pad)
@@ -64,7 +65,7 @@ impl Ruler {
     pub(crate) fn handle(&self) -> f64 {
         // A short lever on narrow canvases. Flip to the other side near an edge.
         let reach = |direction: f64| {
-            let mut distance = self.half - 28. * self.px;
+            let mut distance = self.control_span - 28. * self.px;
             for (p, end, d) in [(self.center.0, self.size.0, self.axis.0),
                                 (self.center.1, self.size.1, self.axis.1)] {
                 let room = if direction * d > 0. { end - p } else { p };
@@ -79,16 +80,16 @@ impl Ruler {
 
     pub(crate) fn drag_at(&self, point: XY) -> Option<Drag> {
         let (u, v) = self.local(point);
-        if u.abs() > self.half || v.abs() > self.depth { return None; }
+        if v.abs() > self.depth { return None; }
         if (u - self.handle()).hypot(v) <= 22. * self.px { return Some(Drag::Turn); }
         if u.abs() <= 24. * self.px && v.abs() <= 22. * self.px { return Some(Drag::Angle); }
         Some(Drag::Slide)
     }
 
     pub(crate) fn edge(&self, p: ViewSample) -> Option<Edge> {
-        let (u, v) = self.local((p.x, p.y));
+        let (_, v) = self.local((p.x, p.y));
         // Tolerate roundoff when the tip lies exactly on a rotated edge.
-        (u.abs() <= self.half && (-1e-7..=12. * self.px + 1e-7).contains(&(v.abs() - self.depth)))
+        (-1e-7..=12. * self.px + 1e-7).contains(&(v.abs() - self.depth))
             .then_some(if v < 0. { Edge::Top } else { Edge::Bottom })
     }
 
@@ -183,7 +184,8 @@ mod tests {
                     };
                     assert_eq!(r.edge(sample(120., 36.)), Some(side));
                     assert_eq!(r.edge(sample(120., 48.)), Some(side));
-                    for p in [sample(0., 35.), sample(30., 48.01), sample(241., 42.)] {
+                    assert_eq!(r.edge(sample(241., 42.)), Some(side));
+                    for p in [sample(0., 35.), sample(30., 48.01)] {
                         assert!(r.edge(p).is_none());
                     }
                     for zoom in [0.35, 1., 1.8, 4.] {
@@ -200,9 +202,34 @@ mod tests {
     }
 
     #[test]
+    fn distant_body_and_both_edges_work_in_both_directions() {
+        let mut r = Ruler::new(1920., 1200., 1.);
+        for px in [1., 1.75, 2.] {
+            r.fit(1920. * px, 1200. * px, px);
+            for angle in [0., 27., 45., 90., 135., 179.5, 270.] {
+                r.reset();
+                r.turn(angle);
+                for u in [-960. * px, 960. * px] {
+                    r.place(r.screen(-u / 2., 0.));
+                    assert_eq!(r.drag_at(r.screen(u, 0.)), Some(Drag::Slide));
+                    for (side, sign) in [(Edge::Top, -1.), (Edge::Bottom, 1.)] {
+                        let (x, y) = r.screen(u, sign * 44. * px);
+                        let p = ViewSample { x, y, pressure: 0.375 };
+                        assert_eq!(r.edge(p), Some(side));
+                        let q = r.project(p, side);
+                        let (a, b) = r.local((q.x, q.y));
+                        assert!((a - u).abs() < 1e-7 && (b - sign * r.depth).abs() < 1e-7);
+                        assert_eq!(q.pressure, p.pressure);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn handle_detents_and_sub_notch_wheel_motion() {
         let mut r = Ruler::new(800., 600., 1.);
-        assert_eq!((r.half, r.depth), (240., 36.));
+        assert_eq!((r.control_span, r.depth), (240., 36.));
         let handle = r.screen(r.handle(), 0.);
         assert_eq!(r.drag_at(handle), Some(Drag::Turn));
         r.drag(Drag::Turn, handle, (500., 401.), None);

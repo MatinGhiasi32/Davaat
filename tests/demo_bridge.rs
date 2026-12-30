@@ -10,6 +10,8 @@ use nightink::tool::PenButtons;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+#[path = "demo_bridge/import_colors.rs"]
+mod import_colors;
 
 struct Temp(PathBuf);
 impl Temp {

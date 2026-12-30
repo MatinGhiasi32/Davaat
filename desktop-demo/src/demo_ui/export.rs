@@ -58,7 +58,7 @@ impl Browser {
             if row.parent != self.parent() || !self.list.snapshot()?.rows.contains(row) { return None; }
             row
         } else {
-            let row = self.shelf.picked.as_ref()?;
+            let row = if self.tab_menu(id) { self.tab_row()? } else { self.shelf.picked.as_ref()? };
             if !Geometry::fits_lists(g.metrics, g.client().w, g.client().h) || !self.exportable_row(row) {
                 return None;
             }
@@ -448,7 +448,7 @@ impl Browser {
     pub(crate) fn pdf_label(&self, action: &Act) -> Option<String> {
         match action {
             Act::ExportTool(choice) => Some(choice.name.clone()),
-            Act::ExportRow(_) => self.selected.as_ref().or(self.shelf.picked.as_ref()).map(pages::name),
+            Act::ExportRow(_) => self.tab_row().or(self.selected.as_ref()).or(self.shelf.picked.as_ref()).map(pages::name),
             Act::ExportPdf(Some(_)) => self.selected.as_ref().map(pages::name),
             Act::ExportCurrent(Choice { root: Some(id), .. }) => self.position.as_ref().map(|p| {
                 if *id == p.section.0 { p.section.1.clone() } else { p.notebook.1.clone() }

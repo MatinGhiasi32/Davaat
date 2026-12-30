@@ -38,7 +38,11 @@ impl Desk<'_> {
         self.browser.form.as_mut().unwrap().text = text.encode_utf16().collect();
         let scene = self.scene();
         assert!(scene.cells.iter().any(|c| c.text == text));
-        assert_eq!(scene.cells.iter().filter(|c| c.action.is_some()).count(), 2);
+        if self.browser.editing_tab() {
+            assert_eq!(scene.cells.iter().filter(|c| matches!(c.action, Some(Act::SectionColor(..)))).count(), 8);
+        } else {
+            assert_eq!(scene.cells.iter().filter(|c| c.action.is_some()).count(), 2);
+        }
         self.act(Act::Confirm)
     }
     #[track_caller]
@@ -85,14 +89,17 @@ fn new_book_section_quick_page_and_all_three_renames_reopen_under_shown_parents(
         d.choose(d.browser.dismissal().unwrap());
         d.choose(Act::NewBook);
         let book = d.done("درس").created.unwrap();
-        d.choose(Act::NewSection(book));
-        d.choose(d.browser.dismissal().unwrap());
-        d.choose(Act::NewSection(book));
-        let section = d.done("یادداشت‌های روزانه").created.unwrap();
+        let created = d.act(Act::NewSection(book));
+        let section = created.created.unwrap();
+        assert_eq!(d.browser.position.as_ref().unwrap().section.0, section);
+        assert!(d.done("یادداشت‌های روزانه").affected.contains(&section));
         let pending = d.current_scene();
         assert!(!pending.cells.iter().any(|c| c.text == "New page" && c.action.is_some()));
-        assert!(d.scene().cells.iter().any(|c| c.text == "No pages yet"));
-        let page = d.act(Act::Page(A::NewPageIn { section })).created.unwrap();
+        d.scene();
+        assert_eq!(d.browser.lists.rows(Page).unwrap().snapshot.rows.len(), 1);
+        if d.browser.shelf.open && width < 1000 { d.choose(Act::Shelf); }
+        if d.scene().geometry.panel.w == 0 { d.choose(Act::ToggleList); }
+        let page = d.act(Act::Page(A::NewPage)).created.unwrap();
         let long = "طرح ۲ Studio برنامه‌ریزی ".repeat(4);
         for (kind, id, text) in
             [(Page, page, long.as_str()), (Section, section, "نور و سایه"), (Notebook, book, "دورهٔ دوم")]
@@ -476,10 +483,10 @@ fn sixty_four_books_and_sections_full_bin_and_new_items_beyond_first_window() {
         }
         d.tap(|c| c.text == "More items");
     }
-    d.choose(Act::NewSection(book));
-    let added = d.done("Section sixty-five").created.unwrap();
+    let added = d.act(Act::NewSection(book)).created.unwrap();
+    assert!(d.done("Section sixty-five").affected.contains(&added));
     assert!(d.scene().cells.iter().any(|c| c.text == "Section sixty-five"));
-    assert!(d.scene().cells.iter().any(|c| c.action == Some(Act::Page(A::NewPageIn { section: added }))));
+    assert!(d.scene().cells.iter().any(|c| c.action == Some(Act::Page(A::NewPage))));
     for _ in 0..14 {
         if d.scene().cells.iter().any(|c| c.action == Some(Act::NewBook)) {
             break;
@@ -511,19 +518,13 @@ fn shelf_more_reaches_utilities_and_all_fallback_pens_without_management_menu() 
             Act::EditPen,
             Act::Eraser,
             Act::Lasso,
-            Act::Paper,
+            Act::Toolbar(Tab::Page),
             Act::Jump(Jump::Top),
             Act::Jump(Jump::Last),
             Act::Jump(Jump::Normal),
-            Act::ExportPdf(None),
             Act::ReturnToPages,
         ];
         assert_ne!(p.notebook.0, p.section.0);
-        let mut collections = vec![
-            (format!("Export notebook: {}", p.notebook.1), p.notebook.0),
-            (format!("Export section: {}", p.section.1), p.section.0),
-        ];
-        let mut pdf = false;
         let mut pens = std::collections::BTreeSet::new();
         d.choose(Act::Shelf);
         d.choose(Act::Utilities);
@@ -536,19 +537,7 @@ fn shelf_more_reaches_utilities_and_all_fallback_pens_without_management_menu() 
                 if let Act::Pen(slot) = a {
                     pens.insert(*slot);
                 }
-                if matches!(a, Act::SetPdfMode(_)) {
-                    pdf = true;
-                }
-                if let Act::ExportTool(_) = a {
-                    let version = d.life.transport().library_version().unwrap();
-                    // Desk::current_scene paints the default mode. Require the exact
-                    // displayed label AND the independently expected collection id.
-                    let resolved = d.browser.pdf_target(a, scene.geometry, version, Default::default());
-                    let index = collections.iter().position(|(label, id)| {
-                        c.text == *label && matches!(resolved, Some(Some(bridge::PdfTarget::Collection(found))) if found == *id)
-                    }).unwrap_or_else(|| panic!("wrong or duplicate Tools export at {width}: {}", c.text));
-                    collections.remove(index);
-                }
+                assert!(!matches!(a, Act::SetPdfMode(_) | Act::Paper | Act::ExportPdf(_) | Act::ExportTool(_) | Act::OpenExport));
                 required.retain(|r| r != a);
             }
             if !scene.cells.iter().any(|c| c.text == "More" && c.action.is_some()) {
@@ -556,8 +545,7 @@ fn shelf_more_reaches_utilities_and_all_fallback_pens_without_management_menu() 
             }
             d.tap(|c| c.text == "More");
         }
-        assert!(collections.is_empty(), "missing Tools exports at {width}: {collections:?}");
-        assert!(pdf && required.is_empty(), "missing {} utility actions at {width}", required.len());
+        assert!(required.is_empty(), "missing {} utility actions at {width}", required.len());
         if width < 1000 {
             assert_eq!(pens.len(), 10);
         }
@@ -587,7 +575,11 @@ fn control_only_patches_are_disjoint_and_writing_beside_shelf_never_repaints_the
     d.choose(Act::Rename);
     let form = d.scene();
     d.browser.form.as_mut().unwrap().text = "نور و سایه".encode_utf16().collect();
-    assert_eq!(form.repairs(&d.scene(), None, None).unwrap(), [g.panel]);
+    let edited = d.scene();
+    let field = edited.cells.iter().find(|c| c.text == "نور و سایه").unwrap().rect;
+    assert!(field.x >= g.panel.x && field.x + field.w <= g.panel.x + g.panel.w);
+    assert!(field.y >= g.panel.y && field.y + field.h <= g.panel.y + g.panel.h);
+    assert_eq!(form.repairs(&edited, None, None).unwrap(), [field]);
     d.choose(d.browser.dismissal().unwrap());
     d.dots(Section);
     let only_left = shelf.repairs(&d.scene(), None, None).unwrap();
@@ -828,6 +820,7 @@ fn rtl_shelf_list_forms_bin_and_compact_tools_keep_the_same_page() {
             d.menu(Act::Books);
         }
         check(&mut d, &mut nav);
+        if width >= 480 { d.choose(Act::Toolbar(Tab::Page)); }
         for page in 0..8 {
             let scene = d.scene();
             if scene.cells.iter().any(|c| c.action == Some(Act::Paper)) {
@@ -930,7 +923,7 @@ fn row_hold_distinguishes_tap_scroll_hold_cancel_and_stale_owner() {
         assert!(h.finish(&d.browser, &s, hit).is_none()); // normal tap
         h.track(&d.browser, &s, hit.tag, pointer, (p.0, p.1 + 9.), 1499);
         assert!(!h.tick(&mut d.browser, Some(&s), true, |_| false, 1600));
-        assert!(h.finish(&d.browser, &s, hit).is_none()); // ordinary scroll
+        assert!(matches!(h.finish(&d.browser, &s, hit), Some(None))); // swipe consumed, no earlier rows
         let (mut h, s, hit, p) = row_press(&mut d, next, pointer);
         assert!(h.tick(&mut d.browser, Some(&s), true, |_| false, 1500));
         assert!(h.cancel());
@@ -983,8 +976,8 @@ fn row_hold_reorders_all_three_lists_and_reopens_a_whole_page_group() {
     close_editor(e);
     let (mut life, owner, _) = open(&t.path());
     let mut d = Desk::new(&mut life, 1440);
-    // A group cannot be dropped into its own descendants or split by a peer.
-    for id in [first, last] {
+    // A group cannot be dropped into itself. A peer can now become a subpage.
+    for id in [first] {
         let (mut h, mut s, hit, p) = row_press(&mut d, id, None);
         let y = f64::from(s.cells[held_row(&s, child)].rect.y + 8);
         h.track(&d.browser, &s, hit.tag, None, (p.0, y), 1600);
@@ -1007,7 +1000,8 @@ fn row_hold_reorders_all_three_lists_and_reopens_a_whole_page_group() {
         h.decorate(&d.browser, &mut s, hit.tag);
         let action = h.finish(&d.browser, &s, hit).unwrap().unwrap_or_else(|| panic!("missing drop {id} after {after}"));
         let moved = d.browser.route_at(s.geometry, action, false, None).unwrap();
-        assert_eq!(moved, A::Move { id, parent, placement: Placement::End });
+        assert_eq!(moved, if id == first { A::DropPage { id, target: section, placement: Placement::End } }
+            else { A::Move { id, parent, placement: Placement::End } });
         d.commit(moved);
     }
     quit(life, owner);
@@ -1044,13 +1038,289 @@ fn row_hold_scroll_uses_the_shown_slice_and_cancel_restores_it() {
     assert!(h.tick(&mut d.browser, Some(&s), true, |_| false, 1600));
     let mut moved = d.scene();
     assert!(!moved.cells.iter().any(|c| c.action == Some(Act::Page(A::SelectPage { id: first }))));
-    let y = f64::from(moved.geometry.panel.y + 68 + 56);
+    // One row per edge step, not a whole screen. Drop past the first stationary row.
+    let y = f64::from(moved.geometry.panel.y + 68 + 122);
     h.track(&d.browser, &moved, hit.tag, None, (p.0, y), 1700);
     h.decorate(&d.browser, &mut moved, hit.tag);
-    assert!(matches!(h.finish(&d.browser, &moved, hit), Some(Some(Act::Page(A::Move { id, .. }))) if id == first));
+    let act = h.finish(&d.browser, &moved, hit).unwrap().unwrap();
+    assert!(matches!(act, Act::Page(A::DropPage { id, .. }) if id == first));
+    assert!(matches!(h.drop_anchor(&d.browser, &act), Some(crate::demo_ui::browser::PageAnchor::Column { first: 0, .. })));
     h.cancel();
     assert!(h.tick(&mut d.browser, Some(&moved), true, |_| false, 1701));
     assert!(d.scene() == before);
+    quit(life, owner);
+}
+
+fn tab(scene: &Chrome, id: Id) -> usize {
+    scene.cells.iter().position(|c| c.rect.y < scene.geometry.canvas.y &&
+        matches!(c.action, Some(Act::Section(i, _)) if i == id)).expect("visible section tab")
+}
+
+fn at_center(scene: &Chrome, index: usize) -> (f64, f64) {
+    let r = scene.cells[index].rect;
+    (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2))
+}
+
+#[test]
+fn row_hold_tab_and_context_choose_only_the_painted_row_without_opening_it() {
+    use crate::demo_ui::hold::RowHold;
+    let t = Temp::new();
+    let other = seed(&t.path())[0];
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    d.choose(Act::Shelf);
+    let s = d.scene();
+    let active = d.browser.activation().unwrap().page.unwrap();
+    let book = d.browser.position.as_ref().unwrap().notebook.0;
+    for (id, on_tab) in [(other, true), (other, false), (book, false), (active, false)] {
+        let index = if on_tab { tab(&s, id) } else { held_row(&s, id) };
+        let at = at_center(&s, index);
+        let hit = d.browser.control_hit(&s, index, PaintTag { generation: 1, raster: 2 }).unwrap();
+        let mut h = RowHold::default();
+        assert!(h.context(&d.browser, &s, hit, at, 99));
+        let menu = h.finish(&d.browser, &s, hit).unwrap().unwrap();
+        match &menu {
+            Act::EditSection(r) => assert!(on_tab && r.id == id),
+            Act::OpenPageMenu(r) => assert!(id == active && r.id == id),
+            Act::ShelfDots(r) => assert!(!on_tab && r.id == id),
+            _ => panic!("a context command must not activate a row"),
+        }
+        for pointer in [None, Some(11), Some(12)] {
+            let mut h = RowHold::default();
+            h.begin(&d.browser, &s, hit, pointer, at, 1000);
+            assert!(h.tick(&mut d.browser, Some(&s), pointer.is_none(), |i| Some(i) == pointer, 1500));
+            let mut preview = d.scene();
+            h.decorate(&d.browser, &mut preview, hit.tag);
+            assert_eq!(h.track(&d.browser, &preview, hit.tag, pointer, at, 1510), Some(Some(hit)));
+            assert!(h.finish(&d.browser, &preview, hit) == Some(Some(menu.clone())));
+        }
+    }
+    let new = s.cells.iter().position(|c| c.text == "New page").unwrap();
+    let hit = d.browser.control_hit(&s, new, PaintTag { generation: 1, raster: 2 }).unwrap();
+    assert!(!RowHold::default().context(&d.browser, &s, hit, at_center(&s, new), 0));
+    assert_eq!(d.browser.activation().unwrap().page, Some(active));
+    quit(life, owner);
+}
+
+#[test]
+fn row_hold_tabs_reflow_sideways_keep_the_grip_and_require_the_last_shown_gap() {
+    let t = Temp::new();
+    let ids = seed(&t.path());
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    let s = d.scene();
+    let (a, b) = (ids[0], ids[1]);
+    let i = tab(&s, a);
+    let first = s.cells[i].rect;
+    let second = s.cells[tab(&s, b)].rect;
+    let start = (f64::from(first.x + 12), f64::from(first.y + 17));
+    let hit = d.browser.control_hit(&s, i, PaintTag { generation: 1, raster: 2 }).unwrap();
+    for pointer in [None, Some(3), Some(5)] {
+        let mut h = crate::demo_ui::hold::RowHold::default();
+        h.begin(&d.browser, &s, hit, pointer, start, 1000);
+        let mut shown = d.scene();
+        for (extra, shifted) in [(2, false), (5, true), (0, true)] {
+            let dx = second.x - first.x + extra;
+            let point = (start.0 + f64::from(dx), start.1);
+            h.track(&d.browser, &shown, hit.tag, pointer, point, 1600);
+            shown = d.scene();
+            h.decorate(&d.browser, &mut shown, hit.tag);
+            assert_eq!(shown.cells[tab(&shown, b)].rect.x, if shifted { first.x } else { second.x });
+            assert!(shown.cells.iter().any(|c| c.text == "Botany" && c.rect.x == first.x + dx));
+        }
+        let action = h.finish(&d.browser, &shown, hit).unwrap().unwrap();
+        assert!(matches!(action, Act::Page(A::Move { id, placement: Placement::Before(anchor), .. }) if id == a && anchor == ids[2]));
+        // Up arrived on another slot before that slot could be painted.
+        h.track(&d.browser, &shown, hit.tag, pointer, (start.0 - 8., start.1), 1620);
+        assert!(matches!(h.finish(&d.browser, &shown, hit), Some(None)));
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn row_hold_page_takes_the_shown_level_and_folds_travel_as_one_row() {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let a = e.page_id().unwrap();
+    let section = e.nodes().find(|r| r.id == a).unwrap().parent.unwrap();
+    let child = e.apply_library_action(A::NewSubpage { parent: a }, 1).unwrap().created.unwrap();
+    e.select_page(a, 2).unwrap();
+    let peer = e.apply_library_action(A::NewPage, 3).unwrap().created.unwrap();
+    let nested = e.apply_library_action(A::NewSubpage { parent: peer }, 4).unwrap().created.unwrap();
+    e.select_page(a, 5).unwrap();
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    d.commit(A::SetPageFold { id: peer, folded: true });
+    let (mut h, mut s, hit, p) = row_press(&mut d, peer, Some(8));
+    let y = s.cells[held_row(&s, child)].rect.y;
+    h.track(&d.browser, &s, hit.tag, Some(8), (p.0, f64::from(y + 8)), 1600);
+    h.decorate(&d.browser, &mut s, hit.tag);
+    assert_eq!(s.cells[held_row(&s, child)].rect.y, y + 44);
+    assert!(s.cells.iter().any(|c| c.rect.y == y && c.rect.x == s.geometry.panel.x + 26 && c.rect.h == 44));
+    let act = h.finish(&d.browser, &s, hit).unwrap().unwrap();
+    let action = d.browser.route_at(s.geometry, act, false, None).unwrap();
+    assert_eq!(action, A::DropPage { id: peer, target: section, placement: Placement::Before(child) });
+    let receipt = d.commit(action);
+    assert_eq!(receipt.page, Some(a));
+    assert_eq!(receipt.affected, [peer, nested]);
+    d.scene();
+    let rows = &d.browser.lists.rows(Page).unwrap().snapshot.rows;
+    assert_eq!(rows.iter().map(|r| (r.id, r.level)).collect::<Vec<_>>(), [(a, 0), (peer, 1), (nested, 2), (child, 1)]);
+    // Dropping past the last row returns the entire group to top level.
+    let (mut h, mut s, hit, p) = row_press(&mut d, peer, None);
+    let y = s.cells[held_row(&s, child)].rect.y + 32;
+    h.track(&d.browser, &s, hit.tag, None, (p.0, y.into()), 1600);
+    h.decorate(&d.browser, &mut s, hit.tag);
+    let act = h.finish(&d.browser, &s, hit).unwrap().unwrap();
+    let action = d.browser.route_at(s.geometry, act, false, None).unwrap();
+    assert_eq!(d.commit(action).page, Some(a));
+    quit(life, owner);
+    let e = Editor::open(&t.path(), 6).unwrap();
+    let rows = e.library_snapshot(LibraryQuery::Children { parent: Some(section), offset: 0, limit: 64 }).unwrap().rows;
+    assert_eq!(rows.iter().map(|r| (r.id, r.level)).collect::<Vec<_>>(), [(a, 0), (child, 1), (peer, 0), (nested, 1)]);
+    close_editor(e);
+}
+
+#[test]
+fn row_hold_crosses_paper_into_tabs_sections_and_notebooks_in_one_commit() {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let open_page = e.page_id().unwrap();
+    let parent = |id| e.nodes().find(|r| r.id == id).unwrap().parent.unwrap();
+    let home = parent(open_page);
+    let book = parent(home);
+    let target = blank(&mut e, Section, Some(book), "Target");
+    let dest_book = blank(&mut e, Notebook, None, "Other book");
+    let empty = blank(&mut e, Notebook, None, "Empty book");
+    let dest_section = blank(&mut e, Section, Some(dest_book), "First");
+    let [a, b, c, d] = ["A", "B", "C", "D"].map(|name| blank(&mut e, Page, Some(home), name));
+    e.select_page(a, 1).unwrap();
+    let sub = e.apply_library_action(A::NewSubpage { parent: a }, 2).unwrap().created.unwrap();
+    e.select_page(open_page, 3).unwrap();
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let mut desk = Desk::new(&mut life, 1440);
+    desk.choose(Act::Shelf);
+    let mut created = None;
+    for (id, to, on_tab, label) in [(a, target, true, "Target"), (b, target, false, "Target"),
+        (c, dest_book, false, "Other book"), (d, empty, false, "Empty book"), (target, dest_book, false, "Other book")] {
+        let (mut h, mut s, hit, p) = row_press(&mut desk, id, Some(8));
+        let index = if on_tab { tab(&s, to) } else { held_row(&s, to) };
+        let end = at_center(&s, index);
+        assert!(h.tick(&mut desk.browser, Some(&s), false, |i| i == 8, 1500));
+        assert!(h.crossing(Some(8)) && !h.crossing(Some(9)));
+        let paper = (f64::from(s.geometry.canvas.x + 10), p.1);
+        assert_eq!(h.track(&desk.browser, &s, hit.tag, Some(8), paper, 1600), Some(Some(hit)));
+        assert!(matches!(h.finish(&desk.browser, &s, hit), Some(None)));
+        h.track(&desk.browser, &s, hit.tag, Some(8), end, 1680);
+        assert!(matches!(h.finish(&desk.browser, &s, hit), Some(None)));
+        h.decorate(&desk.browser, &mut s, hit.tag);
+        let act = h.finish(&desk.browser, &s, hit).unwrap().unwrap();
+        let action = desk.browser.route_at(s.geometry, act, false, None).unwrap();
+        assert_eq!(desk.browser.move_message(&action), Some(format!("Moved to {label}")));
+        let revision = desk.browser.revision;
+        let receipt = desk.commit(action);
+        assert_eq!(receipt.page, Some(open_page));
+        assert_eq!(desk.browser.revision, revision + 1);
+        if id == d { created = receipt.created; }
+    }
+    quit(life, owner);
+    let e = Editor::open(&t.path(), 5).unwrap();
+    let parent = |id| e.nodes().find(|n| n.id == id).unwrap().parent.unwrap();
+    assert_eq!(parent(target), dest_book);
+    for id in [a, sub, b] { assert_eq!(parent(id), target); }
+    assert_eq!(parent(c), dest_section);
+    assert_eq!(parent(d), created.unwrap());
+    assert_eq!(parent(parent(d)), empty);
+    assert_eq!(e.page_id(), Some(open_page));
+    close_editor(e);
+}
+
+#[test]
+fn row_hold_quick_swipe_scrolls_without_mutation_and_lost_contact_restores_both_lists() {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let first = e.page_id().unwrap();
+    let parent = e.nodes().find(|n| n.id == first).unwrap().parent;
+    let rows: Vec<_> = (0..32).map(|i| blank(&mut e, Page, parent, &format!("P{i}"))).collect();
+    e.select_page(first, 1).unwrap();
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    let rev = d.browser.revision;
+    let (mut h, s, hit, p) = row_press(&mut d, rows[5], Some(7));
+    let at = (p.0, p.1 - 92.);
+    assert_eq!(h.track(&d.browser, &s, hit.tag, Some(7), at, 1200), Some(Some(hit)));
+    assert_eq!(h.touch_slop(7, at, 5.), f64::INFINITY);
+    let swipe = h.finish(&d.browser, &s, hit).unwrap().unwrap();
+    assert!(d.browser.route_at(s.geometry, swipe, false, None).is_none());
+    let before = d.scene();
+    assert_eq!(held_row(&before, rows[1]), before.cells.iter().position(|c| matches!(c.action, Some(Act::Page(A::SelectPage { .. }))) && c.rect.y >= before.geometry.panel.y).unwrap());
+    let (mut h, s, hit, p) = row_press(&mut d, rows[5], Some(7));
+    let edge = (p.0, f64::from(s.geometry.client().h - 8));
+    h.track(&d.browser, &s, hit.tag, Some(7), edge, 1600);
+    assert!(h.tick(&mut d.browser, Some(&s), false, |_| true, 1600));
+    let moved = d.scene();
+    assert!(!h.tick(&mut d.browser, Some(&moved), false, |_| true, 1749));
+    assert!(h.tick(&mut d.browser, Some(&moved), false, |_| true, 1750));
+    let moved = d.scene();
+    assert!(!moved.cells.iter().any(|c| c.action == Some(Act::Page(A::SelectPage { id: rows[2] }))));
+    assert!(h.tick(&mut d.browser, Some(&moved), false, |_| false, 1751));
+    assert!(!h.active() && d.scene() == before);
+    assert_eq!(d.browser.revision, rev);
+    quit(life, owner);
+}
+
+#[test]
+fn row_hold_compact_reorder_uses_its_own_page_snapshot() {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let first = e.page_id().unwrap();
+    let parent = e.nodes().find(|r| r.id == first).unwrap().parent;
+    let second = blank(&mut e, Page, parent, "Two");
+    e.select_page(first, 1).unwrap();
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 420);
+    d.choose(Act::TogglePanel);
+    let (mut h, mut s, hit, p) = row_press(&mut d, first, None);
+    let y = f64::from(s.cells[held_row(&s, second)].rect.y + 35);
+    h.track(&d.browser, &s, hit.tag, None, (p.0, y), 1550);
+    h.decorate(&d.browser, &mut s, hit.tag);
+    let action = h.finish(&d.browser, &s, hit).unwrap().unwrap();
+    assert!(matches!(action, Act::Page(A::DropPage { id, target, placement: Placement::End })
+        if id == first && Some(target) == parent));
+    quit(life, owner);
+}
+
+#[test]
+fn row_hold_overflow_edge_reveals_one_more_section_without_opening_it() {
+    let t = Temp::new();
+    let ids = seed(&t.path());
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 720);
+    let mut s = d.scene();
+    let first = d.browser.position.as_ref().unwrap().section.0;
+    let index = tab(&s, first);
+    let hit = d.browser.control_hit(&s, index, PaintTag { generation: 1, raster: 2 }).unwrap();
+    let start = at_center(&s, index);
+    let mut h = crate::demo_ui::hold::RowHold::default();
+    h.begin(&d.browser, &s, hit, Some(9), start, 1000);
+    let overflow = s.cells.iter().find(|c| matches!(c.action, Some(Act::Sections(_)))).unwrap();
+    let edge = (f64::from(overflow.rect.x - 12), start.1);
+    let before = s.cells.iter().filter(|c| matches!(c.action, Some(Act::Section(..)))).count();
+    assert!(before > 1 && before < ids.len());
+    h.track(&d.browser, &s, hit.tag, Some(9), edge, 1600);
+    assert!(h.tick(&mut d.browser, Some(&s), false, |_| true, 1600));
+    h.decorate(&d.browser, &mut s, hit.tag);
+    let action = h.finish(&d.browser, &s, hit).unwrap().unwrap();
+    assert!(matches!(action, Act::Page(A::Move { id, placement: Placement::Before(anchor), .. })
+        if id == first && anchor == ids[before - 1]));
+    assert_eq!(d.browser.position.as_ref().unwrap().section.0, first);
+    h.cancel();
+    assert!(h.tick(&mut d.browser, Some(&s), false, |_| true, 1601));
+    assert_eq!(tab(&d.scene(), first), index);
     quit(life, owner);
 }
 
@@ -1108,4 +1378,252 @@ fn shelf_after_hold_or_cancel_consumes_the_page_press_before_tools_and_ruler() {
         assert_eq!(d.life.edit_cut(), 0);
         quit(life, owner);
     }
+}
+
+#[test]
+fn section_tab_color_keeps_draft_escape_keeps_color_and_outside_saves_name() {
+    for width in [480, 720, 1440] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        let mut d = Desk::new(&mut life, width);
+        if d.browser.strip { d.choose(Act::TogglePanel); }
+        let g = d.scene().geometry;
+        let original = d.browser.lists.rows(Section).unwrap().snapshot.rows[0].clone();
+        let id = original.id;
+        let color = nightink::library::COLORS.into_iter().find(|c| *c != original.color).unwrap();
+        let mut stale = original.clone();
+        stale.name.push('!');
+        assert!(d.browser.route_at(g, Act::EditSection(stale), false, None).is_none());
+        assert!(!d.browser.editing_tab());
+        // Both a stationary lift and a context press deliver this exact row.
+        d.browser.route_at(g, Act::EditSection(original.clone()), false, None);
+        let scene = d.scene();
+        let popup = scene.tab_popup().unwrap();
+        assert!(popup.x >= 8 && popup.x + popup.w <= width - 8 && popup.y >= g.canvas.y);
+        assert!(scene.cells.iter().all(|c| c.action != Some(Act::Delete)));
+        assert!(scene.cells.iter().filter(|c| matches!(c.action, Some(Act::SectionMore(_) | Act::SectionColor(..))))
+            .all(|c| c.rect.h >= 44 && c.rect.w >= 44));
+        let f = d.browser.form.as_mut().unwrap();
+        assert!(f.marked);
+        for c in "درس 🖋".encode_utf16().chain([8]) { assert!(f.edit_name(c, true)); }
+        assert_eq!(String::from_utf16(&f.text).unwrap(), "درس ");
+        assert!(d.act(Act::SectionColor(id, color)).affected.contains(&id));
+        let scene = d.scene();
+        assert!(scene.cells.iter().any(|c| c.action == Some(Act::SectionColor(id, color)) && c.selected));
+        assert_eq!(String::from_utf16(&d.browser.form.as_ref().unwrap().text).unwrap(), "درس ");
+        let proof = crate::demo_ui::paint::PanelPaint::default();
+        proof.presented_commands(&scene, || 500);
+        let popup = scene.tab_popup().unwrap();
+        let (x, y) = (f64::from(popup.x + 1), f64::from(popup.y + 1));
+        assert!(proof.menu_input(x, y, false, 800));
+        assert!(d.browser.escape(d.life));
+        let closed = d.scene();
+        assert!(scene.repairs(&closed, None, None).is_none());
+        proof.presented_commands(&closed, || 1000);
+        assert!(proof.menu_input(x, y, false, 1199));
+        assert!(!proof.menu_input(x, y, false, 1200));
+        let updated = d.browser.lists.rows(Section).unwrap().snapshot.rows[0].clone();
+        assert_eq!(updated.color, color);
+        assert_eq!(updated.name, original.name);
+        assert!(!d.browser.editing_tab() && !d.browser.shelf.open);
+        d.browser.route_at(g, Act::EditSection(updated), false, None);
+        let f = d.browser.form.as_mut().unwrap();
+        for c in "طرح ۲ Studio".encode_utf16() { assert!(f.edit_name(c, true)); }
+        let scene = d.scene();
+        let save = scene.hit(32., 460.).unwrap();
+        assert!(Some(save) == d.browser.tab_enter(&scene));
+        let action = d.browser.route_at(g, scene.command(save).unwrap(), false, None).unwrap();
+        assert!(d.commit(action).affected.contains(&id));
+        assert!(!d.browser.editing_tab() && !d.browser.shelf.open);
+        quit(life, owner);
+        let editor = Editor::open(&t.path(), 4).unwrap();
+        let saved = editor.nodes().find(|n| n.id == id).unwrap();
+        assert_eq!((saved.name.as_str(), saved.color), ("طرح ۲ Studio", color));
+        close_editor(editor);
+    }
+}
+
+#[test]
+fn section_tab_more_guards_delete_and_never_opens_the_shelf() {
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    let book = d.browser.position.as_ref().unwrap().notebook.0;
+    let receipt = d.act(Act::NewSection(book));
+    let id = receipt.created.unwrap();
+    let page = receipt.page.unwrap();
+    assert!(d.browser.form.as_mut().unwrap().edit_name(8, true));
+    d.choose(Act::Confirm); // empty replacement keeps the default
+    let g = d.scene().geometry;
+    let row = d.browser.lists.rows(Section).unwrap().snapshot.rows.iter().find(|r| r.id == id).unwrap().clone();
+    assert_eq!(row.name, "New section");
+    d.browser.route_at(g, Act::EditSection(row.clone()), false, None);
+    for c in "Fresh".encode_utf16() { d.browser.form.as_mut().unwrap().edit_name(c, true); }
+    d.act(Act::SectionMore(id)); // save before opening commands
+    let menu = d.scene();
+    assert!(menu.cells.iter().any(|c| c.action == Some(Act::Move)));
+    assert!(menu.cells.iter().any(|c| matches!(c.action, Some(Act::ExportRow(_)))));
+    d.choose(Act::Delete);
+    let confirm = d.scene();
+    assert!(d.browser.tab_enter(&confirm).is_none());
+    let cancel = confirm.hit(90., 600.).unwrap();
+    assert!(confirm.cells[cancel].action == Some(Act::Cancel));
+    assert!(!d.browser.shelf.open);
+    d.act(Act::Confirm);
+    assert!(!d.browser.editing_tab() && !d.browser.shelf.open);
+    quit(life, owner);
+    let editor = Editor::open(&t.path(), 4).unwrap();
+    let section = editor.nodes().find(|n| n.id == id).unwrap();
+    assert_eq!(section.name, "Fresh");
+    assert!(section.deleted.is_some());
+    assert_eq!(editor.nodes().find(|n| n.id == page).unwrap().parent, Some(id));
+    close_editor(editor);
+}
+
+#[test]
+fn section_tab_browsing_and_reopen_do_not_create_pages() {
+    let t = Temp::new();
+    let empty = seed(&t.path())[3];
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    d.choose(Act::Shelf);
+    d.browser.show_section(empty);
+    d.scene();
+    assert!(d.browser.lists.rows(Page).unwrap().snapshot.rows.is_empty());
+    quit(life, owner);
+    let editor = Editor::open(&t.path(), 4).unwrap();
+    assert!(!editor.nodes().any(|n| n.parent == Some(empty)));
+    close_editor(editor);
+}
+
+#[test]
+fn section_tab_tap_saves_name_and_opens_empty_sibling_once() {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let book = e.nodes().find(|r| r.kind == nightink::model::Kind::Notebook).unwrap().id;
+    let other = blank(&mut e, Section, Some(book), "Empty");
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    let g = d.scene().geometry;
+    let row = d.browser.lists.rows(Section).unwrap().snapshot.rows[0].clone();
+    let id = row.id;
+    d.browser.route_at(g, Act::EditSection(row.clone()), false, None);
+    let color = nightink::library::COLORS.into_iter().find(|c| *c != row.color).unwrap();
+    let draft = "یادداشت ۳";
+    for c in draft.encode_utf16() { d.browser.form.as_mut().unwrap().edit_name(c, true); }
+    let applied = d.act(Act::SectionColor(id, color));
+    assert_eq!(applied.affected, vec![id]);
+    d.scene();
+    assert_eq!(d.browser.lists.rows(Section).unwrap().snapshot.rows[0].name, row.name);
+    let opened = d.act(Act::Section(other, None));
+    let page = opened.created.unwrap();
+    assert_eq!(opened.page, Some(page));
+    assert!(opened.affected.contains(&id));
+    assert!(!d.browser.shelf.open && !d.browser.editing_tab());
+    quit(life, owner);
+    let editor = Editor::open(&t.path(), 4).unwrap();
+    let saved = editor.nodes().find(|n| n.id == id).unwrap();
+    assert_eq!((saved.name.as_str(), saved.color), (draft, color));
+    assert_eq!(editor.nodes().filter(|n| n.parent == Some(other)).count(), 1);
+    assert_eq!(editor.page_id(), Some(page));
+    close_editor(editor);
+}
+
+#[test]
+fn section_tab_move_uses_proved_notebook_without_opening_shelf() {
+    let t = Temp::new();
+    let mut editor = Editor::open(&t.path(), 0).unwrap();
+    for i in 1..64 { blank(&mut editor, Notebook, None, &format!("Notebook {i}")); }
+    let book = blank(&mut editor, Notebook, None, "Last notebook");
+    close_editor(editor);
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    let g = d.scene().geometry;
+    let row = d.browser.lists.rows(Section).unwrap().snapshot.rows[0].clone();
+    let id = row.id;
+    d.browser.route_at(g, Act::EditSection(row), false, None);
+    d.choose(Act::SectionMore(id));
+    d.choose(Act::Move);
+    assert!(!d.browser.shelf.open);
+    for _ in 0..16 { d.tap(|c| c.text == "Next" && c.action.is_some()); }
+    let moved = d.act(Act::SectionMoveTo(id, book));
+    assert!(moved.affected.contains(&id));
+    quit(life, owner);
+    let editor = Editor::open(&t.path(), 4).unwrap();
+    assert_eq!(editor.nodes().find(|n| n.id == id).unwrap().parent, Some(book));
+    close_editor(editor);
+}
+
+#[test]
+fn section_tab_overflow_keeps_plus_and_never_opens_shelf() {
+    for width in [480, 584, 720] {
+        let t = Temp::new();
+        seed(&t.path());
+        let (mut life, owner, _) = open(&t.path());
+        let mut d = Desk::new(&mut life, width);
+        if d.browser.strip { d.choose(Act::TogglePanel); }
+        let book = d.browser.position.as_ref().unwrap().notebook.0;
+        let s = d.scene();
+        assert!(s.cells.iter().any(|c| c.action == Some(Act::Sections(book))));
+        assert!(!d.browser.shelf.open);
+        let created = d.act(Act::NewSection(book));
+        assert!(created.page.is_some());
+        let editing = d.scene();
+        assert!(editing.cells.iter().any(|c| c.text == "New section" && c.selected));
+        assert!(!d.browser.shelf.open);
+        d.choose(Act::Cancel);
+        assert_eq!(d.browser.position.as_ref().unwrap().section.0, created.created.unwrap());
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn section_tab_refused_activation_rolls_back_page_section_and_name_together() {
+    let t = Temp::new();
+    let mut editor = Editor::open(&t.path(), 0).unwrap();
+    let original_page = editor.page_id();
+    let current = editor.nodes().find(|r| r.kind == nightink::model::Kind::Section).unwrap().clone();
+    let book = current.parent.unwrap();
+    let other = blank(&mut editor, Section, Some(book), "Empty");
+    let count = editor.nodes().count();
+    close_editor(editor);
+    Db::open_existing(&t.path()).unwrap().exec("CREATE TRIGGER refuse_tab BEFORE INSERT ON setting \
+        WHEN NEW.key='nightink.active_page.v1' BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+    let mut editor = Editor::open(&t.path(), 1).unwrap();
+    for action in [A::NewSection { book }, A::OpenSection {
+        id: other, preferred: original_page, rename: Some((current.id, "Rejected".into())),
+    }] {
+        assert!(editor.apply_library_action(action, 2).is_err());
+        assert_eq!(editor.nodes().count(), count);
+        assert_eq!(editor.page_id(), original_page);
+    }
+    close_editor(editor);
+    let mut editor = Editor::open(&t.path(), 3).unwrap();
+    assert_eq!(editor.nodes().count(), count);
+    assert_eq!(editor.nodes().find(|r| r.id == current.id).unwrap().name, current.name);
+    assert_eq!(editor.page_id(), original_page);
+    assert!(!editor.nodes().any(|r| r.parent == Some(other)));
+    assert!(editor.apply_library_action(A::SectionColor { id: book, color: nightink::library::COLORS[0] }, 4).is_err());
+    close_editor(editor);
+}
+
+#[test]
+fn section_tab_rename_keeps_the_browsed_book_without_switching_paper() {
+    let t = Temp::new();
+    let (book, section, _) = second_book(&t.path());
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    let prior = d.browser.activation();
+    d.choose(Act::Shelf);
+    d.open_book(book);
+    let g = d.scene().geometry;
+    let row = d.browser.lists.rows(Section).unwrap().snapshot.rows[0].clone();
+    assert_eq!(row.id, section);
+    d.browser.route_at(g, Act::EditSection(row), false, None);
+    assert!(d.done("Renamed").affected.contains(&section));
+    assert!(d.scene().cells.iter().any(|c| c.text == "Renamed" && c.action == Some(Act::Section(section, None))));
+    assert_eq!(d.browser.activation(), prior);
+    assert!(d.browser.shelf.open);
+    quit(life, owner);
 }

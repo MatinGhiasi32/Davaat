@@ -32,7 +32,7 @@ impl Grid {
         let view = Viewport::with_offset(scale, area.left, area.top).map_err(|_| FAILED)?;
         let stride = width.checked_mul(4).ok_or(FAILED)?;
         let bytes = height.checked_mul(stride).ok_or(FAILED)?;
-        let layout = Layout { w: width as u32, h: height as u32, stride, bytes, sparse_dots: false, mark_ink: false };
+        let layout = Layout { w: width as u32, h: height as u32, stride, bytes, sparse_dots: false, live_marker: 0, mark_ink: false };
         Ok(Self { view, layout, stripe_rows: (STRIPE_PIXELS / width).min(2048) })
     }
 

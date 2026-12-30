@@ -349,16 +349,16 @@ fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
     let spacing = f64::from(look.rule_spacing_pt());
     let half = f64::from(RULE_WIDTH_PT) * 0.5;
     let width = (s.source_right_pt - left) * s.scale;
-    color(out, SCREEN_RULE)?;
+    color(out, look.guide_color(SCREEN_RULE))?;
     let offset = look.rule_offset_pt();
     let mut y = offset + ((top - half - offset) / spacing).ceil() * spacing;
-    while y - half < bottom {
+    while look.lines != Lines::Vertical && y - half < bottom {
         let y0 = (y - half).max(top);
         let y1 = (y + half).min(bottom);
         rect(out, 0.0, xy(s, left, y1).1, width, (y1 - y0) * s.scale)?;
         y += spacing;
     }
-    if look.lines == Lines::Grid {
+    if look.lines.vertical() {
         let mut x = ((left - half) / spacing).ceil() * spacing;
         while x - half < s.source_right_pt {
             let x0 = (x - half).max(left);
@@ -373,7 +373,7 @@ fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
         pattern::paint(out, s, look)?;
     }
     let guides = look.paper_guides();
-    color(out, SCREEN_MARGIN)?;
+    color(out, look.guide_color(SCREEN_MARGIN))?;
     for margin in [guides.margin_x_pt, guides.divider_x_pt].into_iter().flatten() {
         let (x, y) = xy(s, margin - half, bottom);
         rect(out, x, y, 2.0 * half * s.scale, (bottom - top) * s.scale)?;
@@ -589,6 +589,35 @@ pub(crate) mod tests {
             decoded.push(if dict.contains(FILTER) { flate::decode(body) } else { body.to_vec() });
         }
         decoded
+    }
+
+    #[test]
+    fn paper_axes_and_tints_match_the_screen_for_every_template() {
+        use crate::defaults::{SCREEN_CHECK, SCREEN_DOT};
+        let has = |stream: &str, rgb: [u8; 3], op| {
+            let [r, g, b] = rgb.map(|c| f64::from(c) / 255.);
+            stream.contains(&format!("{r:.9} {g:.9} {b:.9} {op}"))
+        };
+        for kind in [Lines::Blank, Lines::Horizontal, Lines::Vertical, Lines::Grid, Lines::Ruled,
+            Lines::Columns, Lines::Keywords, Lines::Checklist, Lines::Dotted] {
+            for text in ["paper=FAF6EC;spacing=24", "paper=557799;spacing=24;line=4F552A"] {
+                let mut style = PageStyle::decode(text);
+                style.set_lines(kind);
+                let look = style.look();
+                let doc = DocumentBuilder::default().push_page(7, &style, &[], None).unwrap().finish().unwrap();
+                let bodies = streams(&encode_pdf(&plan(&doc, ExportMode::A4).unwrap()).unwrap());
+                let page = std::str::from_utf8(&bodies[0]).unwrap();
+                assert!(has(page, look.paper, "rg"));
+                let rows = !matches!(kind, Lines::Blank | Lines::Vertical | Lines::Dotted);
+                assert_eq!(page.contains("595.280000000 0.750000000 re f"), rows);
+                assert_eq!(page.contains("23.625000000 0.000000000 0.750000000 841.890000000 re f"), kind.vertical());
+                if rows || kind.vertical() { assert!(has(page, look.guide_color(SCREEN_RULE), "rg")); }
+                if matches!(kind, Lines::Checklist | Lines::Dotted) {
+                    let base = if kind == Lines::Dotted { SCREEN_DOT } else { SCREEN_CHECK };
+                    assert!(has(std::str::from_utf8(&bodies[1]).unwrap(), look.guide_color(base), "RG"));
+                }
+            }
+        }
     }
 
     #[test]

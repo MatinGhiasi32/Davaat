@@ -13,24 +13,28 @@ fn mix(pixel: &mut [u8; 4], color: [u8; 4], alpha: f64) {
 }
 
 // A small upright numeral face for the CPU bitmap. No font or window dependency.
-const DIGITS: [[u8; 7]; 11] = [
+const DIGITS: [[u8; 7]; 12] = [
     [14, 17, 17, 17, 17, 17, 14], [4, 12, 4, 4, 4, 4, 14],
     [14, 17, 1, 2, 4, 8, 31], [30, 1, 1, 14, 1, 1, 30],
     [2, 6, 10, 18, 31, 2, 2], [31, 16, 16, 30, 1, 1, 30],
     [6, 8, 16, 30, 17, 17, 14], [31, 1, 2, 4, 4, 8, 8],
     [14, 17, 17, 14, 17, 17, 14], [14, 17, 17, 15, 1, 2, 12],
     [14, 10, 14, 0, 0, 0, 0], // degree sign
+    [0, 0, 0, 14, 0, 0, 0], // minus sign
 ];
 
 impl Band<'_> {
-    fn numeral(&mut self, (x, y): (f64, f64), n: usize, angle: bool, px: f64, color: Rgb) {
+    fn numeral(&mut self, (x, y): (f64, f64), n: i32, angle: bool, px: f64, color: Rgb) {
         let unit = px * if angle { 2. } else { 1.4 };
-        let digits = if n < 10 { 1 } else if n < 100 { 2 } else { 3 };
-        let count = digits + usize::from(angle);
+        let sign = usize::from(n < 0);
+        let n = n.unsigned_abs() as usize;
+        let digits = n.max(1).ilog10() as usize + 1;
+        let count = sign + digits + usize::from(angle);
         let left = x - (6 * count - 1) as f64 * unit / 2.;
         let top = y - 3.5 * unit;
         for i in 0..count {
-            let glyph = if i == digits { 10 } else { n / 10usize.pow((digits - i - 1) as u32) % 10 };
+            let glyph = if i < sign { 11 } else if i == sign + digits { 10 }
+                else { n / 10usize.pow((sign + digits - i - 1) as u32) % 10 };
             for (row, bits) in DIGITS[glyph].iter().enumerate() {
                 let a = top + row as f64 * unit;
                 for y in pixels(a, a + unit, self.layout.h).filter(|v| self.rows.contains(v)) {
@@ -52,13 +56,15 @@ impl Band<'_> {
         let mm = scale * 72. / 25.4;
         // Thin graduations at low zoom, never stretch them to fit.
         let step = if mm >= 4. * px { 1 } else if mm * 5. >= 4. * px { 5 } else { 10 };
-        let zero = -r.half + 12. * px;
+        let zero = -r.control_span + 12. * px;
         let handle = r.handle();
         let (hx, hy) = r.screen(handle, 0.);
         let (c, s) = r.axis;
         let (cx, cy) = r.center;
-        let w = c.abs() * r.half + s.abs() * r.depth + 1.;
-        let h = s.abs() * r.half + c.abs() * r.depth + 1.;
+        // All canvas points lie within one diagonal of the pivot, even after a slide.
+        let reach = f64::from(self.layout.w).hypot(f64::from(self.layout.h));
+        let w = c.abs() * reach + s.abs() * r.depth + 1.;
+        let h = s.abs() * reach + c.abs() * r.depth + 1.;
         for y in pixels(cy - h, cy + h, self.layout.h).filter(|v| self.rows.contains(v)) {
             let dy = y as f64 + 0.5 - cy;
             let (mut lo, mut hi) = (cx - w, cx + w);
@@ -77,16 +83,15 @@ impl Band<'_> {
                 let (x0, y0) = (x as f64 + 0.5, y as f64 + 0.5);
                 let (u, v) = r.local((x0, y0));
                 let depth = r.depth - v.abs();
-                let inside = (r.half - u.abs()).min(depth);
-                if inside < -0.5 { continue; }
+                if depth < -0.5 { continue; }
                 let p = &mut line[x];
                 mix(p, bgrx(ground), 0.78);
-                mix(p, bgrx(soft), (inside + 0.5).min(1.5 * px + 0.5 - inside));
+                mix(p, bgrx(soft), (depth + 0.5).min(1.5 * px + 0.5 - depth));
                 if depth < 13. * px {
                     let tick = ((u - zero) / (mm * step as f64)).round() as i32 * step;
                     let length = if tick % 10 == 0 { 12. } else if tick % 5 == 0 { 9. } else { 5. };
                     let at = zero + mm * f64::from(tick);
-                    if tick >= 0 && at <= -zero && depth <= length * px {
+                    if depth <= length * px {
                         mix(p, bgrx(soft), 0.55 * px + 0.5 - (u - at).abs());
                     }
                 }
@@ -102,13 +107,16 @@ impl Band<'_> {
             }
         }
         let cm = 10. * mm;
-        let spacing = (24. * px / cm).ceil() as usize;
-        for number in (0..=((-2. * zero) / cm) as usize).step_by(spacing.max(1)) {
-            let pos = zero + number as f64 * cm;
+        let spacing = (36. * px / cm).ceil().max(1.) as i32;
+        let first = ((-reach - zero) / (cm * f64::from(spacing))).floor() as i32;
+        let last = ((reach - zero) / (cm * f64::from(spacing))).ceil() as i32;
+        for index in first..=last {
+            let number = index * spacing;
+            let pos = zero + f64::from(number) * cm;
             if (pos - handle).abs() < 30. * px || pos.abs() < 32. * px { continue; }
             self.numeral(r.screen(pos, -15. * px), number, false, px, soft);
         }
-        self.numeral(r.center, r.degrees.round() as usize % 180, true, px, text);
+        self.numeral(r.center, r.degrees.round() as i32 % 180, true, px, text);
     }
 }
 
@@ -117,6 +125,39 @@ mod tests {
     use super::*;
     use crate::{demo_bitmap::{Renderer, GuideRows}, demo_view::Viewport, ink::{Sample, Stroke}};
     use nightink::model::{Lines, WritingStart};
+
+    #[test]
+    fn ruler_strip_reaches_every_intersected_canvas_border_at_any_zoom() {
+        use crate::ruler::Drag;
+        let mut renderer = Renderer::default();
+        renderer.paper.lines = Lines::Blank;
+        let (w, h) = (800, 640);
+        for zoom in [0.35, 4.] {
+            let view = Viewport::new(zoom, 0.).unwrap();
+            renderer.ruler = None;
+            renderer.render(w, h, view, &[], None).unwrap();
+            let blank = renderer.front().unwrap().bytes().to_vec();
+            for (center, turns) in [((32., 120.), 0), ((768., 608.), 12), ((450., 32.), 30), ((32., 608.), 45)] {
+                let mut r = Ruler::new(w.into(), h.into(), 1.);
+                r.drag(Drag::Slide, r.center, center, None);
+                assert!(r.wheel(r.center, turns * 120));
+                renderer.ruler = Some(r);
+                renderer.render(w, h, view, &[], None).unwrap();
+                let frame = renderer.front().unwrap().bytes();
+                let mut far = 0;
+                let border = (0..w).flat_map(|x| [(x, 0), (x, h - 1)])
+                    .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+                for (x, y) in border {
+                    let (u, v) = r.local((f64::from(x) + 0.5, f64::from(y) + 0.5));
+                    if v.abs() > r.depth { continue; }
+                    let i = (y * w + x) as usize * 4;
+                    assert_ne!(frame[i..i+3], blank[i..i+3]);
+                    if u.abs() > 400. { far += 1; }
+                }
+                assert!(far > 50);
+            }
+        }
+    }
 
     #[test]
     fn ruler_pixels_stay_put_graduations_track_zoom_and_ink_covers_both() {

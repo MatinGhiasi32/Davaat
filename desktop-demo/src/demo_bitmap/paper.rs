@@ -28,7 +28,7 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
             }
         }
         let mut candidates = 0;
-        let dot = bgrx(SCREEN_DOT);
+        let dot = bgrx(self.paper.guide_color(SCREEN_DOT));
         for (i, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + i;
             let pixels = row.as_chunks_mut::<4>().0;
@@ -48,6 +48,7 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
 }
 
 pub(super) struct Check {
+    color: [u8; 4],
     outer: Range<usize>,
     left: Range<usize>,
     right: Range<usize>,
@@ -65,6 +66,7 @@ impl Check {
         let a = (paper.check_center_x() - view.scroll_x_pt()) * scale - size / 2.;
         let b = a + size;
         Self {
+            color: bgrx(paper.guide_color(SCREEN_CHECK)),
             outer: pixels(a, b, width), left: pixels(a, a + stroke, width),
             right: pixels(b - stroke, b, width), gap: CHECK_GAP_PT * scale,
             size, stroke, step: f64::from(paper.rule_spacing_pt()) * scale,
@@ -74,7 +76,7 @@ impl Check {
     pub(super) fn paint(&self, row: &mut [[u8; 4]], y: f64) {
         let above = (-(y + self.gap)).rem_euclid(self.step);
         if above > self.size { return; }
-        let color = bgrx(SCREEN_CHECK);
+        let color = self.color;
         if above <= self.stroke || (self.size - above).rem_euclid(self.step) <= self.stroke {
             row[self.outer.clone()].fill(color);
         } else {
@@ -97,6 +99,28 @@ mod tests {
 
     fn color_at(b: &Bitmap, x: usize, y: usize) -> [u8; 4] {
         b.bytes.as_chunks::<4>().0[y * b.width() as usize + x]
+    }
+
+    #[test]
+    fn paper_axes_and_tints_follow_independent_switches_and_background() {
+        use nightink::model::PageStyle;
+        let view = Viewport::new(1., 0.).unwrap();
+        for text in ["paper=FAF6EC;spacing=24", "paper=557799;spacing=24;line=4F552A"] {
+            for kind in [Lines::Blank, Lines::Horizontal, Lines::Vertical, Lines::Grid,
+                Lines::Columns, Lines::Keywords, Lines::Checklist, Lines::Dotted] {
+                let mut style = PageStyle::decode(text);
+                style.set_lines(kind);
+                let look = *style.look();
+                let bitmap = frame(look, view, 1.);
+                let tint = look.guide_color(SCREEN_RULE);
+                let rows = !matches!(kind, Lines::Blank | Lines::Vertical | Lines::Dotted);
+                let at = |x, y| color_at(&bitmap, x, y);
+                assert_eq!(at(55, 24), bgrx(if rows { tint } else { look.paper }));
+                assert_eq!(at(48, 55), bgrx(if kind.vertical() { tint } else { look.paper }));
+                if kind == Lines::Dotted { assert_eq!(at(24, 24), bgrx(look.guide_color(SCREEN_DOT))); }
+                if kind == Lines::Checklist { assert_eq!(at(18, 18), bgrx(look.guide_color(SCREEN_CHECK))); }
+            }
+        }
     }
 
     #[test]

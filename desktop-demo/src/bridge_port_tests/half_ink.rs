@@ -1,4 +1,4 @@
-//! The three interchangeable cells use the same physical positions and indices.
+//! Pen cells change from choosing a tool to recolouring a selection.
 //! A fresh presentation receipt, not the index alone, must distinguish them.
 use super::*;
 use crate::demo_lifecycle::{PaintHit, Surface};
@@ -16,6 +16,16 @@ fn toolbar_at(browser: &Browser, life: &mut Life<BridgePort>, selected: bool, wi
     let g = browser.geometry(Metrics::new(96), width, 880, false).unwrap();
     let ids = selected.then(|| life.selection.as_ref().map_or(&[][..], |s| s.ids.as_slice()));
     browser.scene(g, Default::default(), Some(&palette), Default::default(), life.eraser, life.lasso, ids, 0, None)
+}
+
+fn show_clipboard(b: &mut Browser, life: &mut Life<BridgePort>, width: i32) {
+    if !b.shelf.tools { b.route(Act::Utilities, false, None); }
+    for i in 0..8 {
+        b.panel_page = i;
+        let scene = toolbar_at(b, life, true, width);
+        if scene.cells.iter().any(|c| c.action == Some(Act::DeleteInk)) { return; }
+    }
+    panic!("clipboard must be reachable in Tools");
 }
 
 fn present(life: &mut Life<BridgePort>) -> (PaintTag, Vec<Stroke>) {
@@ -41,13 +51,21 @@ fn half_screen_mouse_and_touch_cannot_cross_the_command_switch_either_way() {
         let permissions = PanelPaint::default();
         let damage = |top| Damage::new(PaintRect { left: 0, top, right: 720, bottom: 880 }, down.geometry, true);
         assert_eq!(permissions.painted(damage(0), Some(tag)), Some(tag));
+        permissions.presented_commands(down, || 100);
         assert_eq!(permissions.set(Some((down, up))), None);
         assert_eq!(permissions.painted(damage(108), Some(next)), None);
         assert_eq!(permissions.painted(damage(0), Some(next)), Some(next));
-        for x in [246., 606., 650.] {
+        permissions.presented_commands(up, || 500);
+        for (x, slot) in [(422., 0), (510., 2), (598., 4)] {
             let index = down.hit(x, 32.).unwrap();
             assert_eq!(up.hit(x, 32.), Some(index));
-            assert!(down.cells[index].action != up.cells[index].action);
+            assert_eq!(plain.cells[index].rect, ink.cells[index].rect);
+            assert!(plain.cells[index].action == Some(if slot == 0 { Act::EditPen } else { Act::Pen(slot) }));
+            assert!(ink.cells[index].action == Some(Act::Pen(slot)));
+            // For slots 2 and 4 even the action is identical. Only a new intent
+            // or target, not a cosmetic change, can restart the command guard.
+            assert_eq!(permissions.command_index(up, index, Some(699), || 700), None);
+            assert_eq!(permissions.command_index(up, index, Some(700), || 700), Some(index));
             let old = PaintHit { ok: None, restore: None, export: false, tag, index, lost: 0 };
             let new = PaintHit { tag: next, ..old };
             let mut nav = Navigation::default();
@@ -79,6 +97,7 @@ fn half_screen_real_selection_commands_and_undo_after_delete() {
     let mut b = Browser::default();
     b.follow(life.transport().library_version().unwrap().clone(), true);
     let (tag, _) = present(&mut life);
+    show_clipboard(&mut b, &mut life, 720);
     let before = toolbar(&b, &mut life, false);
     let proof = PanelPaint::default();
     let damage = || Damage::new(PaintRect { left: 0, top: 0, right: 720, bottom: 880 }, before.geometry, true);
@@ -120,8 +139,10 @@ fn half_screen_real_selection_commands_and_undo_after_delete() {
     assert_eq!(proof.set(Some((&plain, &scene))), None);
     assert_eq!(proof.painted(damage(), Some(tag)), Some(tag));
     let mut previous = original.clone();
-    for (tick, x, expected) in [(20, 246., Act::CopyInk), (30, 606., Act::CutInk), (40, 650., Act::DeleteInk)] {
-        let hit = PaintHit { ok: None, restore: None, export: false, tag, index: scene.hit(x, 32.).unwrap(), lost: 0 };
+    for (tick, expected) in [(20, Act::CopyInk), (30, Act::CutInk), (40, Act::DeleteInk)] {
+        let r = scene.cells.iter().find(|c| c.action.as_ref() == Some(&expected)).unwrap().rect;
+        let (x, y) = (f64::from(r.x + 10), f64::from(r.y + 10));
+        let hit = PaintHit { ok: None, restore: None, export: false, tag, index: scene.hit(x, y).unwrap(), lost: 0 };
         life.pump_before(Before::default());
         life.packet_on(mouse(Kind::Down, tick, x), Surface::Controls(Some(hit)));
         life.pump_after(After::default());
@@ -197,8 +218,7 @@ fn queued_press(input: Input, through_form: bool) {
     present(&mut life);
     genuine_lift(&mut life, 1);
     let (_, original) = present(&mut life);
-    Act::Lasso.select_tool(&mut life);
-    Act::Lasso.select_tool(&mut life);
+    Act::SelectRectangle.select_tool(&mut life);
     let mut now = 1000;
     let mut unexpected = Vec::new();
     for selecting in [true, false] {
@@ -216,7 +236,7 @@ fn queued_press(input: Input, through_form: bool) {
             scene
         });
         for hover in [false, true] {
-            for x in [246., 606., 650.] {
+            for x in [422., 510., 598.] {
                 let mut nav = Navigation::default();
                 let proof = PanelPaint::default();
                 let all = || Damage::new(PaintRect { left: 0, top: 0, right: 720, bottom: 880 }, new.geometry, true);
@@ -233,7 +253,9 @@ fn queued_press(input: Input, through_form: bool) {
                         nav.pen_left(7, now - 380);
                     }
                 }
-                assert_eq!(proof.set(Some((old, new))), None);
+                // No band swap now: only the pen targets changed. A fresh
+                // presentation still updates their selection-scoped guard.
+                assert_eq!(proof.set(Some((old, new))), Some(new.geometry.canvas));
                 assert_eq!(proof.painted(all(), Some(tag)), Some(tag));
                 proof.presented_commands(new, || u64::from(now));
                 proof.presented_commands(new, || u64::from(now + 100)); // repair must not restart the delay
@@ -343,13 +365,13 @@ fn switch_guard_wraps_and_never_delays_canvas_ink_or_unchanged_tools() {
     proof.presented_commands(&plain, || u64::from(stamp));
     for (delta, allowed) in [(-1, false), (0, false), (199, false), (200, true), (201, true)] {
         let at = stamp.wrapping_add_signed(delta);
-        assert_eq!(proof.command_hit(&plain, 650., 32., Some(at), || u64::from(stamp) + 250).is_some(), allowed);
+        assert_eq!(proof.command_hit(&plain, 598., 32., Some(at), || u64::from(stamp) + 250).is_some(), allowed);
     }
     for x in [26., 70., 118., 162.] {
         assert!(proof.command_hit(&plain, x, 32., Some(stamp), || u64::from(stamp)).is_some());
     }
     // A selected-ink pen was a recolour command, not the new choice or editor.
-    for x in [290., 554.] {
+    for x in [422., 554.] {
         assert!(proof.command_hit(&plain, x, 32., Some(stamp), || u64::from(stamp)).is_none());
         assert!(proof.command_hit(&plain, x, 32., Some(stamp.wrapping_add(200)), || u64::from(stamp) + 200).is_some());
     }
@@ -387,15 +409,14 @@ fn cut_then_paste(menu: bool) {
     present(&mut life);
     genuine_lift(&mut life, 1);
     let (_, original) = present(&mut life);
-    Act::Lasso.select_tool(&mut life);
-    Act::Lasso.select_tool(&mut life);
+    Act::SelectRectangle.select_tool(&mut life);
     rectangle(&mut life, 10, 2.);
     assert!(life.selection.is_some());
     let mut tick = 100;
     let proof = PanelPaint::default();
     let mut tap = |life: &mut Life<BridgePort>, b: &mut Browser, wanted: Act| {
         let selected = life.selection.is_some();
-        let scene = toolbar_at(b, life, selected, if menu { 720 } else { 888 });
+        let scene = toolbar_at(b, life, selected, if menu { 720 } else { 932 });
         let g = scene.geometry;
         let (tag, _, _) = frame_for(life, g.canvas.w as u32, g.canvas.h as u32);
         paint(life, tag, false);
@@ -437,13 +458,12 @@ fn cut_then_paste(menu: bool) {
             _ => unreachable!(),
         }
     };
+    show_clipboard(&mut b, &mut life, if menu { 720 } else { 932 });
     tap(&mut life, &mut b, Act::CutInk);
     assert_eq!(present(&mut life).1, original);
     assert!(life.selection.is_some());
-    if menu {
-        tap(&mut life, &mut b, Act::Shelf);
-        tap(&mut life, &mut b, Act::Utilities);
-    } else {
+    if !menu {
+        b.route(Act::ReturnToPages, false, None);
         rectangle(&mut life, 450, 180.);
         assert!(life.selection.is_none());
     }
@@ -476,8 +496,7 @@ fn queued_second_pen_form_cancel_must_not_delete_selected_ink() {
     present(&mut life);
     genuine_lift(&mut life, 1);
     let (_, original) = present(&mut life);
-    Act::Lasso.select_tool(&mut life);
-    Act::Lasso.select_tool(&mut life);
+    Act::SelectRectangle.select_tool(&mut life);
     rectangle(&mut life, 10, 2.);
     assert!(life.selection.is_some());
     let proof = PanelPaint::default();
@@ -504,22 +523,23 @@ fn queued_second_pen_form_cancel_must_not_delete_selected_ink() {
     assert!(visible(&menu, Act::EditPen) == Act::EditPen);
     b.form(FormKind::Pen(life.transport().library_version().unwrap().palette.clone()), "");
     let form = show(&mut life, &b, 1000);
-    // Cancel moved into the column; probe the overlapping Delete slot
-    // in the new toolbar, on exactly the original schedule below.
+    // The returned Tools panel, not the toolbar, owns Delete now.
     let cancel = form.cells[form.hit(650., 142.).unwrap()].action.clone().unwrap();
     assert!(cancel == Act::Cancel);
     b.route(cancel, false, None);
+    show_clipboard(&mut b, &mut life, 720);
     let returned = show(&mut life, &b, 1500);
     let tag = proof.get().unwrap();
-    assert!(returned.cells[returned.hit(650., 32.).unwrap()].action == Some(Act::DeleteInk));
+    let r = returned.cells.iter().find(|c| c.action == Some(Act::DeleteInk)).unwrap().rect;
+    let (x, y) = (f64::from(r.x + 10), f64::from(r.y + 10));
     for down in [1499, 1700] {
         for (kind, time) in [(Kind::Down, down), (Kind::Up, down + 10)] {
             let hit = proof
-                .command_hit(&returned, 650., 32., (kind == Kind::Down).then_some(time), || u64::from(time.max(1500)))
+                .command_hit(&returned, x, y, (kind == Kind::Down).then_some(time), || u64::from(time.max(1500)))
                 .map(|index| PaintHit { ok: None, restore: None, export: false, index, tag, lost: 0 });
             life.pump_before(Before::default());
-            let mut p = mouse(kind, time, 650.);
-            p.point.as_mut().unwrap().y = 32.;
+            let mut p = mouse(kind, time, x);
+            p.point.as_mut().unwrap().y = y;
             life.packet_on(p, Surface::Controls(hit));
             let accepted = life.finish_control(proof.get());
             life.pump_after(After::default());
@@ -550,8 +570,7 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
     present(&mut life);
     genuine_lift(&mut life, 1);
     let (_, original) = present(&mut life);
-    Act::Lasso.select_tool(&mut life);
-    Act::Lasso.select_tool(&mut life);
+    Act::SelectRectangle.select_tool(&mut life);
     rectangle(&mut life, 10, 2.);
     assert!(life.selection.is_some());
     let proof = PanelPaint::default();
@@ -592,7 +611,7 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
     visible(&show(&mut life, &b, 320, 700), Act::EditPen);
     b.form(FormKind::Pen(life.transport().library_version().unwrap().palette.clone()), "");
     let form = show(&mut life, &b, 320, 1000);
-    let x = if width == 384 { if done { 219. } else { 232. } } else if done { 245. } else { 260. };
+    let x = if width == 384 { if done { 272. } else { 290. } } else { 270. };
     let exit_x = if done { 144. } else { 260. };
     let exit = form.cells[form.hit(exit_x, 142.).unwrap()].action.clone().unwrap();
     assert!(exit == if done { Act::Confirm } else { Act::Cancel });
@@ -607,7 +626,7 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
         b.finish_form_action(&reply.result);
     }
     // Check both the new physical exit over the list and the old band
-    // coordinates over a pen or disabled Export, at the same times.
+    // coordinates over a pen or the empty gap, at the same times.
     let returned = show(&mut life, &b, width, 1500);
     assert!(proof.command_hit(&returned, exit_x, 142., Some(1499), || 1800).is_none());
     let overlap = width == 384;
@@ -615,9 +634,7 @@ fn queued_return_from_pen_form(done: bool, width: i32) {
         assert!(returned.cells[returned.hit(x, 32.).unwrap()].action == Some(Act::Pen(1)));
     } else {
         assert_eq!(width, 320);
-        let slot = returned.cells.iter().find(|c| c.rect.contains(x, 32.)).unwrap();
-        assert_eq!(slot.text, "Export");
-        assert!(slot.role == crate::demo_ui::Role::Disabled && slot.action.is_none());
+        assert!(!returned.cells.iter().any(|c| c.rect.contains(x, 32.)));
         assert!(returned.hit(x, 32.).is_none());
     }
     let tag = proof.get().unwrap();
@@ -695,7 +712,7 @@ fn queued_cancel_left_edge_over_second_pen() {
 }
 
 #[test]
-fn compact_pen_exits_over_disabled_export_reject_queued_and_fresh_taps() {
+fn compact_pen_exits_over_the_gap_reject_queued_and_fresh_taps() {
     for done in [true, false] {
         queued_return_from_pen_form(done, 320);
     }
@@ -771,6 +788,44 @@ fn press_at(proof: &PanelPaint, scene: &Chrome, action: Act, down: u32) -> Optio
 }
 
 #[test]
+fn toolbar_tabs_only_change_chrome_for_a_zoomed_page_with_selected_ink() {
+    use crate::demo_ui::Tab;
+    use crate::demo_view::Viewport;
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    let mut b = Browser::default();
+    b.follow(life.transport().library_version().unwrap().clone(), true);
+    present(&mut life);
+    genuine_lift(&mut life, 1);
+    let original = present(&mut life).1;
+    Act::Lasso.select_tool(&mut life);
+    life.lasso.rectangle = true;
+    rectangle(&mut life, 10, 2.);
+    let ids = life.selection.as_ref().unwrap().ids.clone();
+    let view = Viewport::with_offset(2., 2., 3.).unwrap();
+    assert!(life.set_viewport(view));
+    let tag = present(&mut life).0;
+    let version = life.transport().library_version().unwrap().clone();
+    let proof = PanelPaint::default();
+    for (time, tab) in [(100, Tab::Page), (500, Tab::Draw)] {
+        let scene = toolbar(&b, &mut life, true);
+        accepted(&proof, &scene, tag, time);
+        let action = press_at(&proof, &scene, Act::Toolbar(tab), time as u32 + 250).unwrap();
+        assert!(b.can_change(&mut life));
+        assert!(b.route_at(scene.geometry, action, false, None).is_none());
+        assert_eq!(b.toolbar, tab);
+        assert_eq!(life.viewport(), view);
+        assert_eq!(life.selection.as_ref().unwrap().ids, ids);
+        assert!(life.lasso.selected && life.lasso.rectangle);
+        assert_eq!(b.position, version.position);
+        let live = life.transport().library_version().unwrap();
+        assert!(live.palette == version.palette && live.scope == version.scope && live.revision == version.revision);
+    }
+    assert_eq!(present(&mut life).1, original);
+    quit(life, owner);
+}
+
+#[test]
 fn new_selection_rejects_the_previous_selections_delete() {
     let t = Temp::new();
     let (mut life, owner, _) = open(&t.path());
@@ -783,10 +838,10 @@ fn new_selection_rejects_the_previous_selections_delete() {
     packet(&mut life, Kind::Up, 11, 214.);
     let (_, original) = present(&mut life);
     assert_eq!(original.len(), 2);
-    Act::Lasso.select_tool(&mut life);
-    Act::Lasso.select_tool(&mut life);
+    Act::SelectRectangle.select_tool(&mut life);
     rectangle(&mut life, 20, 2.);
     let a = life.selection.as_ref().unwrap().ids.clone();
+    show_clipboard(&mut b, &mut life, 720);
     let proof = PanelPaint::default();
     let tag = present(&mut life).0;
     accepted(&proof, &toolbar(&b, &mut life, true), tag, 500);
@@ -841,6 +896,7 @@ fn page_undo(next: bool) {
         change(&mut b, &mut life, A::SelectPage { id: a });
     }
     let proof = PanelPaint::default();
+    b.toolbar = crate::demo_ui::Tab::Page;
     let before = toolbar_at(&b, &mut life, false, 888);
     accepted(&proof, &before, present(&mut life).0, 500);
     let id = if next { second } else { a };
@@ -856,7 +912,7 @@ fn page_undo(next: bool) {
         assert!(life.history(h));
     }
     assert_eq!(present(&mut life).1, original, "queued Undo removed ink on the new page");
-    for act in [undo.clone(), Act::History(History::Redo), Act::OpenExport, Act::PasteInk, Act::PageCuts] {
+    for act in [undo.clone(), Act::History(History::Redo), Act::OpenExport, Act::Paper, Act::PageCuts] {
         assert!(press_at(&proof, &after, act.clone(), 1699).is_none());
         assert!(press_at(&proof, &after, act, 1700).is_some());
     }
