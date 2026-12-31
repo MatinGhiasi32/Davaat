@@ -53,7 +53,7 @@ The viewport is bounded: the bitmap can show up to 8,192 committed strokes and o
 
 ## Writing and leaving
 
-Choose **Laser pointer** to point or circle without writing. Tap it again to change colour or width. The trail disappears three seconds after you lift the pen or release the mouse. It never changes your notes, Undo or exports. Davaat remembers the pointer settings but opens with your last pen.
+Choose **Laser pointer** to point or circle without writing. Tap it again to change colour or width. The trail stays bright for three seconds after you lift the pen or release the mouse, then disappears without fading. It never changes your notes, Undo or exports. Davaat remembers the pointer settings but opens with your last pen.
 
 Write with a pen or mouse. Crossing the canvas edge finishes the stroke at its last inside point. Lift and start again to continue writing. Move the pen out of range, then drag with one finger to pan or pinch with two to zoom. Fingers never draw. With a mouse, scroll with the wheel or zoom at the pointer with Ctrl+wheel. Ctrl+0 resets zoom to the display’s normal scale. Tap **Top** or **Last writing** to jump without changing zoom, or **100%** for normal zoom. Davaat remembers your place and zoom on each page while open, and on the active page after a normal close. Tap **Undo** or **Redo** at the top of the panel, or press Ctrl+Z or Ctrl+Y. Wait for each edit to save before tapping again.
 

@@ -43,6 +43,9 @@ impl Laser {
         self.down = false;
         self.hover = None;
     }
+    // Keep the original three-second last-lift timer and old-point limit.
+    // Tray motion preferences never dim a laser trail before it expires.
+    pub fn advance_desktop(&mut self, now: u64) { self.advance(now, false); }
     pub fn leave(&mut self) { self.clear(); self.selected = false; }
     pub fn visible(&self) -> bool { !self.points.is_empty() || self.head().is_some() }
     fn first(&self) -> u64 { self.next - self.points.len() as u64 }
@@ -485,6 +488,40 @@ mod tests {
             total += pixels;
         }
         total
+    }
+
+    #[test]
+    fn laser_desktop_holds_full_strength_three_seconds_then_restores_in_one_step() {
+        let mut renderer = Renderer::default();
+        renderer.render(259, 141, view(), &[], None).unwrap();
+        let b = renderer.front().unwrap();
+        let mut display = b.bytes().to_vec();
+        let pose = Projection { view: view(), preview: None, dpi: 1., width: 259, height: 141 };
+        let mut l = pointer();
+        let style = l.style;
+        let mut layer = Layer::default();
+        l.advance_desktop(10);
+        l.begin(view(), p(20., 60.), 1.);
+        l.trace(view(), p(200., 60.), 1.);
+        l.advance_desktop(100);
+        l.end();
+        render(&l, &mut layer, b, pose, &mut display);
+        assert_ne!(display, b.bytes());
+        let bright = display.clone();
+        for elapsed in [1, 2499, 2500, 2625, 2750, 2875, 2999] {
+            l.advance_desktop(100 + elapsed);
+            assert!(l.visible() && l.opacity() == 255);
+            render(&l, &mut layer, b, pose, &mut display);
+            assert_eq!(display, bright, "the trail dimmed at {elapsed} ms");
+        }
+        l.advance_desktop(3100);
+        assert!(l.selected && !l.visible() && l.style == style);
+        render(&l, &mut layer, b, pose, &mut display);
+        assert!(layer.empty() && !layer.pending());
+        assert_eq!(display, b.bytes());
+        l.hover(Some((50., 50.)));
+        l.advance_desktop(3101);
+        assert_eq!(l.head(), Some((50., 50.)));
     }
 
     #[test]

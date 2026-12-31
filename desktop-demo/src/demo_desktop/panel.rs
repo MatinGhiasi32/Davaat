@@ -118,6 +118,10 @@ impl Native {
     }
 }
 impl painter::Surface for Native {
+    fn clip(&self) -> Option<Box2> {
+        let a = self.area;
+        Some(Box2 { x: a.left, y: a.top, w: a.right - a.left, h: a.bottom - a.top })
+    }
     fn advance(&mut self, text: &str, m: Metrics) -> Result<i32, ()> {
         self.advance_at(text, m, 15)
     }

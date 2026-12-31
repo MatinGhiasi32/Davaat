@@ -415,7 +415,7 @@ impl<P: DesktopPort> Shell<P> {
             let mut terminal = false;
             // Use the ordinary wake/dispatch clock. No laser timer or worker.
             if self.life.laser.visible() || self.life.laser.selected && matches!(msg.message, WM_POINTERDOWN | WM_LBUTTONDOWN) {
-                self.life.laser.advance(unsafe { GetTickCount64() }, CB.with(|cb| cb.animations.get()));
+                self.life.laser.advance_desktop(unsafe { GetTickCount64() });
             }
             let selected = self.life.selection.is_some();
             let handled = occupied_escape || msg.hwnd == hwnd
@@ -620,7 +620,14 @@ impl<P: DesktopPort> Shell<P> {
                     self.pdf_repair = false;
                 }
             }
-            if msg.message == WM_TIMER && msg.wParam.0 == WAKE_ID && msg.hwnd == hwnd {
+            // A steady stream of hover messages can keep the low-priority
+            // timer out of the queue. These are wake opportunities, not input.
+            if msg.hwnd == hwnd && match msg.message {
+                WM_TIMER => msg.wParam.0 == WAKE_ID,
+                WM_POINTERUPDATE => demo_input::pointer_flags(msg.wParam) & POINTER_MESSAGE_FLAG_INCONTACT == 0,
+                WM_MOUSEMOVE => msg.wParam.0 & MOUSE_LEFT_HELD == 0,
+                _ => false,
+            } {
                 self.tray_tick(hwnd);
             }
             // A refused *view* is not a failed owner. Give the usual save path
@@ -846,18 +853,19 @@ impl<P: DesktopPort> Shell<P> {
         if self.life.bound().is_some() || self.editors.hold.is_some() || self.dragging_cut() || !self.text.can_navigate() || self.navigation.active()
             || self.navigation.holding_control() || self.modal_disabled { return; }
         CB.with(|cb| {
-            if !cb.animation_settings.get() && !cb.pictures.borrow_mut().tray().active() { return; }
-            if navigation::motion_queued(hwnd) || cb.destroyed.get() || cb.rebuild.get() || cb.lost() { return; }
+            if !cb.animation_settings.get() && !cb.pictures.borrow_mut().tray().due(Instant::now()) { return; }
+            if navigation::down_queued(hwnd) || navigation::interrupted() { return; }
             if cb.animation_settings.take() {
                 let enabled = crate::system_prefs::animations_on();
                 cb.animations.set(enabled);
                 if !enabled { cb.pictures.borrow_mut().tray().finish(); }
             }
             if self.dirty || cb.motion.get().is_some() || cb.paint_failed.get() || cb.painting.get()
-                || cb.front.get().is_none_or(|f| f.controls_only || !f.authoritative || cb.chrome_painted.get() != Some(f.tag))
+                || cb.front.get().is_none_or(|f| f.controls_only || f.preview || !f.authoritative || cb.chrome_painted.get() != Some(f.tag))
                 || unsafe { GetUpdateRect(hwnd, None, false) }.as_bool() { return; }
             let start = Instant::now();
-            let regions = cb.pictures.borrow_mut().tray().step(start, false);
+            let regions = cb.pictures.borrow_mut().tray().tick(start);
+            if regions.is_empty() { return; }
             for area in regions {
                 if !invalidate_frame(hwnd, Some(area))
                     || !unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(hwnd) }.as_bool()
@@ -1786,14 +1794,6 @@ impl<P: DesktopPort> Shell<P> {
                 }
                 if source == Some(PT_PEN) {
                     let flags = demo_input::pointer_flags(msg.wParam);
-                    if msg.message == WM_POINTERUPDATE && self.life.bound().is_none()
-                        && flags & POINTER_MESSAGE_FLAG_INCONTACT == 0
-                        && CB.with(|cb| cb.pictures.borrow_mut().tray().active())
-                        && demo_input::screen_point(hwnd, msg.lParam.0).is_none_or(|p|
-                            self.geometry.is_none_or(|g| p.y >= f64::from(g.canvas.y - g.metrics.px(12))))
-                    {
-                        CB.with(|cb| cb.pictures.borrow_mut().tray().finish());
-                    }
                     if msg.message == WM_POINTERDOWN || flags & (POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT) != 0 {
                         self.navigation.pen_near(id, msg.time);
                         self.life.transport().cancel_navigation();
@@ -3283,11 +3283,9 @@ fn paint_pixels(cb: &Callbacks, hdc: HDC, area: RECT) -> Result<Damage, ()> {
         }
         if layered {
             let mut cache = cb.pictures.try_borrow_mut().map_err(|_| ())?;
-            // The first slide frame can be a regular tool-change repair,
-            // not a timer tick. Apply the same deadline to that draw too.
-            let start = (area.top == 0 && cache.tray().active()).then(Instant::now);
+            // Ordinary repairs can include cold masks and an entire header.
+            // Only tray_tick times the optional, isolated animation work.
             panel::draw(hdc, brush, area, covered, scene, &mut cache)?;
-            if let Some(start) = start { cache.tray().after_frame(start.elapsed()); }
             for cell in &scene.cells {
                 let Some(Act::Text(crate::demo_ui::text::Command::Font(name))) = &cell.action else { continue };
                 let r = cell.rect;

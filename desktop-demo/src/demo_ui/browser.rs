@@ -461,12 +461,13 @@ impl Browser {
             && !self.trash
             && self.moving.is_none()
             && self.position.as_ref().is_some_and(|p| self.parent() == Some(p.section.0));
-        let status = if self.status.text().is_empty() || matches!(self.query_status, Status::Uncertain)
-            || self.query_status.panel().1 && !self.status.panel().1
+        let status = self.display_status();
+        let status = if status.text().is_empty() || matches!(self.query_status, Status::Uncertain)
+            || self.query_status.panel().1 && !status.panel().1
         {
             self.query_status
         } else {
-            self.status
+            status
         };
         let (text, warning) = status.panel();
         let text = if !warning && text == "Library updated" { self.moved_to.as_deref().unwrap_or(text) } else { text };

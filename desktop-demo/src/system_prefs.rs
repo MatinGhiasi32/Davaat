@@ -1,4 +1,4 @@
-//! Read-only system preferences. On failure keep native colours and skip animation.
+//! Read-only system preferences. Keep native colours on error; honour an explicit animation opt-out.
 #[cfg(all(windows, feature = "nightink_demo"))]
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -26,7 +26,7 @@ pub(crate) fn animations_on() -> bool {
     let mut enabled = 0i32; // BOOL
     let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
         Some(std::ptr::addr_of_mut!(enabled).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
-    read.is_ok() && enabled != 0
+    read.is_err() || enabled != 0
 }
 
 #[test]

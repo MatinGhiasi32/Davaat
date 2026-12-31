@@ -104,6 +104,7 @@ pub(crate) fn fit_name(text: &str, room: i32, mut width: impl FnMut(&str) -> Res
 }
 
 pub(crate) trait Surface {
+    fn clip(&self) -> Option<Box2> { None }
     /// 15 regular, the append-only name field. CPU test surfaces can supply
     /// stand-in advances; the shell uses the actual selected font.
     fn advance(&mut self, text: &str, m: Metrics) -> Result<i32, ()> {
@@ -178,10 +179,14 @@ impl Chrome {
         }
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
         let captions = self.cells.iter().any(|c| matches!(c.art, Some(Art::Command(Icon::Undo))) && c.rect.w >= m.px(50));
-        if self.has_bitmap && self.cells.iter().any(|c| c.role == Role::HeadingBand) {
+        // A slide updates one exact opaque cell at a time. Avoid doing font
+        // measurements, layout or cache work for the whole library on each tick.
+        let patch = out.clip().filter(|&r| self.single_tray_cell(r));
+        if patch.is_none() && self.has_bitmap && self.cells.iter().any(|c| c.role == Role::HeadingBand) {
             if let Some(patch) = &self.targets.heading_band { out.patch(patch.rect, &patch.pixels)?; }
         }
         for cell in &self.cells {
+            if patch.is_some_and(|r| r != cell.rect) { continue; }
             if cell.role == Role::HeadingBand { continue; }
             if super::heading::draw_control(out, cache, m, cell, cell.disabled(loss))? { continue; }
             if cell.nav == Some(super::Nav::Message) && cell.rect.h >= m.px(36) {

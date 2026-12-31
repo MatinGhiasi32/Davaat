@@ -153,7 +153,7 @@ impl Browser {
         let text = if library_uncertain { SAVE_UNCONFIRMED }
             else if !self.restore_message.is_empty() { self.restore_message.as_str() }
             else if self.action_pending { "" }
-            else { self.list.title_status(self.status.text(), self.query_status.text(), self.strip) };
+            else { self.list.title_status(self.display_status().text(), self.query_status.text(), self.strip) };
         (text, TitleAdvice { escape, library_uncertain })
     }
 

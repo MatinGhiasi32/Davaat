@@ -51,6 +51,12 @@ pub(super) fn glow(bytes: &mut [u8], width: i32, spans: &[(i32, i32)], scale: f3
 }
 
 impl Chrome {
+    pub(super) fn single_tray_cell(&self, clip: Box2) -> bool {
+        if clip.y != 0 || clip.h != self.geometry.band.h { return false; }
+        let mut cells = self.cells_over(clip);
+        cells.next().is_some_and(|c| c.rect == clip && item(self, c).is_some()) && cells.next().is_none()
+    }
+
     pub(super) fn rail(&self, out: &mut impl Surface) -> Result<(), ()> {
         let m = self.geometry.metrics;
         let band = self.geometry.band;
@@ -70,7 +76,12 @@ impl Chrome {
     }
 }
 
-const SLIDE: Duration = Duration::from_millis(140);
+// Do not charge a SelectPen round trip or the first cold draw to the slide.
+const MATCH_WINDOW: Duration = Duration::from_secs(1);
+const FRAME: Duration = Duration::from_millis(12);
+const SLIDE: Duration = Duration::from_millis(120);
+// Keep the familiar easing, cutting its imperceptible tail (last 0.3%).
+const CURVE: Duration = Duration::from_millis(140);
 const BUDGET: Duration = Duration::from_millis(4);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -150,6 +161,7 @@ struct Moving {
 pub(crate) struct Motion {
     tap: Option<Tap>,
     start: Option<(Geometry, Instant)>,
+    last_tick: Option<Instant>,
     moving: Vec<Moving>,
 }
 
@@ -158,7 +170,9 @@ impl Motion {
         self.tap = None;
         if !enabled || !scene.has_bitmap { self.finish(); return; }
         let target = match action {
-            Act::Pen(i) if scene.targets.ink.is_none() => Some(Item::Pen(*i)),
+            // The laser releases a temporary barrel selection on return to a pen.
+            Act::Pen(i) if scene.targets.ink.is_none() || scene.cells.iter().any(|c|
+                c.selected && item(scene, c) == Some(Item::Laser)) => Some(Item::Pen(*i)),
             Act::Eraser => Some(Item::Eraser),
             Act::Laser => Some(Item::Laser),
             Act::Lasso | Act::SelectRectangle | Act::InsertSpace => None,
@@ -190,7 +204,7 @@ impl Motion {
             self.start = None;
         }
         let Some(tap) = &self.tap else { return };
-        if tap.geometry != scene.geometry || now.duration_since(tap.at) >= SLIDE {
+        if tap.geometry != scene.geometry || now.duration_since(tap.at) >= MATCH_WINDOW {
             self.tap = None;
             return;
         }
@@ -207,7 +221,8 @@ impl Motion {
                 self.moving.push(Moving { id, rect: c.rect, from, to, level: from, sprite: None });
             }
         }
-        self.start = Some((scene.geometry, now));
+        self.start = (!self.moving.is_empty()).then_some((scene.geometry, now));
+        self.last_tick = None;
         self.tap = None;
     }
 
@@ -232,20 +247,42 @@ impl Motion {
         self.start = None;
     }
 
+    // A hover stream can starve WM_TIMER. Accept either source, but never
+    // render at the pointer sample rate or make a waiting tap poll the window.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        if self.moving.is_empty() {
+            return self.tap.as_ref().is_some_and(|t| now.duration_since(t.at) >= MATCH_WINDOW);
+        }
+        self.start.is_none_or(|(_, start)| now.duration_since(self.last_tick.unwrap_or(start)) >= FRAME)
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Box2> {
+        if !self.due(now) { return Vec::new(); }
+        if let Some((_, start)) = &mut self.start {
+            // present() runs *before* building masks and copying the new header.
+            // Even a slow initial repair must leave a visible first increment.
+            if self.last_tick.is_none() && now.duration_since(*start) > Duration::from_millis(16) {
+                *start = now - Duration::from_millis(16);
+            }
+            self.last_tick = Some(now);
+        }
+        self.step(now, false)
+    }
+
     pub(crate) fn after_frame(&mut self, elapsed: Duration) {
         if elapsed > BUDGET { self.finish(); }
     }
 
     pub(crate) fn step(&mut self, now: Instant, busy: bool) -> Vec<Box2> {
         if busy { return Vec::new(); }
-        if self.tap.as_ref().is_some_and(|t| now.duration_since(t.at) >= SLIDE) { self.tap = None; }
+        if self.tap.as_ref().is_some_and(|t| now.duration_since(t.at) >= MATCH_WINDOW) { self.tap = None; }
         let damage = self.moving.iter().map(|p| p.rect).collect();
         let elapsed = self.start.map_or(SLIDE, |(_, t)| now.duration_since(t));
         if elapsed >= SLIDE {
             self.moving.clear();
             self.start = None;
         } else {
-            let t = elapsed.as_secs_f32() / SLIDE.as_secs_f32();
+            let t = elapsed.as_secs_f32() / CURVE.as_secs_f32();
             let eased = 1. - (1. - t).powi(3);
             for p in &mut self.moving {
                 p.level = p.from + (p.to - p.from) * eased;
@@ -594,6 +631,88 @@ mod tests {
             cache.tray().step(now + SLIDE,false);
             assert!(draw(&after,&mut cache) == expected);
         }
+    }
+
+    #[test]
+    fn tray396_delayed_selection_and_cold_paint_still_show_intermediate_tips_on_hover() {
+        struct Clip { rect: Box2, bytes: Vec<u8> }
+        impl Surface for Clip {
+            fn clip(&self) -> Option<Box2> { Some(self.rect) }
+            fn fill(&mut self, _: Box2, _: Rgb) -> Result<(), ()> { Ok(()) }
+            fn patch(&mut self, r: Box2, data: &[u8]) -> Result<(), ()> {
+                assert_eq!(r, self.rect);
+                assert!(self.bytes.is_empty());
+                self.bytes.extend_from_slice(data);
+                Ok(())
+            }
+            fn label(&mut self, _: Box2, _: &str, _: Rgb, _: i32, _: i32, _: Align) -> Result<(), ()> {
+                panic!("a tool-only repair laid out unrelated text")
+            }
+        }
+        for (old, new) in [(Item::Pen(1), Item::Pen(9)), (Item::Pen(9), Item::Eraser),
+                           (Item::Eraser, Item::Laser), (Item::Laser, Item::Pen(1))] {
+            let before = scene(old, 1440, 880, 192);
+            let after = scene(new, 1440, 880, 192);
+            let mut cache = super::super::painter::Cache::default();
+            let rect = after.cells.iter().find(|c| item(&after, c) == Some(new)).unwrap().rect;
+            let hit = || after.hit((rect.x + rect.w/2).into(), (rect.h/2).into()).unwrap();
+            let target = hit();
+            assert!(after.cells[target].selected);
+            let draw = |cache: &mut super::super::painter::Cache| {
+                let mut out = Clip { rect, bytes: Vec::new() };
+                after.draw(&mut out, cache).unwrap();
+                assert_eq!(hit(), target);
+                out.bytes
+            };
+            let start = Instant::now();
+            cache.tray().tap(&before, &pick(new), true, start);
+            cache.tray().present(&before, start + ms(150)); // owner has not confirmed the selection
+            assert!(cache.tray().tick(start + ms(190)).is_empty());
+            cache.tray().present(&after, start + ms(200));
+            let tip = |frame: &[u8]| (0..rect.h).rfind(|&y|
+                (0..rect.w).any(|x| pixel(frame, rect.w, x, y)[0] > 115)).unwrap();
+            let raised = tip(&draw(&mut cache));
+            let expected = draw(&mut Default::default());
+            let down = tip(&expected);
+            let mut tips = Vec::new();
+            // Delayed first wake, followed by frequent hover instead of timers.
+            for i in 0..=30 {
+                let damage = cache.tray().tick(start + ms(400 + i * 4));
+                if damage.is_empty() { continue; }
+                assert!(damage.len() == 2 && damage.contains(&rect));
+                let y = tip(&draw(&mut cache));
+                assert!(raised < y && y <= down && tips.last().is_none_or(|&prev| prev <= y));
+                tips.push(y);
+                cache.tray().after_frame(ms(1));
+            }
+            assert!(!cache.tray().active());
+            assert!((7..=10).contains(&tips.len()));
+            tips.dedup();
+            assert!(tips.len() >= 5, "{new:?}: {tips:?}");
+            assert_eq!(draw(&mut cache), expected);
+        }
+    }
+
+    #[test]
+    fn tray396_expiry_reduced_motion_and_ink_interruptions_do_not_restart() {
+        let old = scene(Item::Pen(1), 1440, 880, 96);
+        let new = scene(Item::Eraser, 1440, 880, 96);
+        let mut motion = Motion::default();
+        let t = Instant::now();
+        motion.tap(&old, &Act::Eraser, false, t);
+        motion.present(&new, t);
+        assert!(!motion.due(t + ms(20)));
+        motion.tap(&old, &Act::Eraser, true, t);
+        motion.present(&new, t + MATCH_WINDOW);
+        assert!(!motion.active());
+        motion.tap(&old, &Act::Eraser, true, t);
+        motion.present(&new, t);
+        assert_eq!(motion.tick(t + ms(15)).len(), 2);
+        motion.finish(); // actual canvas Down, not hover
+        assert!(motion.step(t + ms(16), true).is_empty());
+        assert!(motion.due(t + ms(17)));
+        assert_eq!(motion.tick(t + ms(17)).len(), 2);
+        assert!(!motion.active());
     }
 
     #[test]

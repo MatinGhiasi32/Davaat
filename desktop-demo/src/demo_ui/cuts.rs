@@ -22,6 +22,15 @@ impl Browser {
 
     pub(crate) fn finding_cuts(&self) -> bool { self.page_cuts && self.status.text() == FINDING }
 
+    // Pending guide work is a retry signal for the shell, not a notification.
+    // Keep it out of the caption, timed message line and initial panel layout.
+    pub(super) fn display_status(&self) -> Status {
+        match self.status {
+            Status::Info(FINDING) => Status::default(),
+            other => other,
+        }
+    }
+
     pub(crate) fn cuts_ready(&mut self, ready: bool, failed: bool) {
         if failed {
             self.page_cuts = false;
@@ -54,6 +63,33 @@ pub(crate) fn colors(paper: Rgb, scaled: bool) -> (Rgb, Rgb, Rgb) {
 mod tests {
     use super::*;
     use crate::demo_ui::{tests::{fixture, validate}, Act, Metrics, PagePosition};
+
+    #[test]
+    fn page_cuts_pending_is_silent_even_on_repeated_replans() {
+        let mut b = Browser::default();
+        b.toggle_cuts(ExportMode::A4);
+        for now in [10, 20, 30] {
+            assert!(b.finding_cuts());
+            assert_eq!(b.library_caption(false).0, "");
+            assert_eq!(b.display_status().panel(), ("", false));
+            assert!(!b.update_messages(now, false, Default::default(), None, ""));
+            assert_eq!(b.message_line(), ("", false));
+            b.cuts_ready(true, false);
+            b.cuts_ready(false, false);
+        }
+        b.query_status = Status::Warning("List unavailable");
+        b.update_messages(40, false, Default::default(), None, "");
+        assert_eq!(b.message_line(), ("List unavailable", true));
+        b.query_status = Status::default();
+        b.cuts_ready(false, true);
+        assert_eq!(b.library_caption(false).0, UNAVAILABLE);
+        b.update_messages(50, false, Default::default(), None, "");
+        assert_eq!(b.message_line(), (UNAVAILABLE, false));
+        b.status = Status::Uncertain;
+        b.cuts_ready(false, false);
+        assert!(b.library_caption(false).1.library_uncertain);
+        assert!(b.display_status().panel().1);
+    }
 
     #[test]
     fn page_cuts_toggle_uses_the_wide_toolbar_and_reports_planning_long_and_refusal() {
