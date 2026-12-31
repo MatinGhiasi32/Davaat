@@ -13,6 +13,8 @@ pub(super) struct Targets {
     pub ok: Option<crate::demo_lifecycle::OkTarget>,
     pub scope: Option<LibraryScope>,
     pub chooser: bool,
+    pub heading_band: Option<crate::demo_bitmap::HeadingPatch>,
+    pub heading_export: bool,
     pub study: Option<bool>,
     pub pdf_mode: super::ExportMode,
     pub clean_pen: bool,
@@ -37,7 +39,7 @@ pub(super) enum Target {
     Refused, // a draft blocks this outside action, even if its pixels never change
     Bound, // already explicit in Act/Intent, or no context needed
     Page(Option<LibraryScope>, Option<Rc<[Id]>>),
-    Pdf(Option<LibraryScope>, super::ExportMode),
+    Pdf(Option<LibraryScope>, super::ExportMode, bool),
     Item(Option<Id>), List(Option<Id>, bool), Placement(Option<Id>, Option<Id>),
     Pen(Option<usize>), Draft(u64),
     Shelf(Option<Id>, bool), Recover(Option<i64>, bool),
@@ -65,11 +67,12 @@ impl Targets {
             (_, Some(Intent::Recolour(..))) | (Some(Act::CopyInk | Act::CutInk | Act::DeleteInk | Act::DuplicateInk | Act::SelectAllInk), _) => {
                 Target::Page(self.scope, self.ink.clone())
             }
+            (Some(Act::Heading(_) | Act::TextBox), _) => Target::Page(self.scope, None),
             (Some(Act::History(_) | Act::Jump(_) | Act::PageCuts | Act::Overview | Act::CloseOverview | Act::Sheet(..) | Act::TurnSheets(..)
                 | Act::Picture(_)
                 | Act::PasteInk | Act::OpenExport | Act::Paper | Act::PageSetup | Act::Study(_)
                 | Act::Page(LibraryAction::NewPage | LibraryAction::NewSubpage { .. })), _) => Target::Page(self.scope, None),
-            (Some(Act::ExportPdf(_) | Act::SavePicture { .. }), _) => Target::Pdf(self.scope, self.pdf_mode),
+            (Some(Act::ExportPdf(_) | Act::ExportCurrent(_) | Act::ExportTool(_) | Act::ExportRow(_) | Act::SavePicture { .. }), _) => Target::Pdf(self.scope, self.pdf_mode, self.heading_export),
             (Some(Act::Rename | Act::Delete | Act::Move | Act::Indent | Act::Outdent), _) => Target::Item(self.selected),
             (Some(Act::Shelf), _) => Target::Shelf(self.book, c.selected),
             (Some(Act::ShelfBook(_) | Act::Section(..) | Act::Put(..)), _) => Target::Item(self.moving),
@@ -146,7 +149,7 @@ impl PanelPaint {
         let mut old = self.commands.borrow_mut();
         // The two floating panels are mutually exclusive. Both must consume
         // queued taps on the paper they expose when moved or dismissed.
-        let menu = scene.menu_rect().or_else(|| scene.tab_popup());
+        let menu = scene.date_rect().or_else(|| scene.menu_rect()).or_else(|| scene.tab_popup());
         let chooser = scene.targets.chooser;
         let editing = matches!(scene.targets.form, Some(Target::Palette(_)))
             .then(|| scene.cells.first().is_some_and(|c| c.role == super::Role::Loss));
@@ -282,7 +285,7 @@ impl PanelPaint {
         let Some((old, new)) = scenes else { self.clear(); return None; };
         // A changed target with identical artwork only needs a new canvas receipt.
         // presented_commands will still compare the new targets after that paint.
-        if old.targets.ok != new.targets.ok || old.geometry != new.geometry || old.section_line != new.section_line
+        if old.targets.heading_band != new.targets.heading_band || old.targets.ok != new.targets.ok || old.geometry != new.geometry || old.section_line != new.section_line
             || old.has_bitmap != new.has_bitmap || old.cells.len() != new.cells.len()
             || !old.cells.iter().zip(&new.cells).all(|(a, b)| a.same_picture(b)) { self.clear(); }
         self.navigation(new.geometry.canvas)

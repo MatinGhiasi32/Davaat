@@ -104,13 +104,17 @@ impl PdfExport {
             .name("nightink-pdf".into())
             .spawn(move || {
                 let export = || {
+                    let mut omitted = false;
                     let (name, bytes) = match source {
                         Source::LongPage((name, document)) if png => {
                             let plan = nightink::export_layout::plan(&document, ExportMode::Continuous)
                                 .map_err(|_| page_png::FAILED)?;
                             (name, page_png::encode(&plan)?)
                         }
-                        Source::A4Page((name, plan)) => (name, encode_pdf(&plan).map_err(ExportError::pdf_message)?),
+                        Source::A4Page((name, plan)) => {
+                            omitted = plan.title_left_out();
+                            (name, encode_pdf(&plan).map_err(ExportError::pdf_message)?)
+                        }
                         Source::LongPage((name, document)) => {
                             let plan = nightink::export_layout::plan(&document, ExportMode::Continuous)
                                 .map_err(ExportError::pdf_message)?;
@@ -118,6 +122,7 @@ impl PdfExport {
                         }
                         Source::Collection(collection) => {
                             let (name, plan) = collection.plan_for(mode)?;
+                            omitted = plan.title_left_out();
                             if plan.pages().len() > 1 {
                                 let _ = send.send(Update::Pages(plan.pages().len()));
                             }
@@ -125,7 +130,7 @@ impl PdfExport {
                         }
                     };
                     let kind = if png { "PNG" } else { "PDF" };
-                    save(&name, &bytes).map(|file| format!("{kind}: {file}"))
+                    saved_message(save(&name, &bytes), kind, omitted)
                 };
                 let _ = send.send(Update::Done(export()));
             });
@@ -373,4 +378,25 @@ fn b28_r2_terminal_failures_are_distinct_from_note_close() {
     while pdf.active.is_some(){pdf.status();thread::yield_now();}
     assert!(!pdf.title().contains("PRIVATE"));
     assert!(pdf.finish_after_save().is_some());
+}
+
+
+pub(crate) const TITLE_OMITTED: &str = "Title left out: no room above your first cut. ";
+
+fn saved_message(result: Result<String,String>, kind: &str, omitted: bool) -> Result<String,String> {
+    result.map(|file| if omitted {
+        format!("{kind}: {TITLE_OMITTED}{file}")
+    } else { format!("{kind}: {file}") })
+}
+#[test]
+fn text395_collection_warning_only_after_success() {
+    assert_eq!(saved_message(Ok("file".into()), "PDF", false).unwrap(), "PDF: file");
+    assert!(saved_message(Ok("file".into()), "PDF", true).unwrap().starts_with("PDF: Title left out: no room above your first cut."));
+    assert_eq!(saved_message(Err(INCOMPLETE_FILE.into()), "PDF", true), Err(INCOMPLETE_FILE.into()));
+}
+
+impl PdfExport {
+    pub(crate) fn can_change_heading(&self) -> bool {
+        self.pending.is_none() && self.dialog.is_none() && self.active.is_none()
+    }
 }

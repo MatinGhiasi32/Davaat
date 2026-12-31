@@ -347,14 +347,23 @@ impl Panel<'_> {
         let g = out.geometry;
         let m = g.metrics;
         let w = g.band.w;
-        let row = Box2 { x: 0, y: g.band.h, w, h: g.canvas.y - g.band.h };
+        let row = Box2 { x: 0, y: g.band.h, w, h: g.panel.y - g.band.h };
         let steps = w - m.px(224);
         let page = |id| Act::Page(LibraryAction::SelectPage { id });
         out.nav(Box2 { x: steps, w: m.px(44), ..row }, "", Nav::Up, p.previous.map(page), false);
         let count = Box2 { x: steps + m.px(44), w: w - m.px(96) - steps - m.px(44), ..row };
         out.nav(count, format!("{} of {}", p.index + 1, p.total), Nav::Count, None, false);
-        // Export lives in the band, leaving the full tab run before Tools.
-        let steps = if w >= m.px(1100) {
+        // On a split screen keep Tools visible when a short, complete tab
+        // run fits next to it. Do not trade away a section or its overflow.
+        let fits_tools = w >= m.px(900) && sections.is_some_and(|list| {
+            if list.offset != 0 || list.snapshot.truncated || list.snapshot.next_offset.is_some()
+                || list.snapshot.rows.len() > 3 { return false; }
+            let book = (widths.get(p.notebook.0) + m.px(76)).clamp(m.px(90), m.px(220));
+            let tabs: i32 = list.snapshot.rows.iter().map(|r|
+                (widths.get(r.id) + m.px(40)).clamp(m.px(88), m.px(200)) + m.px(4)).sum();
+            book + m.px(12) + tabs + m.px(44) + m.px(60) <= steps
+        });
+        let steps = if w >= m.px(1100) || fits_tools {
             let left = steps - m.px(60);
             out.add(Box2 { x: left, w: steps - left, ..row }, "Tools", Role::Quiet, Some(Act::Utilities));
             left

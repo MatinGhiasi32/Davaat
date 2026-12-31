@@ -49,6 +49,8 @@ Tap a control with a finger, pen or mouse. Tap **Hide panel** for more writing r
 
 The viewport is bounded: the bitmap can show up to 8,192 committed strokes and one separate unfinished or unverified overlay, subject to its sample and work limits. If a pan or zoom would exceed the limit, the last working view stays on screen. Changing the view does not change saved ink.
 
+**Title and date** in Export starts off and is remembered for this library. Turn it on to include the heading once per named page in a PDF or picture. A4 page breaks can change. Your manual cuts stay in place; if the title would not fit above the first cut it is left out.
+
 ## Writing and leaving
 
 Choose **Laser pointer** to point or circle without writing. Tap it again to change colour or width. The trail disappears three seconds after you lift the pen or release the mouse. It never changes your notes, Undo or exports. Davaat remembers the pointer settings but opens with your last pen.
@@ -57,7 +59,9 @@ Write with a pen or mouse. Crossing the canvas edge finishes the stroke at its l
 
 Choose **Page → Page setup** (in **Tools** on small windows). **Left to right** and **Right to left** set the starting side of this page. **Infinite** lets you pan and write in every direction. It remembers the previous starting side for **Top** and new text. A change keeps your writing in place. Undo reverses it in one step. Build 36 shows the previous starting side and keeps the ink, but cannot pan freely to distant writing on the right.
 
-On ordinary pages, tap **Top** to return to the writing side at the top. If handwriting or a picture extends left of the page or above it, tap **Top** again if needed to find it. You can also pan there with a finger or use horizontal and vertical scrolling. The view extends 24 points beyond the marks. After changing pages or closing, you may need **Top** again: bookmarks stay within the original page for compatibility with older versions.
+Tap **Top** to return to the heading on the writing side. Tap the title to rename the page. Enter keeps the name; Tab keeps it and opens the date. Escape cancels. The page list updates when you finish. Ctrl+Z works while editing the title, not after a rename. Tap the date or clock to change the displayed date and time. Tap a value to type it, or use the arrows. **Done** keeps the change as one Undo step. **Use creation time** restores the original time. Imported writing and titles stay where they were.
+
+On ordinary pages, **Top** also helps find old marks. If handwriting or a picture extends left of the page or above it, tap **Top** again if needed to find it. You can also pan there with a finger or use horizontal and vertical scrolling. The view extends 24 points beyond the marks. After changing pages or closing, you may need **Top** again: bookmarks stay within the original page for compatibility with older versions.
 
 **Shapes** offers lines, basic shapes, graphs and notation. Drag to draw a shape. One Undo removes the whole shape, even if it has several strokes. Select a new shape by itself to drag its handles, switch its type, change its width or toggle dashes. A diamond changes a bend or other detail. Older shapes and partially erased shapes remain ordinary ink. **Ruler** extends across the canvas at any angle: drag its body to move it, turn the handle to rotate it, or tap the angle to reset it. Start writing just outside a long edge to draw along it. The ruler itself is not part of the note or export.
 
@@ -69,7 +73,9 @@ Tap **Lasso** to circle visible ink or pictures, or tap **Select** beside it to 
 
 With a selection, **Copy** and **Ctrl+C** remember the ink and pictures without changing the page. Tap **Paste** or press **Ctrl+V** on any page to place the remembered selection in view, ready to drag; if the Windows clipboard has changed since or no selection was copied, both read a picture instead. Davaat never writes to the Windows clipboard. The selection is remembered until you close the app.
 
-Page → Text box places or reopens text. Drag to mark words, tap the strip to select the whole box, or place the caret to style the next letters. Text copies stay in Davaat; Ctrl+V in a box can also read plain text from Windows.
+**Page → Text box** opens an empty box ready for typing. Tap to move the empty box or to reopen saved text. After typing, tap outside, tap **Text box** again or press Escape to finish. An empty new box is not saved. Reopen a box with a finger or mouse, or tap with the pen while using Select, Lasso or Text box. With a pen or highlighter selected, the pen still writes on top of text. The laser only points. In tablet mode Davaat asks Windows for the touch keyboard. If it stays hidden, use the taskbar keyboard button or an attached keyboard.
+
+Drag to mark words, tap the strip to select the whole box, or place the caret to style the next letters. Text copies stay in Davaat; Ctrl+V in a box can also read plain text from Windows.
 
 Use **Cut** or **Ctrl+X**, then **Paste** on the same or another page to move the selection. The originals stay saved until the paste is saved. Closing the app or making another copy or cut cancels the pending move. If the originals changed or their page is gone, the paste makes a copy instead. Further pastes make copies too. A move is one Undo step: for ink, open the source page to undo and the destination page to redo.
 

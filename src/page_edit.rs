@@ -647,6 +647,7 @@ pub mod text {
         // Concrete, measured input for paint. The chosen face is a copy, never
         // written into the document when substituting a missing family/glyph.
         style: Style,
+        weight: u16,
         units: Vec<u16>,
         x: i32,
         y: i32,
@@ -947,6 +948,7 @@ pub mod text {
                 join_before,
                 join_after,
                 style: d.chars[start].1.clone(),
+                weight: 400,
                 units,
                 x: 0,
                 y: 0,
@@ -1105,6 +1107,98 @@ pub mod text {
     pub fn measure(d: &Document, width: f32) -> Option<Layout> {
         layout(d, width, (backend()?.canvas)(1, 1)?.as_mut())
     }
+    // Headings reuse the box shaper and real caret stops, but never wrap,
+    // persist a weight/ellipsis, or include the box frame and drag handles.
+    fn heading_runs(d: &Document, weight: u16, canvas: &mut dyn FontCanvas) -> Option<(Vec<Fragment>, i32)> {
+        let rtl = direction(d, 0..d.len());
+        let mut dirs = vec![0; d.len()];
+        levels(&d.chars, rtl, &mut dirs);
+        let mut runs = wrapped_runs(d, 0..d.len(), &dirs, rtl);
+        visual_order(&mut runs);
+        let mut total = 0i32;
+        for r in &mut runs {
+            r.weight = weight;
+            r.measure(canvas)?;
+            r.x = total;
+            r.y = (66 - 3 * i32::from(r.style.size)) / 2;
+            total = total.checked_add(*r.edges.iter().max()?)?;
+        }
+        Some((runs, total))
+    }
+    fn heading_document(e: &Editor) -> Option<Document> {
+        if e.doc.len() > 257 { return None; }
+        let mut d = e.doc.clone();
+        for (c, _) in &mut d.chars {
+            if c.is_control() { *c = ' '; }
+        }
+        Some(d)
+    }
+    pub fn heading_width(editor: &Editor, weight: u16) -> Option<f32> {
+        let d = heading_document(editor)?;
+        let (_, total) = heading_runs(&d, weight, (backend()?.canvas)(1, 1)?.as_mut())?;
+        Some(total as f32 / SCALE)
+    }
+    /// `doc.right` anchors the row to the page. The first strong character
+    /// independently determines visual ordering. The UI paints the live caret
+    /// from this same layout (including the scroll offset) at its own DPI.
+    pub fn heading_line(editor: &Editor, width_pt: f32, weight: u16, paper: Color,
+        editing_pt_per_dip: Option<f32>) -> Option<(Layout, Arc<Picture>)> {
+        if !(1.0..=MAX_WIDTH).contains(&width_pt) { return None; }
+        let w = (width_pt * SCALE).round() as i32;
+        let d = heading_document(editor)?;
+        let mut canvas = (backend()?.canvas)(1, 1)?;
+        let (mut runs, mut total) = heading_runs(&d, weight, canvas.as_mut())?;
+        if total > w && editing_pt_per_dip.is_none() {
+            // Re-shape at cluster boundaries, not at UTF-8 bytes. Arabic
+            // joining at the new edge may change the measured advance.
+            let mut short = d.clone();
+            let mut stops = (0..d.len()).filter(|&i| d.stop(i)).collect::<Vec<_>>();
+            let mut best = None;
+            while !stops.is_empty() {
+                let m = stops.len() / 2;
+                let n = stops[m];
+                short.chars.clone_from(&d.chars);
+                short.chars.truncate(n);
+                short.chars.push(('…', d.chars[n].1.clone()));
+                let candidate = heading_runs(&short, weight, canvas.as_mut())?;
+                if candidate.1 <= w {
+                    best = Some(candidate);
+                    stops.drain(..=m);
+                } else { stops.truncate(m); }
+            }
+            (runs, total) = best.unwrap_or_default();
+        }
+        let mut stops = Vec::new();
+        for r in &runs {
+            for (offset, edge) in r.edges.iter().enumerate() {
+                let pos = r.range.start + offset;
+                if d.stop(pos) {
+                    stops.push(Stop { x: r.x + edge, pos, level: r.level,
+                        before: pos > r.range.start, after: pos < r.range.end });
+                }
+            }
+        }
+        let right = direction(&d, 0..d.len());
+        if stops.is_empty() { stops.push(Stop { x: 0, pos: 0, level: right as u8, before: false, after: false }); }
+        stops.sort_by_key(|s| s.x);
+        let mut l = Layout { fragments: runs, lines: vec![Line { right, top: 0, height: 66, stops }], height: 66 };
+        let mut shift = if d.right { w - total } else { 0 };
+        if let Some(pt) = editing_pt_per_dip {
+            if !pt.is_finite() || pt <= 0. { return None; }
+            if total > w {
+                let (_, j) = l.position(editor)?;
+                let x = l.lines[0].stops[j].x;
+                let margin = ((2. * pt * SCALE).ceil() as i32).min(w / 2);
+                shift = shift.clamp(margin - x, w - margin - x).clamp(w - total, 0);
+            }
+        }
+        for r in &mut l.fragments { r.x += shift; }
+        for stop in &mut l.lines[0].stops { stop.x += shift; }
+        let selection = editing_pt_per_dip.map_or(0..0, |_| editor.range());
+        let pixels = raster(&l.fragments, w as usize, 66, paper, &selection)?;
+        Some((l, rgb_picture(w as usize, pixels)?))
+    }
+
     pub fn installed_fonts() -> Vec<String> {
         backend().map_or_else(Vec::new, |b| b.faces().to_vec())
     }
@@ -1179,6 +1273,9 @@ pub mod text {
             buf.extend(pixels);
             pixels = buf;
         }
+        rgb_picture(w, pixels)
+    }
+    pub(crate) fn rgb_picture(w: usize, pixels: Vec<Color>) -> Option<Arc<Picture>> {
         let h = pixels.len() / w;
         // The verified DIB reader is also the boundary for generated, top-down CPU bitmaps.
         let mut dib = Vec::with_capacity(40 + w * h * 4);
@@ -1230,6 +1327,9 @@ pub mod text {
     // before submitting the first view. Each thread owns its own short-lived DC.
     pub trait FontCanvas {
         fn select(&mut self, face: &str, size: u8) -> Option<()>;
+        fn select_weight(&mut self, face: &str, size: u8, _weight: u16) -> Option<()> {
+            self.select(face, size)
+        }
         fn covers(&self, units: &[u16]) -> Option<bool>;
         fn cumulative(&self, units: &[u16]) -> Option<Vec<i32>>;
         fn paint(&mut self, units: &[u16], right: bool, x: i32, y: i32, color: Color) -> Option<()>;
@@ -1316,7 +1416,7 @@ pub mod text {
             let mut chosen = None;
             for name in [self.style.face.as_ref(), FALLBACK, "Tahoma"] {
                 if !fonts.iter().any(|f| f.eq_ignore_ascii_case(name))
-                    || canvas.select(name, self.style.size).is_none()
+                    || canvas.select_weight(name, self.style.size, self.weight).is_none()
                 {
                     continue;
                 }
@@ -1330,7 +1430,7 @@ pub mod text {
             // on the first installed face. Do not lose the rest of the text.
             let face = chosen.or(first)?;
             self.style.face = Arc::from(face);
-            canvas.select(&self.style.face, self.style.size)?;
+            canvas.select_weight(&self.style.face, self.style.size, self.weight)?;
             let dx = canvas.cumulative(&self.units)?;
             self.edges = scalar_edges(
                 &self.units,
@@ -1384,7 +1484,7 @@ pub mod text {
             }
         }
         for r in runs {
-            canvas.select(&r.style.face, r.style.size)?;
+            canvas.select_weight(&r.style.face, r.style.size, r.weight)?;
             canvas.paint(&r.units, r.level % 2 == 1, r.x, r.y, r.style.color)?;
         }
         Some(
@@ -1457,6 +1557,41 @@ pub mod text {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn heading395_single_line_bidi_clusters_ellipsis_and_revealed_caret() {
+            for right in [true, false] {
+                for (text, rtl) in [("سَلام فارسی با کلمات زیاد", true), ("Long title in English", false)] {
+                    let mut e = typed(text);
+                    e.doc.right = right;
+                    e.mark(0, false);
+                    e.mark(e.doc.len(), true);
+                    e.format(|s| s.size = 20);
+                    let doc = e.doc.clone();
+                    let width = heading_width(&e, 600).unwrap();
+                    let (l, p) = heading_line(&e, 60., 600, [0; 3], None).unwrap();
+                    assert!(width > 60. && l.height() == 33. && p.width() == 120 && p.height() == 66);
+                    assert_eq!(l.lines[0].right, rtl);
+                    assert_eq!(l.lines.len(), 1);
+                    assert!(l.fragments.iter().any(|r| r.units.contains(&0x2026)));
+                    assert!(l.fragments.iter().all(|r| r.weight == 600));
+                    let edge = if rtl { l.fragments.first() } else { l.fragments.last() }.unwrap();
+                    assert!(edge.units.contains(&0x2026));
+                    for i in [0, e.doc.len(), 9] {
+                        e.mark(i, false);
+                        let (l, _) = heading_line(&e, 60., 600, [0; 3], Some(0.75)).unwrap();
+                        assert!(!l.fragments.iter().any(|r| r.units.contains(&0x2026)));
+                        let x = l.cursor(&e).unwrap().0;
+                        assert!((0.0..=60.0).contains(&x));
+                        assert_eq!(l.hit(x, 15.), i);
+                    }
+                    let (l, _) = heading_line(&e, 510., 600, [0; 3], None).unwrap();
+                    let left = l.lines[0].stops[0].x as f32 / SCALE;
+                    assert_eq!(left, if right { 510. - width } else { 0. });
+                    assert_eq!(e.doc, doc);
+                }
+            }
+        }
+
         fn typed(s: &str) -> Editor {
             let mut e = Editor::default();
             for u in s.encode_utf16() {

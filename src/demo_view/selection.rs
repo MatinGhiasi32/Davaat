@@ -152,6 +152,21 @@ mod tests {
     }
 
     #[test]
+    fn heading395_drag_uses_pinned_y_without_opening_a_horizontal_overhang() {
+        let bounds = Rect::new((10., 20.), (110., 80.));
+        let selection = Selection { ids: vec![1], bounds, has_picture: false };
+        for start in [WritingStart::LEFT, WritingStart::RIGHT] {
+            let min = start.edit_min((-12., 0.), Some(-117.));
+            let limits = start.item_bounds(min);
+            let by = selection.drag_with_limits(&[bounds.center(), (-500., -500.)], 1., limits).unwrap();
+            let result = by.rect(bounds);
+            assert_eq!((result.x0, result.y0), (-12., -117.));
+            assert_eq!(start.edit_min((-12., -500.), Some(-117.)), (-12., -500.));
+            assert_eq!(start.edit_min((-12., 0.), None), (-12., 0.));
+        }
+    }
+
+    #[test]
     fn tiny_picture_still_needs_a_loop_around_most_of_it() {
         let tiny = Rect::new((0., 0.), (4., 2.));
         assert!(circled(&[(0.1, 0.1), (3.9, 0.1), (3.9, 1.9), (0.1, 1.9)], tiny));

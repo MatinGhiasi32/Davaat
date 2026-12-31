@@ -86,12 +86,13 @@ pub(crate) struct Limits {
     page_width: f64,
     has_writing: bool,
     min: (f64, f64),
+    heading: Option<f64>,
 }
 impl Limits {
     pub(crate) fn new(width: i32, height: i32, normal: f64) -> Self {
         Self { width: f64::from(width), height: f64::from(height), normal,
             infinite: false, page_width: PAGE_WIDTH_PT, has_writing: false,
-            shelf: 0.0, right: false, min: (0., 0.), slop: (normal * 4.0).clamp(4.0, 20.0) }
+            heading: None, shelf: 0.0, right: false, min: (0., 0.), slop: (normal * 4.0).clamp(4.0, 20.0) }
     }
 
     pub(crate) fn with_shelf(mut self, width: i32) -> Self {
@@ -104,6 +105,10 @@ impl Limits {
         self
     }
 
+    pub(crate) fn with_heading(mut self, top: Option<f64>) -> Self {
+        self.heading = top;
+        self
+    }
     pub(crate) fn with_content(mut self, min: (f64, f64)) -> Self {
         self.min = min;
         self
@@ -148,7 +153,7 @@ impl Limits {
         let min_x = if self.right || self.min != (0., 0.) { self.min.0 } else { covered };
         let max_x = (page_width - self.width / scale).max(covered);
         let max_y = (f64::from(DEMO_COORD_PT) - self.height / scale).max(0.0);
-        Viewport::with_offset(scale, x.clamp(min_x, max_x), y.clamp(self.min.1, max_y)).expect("bounded view")
+        Viewport::with_offset(scale, x.clamp(min_x, max_x), y.clamp(self.min.1.min(self.heading.unwrap_or(0.)), max_y)).expect("bounded view")
     }
 
     pub(crate) fn restore(self, saved: Viewport) -> Viewport {
@@ -297,6 +302,8 @@ pub(crate) struct Navigation {
     fingers: [Option<Finger>; 2],
     ruler_drag: Option<Drag>,
     tap: Option<Tap>,
+    canvas_start: Option<u32>,
+    canvas_tap: Option<(u32, Point, u32)>,
     // Vetoed Study buttons still occupy their contacts. Keep only IDs, never
     // a reusable hit or a page finger that could join a pan or pinch.
     study_holds: std::collections::BTreeSet<u32>,
@@ -362,7 +369,10 @@ impl Navigation {
         self.study_holds.clear();
         self.cancel_page();
     }
+    pub(crate) fn take_canvas_tap(&mut self) -> Option<(u32, Point, u32)> { self.canvas_tap.take() }
     fn cancel_page(&mut self) {
+        self.canvas_start = None;
+        self.canvas_tap = None;
         self.fingers = [None; 2];
         self.ruler_drag = None;
         self.moved = false;
@@ -372,6 +382,8 @@ impl Navigation {
         self.request = None;
     }
     pub(crate) fn capture_lost(&mut self, id: u32) {
+        self.canvas_tap = None;
+        if self.canvas_start == Some(id) { self.canvas_start = None; }
         self.study_holds.remove(&id);
         if self.fingers.iter().flatten().any(|f| f.id == id) { self.cancel_page(); }
         if self.tap.is_some_and(|t| t.finger.id == id) { self.tap = None; }
@@ -467,7 +479,11 @@ impl Navigation {
         &mut self, event: Touch, exact: Viewport, limits: Limits, page: bool, hit: Option<PaintHit>,
         pen_contact: bool, study_button: bool, mut ruler: Option<&mut Ruler>,
     ) -> Option<PaintHit> {
+        self.canvas_tap = None;
         let Touch { id, phase, point, finger, time } = event;
+        if matches!(phase, TouchPhase::Down) || self.canvas_start == Some(id) && (!page || hit.is_some()) {
+            self.canvas_start = None;
+        }
         let slot = self.fingers.iter().position(|f| f.is_some_and(|f| f.id == id));
         if pen_contact { self.cancel(); return None; }
         let pen_near = self.pen.is_some()
@@ -498,6 +514,7 @@ impl Navigation {
         if let Some(slot) = slot {
             // Veto only the reveal; retain the finger and all pan/pinch geometry.
             let f = self.fingers[slot].as_mut().unwrap();
+            if self.canvas_start == Some(id) && !f.continues_tap(event) { self.canvas_start = None; }
             if f.page_hit.is_some() && !f.continues_tap(event) { f.page_hit = None; }
         }
         match (phase, slot) {
@@ -520,6 +537,9 @@ impl Navigation {
                         self.ruler_drag = if self.active() {
                             self.ruler_drag.and(drag).map(|_| Drag::Turn)
                         } else { drag };
+                        if !other_tap && !self.active() && hit.is_none() && self.ruler_drag.is_none() {
+                            self.canvas_start = Some(id);
+                        }
                         self.fingers[slot] = Some(f);
                         if self.fingers.iter().all(Option::is_some) { self.moved = true; }
                     }
@@ -540,6 +560,10 @@ impl Navigation {
                     self.ruler_drag = self.active().then_some(Drag::Slide);
                 }
                 if !self.active() { self.moved = false; self.motion = None; }
+                if self.canvas_start == Some(id) {
+                    self.canvas_start = None;
+                    if tap && hit.is_none() { self.canvas_tap = Some((id, f.from, time)); }
+                }
                 if tap { return hit; }
             }
             (TouchPhase::Move, Some(slot)) => {
@@ -811,6 +835,25 @@ mod tests {
         assert_eq!(hit, None);
     }
 
+    #[test]
+    fn text395_finger_tap_only_on_clean_solo_lift() {
+        for mode in 0..7 {
+            let mut n = Navigation::default();
+            page(&mut n, event(1, Down, 40., 80.));
+            match mode {
+                1 => page(&mut n, event(1, Move, 70., 80.)),
+                2 => page(&mut n, event(2, Down, 70., 80.)),
+                3 => n.capture_lost(1),
+                4 => n.pen_near(4, 998),
+                5 => page(&mut n, Touch { finger:false, ..event(1, Move, 40.,80.) }),
+                6 => n.focus_lost(),
+                _ => {}
+            }
+            page(&mut n, event(1, Up, 41., 80.));
+            assert_eq!(n.take_canvas_tap().is_some(), mode == 0);
+            assert!(n.take_canvas_tap().is_none());
+        }
+    }
     #[test]
     fn signed_limits_do_not_change_opening_or_ordinary_page_limits() {
         use nightink::model::WritingStart;

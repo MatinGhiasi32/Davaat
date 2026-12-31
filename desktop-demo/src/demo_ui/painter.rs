@@ -35,7 +35,21 @@ impl Cache {
         if let Some(i) = self.0.iter().position(|(key, _)| *key == picture) {
             return Ok(&self.0[i].1);
         }
-        let pixels = picture.render()?;
+        let mut pixels = picture.render()?;
+        if let Art::Slot(super::band::Tool::Laser(style), paper) = picture.art {
+            // Same brush (core, rim, glow) as the settings preview. Keep the
+            // sample entirely inside the inset paper, not over the caption.
+            let scale = picture.metrics.dpi() as f32 / 96.;
+            let brush = crate::demo_lifecycle::laser::paint::Brush::new(style, paper, scale);
+            for (i,pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                let x = ((i % picture.w as usize) as f32 + 0.5 - picture.w as f32/2.).abs() / scale;
+                let y = ((i / picture.w as usize) as f32 + 0.5) / scale - 27.;
+                if x < 33. && y.abs() <= 11. {
+                    let [r,g,b] = brush.sample(paper,(x-24.).max(0.).hypot(y)*scale);
+                    pixel[..3].copy_from_slice(&[b,g,r]);
+                }
+            }
+        }
         if self.0.len() == 64 {
             self.0.pop_front();
         }
@@ -126,9 +140,10 @@ impl Chrome {
         mut copy: impl FnMut(Box2, T) -> Result<(), ()>,
     ) -> Result<(), ()> {
         let g = self.geometry;
-        let header = Box2 { h: g.canvas.y, ..g.band };
+        let header = Box2 { h: g.panel.y, ..g.band };
+        let heading = Box2 { x: 0, y: g.panel.y, w: g.panel.x, h: g.canvas.y - g.panel.y };
         let shelf = Box2 { x: 0, w: g.canvas.x, ..g.canvas };
-        for part in [g.canvas, header, shelf, g.panel] {
+        for part in [g.canvas, header, heading, shelf, g.panel] {
             let x = part.x.max(clip.x);
             let y = part.y.max(clip.y);
             let w = (part.x + part.w).min(clip.x + clip.w) - x;
@@ -159,11 +174,16 @@ impl Chrome {
             out.fill(g.panel, CHROME)?;
         }
         if !g.strip {
-            out.fill(Box2 { y: g.canvas.y - m.px(3), h: m.px(3), ..g.band }, self.section_line.unwrap_or(EDGE))?;
+            out.fill(Box2 { y: g.panel.y - m.px(3), h: m.px(3), ..g.band }, self.section_line.unwrap_or(EDGE))?;
         }
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
         let captions = self.cells.iter().any(|c| matches!(c.art, Some(Art::Command(Icon::Undo))) && c.rect.w >= m.px(50));
+        if self.has_bitmap && self.cells.iter().any(|c| c.role == Role::HeadingBand) {
+            if let Some(patch) = &self.targets.heading_band { out.patch(patch.rect, &patch.pixels)?; }
+        }
         for cell in &self.cells {
+            if cell.role == Role::HeadingBand { continue; }
+            if super::heading::draw_control(out, cache, m, cell, cell.disabled(loss))? { continue; }
             if cell.nav == Some(super::Nav::Message) && cell.rect.h >= m.px(36) {
                 let (bounds, align) = if cell.floating_message(g) {
                     super::selection_menu::frame(out, m, cell.rect)?;
@@ -215,24 +235,31 @@ impl Chrome {
                 super::page_paint::draw(out, cache, g, cell, nav, disabled)?;
             } else if let Some(art) = &cell.art {
                 let captions = captions || r.y == 0 && r.h > m.px(44) && r.w >= m.px(72);
+                use super::band::Tool;
+                let draw_caption = captions && r.y == 0 && r.h > m.px(44) && matches!(art,
+                    Art::Tool(Tool::Room | Tool::Lasso(_) | Tool::Shape(..)) | Art::Command(Icon::PageCuts));
+                // Reuse the compact, uncaptioned artwork centred on the common
+                // 26 DIP icon baseline. The full cell remains the touch target.
+                let image = if draw_caption {
+                    let top = if matches!(art, Art::Command(_)) { 4 } else { 5 };
+                    Box2 { y: r.y + m.px(top), h: m.px(44), ..r }
+                } else { r };
                 let pic = Picture {
                     art: art.clone(),
                     metrics: m,
                     w: r.w,
-                    h: r.h,
+                    h: image.h,
                     selected: cell.selected,
                     disabled,
-                    captions,
+                    captions: captions && !draw_caption,
                 };
                 if let Some(frame) = cache.2.pixels(r, &pic) { out.patch(r, frame)?; }
-                else { out.patch(r, cache.get(pic)?)?; }
+                else { out.patch(image, cache.get(pic)?)?; }
                 if matches!(art, Art::ShapeTile(_)) { continue; }
-                if captions && matches!(art, Art::Tool(super::band::Tool::Room) | Art::Command(Icon::PageCuts)) {
-                    let words = if matches!(art, Art::Command(_)) { ["Page", "cuts"] } else { ["Insert", "space"] };
-                    for (y, word) in [30, 45].into_iter().zip(words) {
-                        let label = Box2 { y: r.y + m.px(y), h: m.px(16), ..r };
-                        out.label(label, word, if disabled { OFF } else { TEXT }, 12, 400, Align::Center)?;
-                    }
+                if draw_caption {
+                    let text = if matches!(art, Art::Tool(Tool::Room)) { "Space" } else { &cell.text };
+                    let color = if disabled { OFF } else if cell.selected { TEXT } else { SOFT };
+                    out.label(Box2 { y: r.y + m.px(40), h: m.px(20), ..r },text,color,12,400,Align::Center)?;
                 } else if matches!(art, Art::PaperField) {
                     out.label(r, &cell.text, if disabled { OFF } else { TEXT }, 14,
                         if cell.selected { 600 } else { 400 }, Align::Center)?;
@@ -248,6 +275,8 @@ impl Chrome {
                     let y = if matches!(art, Art::Slot(..)) { 38 } else { 40 };
                     let color = if disabled {
                         OFF
+                    } else if cell.selected {
+                        TEXT
                     } else if matches!(art, Art::Command(Icon::Delete)) {
                         DANGER
                     } else {
@@ -335,7 +364,8 @@ fn draw_cell(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &CellP
         return Ok(());
     }
     let name = matches!(cell.role, Role::Name | Role::DisabledName);
-    let centered = !name && !matches!(cell.role, Role::Info | Role::Warning);
+    let centered = !name && !matches!(cell.role, Role::Info | Role::Warning)
+        && !matches!(cell.action, Some(Act::Jump(super::Jump::FitWidth | super::Jump::Next)));
     let mut bounds = r.inset(
         m.px(if centered {
             2

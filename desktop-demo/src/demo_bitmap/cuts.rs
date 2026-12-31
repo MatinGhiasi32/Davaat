@@ -469,3 +469,16 @@ fn page_cuts_pill_only_drag_snap_escape_and_edge_scroll() {
     }
     assert_eq!(items,before);
 }
+
+// Use the very same fitted label, including the shrunken-sheet caption.
+pub(crate) fn first_pill(plan: Option<&PageGuides>, view: Viewport, width: u32,
+    height: u32, right: bool, px: f64) -> Option<crate::demo_ui::Box2> {
+    let sheet = plan?.sheets().first()?;
+    let y = (view.guide_y(sheet.start_y_pt) + 4. * px).round() as i32;
+    let h = (32. * px).round() as i32;
+    if y + h <= 0 || y >= height as i32 { return None; }
+    let label = Label { top: y, index: None, manual: false, scaled: sheet.scale < 1.,
+        short: "Page 1".into(), text: caption(sheet, None) };
+    let (x, w, _) = label.fit(width as usize, right, px)?;
+    Some(crate::demo_ui::Box2 { x: x as i32, y, w: w as i32, h })
+}

@@ -92,14 +92,15 @@ impl<P: DesktopPort> Shell<P> {
         { return None; }
         let canvas = frame.canvas;
         let limits = Limits::new(canvas.w, canvas.h, self.normal_scale).with_shelf(canvas.x);
-        Some((canvas, limits.with_content(self.life.scroll_min()).for_start(self.navigation.start)))
+        Some((canvas, limits.with_content(self.life.scroll_min()).with_heading(self.life.heading_top()).for_start(self.navigation.start)))
     }
 
     pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe, crossed: bool) {
         if !self.text.can_navigate() { return; }
         let mut event = demo_input::touch(hwnd, msg, self.normal_scale * 72.0 / 25.4 * 30.0);
         let point = ViewSample { x: event.point.x, y: event.point.y, pressure: 0.5 };
-        let hit = match self.input_surface(hwnd, Some(point), probe, msg, false, crossed) {
+        let surface = self.input_surface(hwnd, Some(point), probe, msg, false, crossed);
+        let hit = match surface {
             Surface::Controls(hit) => hit,
             Surface::Canvas => None,
         };
@@ -126,12 +127,24 @@ impl<P: DesktopPort> Shell<P> {
             event.point.x -= f64::from(canvas.x);
             event.point.y -= f64::from(canvas.y);
         }
+        if matches!(event.phase, TouchPhase::Down) {
+            self.editors.finger = if page && matches!(surface,Surface::Canvas) && !crossed && hit.is_none() && !self.life.laser.selected && !self.navigation.active() {
+                self.editor_key(probe).map(|key| (event.id,key))
+            } else { None };
+        }
         let bound = self.life.bound();
         let viewport = self.life.viewport();
         let prior = self.life.ruler;
         let ruler = self.life.ruler.as_mut().filter(|_| self.text.ruler_usable(self.browser.studying()));
         let hit = self.navigation.touch_with_ruler(event, viewport, limits, page, hit, bound.is_some(), study_button, ruler);
         self.dirty |= prior != self.life.ruler;
+        if let Some((id,p,t)) = self.navigation.take_canvas_tap() {
+            if let Some((owner,key)) = self.editors.finger.take() {
+                if id == owner && self.editor_key(probe) == Some(key) && focused { self.edit_tap(key,p,t); }
+            }
+        } else if self.navigation.target.is_some() && self.heading.active() {
+            self.editors.finish = Some(false);
+        }
         if let Some(hit) = hit {
             self.touch_control_id = Some(event.id);
             self.life.stage_touch_control(hit);
@@ -215,6 +228,9 @@ impl<P: DesktopPort> Shell<P> {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
             bitmap.ruler = self.life.ruler.filter(|_| self.text.ruler_usable(self.browser.studying()));
             self.life.transport().images(true).clone_into(&mut bitmap.images);
+            if let (Some(g),Some(frame)) = (self.geometry,self.life.transport().scroll_frame()) {
+                self.heading.prepare(visible,g,frame,self.browser.page_cuts,&mut bitmap);
+            } else { bitmap.clear_heading(); }
             self.life.transport().try_navigation(visible, |strokes, guides| {
                 let wait = self.navigation.request_age();
                 let raster = Instant::now();

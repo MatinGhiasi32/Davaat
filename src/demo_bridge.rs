@@ -122,6 +122,7 @@ impl PageSetup {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
+    SetPageDate { before: Option<crate::model::PageMinute>, after: Option<crate::model::PageMinute> },
     Undo,
     Redo,
     CyclePaper,
@@ -200,6 +201,7 @@ pub struct Frame {
     index_visits: usize,
     guides: Option<GuideTicket>,
     page_name: String,
+    heading: Option<crate::model::PageHeading>,
     lowest: Option<Arc<Item>>,
     pub scroll_min: (f64, f64),
     outside: Option<Arc<Item>>,
@@ -207,6 +209,11 @@ pub struct Frame {
     pub width_span: Option<(f32, f32)>,
 }
 impl Frame {
+    pub fn heading(&self) -> Option<&crate::model::PageHeading> { self.heading.as_ref() }
+    pub fn edit_min(&self) -> (f64, f64) {
+        self.paper.start.edit_min(self.scroll_min, self.heading().and_then(|h| h.top_pt))
+    }
+
     /// Top should find an actual mark, not a potentially empty corner formed by
     /// two different items. Inspect one bounded stroke only on that command.
     pub fn first_outside(&self) -> Option<(f32, f32)> {
@@ -1939,9 +1946,10 @@ fn owner_loop(
                     _ => live.frame(tag, now),
                 };
                 ResultBody::Frame(result.map(|mut frame| {
+                    frame.heading = live.editor.page_heading();
                     if let (Some(page), Some(node)) = (live.editor.loaded_current_page(), live.editor.node_by_id(tag.scope.page)) {
                         frame.page_name = node.name.chars().take(56).collect();
-                        let (ticket, request) = guides.prepare(page, &node.style);
+                        let (ticket, request) = guides.prepare_heading(page, &node.style, frame.heading());
                         frame.guides = Some(ticket);
                         guide_request = request;
                     }
@@ -2351,6 +2359,16 @@ impl Live {
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         self.begin_history(key, now)?;
         let applied = match key.direction {
+            Direction::SetPageDate { before, after } => {
+                let check = admit.ok_or(Reject::Protocol)?;
+                if after.is_some_and(|t| !t.editable()) { return Err(Reject::Protocol); }
+                if self.editor.paper().ok_or(Reject::Stale)?.page_date() != before { return Err(Reject::Stale); }
+                let frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
+                if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
+                self.editor.change_paper(now, |style| {
+                    if after != before { style.set_page_date(after); }
+                })
+            }
             Direction::Background(rgb) => {
                 let check = admit.ok_or(Reject::Protocol)?;
                 let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
@@ -2586,7 +2604,7 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
     let mut text_pixels = crate::image_asset::PAGE_PIXELS;
-    let mut out = Frame { paper_hints: PaperHints::default(), tag, paper, text_boxes: Vec::new(), ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(),
+    let mut out = Frame { paper_hints: PaperHints::default(), tag, paper, text_boxes: Vec::new(), ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(), heading: None,
         lowest: None, scroll_min: page.scroll_min(), outside: None, width_span: None };
     let top = tag.spec.viewport.scroll_y_pt();
     let bottom = top + f64::from(tag.spec.height) / tag.spec.viewport.scale();
@@ -3022,6 +3040,84 @@ mod tests {
         assert_eq!(editor.ink().len(), points.len());
         assert_eq!(bytes(), before);
         assert!(matches!(editor.close(12000), CloseOutcome::Closed(r) if r.clean()));
+    }
+
+    #[test]
+    fn heading395_owner_checked_write_rename_toggle_undo_reset_and_reopen() {
+        use crate::model::{PageMinute, PageStyle};
+        let t = Temp::new();
+        let (mut bridge, owner) = launch(t.file(), 0).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+        let id = present(&mut bridge).scope.page;
+        let frame = bridge.frame().unwrap();
+        assert_eq!(frame.last_writing(), None);
+        assert_eq!(frame.scroll_min, (0., 0.));
+        assert_eq!(frame.edit_min(), (0., -75.));
+        let h = frame.heading().unwrap().clone();
+        assert!(!h.export && h.date.is_none() && h.created.is_some() && !h.clipped);
+        let date = PageStyle::decode("date=2026-12-31T15:48").page_date().unwrap();
+        let set = |before, after| Direction::SetPageDate { before, after };
+        for (dir, result) in [
+            (set(None, Some(PageMinute { minute: 60, ..date })), Err(Reject::Protocol)),
+            (set(Some(date), None), Err(Reject::Stale)),
+            (set(None, Some(date)), Err(Reject::HistoryNotDrawable)),
+        ] {
+            let key = bridge.try_history_checked(dir, 1, |_| false).unwrap();
+            let expected = result;
+            assert!(matches!(event(&mut bridge), Update::History(k, r) if k == key && r == expected));
+            present(&mut bridge);
+        }
+        let key = bridge.try_history_checked(set(None, None), 2, |_| true).unwrap();
+        assert!(matches!(event(&mut bridge), Update::History(k, Ok(false)) if k == key));
+        bridge.try_status(3).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Status(s) if !s.can_undo && s.history.is_none()));
+        present(&mut bridge);
+        let edit = |bridge: &mut Bridge, dir, now, expected| {
+            let key = bridge.try_history_checked(dir, now, |_| true).unwrap();
+            assert!(matches!(event(bridge), Update::History(k, Ok(true)) if k == key));
+            bridge.drive(now + 600, true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                bridge.try_status(now + 600).unwrap();
+                let Update::Status(s) = event(bridge) else { panic!("expected save proof") };
+                if s.history == Some(HistoryReceipt { key, phase: SavePhase::Durable }) { break; }
+                assert!(Instant::now() < deadline);
+            }
+            present(bridge);
+            let heading = bridge.frame().unwrap().heading().unwrap();
+            assert_eq!(heading.date, expected);
+            assert_eq!(heading.created_ms, h.created_ms);
+        };
+        edit(&mut bridge, set(None, Some(date)), 4, Some(date));
+        let name = "ف".repeat(128);
+        for action in [LibraryAction::Rename { id, name: name.clone() }, LibraryAction::SetTitleDateExport(true)] {
+            let revision = bridge.library_version().unwrap().revision;
+            let frame = bridge.frame().unwrap().tag;
+            let key = bridge.try_library_action(revision, frame, action, 700).unwrap();
+            assert!(matches!(event(&mut bridge), Update::Library(LibraryUpdate { key: k, result: LibraryResult::Action(Ok(_)), .. }) if key == k));
+            assert_eq!(bridge.library_version().unwrap().revision, revision + 1);
+            present(&mut bridge);
+        }
+        let f = bridge.frame().unwrap();
+        assert_eq!(f.page_name().chars().count(), 56);
+        assert_eq!(f.heading().unwrap().name, name);
+        assert!(f.heading().unwrap().export && !f.heading().unwrap().clipped);
+        edit(&mut bridge, Direction::Undo, 800, None);
+        bridge.try_status(1401).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Status(s) if !s.can_undo && s.can_redo));
+        edit(&mut bridge, Direction::Redo, 1500, Some(date));
+        edit(&mut bridge, set(Some(date), None), 2200, None);
+        assert_eq!(bridge.frame().unwrap().heading().unwrap().effective(), h.created);
+        edit(&mut bridge, Direction::Undo, 2900, Some(date));
+        bridge.try_close(3600).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, contact: None, .. } if recovery.clean()));
+        let mut editor = Editor::open(&t.file(), 3700).unwrap();
+        let saved = editor.page_heading().unwrap();
+        assert_eq!(saved.name, name);
+        assert_eq!(saved.date, Some(date));
+        assert!(saved.export);
+        assert!(matches!(editor.close(3800), CloseOutcome::Closed(r) if r.clean()));
     }
 
     #[test]

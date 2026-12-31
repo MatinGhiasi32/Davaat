@@ -238,6 +238,19 @@ struct LibraryHold {
     why: String,
 }
 
+#[derive(Clone, Copy)]
+struct HeadingPin {
+    page: Id,
+    start: crate::model::WritingStart,
+    top: Option<f32>,
+    created: Option<crate::model::PageMinute>,
+}
+impl HeadingPin {
+    fn matches(self, page: Id, start: crate::model::WritingStart) -> bool {
+        self.page == page && self.start.right() == start.right() && self.start.edge() == start.edge()
+    }
+}
+
 /// One editor owns the Store, optimistic model, and undo history. Only one caller drives it.
 /// `open`, selection, explicit flush/retry, backup and close may block on SQLite. An adapter
 /// should keep those calls away from the UI thread. Feed `tick` logical milliseconds regularly.
@@ -247,6 +260,7 @@ pub struct Editor {
     store: Store,
     library: Library,
     page: Option<Page>,
+    heading_pin: Option<HeadingPin>,
     visit_started: i64,
     wrote: bool,
     history: PageHistory,
@@ -338,7 +352,7 @@ impl Editor {
         };
         let reload = read_error.is_some() && page.is_some();
         let mut editor = Self {
-            store, library, page, visit_started: now, wrote: false, history: PageHistory::default(), clipboard: Vec::new(), cut_source: None, opened,
+            store, library, page, heading_pin: None, visit_started: now, wrote: false, history: PageHistory::default(), clipboard: Vec::new(), cut_source: None, opened,
             // Store reserved 2^32 IDs before returning Contents. Never step into another block.
             remaining_ids: u32::MAX,
             session, contact: None, now, next_flush: None, next_backup: now,
@@ -417,6 +431,29 @@ impl Editor {
 
     pub(crate) fn opening_session(&self) -> u64 { self.session }
     pub(crate) fn writer_available(&self) -> bool { !self.worker_lost }
+    // Owner-only. Reopening or changing writing direction can move the strip;
+    // internal page reloads, editing, scroll and new guide jobs cannot.
+    pub(crate) fn page_heading(&mut self) -> Option<crate::model::PageHeading> {
+        let page = self.loaded_current_page()?;
+        let node = self.library.nodes.get(&page.id)?;
+        let start = node.style.look().start;
+        let name = crate::library::display_name(node);
+        let mut h = crate::model::PageHeading {
+            name: name.into(), clipped: name.len() != node.name.len(), created_ms: node.created,
+            created: None, date: node.style.page_date(), top_pt: None,
+            export: self.library.settings.get(crate::library::EXPORT_TITLE_DATE).is_some_and(|v| v == "1"),
+        };
+        if let Some(pin) = self.heading_pin.filter(|p| p.matches(page.id, start)) {
+            h.top_pt = pin.top;
+            h.created = pin.created;
+        } else {
+            h.pin(start, page);
+            h.created = crate::sqlite::Db::open_reader(self.path()).ok().and_then(|db| crate::model::PageMinute::local(&db, node.created));
+            self.heading_pin = Some(HeadingPin { page: page.id, start, top: h.top_pt, created: h.created });
+        }
+        Some(h)
+    }
+
     pub(crate) fn loaded_current_page(&self) -> Option<&Page> { self.page.as_ref().filter(|p| p.loaded) }
     pub fn nodes(&self) -> impl Iterator<Item = &Node> { self.library.nodes.values() }
     pub(crate) fn node_color(&self, id: Id) -> Option<[u8; 3]> { self.library.nodes.get(&id).map(|n| n.color) }
@@ -593,6 +630,7 @@ impl Editor {
                     return Err(LibraryError::Uncertain(hold.why.clone()));
                 }
                 if current != plan.receipt.page {
+                    self.heading_pin = None;
                     self.visit_started = self.now;
                     self.wrote = false;
                 }
@@ -759,7 +797,10 @@ impl Editor {
         let cutting = matches!(action, crate::page_edit::PageEdit::Cut { .. });
         use crate::page_edit::PageEdit;
         let mut cap = if matches!(action, PageEdit::Room(_)) { MAX_ROOM_ITEMS } else { MAX_ATOMIC_ITEMS };
-        let limits = self.paper().ok_or(EditError::NoPage)?.look().start.item_bounds(page.scroll_min());
+        let start = self.paper().ok_or(EditError::NoPage)?.look().start;
+        let pin = self.heading_pin.filter(|p| p.matches(page.id, start));
+        let limits = start.item_bounds(start.edit_min(page.scroll_min(), pin.and_then(|p| p.top)));
+        let bounded_move = pin.is_some() && !start.infinite() && matches!(action, PageEdit::Transform { .. } | PageEdit::Text(_));
         let allocate = || {
             let id = first.saturating_add(i64::from(used));
             used += 1;
@@ -805,6 +846,14 @@ impl Editor {
         }
         for c in &edit {
             if let Change::Item { before, after, .. } = c {
+                // A gesture proved against this activation's heading may
+                // use the strip, but cannot push a box or a selection past it.
+                // A rebuilt stroke can round down by one sample pitch.
+                if bounded_move && after.as_ref().is_some_and(|item| {
+                    let tolerance = if item.stroke().is_some() { 1. / crate::model::GRID } else { 0. };
+                    let edge = before.as_ref().map_or(limits.y0, |b| limits.y0.min(b.bounds.y0));
+                    item.bounds.y0 < edge - tolerance
+                }) { return Err(EditError::InvalidInk); }
                 // Check off-screen results too. Older, wider originals may still be shrunk or deleted.
                 if after.as_ref().and_then(|item| item.stroke())
                     .is_some_and(|s| s.width_pt > crate::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT)
@@ -1622,6 +1671,175 @@ mod tests {
         assert_eq!(e.library.settings["fixture.future.pointer"].as_bytes(), b"FF2D20;5");
         assert_eq!(e.library.settings[PEN_PALETTE_KEY], pens.encode());
         assert!(!e.whole_eraser());
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn heading395_no_open_write_signed_epoch_legacy_prefix_and_invalid_setting() {
+        use crate::library::EXPORT_TITLE_DATE;
+        use crate::model::PageMinute;
+        let t = Dir::new();
+        let e = Editor::open(&t.file(), 0).unwrap();
+        let page = e.page_id().unwrap();
+        assert!(closed(e).clean());
+        let db = Db::open_existing(&t.file()).unwrap();
+        assert_eq!(db.int("PRAGMA user_version", &[]).unwrap(), Some(3));
+        assert_eq!(db.int("SELECT 1 FROM setting WHERE key=?", &[EXPORT_TITLE_DATE.into()]).unwrap(), None);
+        let name = format!("a{}", "ف".repeat(160));
+        let raw = "date=2026-02-31T23:59;future=x;date=2001-12-30T06:08";
+        db.run("UPDATE node SET name=?,created=0,style=? WHERE id=?", &[name.as_str().into(), raw.into(), page.into()]).unwrap();
+        db.run("INSERT INTO setting VALUES(?,'true')", &[EXPORT_TITLE_DATE.into()]).unwrap();
+        let epoch = PageMinute::local(&db, 0).unwrap();
+        assert_eq!(PageMinute::local(&db, -1), PageMinute::local(&db, -60_000));
+        assert_ne!(PageMinute::local(&db, -1), Some(epoch));
+        assert_eq!(PageMinute::local(&db, i64::MAX), None);
+        drop(db);
+        let mut e = Editor::open(&t.file(), 1).unwrap();
+        let h = e.page_heading().unwrap();
+        assert!(h.clipped && !h.export && h.date.is_none());
+        assert_eq!(h.name, &name[..255]);
+        assert_eq!(h.created_ms, 0);
+        assert_eq!(h.effective(), Some(epoch));
+        assert!(!e.can_undo());
+        assert!(closed(e).clean());
+        let db = Db::open_reader(&t.file()).unwrap();
+        assert_eq!(db.int("SELECT 1 FROM node WHERE id=? AND name=? AND created=0 AND style=?",
+            &[page.into(),name.as_str().into(),raw.into()]).unwrap(), Some(1));
+        assert_eq!(db.int("SELECT 1 FROM setting WHERE key=? AND value='true'", &[EXPORT_TITLE_DATE.into()]).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn heading395_page_date_survives_duplicate_recycle_and_backup_not_new_siblings() {
+        use crate::backup::restore::{dates, Selection};
+        use LibraryAction as A;
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let id = e.page_id().unwrap();
+        let date = PageStyle::decode("date=2024-02-29T22:04").page_date().unwrap();
+        e.change_paper(1, |s| {
+            *s = PageStyle::decode("future=unchanged;breaks=124;lines=grid");
+            s.set_page_date(Some(date));
+        }).unwrap();
+        e.apply_library_action(A::Rename { id, name: "Named".into() }, 2).unwrap();
+        let created = e.page_heading().unwrap().created_ms;
+        assert!(matches!(e.backup_if_due(80), BackupOutcome::Checked(Some(_))));
+        let days = dates(&t.file()).unwrap();
+        let b = days[0].browse().unwrap();
+        let book = b.window(None, 0).unwrap().0[0].id;
+        let section = b.window(Some(book), 0).unwrap().0[0].id;
+        let prepared = b.prepare(Selection { book, section: Some(section), pages: vec![id] }).unwrap();
+        let copy = e.apply_library_action(A::Duplicate { id }, 81).unwrap().page.unwrap();
+        assert_ne!(id, copy);
+        assert_eq!(e.page_heading().unwrap().date, Some(date));
+        e.use_paper_for_new_pages(82).unwrap();
+        for action in [A::NewPage, A::NewSubpage { parent: id }, A::NewPageIn { section }] {
+            e.select_page(id, 83).unwrap();
+            e.apply_library_action(action, 84).unwrap();
+            assert_eq!(e.page_heading().unwrap().date, None);
+        }
+        e.apply_library_action(A::SoftDelete { id: copy }, 85).unwrap();
+        e.apply_library_action(A::Restore { id: copy }, 86).unwrap();
+        e.select_page(copy, 87).unwrap();
+        assert_eq!(e.page_heading().unwrap().date, Some(date));
+        assert_eq!(e.node_by_id(id).unwrap().created, created);
+        let restored = e.apply_library_action(A::BringBack(prepared), 88).unwrap().page.unwrap();
+        assert_ne!(restored, copy);
+        assert_eq!(e.page_heading().unwrap().date, Some(date));
+        assert!(e.paper().unwrap().encode().contains("future=unchanged"));
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn heading395_snapshot_includes_exact_committed_preference_and_name() {
+        use crate::store::pdf::{PdfTarget, Snapshot};
+        use crate::export_layout::ExportMode;
+        use LibraryAction as A;
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let id = e.page_id().unwrap();
+        let section = e.node_by_id(id).unwrap().parent.unwrap();
+        let capture = || Snapshot::open(&t.file(), PdfTarget::Collection(section)).unwrap();
+        e.apply_library_action(A::Rename { id, name: "Named".into() }, 1).unwrap();
+        e.change_paper(2, |s| assert!(s.set_breaks(&[810.]))).unwrap();
+        e.flush(3);
+        let old = capture();
+        e.apply_library_action(A::SetTitleDateExport(true), 4).unwrap();
+        let enabled = capture();
+        let long = capture();
+        e.apply_library_action(A::Rename { id, name: String::new() }, 5).unwrap();
+        let unnamed = capture();
+        e.apply_library_action(A::SetTitleDateExport(false), 6).unwrap();
+        let a4 = |s: Snapshot| s.plan(ExportMode::A4).unwrap().1;
+        let old = a4(old);
+        let unnamed = a4(unnamed);
+        let enabled = a4(enabled);
+        assert!(!old.title_left_out() && !unnamed.title_left_out() && enabled.title_left_out());
+        assert_eq!(old.encode_pdf().unwrap(), unnamed.encode_pdf().unwrap());
+        let long = long.plan(ExportMode::Continuous).unwrap().1;
+        assert_eq!(long.sheets().next().unwrap().start_y_pt, -75.);
+        let pdf = long.encode_pdf().unwrap();
+        assert_eq!(String::from_utf8_lossy(&pdf).matches("/Subtype /Image").count(), 1);
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn heading395_signed_ink_pinning_lasso_erasers_transform_room_and_reopen() {
+        use crate::page_edit::{PageEdit, Room};
+        use crate::demo_view::Selection;
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let id = e.page_id().unwrap();
+        let pin = e.page_heading().unwrap();
+        assert_eq!(pin.top_pt, Some(-75.));
+        e.change_paper(1, |s| assert!(s.set_breaks(&[12., 500.]))).unwrap();
+        e.flush(2);
+        let mut expected = Vec::new();
+        for (i, start) in [-50.01, -8.13].into_iter().enumerate() {
+            let token = e.reserve_contact(i as u64 + 1, 3).unwrap();
+            let mut s = Stroke { color: [15, 70, 180], width_pt: 1.5, highlighter: i == 1,
+                samples: (0..=20).map(|p| Sample { x: 65. + p as f32 * 2., y: start + p as f32, p: 0.6 }).collect() };
+            e.accept_stroke(token, s.clone(), 4).unwrap();
+            assert_eq!(e.flush(5).contact.unwrap().phase, ContactPhase::Durable);
+            for p in &mut s.samples { crate::model::quantize(p); }
+            expected.push(Item::ink(token.id, token.z, s));
+        }
+        assert_eq!(e.page_heading().unwrap().top_pt, pin.top_pt);
+        let disk = |e: &Editor| e.store.read_page(id).unwrap();
+        assert_eq!(disk(&e), expected);
+        let page = e.loaded_current_page().unwrap();
+        let rect = Rect::new((60., -55.), (110., -25.));
+        let ids = page.in_rect(rect);
+        assert_eq!(ids, [expected[0].id]);
+        assert_eq!(page.lasso(&[(60., -55.), (110., -55.), (110., -25.), (60., -25.)]), ids);
+        let start = e.paper().unwrap().look().start;
+        let min = start.edit_min(page.scroll_min(), pin.top_pt);
+        let selection = Selection::from_ids(page, ids.clone()).unwrap();
+        let by = selection.drag_with_limits(&[(85., -40.), (85., -56.)], 1., start.item_bounds(min)).unwrap();
+        let beyond = PageEdit::Transform { ids: ids.clone(), by: crate::model::Xform::shift(0., -70.) };
+        assert_eq!(e.page_edit(beyond, 6, |_| true), Err(EditError::InvalidInk));
+        assert!(e.page_edit(PageEdit::Transform { ids, by }, 6, |_| true).unwrap().0);
+        assert!(e.undo(7).unwrap());
+        assert_eq!(disk(&e), expected);
+        for whole in [false, true] {
+            let erase = PageEdit::Erase { path: vec![(85., -40.)], radius_pt: 3., whole };
+            assert!(e.page_edit(erase, 8, |_| true).unwrap().0);
+            assert_eq!(disk(&e).len(), if whole { 1 } else { 3 });
+            assert!(e.undo(9).unwrap());
+            assert_eq!(disk(&e), expected);
+        }
+        let room = |dy: f32| PageEdit::Room(Room::pull(crate::model::Look { lines: Lines::Blank, ..Default::default() }, -60., -60. + dy, 1.));
+        assert_eq!(e.page_edit(room(-20.), 10, |_| true), Err(EditError::InvalidInk));
+        assert_eq!(disk(&e), expected);
+        assert_eq!(e.paper().unwrap().breaks(), [12., 500.]);
+        assert!(e.page_edit(room(20.), 11, |_| true).unwrap().0);
+        assert_eq!(e.paper().unwrap().breaks(), [32., 520.]);
+        assert!(e.undo(12).unwrap() && e.redo(13).unwrap() && e.undo(14).unwrap());
+        assert_eq!(disk(&e), expected);
+        assert!(closed(e).clean());
+        let mut e = Editor::open(&t.file(), 15).unwrap();
+        let above = e.page_heading().unwrap().top_pt.unwrap();
+        assert!(above + 75. <= expected[0].bounds.y0 - 4.);
+        assert_eq!(disk(&e), expected);
         assert!(closed(e).clean());
     }
 

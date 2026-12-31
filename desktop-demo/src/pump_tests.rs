@@ -170,6 +170,30 @@ fn busy_miss_survives_adoption_tail_and_independent_drain() {
 }
 
 #[test]
+fn heading395_full_date_offer_holds_repaint_until_maintenance() {
+    let mut t = Trace::new();
+    let mut browser = crate::demo_ui::browser::Browser::default();
+    t.paint();
+    t.turn(Before::default(), None, After::default());
+    t.life.transport().submit = Submit::Full;
+    let date = nightink::model::PageMinute { year: 2026, month: 12, day: 31, hour: 15, minute: 48 };
+    assert!(browser.submit_date(&mut t.life, None, Some(date)));
+    assert_eq!(t.life.transport().calls, 1);
+    let token = t.life.pending().unwrap().ticket.token;
+    for maintenance in [false, true, false] {
+        t.turn(Before::default(), None, After { maintenance, ..Default::default() });
+        assert!(!browser.finish_pen_redraw(&t.life) && browser.pen_redraw);
+        assert_eq!(t.life.pending().unwrap().ticket.token, token);
+        assert_eq!(t.life.pending().unwrap().hold, Hold::Retryable);
+    }
+    assert_eq!(t.life.transport().calls, 2);
+    t.life.transport().submit = Submit::Rejected;
+    t.turn(Before::default(), None, After { maintenance:true, ..Default::default() });
+    assert!(browser.finish_pen_redraw(&t.life) && !browser.pen_redraw);
+    assert!(t.life.pending().is_none() && t.life.is_current());
+}
+
+#[test]
 fn full_or_retryable_offer_does_not_spin_on_input_messages() {
     let mut t = Trace::new();
     t.paint();
@@ -2621,3 +2645,63 @@ fn save_clock_short_writes_complete_under_the_next_pen() { writing_clock(false, 
 fn save_clock_short_writes_overlap_without_a_gap() { writing_clock(true, false); }
 #[test]
 fn save_clock_stuck_first_edit_warns_on_lift_until_its_proof() { writing_clock(true, true); }
+
+#[test]
+fn text395_down_after_wake_retires_mailbox() {
+    use crate::demo_ui::{Geometry, Metrics, paint::{PanelPaint, Damage}, text::retained_down};
+    use crate::guide_paint::PaintRect;
+    let mut t = Trace::new();
+    let (_, key, _) = guide_fixture(&mut t, false); // includes wake and exact retirement
+    let g = Geometry::new(Metrics::new(96), 336, 180).unwrap();
+    let panel = PanelPaint::default();
+    let all = PaintRect { left: 0, top: 0, right: 336, bottom: 180 };
+    assert_eq!(panel.painted(Damage::new(all, g, true), Some(key.tag)), Some(key.tag));
+    let probe = PaintProbe { receipt: None, front: Some(key.tag), damaged: false };
+    let shown = t.life.shown();
+    assert!(!probe.matches(key.tag, shown));
+    assert!(retained_down(&panel, probe, key, shown), "Text must accept the fully presented page after receipt retirement");
+    assert!(!retained_down(&panel, PaintProbe { damaged: true, ..probe }, key, shown));
+    assert!(!retained_down(&panel, probe, key, None));
+    let mut older = key;
+    older.tag.raster -= 1;
+    assert!(!retained_down(&panel, probe, older, shown));
+    panel.clear();
+    assert!(!retained_down(&panel, probe, key, shown));
+}
+
+#[path = "demo_desktop/keyboard.rs"]
+mod pane_policy;
+
+#[test]
+fn text395_verified_down_loss_and_deferred_tool_drag() {
+    for down in [pen(Kind::Down,10,10,1000), mouse(Kind::Down,10,8.,true)] {
+        let mut t = Trace::new();
+        let _ = guide_fixture(&mut t,false);
+        t.life.pump_before(Before::default());
+        assert!(t.life.editor_down(down));
+        assert!(!t.life.editor_down(Packet { verified_start:false, ..down }));
+        if down.device == Device::Mouse {
+            assert!(!t.life.editor_down(Packet { captured_mouse:false, ..down }));
+        }
+        t.life.during_dispatch(false,true);
+        assert!(!t.life.editor_down(down));
+        t.life.pump_after(After::default());
+        assert!(t.life.pending().is_none());
+
+        let mut t = Trace::new();
+        let _ = guide_fixture(&mut t,false);
+        t.life.eraser.selected = true;
+        t.life.pump_before(Before::default());
+        assert!(t.life.editor_down(down));
+        assert!(t.life.eraser_path().is_none());
+        t.life.pump_after(After::default());
+        t.life.pump_before(Before::default());
+        assert!(t.life.start_editor_drag(down));
+        assert_eq!(t.life.bound(),Some(down.device));
+        let a = down.point.unwrap();
+        assert_eq!(t.life.eraser_path().unwrap()[0], t.life.viewport().to_page(a.x,a.y).unwrap());
+        t.life.during_dispatch(false,true);
+        t.life.pump_after(After::default());
+        assert!(t.life.eraser_path().is_none() && t.life.pending().is_none());
+    }
+}

@@ -88,14 +88,17 @@ fn fit_box(mut r: Rect, limits: Rect, before: Option<&Item>) -> Option<Rect> {
 }
 
 impl Active {
-    fn open(e: Editor, mut rect: Rect, before: Option<Arc<Item>>, limits: Rect) -> Option<Self> {
-        let layout = text::measure(&e.doc, rect.w())?;
+    fn open(e: Editor, rect: Rect, before: Option<Arc<Item>>, limits: Rect) -> Option<Self> {
+        Self::checked(e, rect, before, limits).ok()
+    }
+    fn checked(e: Editor, mut rect: Rect, before: Option<Arc<Item>>, limits: Rect) -> Result<Self, &'static str> {
+        let layout = text::measure(&e.doc, rect.w()).ok_or(OPEN_FAILED)?;
         rect.y1 = rect.y0 + layout.height();
         // Check the measured box, not the tap. RTL boxes can reach back
         // onto the page. A stored box can still be edited in the overhang.
-        if before.is_none() && !limits.intersects(&rect) { return None; }
-        let rect = fit_box(rect, limits, before.as_deref())?;
-        Some(Self {
+        if before.is_none() && !limits.intersects(&rect) { return Err(OUTSIDE); }
+        let rect = fit_box(rect, limits, before.as_deref()).ok_or(OUTSIDE)?;
+        Ok(Self {
             limits,
             e,
             rect,
@@ -232,8 +235,50 @@ pub(crate) struct State {
     reveal: bool,
     limit: bool,
     placement_refused: Option<bool>,
+    immediate: bool,
+    pane: Option<Box2>,
+    expected: bool,
 }
+// Only retain the activation and deadline, never a hit or an old raster.
+#[derive(Clone, Copy)]
+pub(crate) struct BoxIntent { scope: Scope, until: u64 }
+impl BoxIntent {
+    pub(crate) fn new(scope: Scope, now: u64) -> Self {
+        Self { scope, until: now.saturating_add(2000) }
+    }
+    pub(crate) fn ready(self, scope: Option<Scope>, now: u64, heading: &super::heading::State,
+                        finishing: bool) -> Result<bool, &'static str> {
+        if scope != Some(self.scope) || now >= self.until || heading.active() && !finishing {
+            return Err(OPEN_FAILED);
+        }
+        Ok(!heading.active())
+    }
+}
+
+impl super::heading::State {
+    // The local visit is not in owner custody. A terminal save can never
+    // produce the presented readback required by settled(true). Neither a
+    // refusal nor an implicit cancellation is truthful in this case.
+    pub(crate) fn confirm_unavailable(&mut self, failed: bool, close: &mut bool,
+                                      confirm: impl FnOnce() -> bool) -> bool {
+        if !failed || !self.active() || !std::mem::take(close) || !confirm() { return false; }
+        *self = Self::default();
+        true
+    }
+}
+
 impl Browser {
+    // Done is resolved *after* pump_after. Offer once before this turn's
+    // repaint; Full uses the same maintenance/repaint interlock as a staged
+    // outside-pen command. Never authorize a retry from a new presentation.
+    pub(crate) fn submit_date(&mut self, life: &mut Life<impl DesktopPort>,
+                              before: Option<nightink::model::PageMinute>, after: Option<nightink::model::PageMinute>) -> bool {
+        if !life.history(History::SetPageDate { before, after }) { return false; }
+        life.drive();
+        self.pen_redraw |= life.pending().is_some_and(|p| p.hold == crate::demo_lifecycle::Hold::Retryable);
+        true
+    }
+
     // Ctrl+V can start a rich box without passing through stage_command. A
     // restore may activate a different page on its last owner transaction,
     // even if there is a settled frame between the individual writes.
@@ -275,6 +320,11 @@ impl State {
             browser.strip = true; // temporary, do not overwrite prefer_strip
         }
     }
+    // A final Bring Back write can activate another page. Recheck at
+    // submission, even when the progress frame predates this turn's tap.
+    pub(crate) fn permits_restore(&self, heading: &super::heading::State) -> bool {
+        !self.enabled() && !heading.active()
+    }
     pub(crate) fn close_needs_frame(&self, refused: bool, failed: bool) -> bool {
         self.blocked_exit && self.close && self.unsaved() && refused && !failed
     }
@@ -297,6 +347,7 @@ impl State {
     }
     pub(crate) fn start(&mut self, scope: Scope) {
         self.scope = Some(scope);
+        self.immediate = false;
         self.exit = false;
         self.last_tap = None;
         self.limit = false;
@@ -438,10 +489,12 @@ impl State {
                 self.reveal = false;
                 if let (Some(g), Some((x, y))) = (g, a.layout.cursor(&a.e)) {
                     let v = life.viewport();
+                    let y = a.layout.cursor_line(&a.e).map_or(y, |(_, end)| end);
                     if let Ok((x, y)) = v.to_view(a.rect.x0 + x, a.rect.y0 + y) {
                         let margin = f64::from(g.metrics.px(24));
                         let dx = x - x.clamp(margin, (f64::from(g.canvas.w) - margin).max(margin));
-                        let dy = y - y.clamp(margin, (f64::from(g.canvas.h) * 0.63).max(margin));
+                        let safe = available_height(g, self.pane, self.expected);
+                        let dy = y - y.clamp(margin, f64::from(safe).max(margin));
                         if dx != 0. || dy != 0. {
                             let area = a.limits.union(&a.rect);
                             let scroll = |value: f64, lo: f32, hi: f32, pixels: i32| {
@@ -450,7 +503,7 @@ impl State {
                             if let Ok(next) = Viewport::with_offset(
                                 v.scale(),
                                 scroll(v.scroll_x_pt() + dx / v.scale(), area.x0, area.x1, g.canvas.w),
-                                scroll(v.scroll_y_pt() + dy / v.scale(), area.y0, area.y1, g.canvas.h),
+                                scroll(v.scroll_y_pt() + dy / v.scale(), area.y0, area.y1, safe),
                             ) {
                                 if next != v && life.set_viewport(next) {
                                     redraw = true;
@@ -848,14 +901,23 @@ impl State {
     }
     pub(crate) fn overlay(&self, images: &mut Vec<PlacedImage>, paper: Color, pt: f32) {
         let Some(a) = &self.active else { return };
-        let Some(picture) = a.layout.preview(&a.e, a.rect, paper, pt) else {
+        // The prompt is a temporary projection, never part of the editor document.
+        let prompt = self.prompt().then(|| {
+            let mut e = a.e.clone();
+            e.next.size = 12;
+            e.next.color = if super::shapes::luminance(paper) > 0.4 { [108, 104, 100] } else { [184, 178, 171] };
+            e.paste_plain("Type here");
+            e.mark(0, false);
+            text::measure(&e.doc, a.rect.w())?.preview(&e, a.rect, paper, pt)
+        }).flatten();
+        let Some(picture) = prompt.or_else(|| a.layout.preview(&a.e, a.rect, paper, pt)) else {
             return;
         };
         if let Some(before) = &a.before {
             images.retain(|x| x.id != before.id);
         }
         let mut rect = a.rect;
-        rect.y0 -= 20. * pt;
+        rect.y0 -= MOVE_STRIP_DIP * pt;
         images.push(PlacedImage {
             id: 0,
             asset: 0,
@@ -1098,7 +1160,9 @@ impl State {
         {
             return;
         }
-        let g = out.geometry;
+        if self.prompt() { return; }
+        let mut g = out.geometry;
+        g.canvas.h = available_height(g, self.pane, self.expected);
         let (m, c) = (g.metrics, g.canvas);
         let step = m.px(44);
         let pad = m.px(6);
@@ -1240,6 +1304,103 @@ mod tests {
             s.unit(u);
         }
     }
+    fn opened_heading(command: crate::demo_ui::heading::Command) -> crate::demo_ui::heading::State {
+        let mut heading = crate::demo_ui::heading::State::default();
+        let g = Geometry::new(crate::demo_ui::Metrics::new(96), 1136, 800).unwrap();
+        let v = Visible { scope:SCOPE, generation:1, viewport:Viewport::with_offset(1.,0.,-75.).unwrap(),
+            width:g.canvas.w as u32, height:g.canvas.h as u32 };
+        let page = nightink::model::PageHeading { name:"Existing title".into(), clipped:false, created_ms:0,
+            created:None, date:None, top_pt:Some(-75.), export:false };
+        heading.prepare_page(v,g,Look::default(),Some(&page),None,&mut crate::demo_bitmap::Renderer::default());
+        heading.activate_prepared(command,60.,134.,1000);
+        assert!(heading.active());
+        heading
+    }
+
+    #[test]
+    fn text395_box_after_unchanged_title_rechecks_activation_and_deadline() {
+        let mut heading = opened_heading(crate::demo_ui::heading::Command::Title);
+        let intent = BoxIntent::new(SCOPE,100);
+        assert_eq!(intent.ready(Some(SCOPE),100,&heading,true),Ok(false));
+        assert_eq!(intent.ready(Some(SCOPE),101,&heading,false),Err(OPEN_FAILED));
+        assert!(heading.finish(false).unwrap().is_none());
+        assert_eq!(intent.ready(Some(SCOPE),101,&heading,false),Ok(true));
+        assert_eq!(intent.ready(Some(Scope { activation:2, ..SCOPE }),102,&heading,false),Err(OPEN_FAILED));
+        assert_eq!(intent.ready(Some(SCOPE),2100,&heading,false),Err(OPEN_FAILED));
+    }
+
+    #[test]
+    fn text395_final_restore_page_and_live_drafts_are_mutually_exclusive() {
+        use crate::demo_ui::{backups::Panel, heading};
+        let mut browser = Browser::default();
+        browser.shelf.backups = Some(Panel::for_probe("wait"));
+        assert!(!browser.action_pending && browser.transferring());
+        assert!(!browser.can_open_text()); // applies to both heading and saved-box canvas taps
+        let mut rich = draft();
+        type_in(&mut rich, "Keep me");
+        let mut heading = heading::State::default();
+        assert!(rich.unsaved() && !rich.permits_restore(&heading)); // even a retained Cancel proof cannot submit
+        let none = State::default();
+        for command in [heading::Command::Title, heading::Command::Date] {
+            heading = opened_heading(command);
+            assert!(!none.permits_restore(&heading));
+            heading.cancel();
+        }
+        assert!(none.permits_restore(&heading));
+        browser.shelf.backups = None;
+        assert!(browser.can_open_text());
+    }
+
+    #[test]
+    fn text395_move_strip_clears_date_even_in_quarter_height_fallback() {
+        let limits = Rect::new((0.,-75.),(2200.,3000.));
+        let heading = Rect::new((0.,-75.),(2200.,0.));
+        for (height, scale) in [(1600, 8./3.), (400, 8./3.), (1600,4.)] {
+            let view = crate::demo_adapter::Visible { scope:SCOPE, generation:1,
+                viewport:Viewport::with_offset(scale,0.,-75.).unwrap(), width:2400, height };
+            let pt = (2./scale) as f32;
+            for right in [true,false] {
+                let r = initial_rect(view,pt,right,limits,Some(heading),std::iter::empty()).unwrap();
+                let mut state = State::default();
+                state.active = Some(state.blank(r, Look::default(), limits, pt).unwrap());
+                state.immediate = true;
+                let mut images = vec![];
+                state.overlay(&mut images, [0;3], pt);
+                assert!(images[0].rect.y0 >= heading.y1 + 4.*pt);
+            }
+        }
+    }
+
+    #[test]
+    fn text395_placement_avoids_images_and_handles_keyboard_and_measure_failure() {
+        let g = Geometry::new(super::super::Metrics::new(192),2880,1800).unwrap();
+        let v = crate::demo_adapter::Visible { scope:SCOPE, generation:1, viewport:Viewport::new(g.metrics.page_scale(), 0.).unwrap(),
+            width:g.canvas.w as u32, height:g.canvas.h as u32 };
+        let limits = Rect::new((0.,-75.),(2200.,3000.));
+        let image = Rect::new((0.,0.),(2200.,95.));
+        for right in [true,false] {
+            let r = initial_rect(v,0.75,right,limits,None,[image].into_iter()).unwrap();
+            assert!(r.y0 > image.y1 && !r.intersects(&image));
+            assert_eq!(r.y0 - MOVE_STRIP_DIP * 0.75, image.y1 + 4. * 0.75);
+            assert_eq!((r.w(),r.h()),(240.,33.));
+            assert_eq!(r.x0, if right {615.} else {45.});
+        }
+        let mut s = State::default();
+        let pane = Box2 {x:0,y:940,w:2880,h:860};
+        s.occlusion(None,true);
+        assert_eq!(available_height(g,None,true),g.canvas.h*45/100);
+        s.occlusion(Some(pane),true);
+        assert_eq!(available_height(g,s.pane,true),940-g.canvas.y-48);
+        assert!(s.reveal);
+        s.reveal=false;
+        s.occlusion(None,false);
+        assert!(!s.reveal);
+        let bad = Rect::new((20.,20.),(21.,50.));
+        assert!(matches!(Active::checked(Editor::default(),bad,None,limits),Err(OPEN_FAILED)));
+        let outside = Rect::new((-500.,20.),(-300.,50.));
+        assert!(matches!(Active::checked(Editor::default(),outside,None,limits),Err(OUTSIDE)));
+    }
+
     #[test]
     fn place_drag_resize_move_return_to_pen_and_discard_empty() {
         let mut s = draft();
@@ -2530,6 +2691,7 @@ pub(crate) mod gdi {
         old_font: HGDIOBJ,
         face: String,
         size: u8,
+        weight: u16,
     }
     impl Drop for Dib {
         fn drop(&mut self) {
@@ -2580,6 +2742,7 @@ pub(crate) mod gdi {
                     old_font: HGDIOBJ::default(),
                     face: String::new(),
                     size: 0,
+                    weight: 0,
                 };
                 let mut bits = std::ptr::null_mut();
                 c.bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
@@ -2597,13 +2760,16 @@ pub(crate) mod gdi {
     }
     impl FontCanvas for Dib {
         fn select(&mut self, face: &str, size: u8) -> Option<()> {
-            if self.face == face && self.size == size {
+            self.select_weight(face, size, FW_NORMAL.0 as u16)
+        }
+        fn select_weight(&mut self, face: &str, size: u8, weight: u16) -> Option<()> {
+            if self.face == face && self.size == size && self.weight == weight {
                 return Some(());
             }
             // All layout is in a 144 dpi coordinate system, independent of zoom.
             let mut query = LOGFONTW {
                 lfHeight: -2 * i32::from(size),
-                lfWeight: FW_NORMAL.0 as i32,
+                lfWeight: i32::from(weight),
                 lfCharSet: DEFAULT_CHARSET,
                 lfQuality: ANTIALIASED_QUALITY,
                 ..Default::default()
@@ -2631,6 +2797,7 @@ pub(crate) mod gdi {
             self.face.clear();
             self.face.push_str(face);
             self.size = size;
+            self.weight = weight;
             Some(())
         }
         fn covers(&self, units: &[u16]) -> Option<bool> {
@@ -2697,5 +2864,141 @@ pub(crate) mod gdi {
                 Some(std::slice::from_raw_parts_mut(self.bits, self.count))
             }
         }
+    }
+}
+
+pub(crate) fn retained_down(painted: &super::paint::PanelPaint, probe: crate::demo_lifecycle::PaintProbe,
+    key: crate::guide_paint::GuideKey, shown: Option<u64>) -> bool {
+    key.tag.generation == key.view.generation && painted.permits(probe, key.tag, shown)
+}
+
+
+pub(crate) fn text_basis<'a, P: DesktopPort>(life: &'a mut Life<P>,
+    painted: &super::paint::PanelPaint, probe: crate::demo_lifecycle::PaintProbe,
+    key: crate::guide_paint::GuideKey, exact_front: bool) -> Option<&'a nightink::demo_bridge::Frame> {
+    if !exact_front || !retained_down(painted, probe, key, life.shown())
+        || life.scope() != Some(key.view.scope) || life.viewport() != key.view.viewport
+        || !life.idle_for_library() || life.transport().has_unverified_ink() { return None; }
+    life.transport().visible_frame(key.view)
+}
+
+const OPEN_FAILED: &str = "Text box could not open. Try again.";
+const OUTSIDE: &str = "Outside page. Try Infinite.";
+fn available_height(g: Geometry, pane: Option<Box2>, expected: bool) -> i32 {
+    let c = g.canvas;
+    if let Some(b) = pane { return (b.y - c.y - g.metrics.px(24)).clamp(0, c.h); }
+    if expected { (f64::from(c.h) * 0.45).floor() as i32 } else { c.h }
+}
+
+const MOVE_STRIP_DIP: f32 = 20.;
+
+// Search the first gap in one sorted column of visible bounds. Never scan hidden pages.
+fn initial_rect(view: crate::demo_adapter::Visible, pt: f32, right: bool,
+    limits: Rect, heading: Option<Rect>, occupied: impl Iterator<Item=Rect>) -> Option<Rect> {
+    let v = view.viewport;
+    let (left, top) = v.to_page(0., 0.).ok()?;
+    let (end, bottom) = v.to_page(view.width.into(), view.height.into()).ok()?;
+    let w = (320. * pt).min(end-left).min(limits.w()).clamp(54., text::MAX_WIDTH);
+    let h = 44. * pt;
+    let x = if right { end - 60.*pt - w } else { left + 60.*pt };
+    let x = x.clamp(left, (end-w).max(left)).clamp(limits.x0, (limits.x1-w).max(limits.x0));
+    // The preview extends above the actual document rectangle. Allow for its
+    // handle even when only the handle (not the caret row) would hit a mark.
+    let gap = 4. * pt;
+    let clearance = MOVE_STRIP_DIP * pt + gap;
+    let mut y = top + clearance;
+    let in_column = |r: &Rect| r.x0 <= x+w && r.x1 >= x;
+    let heading = heading.filter(in_column);
+    let mut covered: Vec<_> = heading.into_iter().chain(occupied.filter(in_column))
+        .filter(|r| r.y1 + clearance > y).collect();
+    covered.sort_unstable_by(|a,b| a.y0.total_cmp(&b.y0));
+    for r in covered {
+        if r.y0 >= y + h + gap { break; }
+        y = y.max(r.y1 + clearance);
+    }
+    if y + h > top + 0.45*(bottom-top) {
+        y = top + 0.25*(bottom-top);
+        // On a short or full page, still leave the clock accessible.
+        if let Some(r) = heading.filter(|r| r.y0 < y + h + gap) { y = y.max(r.y1 + clearance); }
+    }
+    Some(Rect::new((x,y),(x+w,y+h)))
+}
+impl State {
+    pub(crate) fn occlusion(&mut self, pane: Option<Box2>, expected: bool) {
+        if self.pane != pane || self.expected != expected {
+            self.pane = pane;
+            self.expected = expected;
+            self.reveal |= pane.is_some() || expected;
+        }
+    }
+    pub(crate) fn prompt(&self) -> bool {
+        self.immediate && self.active.as_ref().is_some_and(|a| a.before.is_none() && !a.dirty && !a.pending && a.e.doc.is_empty())
+    }
+    pub(crate) fn open_empty(&mut self, view: crate::demo_adapter::Visible, frame: &nightink::demo_bridge::Frame,
+        g: Geometry, avoid: Option<Rect>) -> Result<(), &'static str> {
+        if self.enabled() || self.unsaved() { return Err(OPEN_FAILED); }
+        let pt = (g.metrics.page_scale() * 0.75 / view.viewport.scale()) as f32;
+        let limits = frame.paper.start.item_bounds(frame.edit_min());
+        let occupied = frame.images.iter().map(|p| p.rect)
+            .chain(frame.text_boxes.iter().map(|i| i.bounds))
+            .chain(frame.ink.iter().map(|i| nightink::model::ink_bounds(i.stroke())));
+        let r = initial_rect(view, pt, frame.paper.start.right(), limits, avoid, occupied).ok_or(OUTSIDE)?;
+        let a = self.blank(r, frame.paper, limits, pt)?;
+        self.start(view.scope);
+        self.active = Some(a);
+        self.immediate = true;
+        self.reveal = true;
+        Ok(())
+    }
+    fn blank(&self, r: Rect, paper: Look, limits: Rect, pt: f32) -> Result<Active, &'static str> {
+        let mut e = Editor::default();
+        e.doc.right = paper.start.right();
+        e.next = self.last.clone().unwrap_or_default();
+        let bg = super::shapes::luminance(paper.paper);
+        let ink = super::shapes::luminance(e.next.color);
+        if self.last.is_none() || ink.max(bg) < 1.5 * ink.min(bg) {
+            e.next.color = if bg > 0.4 { [0; 3] } else { [255; 3] };
+        }
+        let mut a = Active::checked(e, r, None, limits)?;
+        a.rect = fit_box(r, limits, None).ok_or(OUTSIDE)?;
+        a.anchor = a.rect;
+        a.layout.preview(&a.e, a.rect, paper.paper, pt).ok_or(OPEN_FAILED)?;
+        Ok(a)
+    }
+    pub(crate) fn hits(frame: &nightink::demo_bridge::Frame, p: Point) -> bool {
+        frame.text_boxes.iter().any(|i| i.bounds.has(p.0,p.1))
+    }
+    // Taps do not manufacture a mouse/pen Down or borrow its capture. A fresh
+    // draft can relocate; a saved item uses the exact owner preimage instead.
+    pub(crate) fn tap(&mut self, scope: Scope, frame: &nightink::demo_bridge::Frame,
+        p: Point, time: u32, pt: f32) -> Result<(), &'static str> {
+        if self.exit || self.drag.is_some() || self.warning() { return Err(OPEN_FAILED); }
+        let limits = frame.paper.start.item_bounds(frame.edit_min());
+        if self.active.is_none() || self.prompt() {
+            if let Some(item) = frame.text_boxes.iter().filter(|i| i.bounds.has(p.0,p.1)).max_by_key(|i| (i.z,i.id)) {
+                let doc = Document::read(item).ok_or(OPEN_FAILED)?;
+                let a = Active::checked(Editor::open(doc), item.bounds, Some(item.clone()), limits)?;
+                a.layout.preview(&a.e, a.rect, frame.paper.paper, pt).ok_or(OPEN_FAILED)?;
+                self.start(scope);
+                self.active = Some(a);
+            } else if let Some(a) = &self.active {
+                let x = if frame.paper.start.right() { p.0-a.rect.w() } else { p.0 };
+                let r = Rect::new((x,p.1), (x+a.rect.w(),p.1+a.rect.h()));
+                self.active = Some(self.blank(r, frame.paper, limits, pt)?);
+                self.reveal = true;
+                return Ok(());
+            } else { return Err(OPEN_FAILED); }
+        }
+        let a = self.active.as_mut().ok_or(OPEN_FAILED)?;
+        if !a.rect.has(p.0,p.1) { self.finish(); return Ok(()); }
+        if self.last_tap.take().is_some_and(|(t,q)| time.wrapping_sub(t) < 400 && (p.0-q.0).hypot(p.1-q.1) < 6.*pt) {
+            let pos = a.at(p);
+            a.e.select_word(pos);
+        } else {
+            a.layout.place(&mut a.e, p.0-a.rect.x0, p.1-a.rect.y0, false);
+            self.last_tap = Some((time,p));
+        }
+        self.reveal = true;
+        Ok(())
     }
 }

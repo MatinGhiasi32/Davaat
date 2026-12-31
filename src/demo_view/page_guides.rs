@@ -10,7 +10,7 @@ use crate::export_layout::{
     DocumentBuilder, EndGuide, ExportMode, ExportPlan, MAX_ITEMS,
     MAX_SAMPLES_PER_STROKE, MAX_TOTAL_SAMPLES,
 };
-use crate::model::{Id, Item, PageStyle};
+use crate::model::{Id, Item, PageHeading, PageStyle};
 use crate::page::Page;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -22,9 +22,10 @@ const MAX_STYLE_BYTES: usize = 256 * 1024;
 /// Written-coordinate end lines of one complete logical page in A4 mode, including the final
 /// sheet's current bottom. Keeping that final end is what gives a blank page its first guide.
 #[derive(Clone, Debug)]
-pub struct PageGuides(Arc<[EndGuide]>, Arc<[crate::export_layout::SheetLayout]>, Arc<crate::export_layout::CutMap>);
+pub struct PageGuides(Arc<[EndGuide]>, Arc<[crate::export_layout::SheetLayout]>, Arc<crate::export_layout::CutMap>, bool);
 
 impl PageGuides {
+    pub fn title_left_out(&self) -> bool { self.3 }
     /// Extract existing A4 end guides for a logical page, without computing any new cuts.
     pub fn from_plan(output: &ExportPlan, page_id: Id) -> Option<Self> {
         if output.mode() != ExportMode::A4 {
@@ -35,6 +36,7 @@ impl PageGuides {
             output.end_guides().get(page.sheet_range.clone())?.into(),
             output.sheets().skip(page.sheet_range.start).take(page.sheet_range.len()).cloned().collect(),
             Arc::new(output.cut_map(page.sheet_range.clone())),
+            output.omitted(page.sheet_range.start),
         ))
     }
 
@@ -98,6 +100,7 @@ impl GuideTicket {
 
 struct Input {
     id: Id,
+    heading: Option<PageHeading>,
     style: Arc<PageStyle>,
     items: Vec<Arc<Item>>,
     pictures: std::collections::HashMap<Id, Arc<crate::image_asset::Picture>>,
@@ -127,6 +130,7 @@ impl Input {
         }
         Some(Self {
             id: page.id,
+            heading: None,
             style,
             items,
             pictures: page.pictures.clone(),
@@ -148,6 +152,7 @@ impl Input {
         items.extend(self.items.iter().map(|item| item.as_ref().clone()));
         let doc = DocumentBuilder::default()
             .push_page(self.id, &self.style, &items, Some(&self.pictures))
+            .and_then(|b| b.with_heading(self.heading, true))
             .and_then(DocumentBuilder::finish)
             .map_err(describe)?;
         let (output, truncated) = crate::export_layout::plan_checked(&doc, ExportMode::A4, true).map_err(describe)?;
@@ -179,12 +184,13 @@ type Mailbox = Arc<(Mutex<Slot>, Condvar)>;
 pub(crate) struct GuidePlanner {
     // Same page incarnation/content and encoded style share work across scroll/resize. The Arc
     // marker survives while in this cache, so reload or an undo cannot reuse a stale identity.
-    last: Option<(Arc<()>, Arc<PageStyle>, GuideTicket)>,
+    last: Option<(Arc<()>, Arc<PageStyle>, Option<PageHeading>, GuideTicket)>,
     mailbox: Option<Mailbox>,
     spawn_refused: bool,
 }
 
 pub(crate) struct GuideRequest {
+    heading: Option<PageHeading>,
     stamp: Arc<()>,
     style: Arc<PageStyle>,
     ticket: GuideTicket,
@@ -193,13 +199,19 @@ pub(crate) struct GuideRequest {
 impl GuidePlanner {
     /// Ticket creation does not scan or copy any items. The bridge sends the ordinary frame
     /// first, then captures through `start` on the same owner turn. Neither waits for a plan.
-    pub(crate) fn prepare(
+    #[cfg(test)]
+    fn prepare(&mut self, page: &Page, style: &PageStyle) -> (GuideTicket, Option<GuideRequest>) {
+        self.prepare_heading(page, style, None)
+    }
+
+    pub(crate) fn prepare_heading(
         &mut self,
         page: &Page,
         style: &PageStyle,
+        heading: Option<&PageHeading>,
     ) -> (GuideTicket, Option<GuideRequest>) {
-        if let Some((stamp, old_style, ticket)) = &self.last {
-            if Arc::ptr_eq(stamp, &page.guide_stamp) && old_style.as_ref() == style {
+        if let Some((stamp, old_style, old_heading, ticket)) = &self.last {
+            if Arc::ptr_eq(stamp, &page.guide_stamp) && old_style.as_ref() == style && old_heading.as_ref() == heading {
                 return (ticket.clone(), None);
             }
         }
@@ -215,10 +227,11 @@ impl GuidePlanner {
         }
         let stamp = page.guide_stamp.clone();
         let style = Arc::new(style.clone());
-        self.last = Some((stamp.clone(), style.clone(), ticket.clone()));
+        self.last = Some((stamp.clone(), style.clone(), heading.cloned(), ticket.clone()));
         (
             ticket.clone(),
             Some(GuideRequest {
+                heading: heading.cloned(),
                 stamp,
                 style,
                 ticket,
@@ -228,6 +241,7 @@ impl GuidePlanner {
 
     pub(crate) fn start(&mut self, page: &Page, request: GuideRequest) {
         let GuideRequest {
+            heading,
             stamp,
             style,
             ticket,
@@ -235,7 +249,8 @@ impl GuidePlanner {
         if !Arc::ptr_eq(&stamp, &page.guide_stamp) {
             return;
         }
-        if let Some(input) = Input::capture(page, style) {
+        if let Some(mut input) = Input::capture(page, style) {
+            input.heading = heading;
             self.submit(Job(input, ticket));
         } else {
             let _ = ticket
@@ -323,6 +338,45 @@ mod tests {
     use crate::model::{encode_body, Body};
     use std::hint::black_box;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn heading395_stale_jobs_do_not_cross_rename_override_reset_pin_or_toggle() {
+        let page = Page::new(1);
+        let mut planner = GuidePlanner::default();
+        let mailbox: Mailbox = Arc::default();
+        planner.mailbox = Some(mailbox.clone());
+        let style = PageStyle::default();
+        let mut h = PageHeading { name: "One".into(), clipped: false, created_ms: 0, created: None,
+            date: None, top_pt: Some(-75.), export: false };
+        let mut pending = Vec::new();
+        for step in 0..6 {
+            match step {
+                1 => h.name = "Two".into(),
+                2 => h.date = PageStyle::decode("date=2026-02-01T10:15").page_date(),
+                3 => h.date = None,
+                4 => h.top_pt = None,
+                5 => h.export = true,
+                _ => {}
+            }
+            let (ticket, request) = planner.prepare_heading(&page, &style, Some(&h));
+            planner.start(&page, request.unwrap());
+            let (same, request) = planner.prepare_heading(&page, &style, Some(&h));
+            assert!(request.is_none() && Arc::ptr_eq(&ticket.0, &same.0));
+            pending.push((ticket, mailbox.0.lock().unwrap().waiting.take().unwrap()));
+        }
+        let (latest, current) = pending.pop().unwrap();
+        for (old, job) in pending {
+            job.complete();
+            assert_eq!(old.ready().unwrap().sheets()[0].start_y_pt, 0.);
+            assert!(latest.ready().is_none());
+        }
+        current.complete();
+        assert_eq!(latest.ready().unwrap().sheets()[0].start_y_pt, -75.);
+        let map = latest.overview().unwrap().unwrap();
+        assert_eq!(map.top(0), Some(-75.));
+        assert_eq!(map.read(0).unwrap().pictures().count(), 1);
+        assert_eq!(latest.pdf_document().unwrap().item_bounds().unwrap().count(), 0);
+    }
 
     fn ink(id: Id, ys: &[f32]) -> Item {
         let stroke = Stroke {

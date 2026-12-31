@@ -20,7 +20,7 @@ mod live;
 pub(crate) mod page_png;
 mod room;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-mod cuts;
+pub(crate) mod cuts;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod ruler;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
@@ -84,6 +84,55 @@ const ROW_WORDS: usize = (MAX_DIMENSION as usize).div_ceil(64);
 // Dense runs of nearer-than-usual ends use this prefix; the next normal paint can show all ends.
 const LATE_GUIDE_ROW_LIMIT: usize = 16;
 
+// A screen decoration, never a document item. The prepared patch is immutable:
+// cache identity includes the picture, not just its destination. Coordinates in
+// the renderer are canvas px; the separate chrome band uses client px instead.
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+#[derive(Clone, Debug)]
+pub(crate) struct HeadingPatch {
+    pub rect: crate::demo_ui::Box2,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Arc<Vec<u8>>,
+}
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+impl PartialEq for HeadingPatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.rect == other.rect && Arc::ptr_eq(&self.pixels, &other.pixels)
+    }
+}
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+impl Eq for HeadingPatch {}
+
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+impl HeadingPatch {
+    fn paint(&self, target: &mut Band<'_>) {
+        let r = self.rect;
+        let start = r.x.max(0) as usize;
+        let end = (r.x + r.w).max(0).min(target.layout.w as i32) as usize;
+        if start >= end { return; }
+        let top = target.rows.start.max(r.y.max(0) as usize);
+        let bottom = target.rows.end.min((r.y + r.h).max(0) as usize);
+        for y in top..bottom {
+            // Late dashes cannot overwrite lettering, even on an empty page.
+            target.ink_rows.insert(y);
+            let sy = ((2 * (y as i32 - r.y) + 1) as usize * self.height) / (2 * r.h as usize);
+            let at = (y - target.rows.start) * target.layout.stride;
+            let dst = &mut target.bytes[at + start * 4..at + end * 4];
+            let row = &self.pixels[sy * self.width * 4..];
+            if r.w as usize == self.width {
+                let left = (start as i32 - r.x) as usize * 4;
+                dst.copy_from_slice(&row[left..left + (end - start) * 4]);
+            } else {
+                for (x, pixel) in (start..end).zip(dst.chunks_exact_mut(4)) {
+                    let col = ((2 * (x as i32 - r.x) + 1) as usize * self.width) / (2 * r.w as usize);
+                    pixel.copy_from_slice(&row[4 * col..4 * col + 4]);
+                }
+            }
+        }
+    }
+}
+
 // Dashed page ends plus an optional transient room band in raster rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GuideRows {
@@ -91,6 +140,8 @@ pub(crate) struct GuideRows {
     room: Option<room::Ground>,
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     cuts: Option<Arc<cuts::Layer>>,
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    heading: Option<HeadingPatch>,
 }
 
 impl Default for GuideRows {
@@ -98,6 +149,8 @@ impl Default for GuideRows {
         bits: [0; ROW_WORDS], room: None,
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
         cuts: None,
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        heading: None,
     } }
 }
 
@@ -182,7 +235,7 @@ impl Bitmap {
     ) -> Option<Range<usize>> {
         let (base, look, ends) = self.scroll.as_ref()?;
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-        if !cuts::same_source(ends, rows) { return None; }
+        if ends.heading.is_some() || rows.heading.is_some() || !cuts::same_source(ends, rows) { return None; }
         if self.layout != layout || *base != old || *look != paper || old.scale() != view.scale()
             || old.scroll_x_pt() != view.scroll_x_pt() { return None; }
         let (a, b) = (RowOrigin::new(old), RowOrigin::new(view));
@@ -365,6 +418,8 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
 impl PageBand<'_, true> {
     fn background(&mut self, view: Viewport, rows: &GuideRows, images: &[PlacedImage]) {
         self.guides(view, rows);
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        if let Some(heading) = &rows.heading { heading.paint(self); }
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
         if let Some(cuts) = &rows.cuts { cuts.paint(self); }
         if let Some(room) = &rows.room { room.paint(self); }
@@ -868,6 +923,8 @@ pub struct Renderer {
     pub(crate) px_per_dip: f64,
     pub(crate) ruler: Option<Ruler>,
     pub(crate) images: Vec<PlacedImage>,
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    heading: Option<(Viewport, HeadingPatch)>,
     background: Option<PictureLayer>,
     front: Option<Bitmap>,
     scratch: Option<Bitmap>,
@@ -880,6 +937,18 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn set_heading(&mut self, next: Option<(Viewport, HeadingPatch)>) {
+        if self.heading != next {
+            self.live = None;
+            self.background = None;
+            self.heading = next;
+        }
+    }
+
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn clear_heading(&mut self) { self.set_heading(None); }
+
     pub fn front(&self) -> Option<&Bitmap> { self.front.as_ref() }
 
     /// Last layer on a fresh raster, including one prepared by touch navigation. Work is
@@ -1039,6 +1108,14 @@ impl Renderer {
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
         rows: &GuideRows, previous: Option<Viewport>, mark_ink: bool, live_marker: bool,
     ) -> Result<usize, Error> {
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        let mut decorated;
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        let rows = if let Some((_, patch)) = self.heading.as_ref().filter(|(v, _)| *v == view) {
+            decorated = rows.clone();
+            decorated.heading = Some(patch.clone());
+            &decorated
+        } else { rows };
         // Even a failed prepare can reuse the coverage buffer.
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
         { self.live = None; }
@@ -1097,6 +1174,14 @@ impl Renderer {
                 low_rows.room = rows.room.as_ref().map(|room| room.scaled(ratio, legacy.h));
                 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
                 if let Some(cuts) = &rows.cuts { low_rows = cuts.scaled(legacy_view, legacy, ratio, low_rows); }
+                #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+                if let Some(mut patch) = rows.heading.clone() {
+                    let r = &mut patch.rect;
+                    for d in [&mut r.x, &mut r.y, &mut r.w, &mut r.h] {
+                        *d = (f64::from(*d) / ratio).round() as i32;
+                    }
+                    low_rows.heading = Some(patch);
+                }
                 let ruler = self.ruler.map(|mut r| {
                     r.fit(f64::from(width) / ratio, f64::from(height) / ratio, r.px / ratio);
                     r

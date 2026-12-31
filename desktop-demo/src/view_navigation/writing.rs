@@ -135,6 +135,15 @@ impl Limits {
 
     pub(crate) fn page_jump(self, view: Viewport, jump: Jump, point: Option<(f32, f32)>, start: WritingStart) -> Viewport {
         if jump != Jump::Top { return self.jump(view, jump, point); }
+        if let Some(y) = self.heading {
+            let top = self.bound(view.scale(), origin(start, self.width / view.scale()), y);
+            if view == top && !start.infinite() && self.min != (0.,0.) {
+                if let Some((x,y)) = point {
+                    return self.bound(view.scale(),f64::from(x)-self.width*0.5/view.scale(),f64::from(y)-self.height*0.5/view.scale());
+                }
+            }
+            return top;
+        }
         if start.infinite() {
             return self.bound(view.scale(), origin(start, self.width / view.scale()), 0.);
         }
@@ -184,6 +193,25 @@ mod tests {
             Limits::new(c.w, c.h, m.page_scale()).with_shelf(c.x)
         };
         (layout(false), layout(true))
+    }
+
+    #[test]
+    fn text395_top_and_wheel_use_pin_without_changing_content_limits() {
+        for start in [WritingStart::LEFT, PageStyle::decode("dir=rtl;edge=180").look().start,
+            PageStyle::decode("canvas=infinite").look().start] {
+            let normal = view(1440,192,true).for_start(start);
+            let limits = normal.with_heading(Some(-85.));
+            let v = Viewport::new(normal.normal,400.).unwrap();
+            let top = limits.page_jump(v, Jump::Top, None, start);
+            assert_eq!(top.scroll_y_pt(),-85.);
+            assert_eq!(normal.bound(v.scale(),0.,20.),limits.bound(v.scale(),0.,20.));
+            if !start.infinite() {
+                assert_eq!(limits.wheel(top,120,None),top);
+                assert!(limits.wheel(top,-120,None).scroll_y_pt() > -85.);
+            } else {
+                assert!(limits.wheel(top,120,None).scroll_y_pt() < -85.);
+            }
+        }
     }
 
     #[test]

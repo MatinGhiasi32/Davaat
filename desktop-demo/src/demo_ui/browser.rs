@@ -99,6 +99,8 @@ pub(crate) struct Browser {
     pub(super) laser_pane: Option<laser_picker::Pane>,
     pub(super) scope: Option<LibraryScope>,
     pub(super) export_open: bool,
+    pub(super) export_heading: bool,
+    pub(super) title_left_out: bool,
     pub(crate) picture_available: bool,
     pub(super) shapes_open: bool,
     pub(super) shape_anchor: Option<Shape>,
@@ -362,6 +364,17 @@ impl Browser {
     fn moving_here(&self) -> bool {
         !self.trash && self.moving.as_ref().is_some_and(|r| r.kind == self.kind())
     }
+    pub(crate) fn heading_export(&mut self, enabled: bool, left_out: bool) {
+        self.export_heading = enabled;
+        self.title_left_out = enabled && left_out;
+    }
+
+    pub(crate) fn replace_clipped_title(&mut self, id: Id) {
+        if self.scope.is_some_and(|s| s.page == Some(id)) && self.form.is_none() && !self.action_pending {
+            self.form(FormKind::ReplaceClipped(id), "");
+        }
+    }
+
     pub(super) fn rename(&mut self, row: &LibraryRow) {
         if row.name_truncated {
             self.form(FormKind::ReplaceClipped(row.id), "");
@@ -668,6 +681,7 @@ impl Browser {
         scene.targets.section = self.position.as_ref().map(|p| p.section.0);
         scene.targets.parent = controls_create.map(|(_, parent)| parent).or_else(|| self.parent());
         scene.targets.trash = self.trash;
+        scene.targets.heading_export = self.export_heading;
         scene.targets.pen = match form.map(|f| &f.kind) {
             Some(FormKind::Pen(draft)) => Some(draft.selected()),
             _ => palette.map(|p| p.selected()),
@@ -678,7 +692,9 @@ impl Browser {
         let busy = self.receipt.as_ref().is_some_and(|r| r.phase == crate::pdf_export::Phase::Working);
         for cell in &mut scene.cells {
             let Some(action) = &cell.action else { continue };
-            if busy && action.pdf_intent() && !matches!(action, Act::OpenExport)
+            if matches!(action, Act::TextBox) && (controls_only || self.position.is_none() || self.scope.is_some_and(|s| s.page.is_none()))
+                || busy && matches!(action, Act::Heading(heading::Command::Export(_)))
+                || busy && action.pdf_intent() && !matches!(action, Act::OpenExport)
                 || (lost != 0 || selection.is_some()) && matches!(action, Act::ExportPdf(_) | Act::ExportTool(_))
                 || matches!(action, Act::Picture(_)) && (controls_only || lost != 0 || self.action_pending)
                 || matches!(action, Act::SelectAllInk) && (!self.picture_available || controls_only || lost != 0)

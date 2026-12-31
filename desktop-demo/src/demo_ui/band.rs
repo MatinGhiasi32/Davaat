@@ -92,7 +92,7 @@ impl Panel<'_> {
     pub(super) fn context(&self, out: &mut Chrome, warning: bool, pager: i32, widths: &pages::Widths) {
         let g = out.geometry;
         let m = g.metrics;
-        let row = if g.strip { g.band } else { Box2 { y: g.band.h, h: g.canvas.y - g.band.h, ..g.band } };
+        let row = if g.strip { g.band } else { Box2 { y: g.band.h, h: g.panel.y - g.band.h, ..g.band } };
         if self.lost != 0 {
             let label = if g.band.w < m.px(520) {
                 if self.lost == 1 {
@@ -214,16 +214,17 @@ impl Panel<'_> {
             return !full;
         }
         let mut end = command;
+        // Share the same combined budget: one word needs less room than two.
         if paste {
-            out.add(right(end, command), "Paste", Role::Button, Some(Act::PasteInk)).art = Some(Art::Command(Icon::Paste));
-            end += command;
+            out.add(right(end, tool), "Paste", Role::Button, Some(Act::PasteInk)).art = Some(Art::Command(Icon::Paste));
+            end += tool;
         }
         if cuts {
             let enabled = self.position.is_some();
-            let cell = out.add(right(end, tool), "Page cuts", if enabled { Role::Button } else { Role::Disabled },
+            let cell = out.add(right(end, command), "Page cuts", if enabled { Role::Button } else { Role::Disabled },
                 enabled.then_some(Act::PageCuts));
             cell.art = Some(Art::Command(Icon::PageCuts));
-            end += tool;
+            end += command;
             end += gap;
         }
         if ruler {

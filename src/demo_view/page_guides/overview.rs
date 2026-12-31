@@ -88,7 +88,8 @@ impl Sheet {
         (layout, ink)
     }
     pub fn pictures(&self) -> impl Iterator<Item = (Rect, Option<&Picture>)> {
-        self.plan.sheet_images(self.index).map(|p| (p.rect, p.picture.as_deref()))
+        self.plan.sheet_heading(self.index).map(|h| (h.rect, h.preview.as_deref())).into_iter()
+            .chain(self.plan.sheet_images(self.index).map(|p| (p.rect, p.picture.as_deref())))
     }
 }
 

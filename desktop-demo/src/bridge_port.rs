@@ -754,6 +754,7 @@ impl Port for BridgePort {
                     Edit::Paste(picture) => self.bridge.try_paste(picture.clone(), self.now()),
                     Edit::History(action) => {
                         let dir = match action {
+                            History::SetPageDate { before, after } => Direction::SetPageDate { before: *before, after: *after },
                             History::Undo => Direction::Undo,
                             History::Redo => Direction::Redo,
                             History::CyclePaper => Direction::CyclePaper,
@@ -1127,6 +1128,12 @@ impl DesktopPort for BridgePort {
     }
 }
 
+// An enabled, named heading is printable even on a page without items.
+// This hint must not change writing bounds or the owner content predicate.
+pub(crate) fn picture_content(frame: &nightink::demo_bridge::Frame) -> bool {
+    frame.has_content() || frame.heading().is_some_and(|h| h.export && !h.name.trim().is_empty())
+}
+
 fn admit_history_frame(frame: &nightink::demo_bridge::Frame) -> bool {
     let spec = frame.tag.spec;
     with_strokes(frame, |strokes| crate::demo_bitmap::check_committed_frame(spec.width, spec.height, spec.viewport, strokes))
@@ -1396,6 +1403,256 @@ mod admission_tests {
         assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Queued);
         assert_eq!(port.try_submit(ticket, &Edit::History(direction)), Submit::Rejected);
         ack(port)
+    }
+
+    fn present_heading(life: &mut crate::demo_lifecycle::Life<BridgePort>) -> Visible {
+        use crate::demo_lifecycle::{After, Before, PaintProbe, ReceiptAction};
+        let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1136, 800).unwrap();
+        let view = Visible { scope: life.scope().unwrap(), generation: life.desired().unwrap(), viewport: life.viewport(),
+            width: g.canvas.w as u32, height: g.canvas.h as u32 };
+        wait(|| {
+            life.drive();
+            match life.transport().try_snapshot(view, |_,_| ()) {
+                Snapshot::Ready(()) => Some(()), Snapshot::Pending => None, Snapshot::Rejected => panic!("page")
+            }
+        });
+        let tag = PaintTag { generation: view.generation, raster: view.generation + 5 };
+        let probe = PaintProbe { receipt: Some(tag), front: Some(tag), damaged: false };
+        life.pump_before(Before::default());
+        life.presentation_before(probe);
+        assert_eq!(life.presentation_after(probe), ReceiptAction::Retire(tag));
+        life.pump_after(After::default());
+        view
+    }
+
+    #[test]
+    fn heading395_date_done_after_pump_precedes_due_repaint_and_one_undo() {
+        use crate::demo_lifecycle::{After, Before, Close, Hold, Life};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::new(1., 0.).unwrap(), p);
+        let mut browser = crate::demo_ui::browser::Browser::default();
+        let after = Some(nightink::model::PageMinute { year:2026,month:12,day:31,hour:15,minute:48 });
+        present_heading(&mut life);
+        life.pump_before(Before::default());
+        life.pump_after(After::default()); // Done is resolved by drive_editors only now.
+        assert!(browser.submit_date(&mut life, None, after));
+        assert!(!browser.pen_redraw && pen_frame_due(&mut life, None, true));
+        life.transport().revoke_presentation(); // due in this same turn, no intermediate drive
+        assert_eq!(life.pending().unwrap().hold, Hold::InFlight);
+        for expected in [after, None] {
+            if expected.is_none() {
+                life.pump_before(Before::default());
+                assert!(life.history(History::Undo));
+                life.pump_after(After::default());
+            }
+            wait(|| {
+                life.pump_before(Before::default());
+                life.pump_after(After { maintenance:true, ..Default::default() });
+                (life.pending().is_none() && !life.transport().owner_needs_settlement()).then_some(())
+            });
+            let view = present_heading(&mut life);
+            assert_eq!(life.transport().visible_frame(view).unwrap().heading().unwrap().date, expected);
+        }
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        assert_eq!(life.close(), Close::Clean);
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
+    fn heading395_picture_hint_requires_real_content_or_enabled_name() {
+        use crate::demo_lifecycle::{After, Before, Life};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::new(1.,0.).unwrap(), p);
+        let mut view = present_heading(&mut life);
+        let id = life.transport().visible_frame(view).unwrap().tag.scope.page;
+        for (action, expected) in [
+            (LibraryAction::Rename { id, name:"Only a title".into() }, false),
+            (LibraryAction::SetTitleDateExport(true), true),
+            (LibraryAction::Rename { id, name:String::new() }, false),
+        ] {
+            let revision = life.transport().library_version().unwrap().revision;
+            life.transport().try_library_action(revision, view.generation, action).unwrap();
+            life.retire_frame();
+            let reply = wait(|| { life.drive(); life.transport().take_library_reply() });
+            assert!(matches!(reply.result, LibraryResult::Action(Ok(_))));
+            view = present_heading(&mut life);
+            let current = life.transport().visible_frame(view).unwrap();
+            assert!(!current.has_content());
+            assert_eq!(picture_content(current), expected);
+        }
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
+    fn heading395_terminal_rename_and_date_preserve_custody_until_explicit_handoff() {
+        use crate::demo_lifecycle::{After, Before, Close, ExitReason, Life};
+        use crate::demo_ui::{browser::Browser, heading::{Command, Save, State}, Geometry, Metrics};
+        for title in [true, false] {
+            let tmp = Temp::new();
+            let (p, owner) = open(&tmp.path());
+            let mut life = Life::new(p.scope().unwrap(), Viewport::with_offset(1.,0.,-75.).unwrap(),p);
+            let view = present_heading(&mut life);
+            let g = Geometry::new(Metrics::new(96), 1136, 800).unwrap();
+            let frame = life.transport().visible_frame(view).unwrap();
+            let id = frame.tag.scope.page;
+            let mut heading = State::default();
+            heading.prepare(view, g, frame, false, &mut Renderer::default());
+            if title {
+                heading.activate_prepared(Command::Title, 60., 134., 1000);
+                heading.unit(65);
+                let Some(Save::Title(name)) = heading.finish(false).unwrap() else { panic!("rename") };
+                let rev = life.transport().library_version().unwrap().revision;
+                life.transport().try_library_action(rev, view.generation, LibraryAction::Rename { id, name }).unwrap();
+                life.retire_frame();
+                // The synthetic owner succeeded, but the adapter receives no proof.
+                let mut reply = wait(|| match life.transport().bridge.poll() {
+                    Update::Library(r) => Some(r), Update::Idle => None, _ => panic!("library reply")
+                });
+                reply.result = LibraryResult::Uncertain;
+                life.transport().settle_reply(Update::Library(reply));
+                assert!(matches!(life.transport().take_library_reply().unwrap().result, LibraryResult::Uncertain));
+            } else {
+                heading.activate_prepared(Command::Date, 60., 134., 1000);
+                heading.activate_prepared(Command::Step(0, 1), 0., 0., 1010);
+                let Some(Save::Date { before, after }) = heading.finish(false).unwrap() else { panic!("date") };
+                assert!(Browser::default().submit_date(&mut life, before, after));
+                wait(|| {
+                    life.pump_before(Before::default());
+                    life.pump_after(After::default());
+                    life.accepted().next()
+                });
+                let mut status = wait(|| match life.transport().bridge.poll() {
+                    Update::Status(s) => Some(s), Update::Idle => None, _ => panic!("status reply")
+                });
+                status.history = None; // Lose the proof for this adopted date ticket.
+                assert!(matches!(life.transport().settle_reply(Update::Status(status)), Some(Ack::DrainFailed(_))));
+            }
+            assert!(life.loss_save_failed() && !life.idle_for_library());
+            let mut exit = false;
+            assert!(!heading.confirm_unavailable(true, &mut exit, || panic!("no user request")));
+            exit = true;
+            assert!(!heading.confirm_unavailable(life.loss_save_failed(), &mut exit, || false));
+            assert!(!exit && heading.active() && heading.finish(false).is_err());
+            assert_eq!(life.close(), Close::Open);
+            exit = true;
+            assert!(heading.confirm_unavailable(life.loss_save_failed(), &mut exit, || true));
+            assert!(!exit && !heading.active() && life.loss_save_failed());
+            assert_eq!(life.close(), Close::Open);
+            assert!(life.request_handoff());
+            assert_eq!(life.close(), Close::OwnerHandoff);
+            let (port, _, accepted, _) = life.into_owner(ExitReason::RequestedHandoff).hand_to_owner();
+            assert!(port.failed());
+            assert_eq!(accepted.iter().flatten().count(), usize::from(!title));
+            close(port, owner); // fixture teardown only, after the handoff assertions
+        }
+    }
+
+    #[test]
+    fn text395_actual_retained_basis_and_edit() {
+        use crate::demo_lifecycle::{Life, Before, After, PaintProbe, ReceiptAction};
+        use crate::demo_ui::{Geometry, Metrics, paint::{PanelPaint, Damage}, text::{text_basis, State}};
+        use crate::guide_paint::{GuideKey, PaintRect};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let scope = p.scope().unwrap();
+        let g = Geometry::new(Metrics::new(192), 2880, 1800).unwrap();
+        let mut life = Life::new(scope, Viewport::new(g.metrics.page_scale(), 0.).unwrap(), p);
+        let mut text = State::default();
+        let panel = PanelPaint::default();
+        let show = |life: &mut Life<BridgePort>| {
+            let view = Visible { scope, generation: life.desired().unwrap(), viewport: life.viewport(),
+                width:g.canvas.w as u32, height:g.canvas.h as u32 };
+            wait(|| {
+                life.drive();
+                match life.transport().try_snapshot(view, |actual,_| assert_eq!(view,actual)) {
+                    Snapshot::Pending => None, Snapshot::Ready(()) => Some(()), Snapshot::Rejected => panic!("page")
+                }
+            });
+            let tag = PaintTag { generation:view.generation, raster:view.generation+100 };
+            let all = PaintRect { left:0, top:0, right:2880, bottom:1800 };
+            assert_eq!(panel.painted(Damage::new(all, g, true), Some(tag)), Some(tag));
+            let mut probe = PaintProbe { receipt:Some(tag), front:Some(tag), damaged:false };
+            life.pump_before(Before::default());
+            life.presentation_before(probe);
+            assert_eq!(life.presentation_after(probe), ReceiptAction::Retire(tag));
+            life.pump_after(After::default());
+            probe.receipt = None;
+            assert!(!probe.matches(tag, life.shown()));
+            (GuideKey { view, tag }, probe)
+        };
+        let (key, probe) = show(&mut life);
+        for mismatch in 0..6 {
+            let mut k = key;
+            match mismatch {
+                0 => k.tag.raster += 1, 1 => k.view.width += 1, 2 => k.view.scope.activation += 1,
+                3 => k.view.viewport = Viewport::new(1., 10.).unwrap(), 4 => k.view.generation += 1, _ => {}
+            }
+            assert!(text_basis(&mut life, &panel, probe, k, mismatch != 5).is_none());
+        }
+        let frame = text_basis(&mut life, &panel, probe, key, true).unwrap();
+        text.open_empty(key.view, frame, g, None).unwrap();
+        assert!(text.prompt() && !text.unsaved());
+        text.tap(scope, frame, (60.,85.), 40, 0.75).unwrap();
+        assert!(!text.unsaved());
+        for u in "Note یادداشت 📘".encode_utf16() { text.unit(u); }
+        assert!(!text.prompt() && text.unsaved());
+        text.finish();
+        wait(|| {
+            life.drive();
+            life.finish_lasso(0.75);
+            text.drive(&mut life, Some(g));
+            (!text.enabled()).then_some(())
+        });
+        let (fresh, probe) = show(&mut life);
+        let frame = text_basis(&mut life, &panel, probe, fresh, true).unwrap();
+        let item = &frame.text_boxes[0];
+        assert_eq!(nightink::page_edit::text::Document::read(item).unwrap().plain(), "Note یادداشت 📘");
+        text.tap(scope, frame, item.bounds.center(), 700, 0.75).unwrap();
+        assert!(text.editing() && !text.unsaved());
+        text.finish();
+        text.drive(&mut life, Some(g));
+        assert!(life.history(History::Undo));
+        wait(|| { life.drive(); (life.pending().is_none() && !life.transport().owner_needs_settlement()).then_some(()) });
+        let (fresh, probe) = show(&mut life);
+        assert!(text_basis(&mut life, &panel, probe, fresh, true).unwrap().text_boxes.is_empty());
+        let after = Some(nightink::model::PageMinute { year:2026,month:12,day:31,hour:15,minute:48 });
+        let history = |life: &mut Life<BridgePort>, action| {
+            assert!(life.history(action));
+            wait(|| { life.drive(); (life.pending().is_none() && !life.transport().owner_needs_settlement()).then_some(()) });
+            show(life)
+        };
+        let (key, probe) = history(&mut life,History::SetPageDate { before:None,after });
+        let current = text_basis(&mut life,&panel,probe,key,true).unwrap();
+        assert_eq!(current.heading().unwrap().date,after);
+        let id = current.tag.scope.page;
+        let (key, probe) = history(&mut life,History::SetPageDate { before:after,after });
+        assert_eq!(text_basis(&mut life,&panel,probe,key,true).unwrap().heading().unwrap().date,after);
+        let rev = life.transport().library_version().unwrap().revision;
+        let rename = || LibraryAction::Rename { id, name:"صفحه".into() };
+        assert!(life.transport().try_library_action(rev,key.view.generation+1,rename()).is_err());
+        life.transport().try_library_action(rev,key.view.generation,rename()).unwrap();
+        life.retire_frame();
+        let reply = wait(|| { life.drive(); life.transport().take_library_reply() });
+        assert!(matches!(reply.result,LibraryResult::Action(Ok(_))));
+        let (key, probe) = show(&mut life);
+        let current = text_basis(&mut life,&panel,probe,key,true).unwrap();
+        assert_eq!(current.heading().unwrap().name,"صفحه");
+        assert_eq!(current.heading().unwrap().date,after);
+        let (key, probe) = history(&mut life,History::Undo);
+        let current = text_basis(&mut life,&panel,probe,key,true).unwrap();
+        assert_eq!(current.heading().unwrap().name,"صفحه");
+        assert_eq!(current.heading().unwrap().date,None);
+        let (key, probe) = history(&mut life,History::Redo);
+        assert_eq!(text_basis(&mut life,&panel,probe,key,true).unwrap().heading().unwrap().date,after);
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        wait(|| { life.drive(); (life.close() == crate::demo_lifecycle::Close::Clean).then_some(()) });
+        close(life.take_clean().ok().unwrap(), owner);
     }
 
     #[test]

@@ -77,6 +77,7 @@ pub struct Token { pub scope: Scope, pub serial: u64 }
 pub struct Ticket { pub token: Token, pub attempt: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum History {
+    SetPageDate { before: Option<nightink::model::PageMinute>, after: Option<nightink::model::PageMinute> },
     Undo, Redo, CyclePaper, CycleSpacing, SwitchStart(u32), SetPaper(nightink::page::PaperChoice),
     Background([u8; 3]),
     Distance(u16),
@@ -779,7 +780,7 @@ impl<P: Port> Life<P> {
             // not just those in the visible frame. A stationary wide mark is OK.
             if document.item_bounds()?.any(|(b, ink)| ink.is_some_and(|s|
                 s.width_pt > nightink::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT && pull.moves(b))) { return None; }
-            let band = pull.preview(bounds()?, frame.paper.start.item_bounds(frame.scroll_min).y0)?;
+            let band = pull.preview(bounds()?, frame.paper.start.item_bounds(frame.edit_min()).y0)?;
             let mut live = true;
             if band.distance() < 0. {
                 let (w, h) = (f64::from(view.width), f64::from(view.height));
@@ -801,7 +802,13 @@ impl<P: Port> Life<P> {
     fn item_start(&self) -> nightink::model::WritingStart {
         self.port.scroll_frame().map_or_else(Default::default, |f| f.paper.start)
     }
-    fn item_limits(&self) -> Rect { self.item_start().item_bounds(self.scroll_min()) }
+    pub(crate) fn edit_min(&self) -> (f64, f64) {
+        self.port.scroll_frame().map_or_else(|| self.scroll_min(), |f| f.edit_min())
+    }
+    pub(crate) fn heading_top(&self) -> Option<f64> {
+        self.port.scroll_frame()?.heading()?.top_pt.map(f64::from)
+    }
+    fn item_limits(&self) -> Rect { self.item_start().item_bounds(self.edit_min()) }
     fn item_min(&self) -> (f64, f64) {
         let limits = self.item_limits();
         (limits.x0.into(), limits.y0.into())
@@ -914,6 +921,22 @@ impl<P: Port> Life<P> {
         self.view = DemoView::new(viewport);
         self.invalidate();
         true
+    }
+
+    // Before deciding tap vs drag, prove the original Down but do not reserve
+    // ink or erase anything. Recheck the same fence before starting a drag.
+    pub(crate) fn editor_down(&self, p: Packet) -> bool {
+        self.dispatching && !self.packet_used && self.idle_for_library() && self.provisional.is_none()
+            && p.kind == Kind::Down && p.verified_start && p.point.is_some()
+            && (p.device != Device::Mouse || p.captured_mouse)
+            && self.fence.is_none_or(|t| strictly_after(p.queued_ms, t))
+            && self.epochs.prepare_start(p).is_some()
+    }
+    pub(crate) fn start_editor_drag(&mut self, down: Packet) -> bool {
+        if !self.editor_down(down) { return false; }
+        self.observe_queue(down.queued_ms);
+        self.start(down, Surface::Canvas);
+        self.bound() == Some(down.device)
     }
 
     pub(crate) fn begin_cut(&mut self, packet: Packet) -> bool {
@@ -1090,7 +1113,10 @@ impl<P: Port> Life<P> {
         // An idle pump is not a request to snap back after removing the last overhang.
         let infinite = self.item_start().infinite();
         if delta_pt == 0. && (infinite || old.scroll_x_pt() < 0. || old.scroll_y_pt() < 0.) { return false; }
-        let (left, top) = self.item_min();
+        // Fallback content scrolling (e.g. cut autoscroll) must not acquire
+        // artificial overhang. Normal wheel/touch navigation uses Limits::with_heading.
+        let bounds = self.item_start().item_bounds(self.scroll_min());
+        let (left, top) = (f64::from(bounds.x0), f64::from(bounds.y0));
         let x = old.scroll_x_pt().max(left);
         let max_y = f64::from(DEMO_COORD_PT) - f64::from(crate::demo_bitmap::MAX_DIMENSION) / old.scale();
         let y = (old.scroll_y_pt() + delta_pt).clamp(top, max_y);

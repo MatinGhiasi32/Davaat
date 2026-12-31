@@ -22,6 +22,10 @@ impl WritingStart {
     pub fn item_x_limit(self) -> f64 {
         if self.infinite { f64::from(crate::editor::MAX_COORD) } else { PAGE_WIDTH_PT }
     }
+    pub(crate) fn edit_min(self, content: (f64, f64), top: Option<f32>) -> (f64, f64) {
+        if self.infinite { return content; }
+        (content.0, content.1.min(f64::from(top.unwrap_or(0.))))
+    }
     /// The editable surface is not the scrollable overhang. Ordinary pages
     /// keep the signed leading edge of their live marks, even on RTL paper.
     pub fn item_bounds(self, overhang: (f64, f64)) -> super::Rect {

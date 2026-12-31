@@ -38,7 +38,9 @@ pub const COLORS: [[u8; 3]; 8] = [
     [0xE0, 0x5A, 0x5A], [0x2F, 0xA7, 0xB5], [0x8B, 0x7F, 0xE8], [0x9A, 0x8C, 0x7C],
 ];
 
-fn display_name(n: &Node) -> &str {
+pub(crate) const EXPORT_TITLE_DATE: &str = "nightink.export_title_date.v1";
+
+pub(crate) fn display_name(n: &Node) -> &str {
     &n.name[..n.name.floor_char_boundary(MAX_LIBRARY_NAME_BYTES.min(n.name.len()))]
 }
 
@@ -341,6 +343,7 @@ pub enum Placement { End, Before(Id) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LibraryAction {
+    SetTitleDateExport(bool),
     Duplicate { id: Id },
     /// One proved page. Submit the same verified handle once per remaining
     /// page, only after success, or drop it between requests to cancel.
@@ -1159,6 +1162,9 @@ impl Library {
             LibraryAction::SelectSection { id, preferred } => {
                 inputs.push(id);
                 explicit_page = self.section_page(id, preferred)?;
+            }
+            LibraryAction::SetTitleDateExport(enabled) => {
+                self.plan_setting(&mut settings, EXPORT_TITLE_DATE, if enabled { "1" } else { "0" }.into())?;
             }
             LibraryAction::SetPens { pens } => {
                 let encoded = pens.encode();

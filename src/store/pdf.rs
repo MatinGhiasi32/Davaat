@@ -7,7 +7,7 @@ use crate::export_layout::{
 };
 use crate::image_asset::{PAGE_IMAGES, PAGE_PIXELS};
 use crate::library::LibraryKind;
-use crate::model::{Body, Id, Item, Kind, PageStyle};
+use crate::model::{Body, Id, Item, Kind, PageHeading, PageMinute, PageStyle};
 use crate::sqlite::{Db, Result as SqlResult};
 use std::collections::HashMap;
 use std::path::Path;
@@ -85,15 +85,26 @@ impl Snapshot {
         Ok(ids)
     }
 
-    fn read_page(&self, id: Id) -> Result<(PageStyle, Vec<Item>), ExportError> {
+    fn read_page(&self, id: Id, export: bool) -> Result<(PageStyle, Vec<Item>, Option<PageHeading>), ExportError> {
         let invalid = ExportError::InvalidPage { page_id: id };
         let mut style = self.db.prepare(
-            "SELECT style FROM node WHERE id=? AND length(CAST(style AS BLOB))<=?",
+            "SELECT style,substr(CAST(name AS BLOB),1,?),created FROM node WHERE id=? AND length(CAST(style AS BLOB))<=?",
         ).map_err(|_| invalid)?;
-        style.bind(&[id.into(), (MAX_STYLE_PER_PAGE as i64).into()]).map_err(|_| invalid)?;
+        let limit = crate::library::MAX_LIBRARY_NAME_BYTES;
+        style.bind(&[((limit + 4) as i64).into(), id.into(), (MAX_STYLE_PER_PAGE as i64).into()]).map_err(|_| invalid)?;
         // The id is known to exist in this same transaction.
         if !style.next().map_err(|_| invalid)? { return Err(ExportError::Limit(Limit::StyleBytes)); }
-        let style = PageStyle::decode(&style.text(0));
+        let paper = PageStyle::decode(&style.text(0));
+        let heading = if export {
+            // Prefix only, including enough bytes to finish the last scalar.
+            let created_ms = style.int(2);
+            let raw = String::from_utf8_lossy(style.blob(1));
+            let name = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
+            Some(PageHeading { name: name.into(), clipped: name.len() != raw.len(), created_ms,
+                created: PageMinute::local(&self.db, created_ms), date: paper.page_date(),
+                top_pt: None, export })
+        } else { None };
+        drop(style);
 
         // Bound raw data as well as decoded samples, including opaque trailing bytes.
         // A v1 image reference is 25 bytes; ink uses a <=19-byte header and three
@@ -128,7 +139,7 @@ impl Snapshot {
             }
             items.push(item);
         }
-        Ok((style, stacking_order(items)))
+        Ok((paper, stacking_order(items), heading))
     }
 
     pub(crate) fn plan(self, mode: ExportMode) -> Result<(String, CollectionPlan), String> {
@@ -140,14 +151,18 @@ impl Snapshot {
         if ids.len() > MAX_LOGICAL_PAGES {
             return Err(message(self.kind, ExportError::Limit(Limit::LogicalPages)));
         }
+        // The root lookup has already pinned this WAL snapshot. Do not mix
+        // current UI preferences with the pages from this transaction.
+        let export = self.db.int("SELECT typeof(value)='text' AND value='1' FROM setting WHERE key=?",
+            &[crate::library::EXPORT_TITLE_DATE.into()]).map_err(|_| "Could not read the library for PDF")? == Some(1);
         let mut doc = DocumentBuilder::default();
         for (index, &id) in ids.iter().enumerate() {
             let describe = |error| match error {
                 ExportError::Limit(_) | ExportError::Allocation => message(self.kind, error),
                 _ => format!("Page {} could not be read or drawn", index + 1),
             };
-            let (style, items) = self.read_page(id).map_err(describe)?;
-            doc = doc.push_page(id, &style, &items, None).map_err(describe)?;
+            let (style, items, heading) = self.read_page(id, export).map_err(describe)?;
+            doc = doc.push_page(id, &style, &items, None).and_then(|b| b.with_heading(heading, false)).map_err(describe)?;
         }
         let doc = doc.finish().map_err(ExportError::pdf_message)?;
         let layout = plan(&doc, mode).map_err(|error| message(self.kind, error))?;
@@ -180,6 +195,7 @@ pub struct CollectionPlan {
 }
 
 impl CollectionPlan {
+    pub fn title_left_out(&self) -> bool { self.layout.title_left_out() }
     pub fn pages(&self) -> &[crate::export_layout::LogicalPage] { self.layout.pages() }
     pub fn sheets(&self) -> impl ExactSizeIterator<Item = &crate::export_layout::SheetLayout> {
         self.layout.sheets()

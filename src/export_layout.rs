@@ -199,6 +199,7 @@ impl Bounds {
 #[derive(Debug)]
 struct Page {
     id: Id,
+    heading: Option<PrintHeading>,
     look: Look,
     size: Size,
     hints: Vec<f32>,
@@ -208,6 +209,73 @@ struct Page {
     protected: Vec<Bounds>,
     ink: Vec<Ink>,
     images: Vec<PlannedImage>,
+}
+
+/// A decoration, not a document item. It has no item, asset, or stacking
+/// identity and never participates in selection, room, or keep hints.
+#[derive(Debug)]
+pub(crate) struct PrintHeading {
+    pub rect: crate::model::Rect,
+    title: String,
+    label: String,
+    pub preview: Option<Arc<Picture>>,
+}
+
+impl PrintHeading {
+    fn light(look: Look) -> bool {
+        let [r, g, b] = look.paper.map(|v| {
+            let x = f32::from(v) / 255.;
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05 > 0.4
+    }
+
+    fn row(text: &str, title: bool, look: Look) -> Option<crate::page_edit::text::Editor> {
+        let light = Self::light(look);
+        let mut e = crate::page_edit::text::Editor::default();
+        e.doc.right = look.start.right();
+        e.next.size = if title { 20 } else { 10 };
+        e.next.color = match (title, light) {
+            (true, false) => [244, 241, 237], (true, true) => [17, 16, 16],
+            (false, false) => [184, 178, 171], (false, true) => [106, 101, 96],
+        };
+        e.paste_plain(text).then_some(e)
+    }
+
+    fn new(page: &Page, mut h: crate::model::PageHeading) -> Option<Self> {
+        // Print always starts above *all* protected marks (also when the
+        // screen strip is separate or pinned alongside an earlier mark).
+        let first = page.protected.first().map_or(0., |b| b.y0.min(0.));
+        let top = (first - 75.).floor() as f32;
+        if f64::from(top) + 75. > first || top + 75. - top != 75. { return None; }
+        h.top_pt = Some(top);
+        let mut title = h.name.replace(char::is_control, " ");
+        if h.clipped { title.push('…'); }
+        let editor = Self::row(&title, true, page.look)?;
+        let width = crate::page_edit::text::heading_width(&editor, 600)?.clamp(360., 510.);
+        let rect = h.area(page.look.start, width)?;
+        let label = h.effective().map_or_else(|| "Creation time unavailable".into(), |d| d.label());
+        Some(Self { rect, title, label, preview: None })
+    }
+
+    pub(crate) fn picture(&self, look: Look) -> Option<Arc<Picture>> {
+        if let Some(p) = &self.preview { return Some(p.clone()); }
+        let line = |text, title| crate::page_edit::text::heading_line(
+            &Self::row(text, title, look)?, self.rect.w(), if title { 600 } else { 400 }, look.paper, None).map(|p| p.1);
+        let title = line(&self.title, true)?;
+        let date = line(&self.label, false)?;
+        let w = title.width();
+        let mut pixels = vec![look.paper; 18 * w];
+        pixels.extend_from_slice(title.pixels());
+        pixels.extend_from_slice(date.pixels());
+        // The rule is 0.75 pt, centred at y = 42 pt on the 2 px/pt bitmap.
+        let color: [u16; 3] = if Self::light(look) {
+            [138, 133, 128]
+        } else { [106, 101, 96] };
+        let stripe = std::array::from_fn(|i| ((3 * color[i] + u16::from(look.paper[i])) / 4) as u8);
+        pixels[83 * w..85 * w].fill(stripe);
+        crate::page_edit::text::rgb_picture(w, pixels)
+    }
 }
 
 /// The open-page plan shares its pixels. Stored collections keep only the reference
@@ -249,6 +317,7 @@ pub(crate) struct DocumentBuilder {
     page_ids: BTreeSet<Id>,
     item_ids: BTreeSet<Id>,
     text_pixels: usize,
+    deferred_header_pixels: usize,
     style_bytes: usize,
     items: usize,
     samples: usize,
@@ -263,6 +332,24 @@ impl DocumentBuilder {
         self, page_id: Id, style: &PageStyle, items: &[Item], pictures: Option<&HashMap<Id, Arc<Picture>>>,
     ) -> Result<Self, ExportError> {
         self.extend(&[ExportPageInput { page_id, style, items }], pictures)
+    }
+
+    pub(crate) fn with_heading(mut self, heading: Option<crate::model::PageHeading>, preview: bool) -> Result<Self, ExportError> {
+        if let Some(h) = heading.filter(|h| h.export && !h.name.trim().is_empty()) {
+            let page = self.pages.last_mut().ok_or(ExportError::EmptyScope)?;
+            let invalid = ExportError::InvalidPage { page_id: page.id };
+            let mut head = PrintHeading::new(page, h).ok_or(invalid)?;
+            // Keep the existing aggregate decoded text budget. Charge only
+            // the largest deferred collection header: they never coexist.
+            let pixels = (head.rect.w() * 2.).round() as usize * 150;
+            let added = if preview { pixels } else { pixels.saturating_sub(self.deferred_header_pixels) };
+            if added > crate::image_asset::PAGE_PIXELS - self.text_pixels { return Err(invalid); }
+            self.text_pixels += added;
+            if preview { head.preview = Some(head.picture(page.look).ok_or(invalid)?); }
+            else { self.deferred_header_pixels += added; }
+            page.heading = Some(head);
+        }
+        Ok(self)
     }
 
     fn extend(
@@ -450,6 +537,7 @@ impl DocumentBuilder {
             }
             self.pages.push(Page {
                 id: page_id,
+                heading: None,
                 look: *input.style.look(),
                 size: input.style.size(),
                 hints, written_over,
@@ -471,11 +559,18 @@ impl DocumentBuilder {
         let picture_area = match self.pages.as_slice() {
             [page] if page.images.iter().all(|image| image.picture.is_some()) => {
                 let (left, right) = page.look.start.sheet(points(page.size).0);
-                page.protected.iter().copied().reduce(Bounds::union).map(|b| PictureArea {
+                let area = page.protected.iter().copied().reduce(Bounds::union).map(|b| PictureArea {
                     // The brush is at least 0.75 px even at one pixel per point.
                     left: left.min(b.x0 - 0.75), right: right.max(b.x1 + 0.75),
                     top: 0.0_f64.min(b.y0 - 0.75), bottom: 0.0_f64.max(b.y1 + 36.),
-                })
+                });
+                if let Some(head) = &page.heading {
+                    let mut area = area.unwrap_or(PictureArea { left, right, top: 0., bottom: points(page.size).1 });
+                    area.left = area.left.min(head.rect.x0.into());
+                    area.right = area.right.max(head.rect.x1.into());
+                    area.top = area.top.min(head.rect.y0.into());
+                    Some(area)
+                } else { area }
             }
             _ => None,
         };
@@ -526,6 +621,7 @@ impl SheetLayout {
 
 #[derive(Debug)]
 struct Sheet {
+    omitted: bool,
     layout: SheetLayout,
     cut: CutStop,
     // The paper edge may be blank, especially on a short RTL sheet. Keep
@@ -567,6 +663,13 @@ pub struct PictureSheet<'a> {
 }
 
 impl ExportPlan {
+    pub fn title_left_out(&self) -> bool { self.sheets.iter().any(|s| s.omitted) }
+    pub(crate) fn omitted(&self, index: usize) -> bool { self.sheets[index].omitted }
+    pub(crate) fn sheet_heading(&self, index: usize) -> Option<&PrintHeading> {
+        let sheet = &self.sheets[index];
+        if sheet.omitted || self.pages[sheet.page_index].sheet_range.start != index { return None; }
+        self.document.pages[sheet.page_index].heading.as_ref()
+    }
     /// Even a navigation prefix owns the entire validated document, not just its sheet items.
     pub(crate) fn document(&self) -> &ExportDocument {
         &self.document
@@ -593,9 +696,15 @@ impl ExportPlan {
             return None;
         }
         let (layout, paper, ink) = self.sheet_parts(0);
-        let images = self.sheet_images(0).map(|p| Some(crate::image_asset::PlacedImage {
+        let mut images: Vec<_> = self.sheet_images(0).map(|p| Some(crate::image_asset::PlacedImage {
             id: p.id, asset: p.asset, z: p.z, rect: p.rect, picture: p.picture.clone()?,
         })).collect::<Option<_>>()?;
+        // The PNG raster borrows an ordered list of pixel placements. Tag the
+        // decorative layer with its page (never allocate an item or asset).
+        if let Some(head) = self.sheet_heading(0) {
+            images.insert(0, crate::image_asset::PlacedImage { id: page.id, z: i64::MIN,
+                asset: 0, rect: head.rect, picture: head.picture(paper)? });
+        }
         Some(PictureSheet { layout, paper, images, strokes: ink.collect() })
     }
 
@@ -662,6 +771,7 @@ impl ExportPlan {
             });
         }
         self.sheets.push(Sheet {
+            omitted: false,
             cut: CutStop::default(),
             layout,
             content_left: None,
@@ -683,7 +793,7 @@ pub fn plan(document: &ExportDocument, mode: ExportMode) -> Result<ExportPlan, E
 pub(crate) fn plan_checked(document: &ExportDocument, mode: ExportMode, allow_prefix: bool)
     -> Result<(ExportPlan, bool), ExportError> {
     let mut truncated = false;
-    let mut out = ExportPlan {
+    let empty = || ExportPlan {
         picture_area: None,
         document: document.clone(),
         mode,
@@ -692,6 +802,7 @@ pub(crate) fn plan_checked(document: &ExportDocument, mode: ExportMode, allow_pr
         guides: Vec::new(),
         warnings: Vec::new(),
     };
+    let mut out = empty();
     let (a4_w, a4_h) = points(Size::A4);
     for (page_index, page) in document.pages.iter().enumerate() {
         let (nominal_w, nominal_h) = match mode {
@@ -702,13 +813,33 @@ pub(crate) fn plan_checked(document: &ExportDocument, mode: ExportMode, allow_pr
         let first = out.sheets.len();
         let span_top = page.protected.first().map_or(0.0, |b| 0.0f64.min(b.y0));
         let end_of_ink = page.protected.last().map_or(span_top, |b| b.y1);
+        let mut top = page.heading.as_ref().map_or(span_top, |h| f64::from(h.rect.y0));
         match mode {
             ExportMode::A4 => {
                 let hints = safe_hints(page, &mut out.warnings);
-                match paginate(&mut out, page, page_index, a4_w, a4_h, span_top, &hints) {
+                // A manual first break must still end the first sheet, not
+                // become a sliver after a new automatic break. Also protect
+                // effective breaks above overwritten marks later on the page.
+                let mut omitted = false;
+                if page.heading.is_some() && !hints.is_empty() {
+                    let mut old = empty();
+                    let mut headed = empty();
+                    let run = |plan: &mut ExportPlan, y| paginate(plan, page, page_index, a4_w, a4_h, y, &hints);
+                    let old_ok = run(&mut old, span_top).is_ok();
+                    let headed_ok = run(&mut headed, top).is_ok();
+                    let manual = |s: &Sheet| s.cut.stored.map(|y| (y, s.cut.end));
+                    if (old_ok && !headed_ok) || (old.sheets.first().and_then(manual).is_some()
+                        && old.sheets.first().and_then(manual) != headed.sheets.first().and_then(manual))
+                        || old.sheets.iter().filter_map(manual).ne(headed.sheets.iter().filter_map(manual)) {
+                        omitted = true;
+                        top = span_top;
+                    }
+                }
+                match paginate(&mut out, page, page_index, a4_w, a4_h, top, &hints) {
                     Err(ExportError::Limit(Limit::Sheets)) if allow_prefix && document.pages.len() == 1 => truncated = true,
                     result => result?,
                 }
+                out.sheets[first].omitted = omitted;
                 let planned_end = out.sheets.last().unwrap().layout.end_y_pt;
                 for &(_, y_pt) in hints.iter().filter(|&&(_, y)| y > planned_end) {
                     out.warnings.push(ExportWarning::IgnoredBreak {
@@ -719,12 +850,14 @@ pub(crate) fn plan_checked(document: &ExportDocument, mode: ExportMode, allow_pr
                 }
             }
             ExportMode::Continuous => {
+                let (sheet_left, sheet_right) = page.heading.as_ref().map_or((sheet_left, sheet_right), |h|
+                    (sheet_left.min(h.rect.x0.into()), sheet_right.max(h.rect.x1.into())));
                 let left = page.protected.iter().fold(sheet_left, |x, b| x.min(b.x0));
                 let right = page.protected.iter().fold(sheet_right, |x, b| x.max(b.x1));
                 // Protected spans include images and the full stroke radii. Keep a blank
                 // page at its paper size; otherwise leave half an inch below the last mark.
                 let bottom = if page.protected.is_empty() { nominal_h } else { end_of_ink + 36.0 };
-                let (w, h) = (right - left, bottom - span_top);
+                let (w, h) = (right - left, bottom - top);
                 let scale = 1.0f64.min(MAX_PDF_SIDE_PT / w.max(h));
                 let media_side = |dimension: f64, other: f64| {
                     if dimension >= other && scale < 1.0 {
@@ -738,11 +871,11 @@ pub(crate) fn plan_checked(document: &ExportDocument, mode: ExportMode, allow_pr
                     sheet_number: first + 1,
                     width_pt: media_side(w, h),
                     height_pt: media_side(h, w),
-                    start_y_pt: span_top,
+                    start_y_pt: top,
                     end_y_pt: bottom,
                     source_left_pt: left,
                     source_right_pt: right,
-                    source_top_pt: span_top,
+                    source_top_pt: top,
                     scale,
                 };
                 out.push(layout, page_index)?;
@@ -974,7 +1107,15 @@ fn paginate(
     mut top: f64,
     hints: &[(f32, f64)],
 ) -> Result<(), ExportError> {
-    let blocks = &page.protected;
+    // A non-item first block keeps even an oversized first ink group from
+    // consuming the title or changing its source origin. Its x-span is always
+    // inside nominal A4, so it cannot change the common page scale.
+    let mut headed = Vec::new();
+    let blocks = if let Some(h) = page.heading.as_ref().filter(|h| f64::from(h.rect.y0) == top) {
+        headed.push(Bounds { x0: h.rect.x0.into(), y0: top, x1: h.rect.x1.into(), y1: h.rect.y1.into() });
+        headed.extend_from_slice(&page.protected);
+        &headed
+    } else { &page.protected };
     let mut i = 0;
     let mut hint_index = 0;
     let (sheet_left, sheet_right) = page.look.start.sheet(w);
@@ -1338,4 +1479,109 @@ fn page_cuts_scaled_minimum_and_overwriting_then_erasing() {
     assert_eq!(covered.sheets[0].cut.stored, Some(310.));
     assert_eq!(style.breaks(),[310.]);
     assert_eq!(plan(&doc(1),ExportMode::A4).unwrap().sheets[0].layout.end_y_pt,310.);
+}
+
+#[cfg(test)]
+mod heading395 {
+    use super::*;
+    use crate::demo_view::PageGuides;
+    use crate::export_pdf::encode_pdf;
+    use crate::model::PageHeading;
+    use crate::ink::Sample;
+
+    fn mark(id: Id, y: f32) -> Item {
+        Item::ink(id, id, Stroke { color: [56, 125, 210], width_pt: 2., highlighter: false,
+            samples: vec![Sample { x: 100., y, p: 0.8 }, Sample { x: 104., y: y + 9., p: 0.9 }] })
+    }
+    fn heading(enabled: bool, name: &str) -> PageHeading {
+        PageHeading { name: name.into(), clipped: false, created_ms: 0, created: None, top_pt: None,
+            date: PageStyle::decode("date=2026-12-31T15:48").page_date(), export: enabled }
+    }
+    fn document(style: &PageStyle, items: &[Item], h: PageHeading) -> ExportDocument {
+        DocumentBuilder::default().push_page(9, style, items, Some(&HashMap::new())).unwrap()
+            .with_heading(Some(h), true).unwrap().finish().unwrap()
+    }
+    fn count_images(pdf: &[u8]) -> usize {
+        let token = b"/Subtype /Image";
+        pdf.windows(token.len()).filter(|p| *p == token).count()
+    }
+
+    #[test]
+    fn off_and_unnamed_are_byte_identical_and_negative_marks_are_never_cut() {
+        let items: Vec<_> = (0..240).map(|i| mark(i + 1, (i as f32 - 7.) * 28.)).collect();
+        for raw in ["lines=ruled", "dir=rtl;edge=100;lines=grid", "canvas=infinite"] {
+            let style = PageStyle::decode(raw);
+            let baseline = ExportDocument::try_new(&[ExportPageInput { page_id: 9, style: &style, items: &items }]).unwrap();
+            for mode in [ExportMode::A4, ExportMode::Continuous] {
+                let old = encode_pdf(&plan(&baseline, mode).unwrap()).unwrap();
+                for h in [heading(false, "Named"), heading(true, "")] {
+                    let output = plan(&document(&style, &items, h), mode).unwrap();
+                    assert_eq!(encode_pdf(&output).unwrap(), old);
+                    assert!(!output.title_left_out());
+                }
+                let doc = document(&style, &items, heading(true, "عنوان"));
+                let output = plan(&doc, mode).unwrap();
+                let first = output.sheets().next().unwrap();
+                let r = output.sheet_heading(0).unwrap().rect;
+                assert_eq!(first.start_y_pt, f64::from(r.y0));
+                assert_eq!(first.source_top_pt, first.start_y_pt);
+                assert!(r.y1 < items[0].bounds.y0);
+                assert_eq!(r.h(), 75.);
+                assert_eq!(count_images(&encode_pdf(&output).unwrap()), 1);
+                assert_eq!(output.sheets.iter().map(|s| s.ink.len()).sum::<usize>(), items.len());
+                assert_eq!(doc.item_bounds().unwrap().count(), items.len());
+                let picture = output.replan(ExportMode::Continuous).unwrap();
+                let sheet = picture.picture_sheet().unwrap();
+                assert_eq!(sheet.images.len(), 1);
+                assert_eq!(sheet.images[0].rect, r);
+                assert_eq!(sheet.strokes.len(), items.len());
+                assert!(picture.picture_area().unwrap().top <= f64::from(r.y0));
+            }
+        }
+    }
+
+    #[test]
+    fn manual_first_cut_controls_heading_not_the_other_way_round() {
+        let items = [mark(1, 200.), mark(2, 1000.)];
+        for (raw, first, omit) in [("breaks=800,1300", 800., true), ("breaks=300,950", 300., false), ("", 766.89, false)] {
+            let style = PageStyle::decode(raw);
+            let output = plan(&document(&style, &items, heading(true, "Title")), ExportMode::A4).unwrap();
+            let guides = PageGuides::from_plan(&output, 9).unwrap();
+            assert_eq!(guides.sheets()[0].end_y_pt, first);
+            assert_eq!(guides.sheets()[0].start_y_pt, if omit { 0. } else { -75. });
+            assert_eq!(output.title_left_out(), omit);
+            assert_eq!(guides.title_left_out(), omit);
+            assert_eq!(count_images(&encode_pdf(&output).unwrap()), usize::from(!omit));
+            assert!(guides.cuts().nearest(0, -20.).unwrap() > 0.);
+            assert_eq!(guides.cuts().hints, style.breaks());
+            let long = output.replan(ExportMode::Continuous).unwrap();
+            assert_eq!(count_images(&encode_pdf(&long).unwrap()), 1);
+            assert!(!long.title_left_out());
+        }
+    }
+
+    #[test]
+    fn heading_only_picture_and_collection_one_per_named_page() {
+        let style = PageStyle::default();
+        let output = plan(&document(&style, &[], heading(true, "Title")), ExportMode::Continuous).unwrap();
+        let sheet = output.picture_sheet().unwrap();
+        assert_eq!(sheet.images.len(), 1);
+        assert_eq!(sheet.layout.source_top_pt, output.picture_area().unwrap().top);
+        assert_eq!(sheet.layout.end_y_pt, output.picture_area().unwrap().bottom);
+        let mut b = DocumentBuilder::default();
+        for (id, name) in [(1, "One"), (2, ""), (3, "Three")] {
+            b = b.push_page(id, &style, &[mark(id, 1200.)], None).unwrap()
+                .with_heading(Some(heading(true, name)), false).unwrap();
+        }
+        let doc = b.finish().unwrap();
+        for mode in [ExportMode::A4, ExportMode::Continuous] {
+            let output = plan(&doc, mode).unwrap();
+            assert_eq!(count_images(&encode_pdf(&output).unwrap()), 2);
+            for (i, p) in output.pages.iter().enumerate() {
+                for s in p.sheet_range.clone() {
+                    assert_eq!(output.sheet_heading(s).is_some(), i != 1 && s == p.sheet_range.start);
+                }
+            }
+        }
+    }
 }

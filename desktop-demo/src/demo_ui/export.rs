@@ -205,6 +205,12 @@ impl Browser {
         let (pdf_mode, ink_selected, lost) = (panel.pdf_mode, panel.ink_selected, panel.lost);
         let mut out = self.chooser_frame(g, panel, warning);
         out.targets.chooser = true;
+        if g.band.w < m.px(1100) {
+            // Compact title rows borrow spare tab space for Tools. The
+            // chooser has its own persistent Tools cell next to Back; do
+            // not duplicate it under the acknowledgement strip.
+            out.cells.retain(|c| c.action != Some(Act::Utilities) || c.rect.y != g.band.h);
+        }
         for c in &mut out.cells {
             if c.action == Some(Act::OpenExport) {
                 c.action = Some(Act::CloseExport);
@@ -224,7 +230,7 @@ impl Browser {
             } else if g.strip {
                 Box2 { h: inset, ..g.panel }
             } else {
-                Box2 { y: g.band.h, h: g.canvas.y - g.band.h, ..g.panel }
+                Box2 { y: g.band.h, h: g.panel.y - g.band.h, ..g.panel }
             };
             let at = |left, right| Box2 { x: row.x + m.px(left), w: m.px(right) - m.px(left), ..row };
             out.add(at(8, 84), "Back", Role::Quiet, Some(Act::CloseExport));
@@ -247,12 +253,32 @@ impl Browser {
         let cards = card_count(m, g.panel.h - inset);
         // Keep the caption next to the format and the page, not below the
         // picture export or under an in-flight export receipt.
-        let note = pdf_mode == ExportMode::A4 && (tall || room >= m.px(210));
+        let manual = pdf_mode == ExportMode::A4 && self.has_manual_cuts;
+        let warn = pdf_mode == ExportMode::A4 && self.title_left_out;
+        let picture = bottom - g.panel.y >= m.px(424);
+        let warning_h = if warn { m.px(40) } else { 0 };
+        let body = if tall { m.px(56) } else { 0 };
+        let note = manual && (picture || room - body - warning_h >= m.px(64) + cards * m.px(40));
         if note {
             let y = g.panel.y + if tall { m.px(52) } else { inset };
             let line = Box2 { x: g.panel.x + m.px(12), y, w: g.panel.w - m.px(24), h: m.px(18) };
             out.add(line, "Uses your page cuts", Role::PaperHeading, None);
         }
+        // Preserve the established picture/receipt slots and every destination
+        // on the shortest clients. At minimum height the tick shares the final
+        // row; normally it occupies a full-width 44 DIP row of its own.
+        let first = body + if note { m.px(18) } else { 0 };
+        let available = room - first;
+        let tick_h = m.px(44);
+        let inline = !picture && available < cards * m.px(40) + tick_h;
+        let warning_fits = picture || available >= cards * m.px(40) + tick_h + warning_h;
+        let cards_area = if picture { m.px(288) - first } else {
+            available - if inline { 0 } else { tick_h } - if warning_fits { warning_h } else { 0 }
+        };
+        let pitch = (cards_area / cards).min(m.px(76));
+        let gap = m.px(8).min((pitch - m.px(40)).max(0));
+        let mut tick = Box2 { x: g.panel.x + m.px(12), w: g.panel.w - m.px(24),
+            y: g.panel.y + inset + if picture { m.px(340) } else { first + pitch * cards }, h: tick_h };
         for (i, ((text, name, chip), root)) in [
             ("Export current page", page_name, None),
             ("Export whole section", section, chip),
@@ -265,26 +291,27 @@ impl Browser {
             // Below the normal minimum height, notebook is still in Tools.
             let i = i as i32;
             if i >= cards { break; }
-            let (top, h) = if tall {
-                let shift = if note && i == 0 { m.px(8) } else { 0 };
-                (m.px(64 + i * 76) + shift, m.px(64) - shift)
-            } else if room >= m.px(192) {
-                (m.px(4 + i * 62 + if note { 18 } else { 0 }), m.px(56))
-            } else if room >= m.px(2 + (cards - 1) * 48) + m.px(44) {
-                (m.px(2 + i * 48), m.px(44))
-            } else {
-                // A short strip can have as little as 80 DIP for two cards.
-                let pitch = room / cards;
-                let gap = m.px(4).min(pitch - m.px(40));
-                (i * pitch + gap / 2, pitch - gap)
-            };
-            let rect = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + inset + top, w: g.panel.w - m.px(24), h };
+            let top = first + i * pitch + gap / 2;
+            let h = (pitch - gap).min(m.px(64));
+            let mut rect = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + inset + top, w: g.panel.w - m.px(24), h };
+            if inline && i == cards - 1 {
+                let left = rect.x + m.px(128);
+                tick = Box2 { x: left, w: rect.x + rect.w - left, y: rect.y, h: rect.h };
+                rect.w = left - rect.x;
+            }
             let command = action(root);
             let c = out.add(rect, text, if command.is_some() { Role::Button } else { Role::Disabled }, command);
             c.nav = Some(Nav::ExportChoice { chip });
             c.subtitle = Some(name.into_boxed_str());
         }
-        let picture = bottom - g.panel.y >= m.px(424);
+        let toggle = (lost == 0 && action(None).is_some() && self.receipt.as_ref()
+            .is_none_or(|r| r.phase != crate::pdf_export::Phase::Working))
+            .then_some(Act::Heading(heading::Command::Export(!self.export_heading)));
+        out.add(tick, "Title and date", Role::ExportHeading, toggle).selected = self.export_heading;
+        if warn && warning_fits {
+            let area = Box2 { y: tick.y + tick.h, h: warning_h, ..tick };
+            out.add(area, "Title left out: no room above your first cut.", Role::ExportWarning, None);
+        }
         if picture {
             let rect = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + m.px(292),
                 w: m.px(228) - m.px(12), h: m.px(336) - m.px(292) };
@@ -296,7 +323,7 @@ impl Browser {
             && self.listed_section().is_some_and(|r| r.id != p.section.0)
             && pages.as_ref().is_some_and(|r| r.offset == 0 && r.snapshot.rows.is_empty())
         {
-            let note = Box2 { x: g.panel.x + m.px(12), y: g.panel.y + m.px(if picture { 340 } else { 282 }), w: g.panel.w - m.px(24), h: m.px(28) };
+            let note = Box2 { x: g.panel.x + m.px(12), y: tick.y + tick.h + warning_h + m.px(4), w: g.panel.w - m.px(24), h: m.px(28) };
             if note.y + note.h <= bottom {
                 out.add(note, "No pages in this section", Role::Info, None);
             }
@@ -338,7 +365,7 @@ impl Browser {
         -> Option<crate::demo_lifecycle::PaintHit>
     {
         let action = scene.cells.get(index)?.action.as_ref()?;
-        if !self.study_allows(action) { return None; }
+        if !self.study_allows(action) || !self.heading_current(scene, action) { return None; }
         let export = action.pdf_intent();
         if matches!(action, Act::Backup(c) if !self.accepts_backup(*c)) { return None; }
         if (self.transferring() && !matches!(action, Act::Acknowledge(_)) || self.action_pending) && !self.cancel_backup(action) { return None; }
@@ -352,10 +379,24 @@ impl Browser {
         Some(crate::demo_lifecycle::PaintHit { tag, index, lost, ok, export, restore: self.restore_hit(action) })
     }
 
+    // A prior toggle or another activation can retire an otherwise identical
+    // looking cell while a contact is captured. Never invert an unseen value.
+    fn heading_current(&self, scene: &Chrome, action: &Act) -> bool {
+        let Act::Heading(cmd) = action else { return true };
+        if scene.targets.scope != self.scope || self.scope.is_none_or(|s| s.page.is_none()) { return false; }
+        if let heading::Command::Export(next) = cmd {
+            return self.export_open && self.normal() && *next != self.export_heading
+                && scene.targets.heading_export == self.export_heading
+                && !self.action_pending && !self.reading_lists()
+                && self.receipt.as_ref().is_none_or(|r| r.phase != crate::pdf_export::Phase::Working);
+        }
+        true
+    }
+
     pub(crate) fn stage_command(&self, scene: &Chrome, hit: crate::demo_lifecycle::PaintHit,
                                 life: &mut crate::demo_lifecycle::Life<impl crate::demo_adapter::DesktopPort>) -> Option<Act> {
         let action = scene.command(hit.index).or_else(|| self.study_reveal(scene, life.viewport(), hit.index))?;
-        if !self.study_allows(&action) { return None; }
+        if !self.study_allows(&action) || !self.heading_current(scene, &action) { return None; }
         if hit.export != action.pdf_intent() || hit.restore != self.restore_hit(&action) { return None; }
         if hit.ok.is_some() || hit.lost != 0 || matches!(action, Act::Acknowledge(_)) {
             let (ok, _) = hit.ok?;

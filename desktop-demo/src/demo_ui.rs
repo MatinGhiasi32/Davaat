@@ -22,6 +22,7 @@ mod row_actions;
 mod subpages;
 pub(crate) mod hold;
 pub(crate) mod text;
+pub(crate) mod heading;
 mod search;
 pub(crate) mod backups;
 pub(crate) use search::FindEnter;
@@ -84,7 +85,7 @@ const MIN_CLIENT_W: i32 = 320;
 const MIN_CLIENT_H: i32 = 232;
 const BUTTON_H: i32 = 40;
 const INFO_H: i32 = 28;
-const BUILD_LABEL: &str = "Davaat · Build 39";
+const BUILD_LABEL: &str = "Davaat · Build 39.5";
 const PAD: i32 = 8;
 const GAP: i32 = 4;
 
@@ -196,6 +197,7 @@ pub(crate) enum Act {
     PageSetup,
     Picture(crate::picture::Source),
     TextBox,
+    Heading(heading::Command),
     Text(text::Command),
     Overview, CloseOverview, TurnSheets(usize, u64), Sheet(usize, u64),
     OpenExport, CloseExport, DismissReceipt, ExportCurrent(export::Choice), SavePicture { chooser: bool, revision: u64 },
@@ -391,6 +393,11 @@ pub(crate) enum Swatch {
 pub(crate) enum Role { Info, Name, Quiet, Button, Page, Pen, Tile, Disabled, DisabledName, Warning, Loss,
     ShapeHeading,
     BuildLabel,
+    HeadingBand,
+    DateFrame,
+    DateLabel,
+    ExportHeading,
+    ExportWarning,
     SelectionFrame,
     SelectionButton,
     SelectionPressed,
@@ -466,6 +473,10 @@ impl Chrome {
     pub(crate) fn hit(&self, x: f64, y: f64) -> Option<usize> {
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
         let hit = |c: &CellPaint| c.action.is_some() && !c.disabled(loss) && c.rect.contains(x, y);
+        if self.date_rect().is_some_and(|r| r.contains(x, y)) {
+            return self.cells.iter().rposition(|c| matches!(c.action, Some(Act::Heading(_))) && hit(c)
+                && c.role != Role::HeadingBand);
+        }
         if let Some(area) = self.tab_popup() {
             // Popup controls sit above the page or an already open shelf.
             if area.contains(x, y) { return self.cells.iter().rposition(hit); }
@@ -2440,11 +2451,39 @@ fn page_cuts_menu_uses_existing_frame_and_export_note_is_a4_only() {
             let button = menu.cells.iter().find(|c| c.action == Some(Act::ResetCuts(all))).unwrap();
             assert_eq!(button.rect.h,m.px(44));
         }
+        // Match the explicit breaks=240 fixture, then repeat without it.
+        b.has_manual_cuts = true;
         b.export_open = true;
         let g = b.geometry(m,m.px(width),m.px(800),false).unwrap();
         for mode in [ExportMode::A4,ExportMode::Continuous] {
             let page = b.scene(g,mode,Some(&pens),Default::default(),Default::default(),Default::default(),None,0,None);
             assert_eq!(page.cells.iter().any(|c| c.text == "Uses your page cuts"),mode == ExportMode::A4);
+            b.has_manual_cuts = false;
+            let plain = b.scene(g,mode,Some(&pens),Default::default(),Default::default(),Default::default(),None,0,None);
+            assert!(!plain.cells.iter().any(|c| c.text == "Uses your page cuts"));
+            b.has_manual_cuts = true;
         }
+    }
+}
+
+
+#[test]
+fn heading395_retained_cut_veto_unreadable_tail_does_not_consume_a_rebound_pen() {
+    use crate::demo_lifecycle::{Device,Kind,Life,PenFailure,PenMessage,Scope};
+    let scope = Scope { session:11, library:22, page:33, activation:1 };
+    let mut life = Life::new(scope, crate::demo_view::Viewport::new(1.,0.).unwrap(), crate::pump_tests::Fake::default());
+    let owner = Device::Pen { id:7, native_device:9 };
+    for next in [Device::Pen { id:7, native_device:10 }, Device::Pen { id:8, native_device:9 }] {
+        let mut veto = CutVeto(Some(owner));
+        let unreadable = PenMessage { id:7, kind:Kind::Move, queued_ms:10 };
+        assert!(veto.pen_failure(&mut life,unreadable,PenFailure::DetailsUnavailable));
+        assert!(!veto.pen_failure(&mut life,PenMessage { id:8,kind:Kind::Up,..unreadable },PenFailure::Cancelled));
+        veto.lost(Some(8));
+        assert_eq!(veto.pen_id(), Some(7));
+        assert!(veto.route(&mut life,owner,Kind::Move,true,11));
+        assert!(!veto.route(&mut life,next,Kind::Down,true,12));
+        assert_eq!(veto.pen_id(),None);
+        assert!(!veto.route(&mut life,next,Kind::Move,true,13));
+        assert!(!veto.route(&mut life,owner,Kind::Up,false,14));
     }
 }

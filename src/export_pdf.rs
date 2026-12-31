@@ -104,6 +104,7 @@ fn begin_stream(out: &mut Buffer, offsets: &mut Vec<usize>) -> Result<usize, fmt
 
 fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> Option<Arc<Picture>>) -> fmt::Result {
     let sheets = plan.sheets().len();
+    let image_count = |i| plan.sheet_images(i).len() + usize::from(plan.sheet_heading(i).is_some());
     let mut next = HOUSE_OBJECTS + 1;
     let mut page_ids = Vec::with_capacity(sheets);
     for i in 0..sheets {
@@ -114,7 +115,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
             forms += usize::from(long_highlight(s));
         }
         page_ids.push((next, streams, forms));
-        next += 1 + streams * OBJECTS_PER_STREAM + forms * OBJECTS_PER_FORM + plan.sheet_images(i).len();
+        next += 1 + streams * OBJECTS_PER_STREAM + forms * OBJECTS_PER_FORM + image_count(i);
         next += usize::from(pattern::needed(look));
     }
     let count = next - 1;
@@ -157,15 +158,15 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         }
         out.write_str("/Resources << /ExtGState << /HL 3 0 R >>")?;
         if pattern::needed(look) {
-            let id = first_form + forms * OBJECTS_PER_FORM + plan.sheet_images(i).len();
+            let id = first_form + forms * OBJECTS_PER_FORM + image_count(i);
             write!(out, " /Pattern << /Paper {id} 0 R >>")?;
         }
-        if forms > 0 || plan.sheet_images(i).len() > 0 {
+        if forms > 0 || image_count(i) > 0 {
             out.write_str(" /XObject <<")?;
             for k in 0..forms {
                 write!(out, " /H{k} {} 0 R", first_form + k * OBJECTS_PER_FORM)?;
             }
-            for k in 0..plan.sheet_images(i).len() {
+            for k in 0..image_count(i) {
                 write!(out, " /I{k} {} 0 R", first_form + forms * OBJECTS_PER_FORM + k)?;
             }
             out.write_str(" >>")?;
@@ -183,8 +184,9 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         out.write_str(" >>\nendobj\n")?;
         let mut start = begin_stream(out, &mut offsets)?;
         paper(out, sheet, look)?;
-        for (k, image) in plan.sheet_images(i).enumerate() {
-            let r = image.rect;
+        let heading = plan.sheet_heading(i);
+        let rects = heading.map(|h| h.rect).into_iter().chain(plan.sheet_images(i).map(|p| p.rect));
+        for (k, r) in rects.enumerate() {
             let (x, y) = xy(sheet, r.x0.into(), r.y1.into());
             let (right, top) = xy(sheet, r.x1.into(), r.y0.into());
             writeln!(out, "q {:.9} 0 0 {:.9} {x:.9} {y:.9} cm /I{k} Do Q", right - x, top - y)?;
@@ -215,9 +217,13 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         for s in plan.sheet_parts(i).2.filter(|s| long_highlight(s)) {
             highlight_form(out, &mut offsets, sheet, s)?;
         }
-        for image in plan.sheet_images(i) {
+        // Exactly the order of the placement operators. Generate one
+        // collection header here, not a document full of decoded bitmaps.
+        let images = plan.sheet_images(i).map(|image|
+            image.picture.clone().or_else(|| load(sheet.page_id, image.asset)));
+        for picture in heading.map(|h| h.picture(look)).into_iter().chain(images) {
             out.object(&mut offsets)?;
-            let Some(p) = image.picture.clone().or_else(|| load(sheet.page_id, image.asset)) else {
+            let Some(p) = picture else {
                 out.failure = Some(ExportError::InvalidPage { page_id: sheet.page_id });
                 return Err(fmt::Error);
             };

@@ -56,7 +56,7 @@ impl Panel<'_> {
         for (label, action, _, minimum) in buttons() {
             if g.band.w >= g.metrics.px(minimum) { continue; }
             let mut row = Row::new(44);
-            row.put(8, 232, label, Some(action));
+            row.put(8, 232, label, (action != Act::TextBox || self.position.is_some()).then_some(action));
             rows.push(row);
         }
         if g.band.w < g.metrics.px(480) {
