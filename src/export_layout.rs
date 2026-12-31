@@ -247,6 +247,7 @@ pub(crate) struct DocumentBuilder {
     pages: Vec<Page>,
     page_ids: BTreeSet<Id>,
     item_ids: BTreeSet<Id>,
+    text_pixels: usize,
     style_bytes: usize,
     items: usize,
     samples: usize,
@@ -348,6 +349,15 @@ impl DocumentBuilder {
                         { return Err(invalid); }
                         by_id.insert(item_id, Bounds { x0: rect.x0.into(), y0: rect.y0.into(), x1: rect.x1.into(), y1: rect.y1.into() });
                         images.push(PlannedImage { id: item.id, z: item.z, asset: *asset, rect: *rect, picture });
+                        continue;
+                    }
+                    Body::Unknown { kind: crate::page_edit::text::KIND, asset: None, .. } => {
+                        let rect = item.bounds;
+                        let mut remaining = crate::image_asset::PAGE_PIXELS - self.text_pixels;
+                        let picture = crate::page_edit::text::picture(item, input.style.look().paper, &mut remaining).ok_or(invalid)?;
+                        self.text_pixels = crate::image_asset::PAGE_PIXELS - remaining;
+                        by_id.insert(item_id, Bounds { x0: rect.x0.into(), y0: rect.y0.into(), x1: rect.x1.into(), y1: rect.y1.into() });
+                        images.push(PlannedImage { id: item.id, z: item.z, asset: -item.id, rect, picture: Some(picture) });
                         continue;
                     }
                     Body::Unknown { .. } => {
@@ -553,8 +563,15 @@ impl ExportPlan {
         let [sheet] = self.sheets.as_slice() else { return None };
         let [page] = self.document.pages.as_ref() else { return None };
         if self.mode != ExportMode::Continuous || sheet.ink.len() != page.ink.len()
-            || sheet.images.len() != page.images.len() || page.images.len() > crate::image_asset::PAGE_IMAGES
+            || sheet.images.len() != page.images.len()
         {
+            return None;
+        }
+        // Negative assets are derived text bitmaps, already charged to the
+        // builder's text pixel budget. Keep the editor's two placement limits.
+        const PAGE_TEXT_BOXES: usize = 256; // text::ChangeBox::plan
+        let boxes = page.images.iter().filter(|image| image.asset < 0).count();
+        if boxes > PAGE_TEXT_BOXES || page.images.len() - boxes > crate::image_asset::PAGE_IMAGES {
             return None;
         }
         let (layout, paper, ink) = self.sheet_parts(0);
@@ -908,6 +925,75 @@ fn paginate(
             return Ok(());
         }
         top = bottom;
+    }
+}
+
+#[cfg(test)]
+mod png_limits {
+    use super::*;
+    use crate::model::Rect;
+    use crate::page_edit::{text, PageEdit};
+
+    fn text_box() -> Item {
+        let mut editor = text::Editor::default();
+        assert!(editor.paste_plain("X"));
+        let mut page = crate::page::Page::new(1);
+        let bounds = Rect::new((-48., -20.), (0., 20.));
+        PageEdit::Text(text::ChangeBox { before: None, doc: editor.doc, bounds })
+            .plan(&mut page, &[], || 100).unwrap();
+        page.items[&100].as_ref().clone()
+    }
+
+    fn with_pictures(count: Id, text: Option<Item>) -> ExportPlan {
+        let mut dib = [0u8; 44];
+        dib[0] = 40; dib[4] = 1; dib[8] = 1; dib[12] = 1; dib[14] = 32;
+        let pixel = Arc::new(crate::image_asset::parse_dib(&dib).unwrap());
+        let pictures = HashMap::from([(9, pixel)]);
+        // Multiple placements of one asset still count separately. Input is
+        // deliberately out of order; the text lies between pictures 32 and 33.
+        let mut items: Vec<_> = (1..=count).rev().map(|id| {
+            let x = id as f32;
+            Item::image(id, 2 * id, 9, Rect::new((x, 4.), (x + 4., 8.)))
+        }).collect();
+        if let Some(item) = text { items.push(Item { z: 65, ..item }); }
+        let doc = DocumentBuilder::default().push_page(1, &PageStyle::default(), &items, Some(&pictures))
+            .unwrap().finish().unwrap();
+        plan(&doc, ExportMode::A4).unwrap().replan(ExportMode::Continuous).unwrap()
+    }
+
+    #[test]
+    fn mixed_64_pictures_and_text_retain_signed_positions_and_stacking() {
+        let item = text_box();
+        let output = with_pictures(64, Some(item.clone()));
+        let sheet = output.picture_sheet().expect("64 pictures plus a text box");
+        assert_eq!(sheet.images.len(), 65);
+        let middle = &sheet.images[32];
+        assert_eq!((middle.id, middle.asset, middle.z, middle.rect), (100, -100, 65, item.bounds));
+        assert!(output.picture_area().unwrap().left <= -48. && output.picture_area().unwrap().top <= -20.);
+        for (i, p) in sheet.images.iter().filter(|p| p.asset > 0).enumerate() {
+            let id = i as Id + 1;
+            assert_eq!((p.id, p.asset, p.z), (id, 9, 2 * id));
+            assert_eq!(p.rect, Rect::new((id as f32, 4.), (id as f32 + 4., 8.)));
+        }
+    }
+
+    #[test]
+    fn still_refuses_65_real_picture_placements() {
+        assert!(with_pictures(65, None).picture_sheet().is_none());
+    }
+
+    #[test]
+    fn text_count_and_cached_pixel_budget_are_independent_limits() {
+        let style = PageStyle::default();
+        let template = text_box();
+        let mut items: Vec<_> = (1..=257).map(|id| Item { id, z: id, ..template.clone() }).collect();
+        let build = |items: &[Item]| ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items }]);
+        let too_many = plan(&build(&items).unwrap(), ExportMode::Continuous).unwrap();
+        assert!(too_many.picture_sheet().is_none());
+        // Identical boxes share cached RGB but must each spend 500 x 500 pixels.
+        for item in &mut items { item.bounds = Rect::new((0., 0.), (250., 250.)); }
+        assert!(build(&items[..128]).is_ok());
+        assert_eq!(build(&items[..129]).unwrap_err(), ExportError::InvalidItem { page_id: 1, item_id: 129 });
     }
 }
 

@@ -138,7 +138,7 @@ fn opening_shows_the_visible_part_first_and_every_item_once() {
             let mut i = ink(id, &mut r, id as f32 * 3.0);
             if id % 500 == 0 {
                 // Taller than the look-back distance.
-                i = i.transformed(Xform { sx: 1.0, sy: 90.0, dx: 0.0, dy: -89.0 * i.bounds.y0 });
+                i = i.transformed(Xform { sx: 1.0, sy: 90.0, dx: 0.0, dy: f64::from(-89.0 * i.bounds.y0) });
             }
             s.save(vec![put(page, &i)]);
             want.insert(id, i);

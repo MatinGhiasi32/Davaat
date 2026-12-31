@@ -82,16 +82,25 @@ pub(crate) struct Limits {
     pub slop: f64,
     shelf: f64,
     right: bool,
+    infinite: bool,
+    page_width: f64,
+    has_writing: bool,
     min: (f64, f64),
 }
 impl Limits {
     pub(crate) fn new(width: i32, height: i32, normal: f64) -> Self {
         Self { width: f64::from(width), height: f64::from(height), normal,
+            infinite: false, page_width: PAGE_WIDTH_PT, has_writing: false,
             shelf: 0.0, right: false, min: (0., 0.), slop: (normal * 4.0).clamp(4.0, 20.0) }
     }
 
     pub(crate) fn with_shelf(mut self, width: i32) -> Self {
         self.shelf = f64::from(width);
+        self
+    }
+
+    pub(crate) fn with_writing(mut self, has_writing: bool) -> Self {
+        self.has_writing = has_writing;
         self
     }
 
@@ -109,7 +118,8 @@ impl Limits {
 
     fn reflow_x(self, view: Viewport, left: i32, scale: f64) -> f64 {
         let x = Self::uncovered(view, left).scroll_x_pt();
-        if self.min == (0., 0.) { x.max(0.) + self.shelf / scale }
+        if self.infinite { x + self.shelf / scale }
+        else if self.min == (0., 0.) { x.max(0.) + self.shelf / scale }
         else { (x + self.shelf / scale).max(self.min.0) }
     }
 
@@ -126,7 +136,12 @@ impl Limits {
 
     pub(crate) fn bound(self, scale: f64, x: f64, y: f64) -> Viewport {
         let scale = self.scale(scale);
-        let page_width = PAGE_WIDTH_PT.max((self.width + self.shelf) / self.normal);
+        if self.infinite {
+            let guard = self.page_width;
+            let axis = |value: f64, pixels: f64| value.clamp(-guard, (guard - pixels / scale).max(0.));
+            return Viewport::with_offset(scale, axis(x, self.width), axis(y, self.height)).expect("bounded infinite view");
+        }
+        let page_width = self.page_width.max((self.width + self.shelf) / self.normal);
         // On ordinary pages keep the shelf crop. On an extended page the
         // full left edge must be reachable in the *uncovered* canvas.
         let covered = self.shelf / scale;

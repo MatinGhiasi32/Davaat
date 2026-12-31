@@ -229,6 +229,46 @@ mod tests {
         plan(&doc, ExportMode::A4).unwrap()
     }
 
+    fn png_boxes(count: Id) {
+        // A saved v1 text item: one red X, 14 pt Arial. All boxes use the
+        // same cached glyph pixels but each must land at its own position.
+        let body = nightink::model::Body::Unknown {
+            kind: nightink::page_edit::text::KIND, asset: None,
+            data: b"\x01\0\x01\0\x0e\xff\0\0\x05Arial\x01\0X".to_vec(),
+        };
+        let items: Vec<_> = (0..count).map(|i| {
+            let (x, y) = ((i % 16) as f32 * 32., (i / 16) as f32 * 36.);
+            Item { id: i + 1, z: i + 1, bounds: Rect::new((x, y), (x + 32., y + 36.)), body: body.clone(), shape: None }
+        }).collect();
+        let mut style = PageStyle::default();
+        style.set_lines(Lines::Blank);
+        let a4 = snapshot(&items, &style);
+        let bytes = encode(&a4).expect("encode all saved text boxes");
+        let long = a4.replan(ExportMode::Continuous).unwrap();
+        let page = long.picture_sheet().unwrap();
+        assert_eq!(page.images.len(), count as usize);
+        let area = long.picture_area().unwrap();
+        let dims = size(area).unwrap();
+        let rows = raster(page, area, dims, MAX_NATIVE_INK_WORK).unwrap();
+        let stride = dims.width * 3 + 1;
+        for item in &items {
+            let r = item.bounds;
+            let x = ((f64::from(r.x0) - area.left) * dims.scale).round() as usize;
+            let y = ((f64::from(r.y0) - area.top) * dims.scale).round() as usize;
+            assert!((y..y + 72).any(|row| {
+                let offset = row * stride + 1 + x * 3;
+                rows[offset..offset + 64 * 3].chunks_exact(3).any(|p| p == [255, 0, 0])
+            }), "missing text box {}", item.id);
+        }
+        assert!(bytes == png(dims.width, dims.height, &rows).unwrap());
+    }
+
+    #[test]
+    fn png_boxes_65_beyond_the_photo_limit() { png_boxes(65); }
+
+    #[test]
+    fn png_boxes_256_at_the_editor_limit() { png_boxes(256); }
+
     #[test]
     fn screen_and_png_use_the_saved_paper_between_guides() {
         let mut screen = Renderer::default();

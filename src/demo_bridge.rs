@@ -42,6 +42,7 @@ mod paste_view;
 /// The IDs and optional reveal are one result, owned by a single matching history reply.
 #[derive(Debug, Default, PartialEq)]
 pub struct PageEditResult {
+    pub text: Option<Arc<Item>>,
     pub changed: bool,
     pub ids: Vec<Id>,
     pub reveal: Option<PasteLanding>,
@@ -109,6 +110,17 @@ pub struct ContactKey {
     serial: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageSetup {
+    Left,
+    Right,
+    Infinite,
+}
+impl PageSetup {
+    pub fn current(start: WritingStart) -> Self {
+        if start.infinite() { Self::Infinite } else if start.right() { Self::Right } else { Self::Left }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Undo,
     Redo,
@@ -116,6 +128,7 @@ pub enum Direction {
     CycleSpacing,
     /// Effective DPI of the painted canvas (not the current zoom).
     SwitchStart(u32),
+    SetSetup(PageSetup, u32),
     SetPaper(PaperChoice),
     Background([u8; 3]),
     Distance(u16),
@@ -181,6 +194,7 @@ pub struct Frame {
     pub paper: Look,
     pub ink: Vec<VisibleInk>,
     pub images: Vec<PlacedImage>,
+    pub text_boxes: Vec<Arc<Item>>,
     pub samples: usize,
     index_visits: usize,
     guides: Option<GuideTicket>,
@@ -197,6 +211,7 @@ impl Frame {
     pub fn first_outside(&self) -> Option<(f32, f32)> {
         let item = self.outside.as_ref()?;
         let (x, y) = match &item.body {
+            _ if crate::page_edit::text::Document::read(item).is_some() => (item.bounds.x0, item.bounds.y0),
             crate::model::Body::Image { rect, .. } => (rect.x0, rect.y0),
             crate::model::Body::Ink(s) if s.samples.len() <= MAX_VISIBLE_STROKE_SAMPLES => {
                 let top = self.scroll_min.1 < 0.;
@@ -216,6 +231,7 @@ impl Frame {
     pub fn last_writing(&self) -> Option<(f32, f32)> {
         let item = self.lowest.as_ref()?;
         let (x, y) = match &item.body {
+            _ if crate::page_edit::text::Document::read(item).is_some() => (item.bounds.center().0, item.bounds.y1),
             crate::model::Body::Image { rect, .. } => (rect.center().0, rect.y1),
             crate::model::Body::Ink(s) if s.samples.len() <= MAX_VISIBLE_STROKE_SAMPLES => {
                 s.samples.iter().map(|p| (p.x, p.y + radius(s, p.p)))
@@ -226,6 +242,15 @@ impl Frame {
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 
+    /// Only offer shape controls for an exact, intact group in the painted frame.
+    pub fn selected_shape(&self, ids: &[Id]) -> Option<(crate::model::ShapeForm, &Stroke)> {
+        if ids.is_empty() || ids.len() > crate::editor::MAX_ATOMIC_ITEMS { return None; }
+        let set: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let items = self.ink.iter().filter(|i| set.contains(&i.id())).map(|i| i.0.as_ref());
+        let (part, stroke) = crate::model::ShapePart::complete(items)?;
+        (usize::from(part.count) == ids.len()).then_some((part.form, stroke))
+    }
+
     /// Lasso only items in this exact, bounded frame. Index shared items without copying samples.
     pub fn lasso(&self, path: &[(f32, f32)]) -> Option<crate::demo_view::Selection> {
         let mut page = Page::new(self.tag.scope.page);
@@ -233,6 +258,7 @@ impl Frame {
             page.apply(&[page.change(ink.id(), Some(ink.0.clone()))]);
         }
         for image in &self.images {
+            if image.asset < 0 { continue; } // Text boxes use their own rich selection.
             let item = Item::image(image.id, image.z, image.asset, image.rect);
             page.pictures.insert(image.asset, image.picture.clone());
             page.apply(&[page.change(image.id, Some(Arc::new(item)))]);
@@ -401,15 +427,17 @@ pub struct LibraryVersion {
     pub whole_eraser: bool,
 }
 
-fn decode_view(text: &str, page: Id) -> Option<Viewport> {
+fn decode_view(text: &str, page: Id, signed: bool) -> Option<Viewport> {
     if text.len() > 128 { return None; }
     let mut fields = text.split(':');
     if fields.next()?.parse::<Id>().ok()? != page { return None; }
     let zoom = fields.next()?.parse().ok()?;
     let x = fields.next()?.parse().ok()?;
     let y = fields.next()?.parse().ok()?;
+    let max = f64::from(MAX_COORD);
+    let range = (if signed { -max } else { 0. })..=max;
     if fields.next().is_some() || !(0.25..=4.0).contains(&zoom)
-        || !(0.0..=f64::from(MAX_COORD)).contains(&x) || !(0.0..=f64::from(MAX_COORD)).contains(&y) { return None; }
+        || !range.contains(&x) || !range.contains(&y) { return None; }
     Viewport::with_offset(zoom, x, y).ok()
 }
 
@@ -507,6 +535,7 @@ const PUBLISHED: u8 = 2;
 struct LiftSlot {
     state: AtomicU8,
     tentative: OnceLock<Arc<Stroke>>,
+    form: OnceLock<crate::model::ShapeForm>,
 }
 impl LiftSlot {
     fn publish(&self, stroke: Arc<Stroke>) -> bool {
@@ -1073,6 +1102,11 @@ impl Bridge {
     /// not a replay API: only one Ready token can publish, and only before the owner seals it.
     /// A caller retaining its Arc keeps the exact input on any pre-publication rejection.
     pub fn publish_captured_lift(&mut self, key: ContactKey, stroke: Arc<Stroke>) -> Result<(), InputError> {
+        self.publish_drawing(key, stroke, None)
+    }
+
+    pub fn publish_drawing(&mut self, key: ContactKey, stroke: Arc<Stroke>,
+        form: Option<crate::model::ShapeForm>) -> Result<(), InputError> {
         self.ready().map_err(InputError::State)?;
         let c = self
             .contact
@@ -1092,6 +1126,8 @@ impl Bridge {
             c.phase = FrontPhase::Discard;
             return Err(InputError::EditorRange);
         }
+        // A shape shares its stroke's publication decision, never a second edit.
+        if let Some(form) = form { let _ = c.loan.escrow.form.set(form); }
         if c.loan.escrow.publish(stroke.clone()) {
             c.phase = FrontPhase::Held;
             Ok(())
@@ -1804,7 +1840,7 @@ fn recovery_accounts_for(recovery: &Recovery, contact: &RecoveryContact) -> bool
     let Some(whole) = contact.whole() else {
         return false;
     };
-    let canonical = Item::ink(contact.token.id(), contact.token.z(), whole.clone());
+    let canonical = Item::ink(contact.token.id(), contact.token.z(), whole.clone()).with_form(contact.escrow.form.get().copied());
     recovery
         .waiting
         .iter()
@@ -1863,10 +1899,13 @@ fn owner_loop(
                     if let Some(Payload::Preferences(prefs)) = payload {
                         if let Some((scope, view)) = prefs.view.filter(|(scope, _)| live.same_scope(*scope)) {
                             // A right-side bookmark must not be read as a left origin by older builds.
-                            let marker = if live.writing_start().right() { ":r" } else { "" };
-                            // Build 30 rejects a negative v1 bookmark. Never change ink to fit one.
-                            live.editor.remember_view(format!("{}:{}:{}:{}{marker}", scope.page,
-                                view.scale(), view.scroll_x_pt().max(0.), view.scroll_y_pt().max(0.)));
+                            let start = live.writing_start();
+                            let marker = if start.right() { ":r" } else { "" };
+                            // Older readers ignore the new suffix, never a signed v1 bookmark.
+                            let signed = if start.infinite() { ":i" } else { "" };
+                            let pos = |p: f64| if start.infinite() { p } else { p.max(0.) };
+                            live.editor.remember_view(format!("{}:{}:{}:{}{marker}{signed}", scope.page,
+                                view.scale(), pos(view.scroll_x_pt()), pos(view.scroll_y_pt())));
                         }
                         if let Some(whole) = prefs.whole_eraser { live.editor.remember_eraser(whole); }
                     }
@@ -1982,7 +2021,8 @@ impl Live {
         let start = self.writing_start();
         let resume = self.scope.page.filter(|_| self.scope.activation == 1).and_then(|id| {
             let saved = self.editor.saved_view()?;
-            decode_view(if start.right() { saved.strip_suffix(":r")? } else { saved }, id)
+            let saved = if start.infinite() { saved.strip_suffix(":i")? } else { saved };
+            decode_view(if start.right() { saved.strip_suffix(":r")? } else { saved }, id, start.infinite())
         });
         let position = self.editor.page_position();
         let section_color = position.as_ref().and_then(|p| self.editor.node_color(p.section.0));
@@ -2203,7 +2243,7 @@ impl Live {
         } else {
             // Exactly one attempt for this reservation. Editor owns and quantizes the whole lift;
             // the escrow remains a witness, not a second write queue or a replay authority.
-            match self.editor.accept_stroke(lease.token, whole.clone(), now) {
+            match self.editor.accept_with_form(lease.token, whole.clone(), now, lease.escrow.form.get().copied()) {
                 Ok(receipt) if receipt.token == lease.token => {
                     lease.state = LeaseState::Adopted;
                     self.retire_frames();
@@ -2264,14 +2304,15 @@ impl Live {
     {
         self.begin_history(key, now)?;
         let paper = *self.editor.paper().ok_or(Reject::Stale)?.look();
+        let text = matches!(edit, PageEdit::Text(_));
         let duplicate = matches!(edit, PageEdit::Duplicate { .. });
-        let select = duplicate || matches!(edit, PageEdit::SelectAll);
+        let select = duplicate || matches!(edit, PageEdit::SelectAll | PageEdit::DrawShape { .. });
         let inserting = duplicate || matches!(edit, PageEdit::Paste { .. });
         let mut reveal = None;
         let (applied, ids) = self.editor.page_edit_with_ids(edit, now, |preview, copies| {
             let fits = |tag| query_indexed_frame(preview, paper, tag, &ItemDelta::new()).is_ok_and(|f| admit(&f));
             if !fits(key.frame) { return false; }
-            if duplicate && !duplicate_samples_fit(preview, copies, key.frame.spec) { return false; }
+            if duplicate && !duplicate_ink_fits(preview, copies, key.frame.spec) { return false; }
             if inserting {
                 reveal = paste_view::reveal(preview, copies, key.frame.spec, paper.start);
                 if let Some(PasteLanding { checked: viewport, .. }) = reveal {
@@ -2285,7 +2326,10 @@ impl Live {
         self.lease = None;
         self.history = applied.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
         let mut reply = PageEditResult { changed: applied, reveal, ..Default::default() };
-        if select {
+        if text {
+            let page = self.editor.loaded_current_page().ok_or(Reject::Stale)?;
+            reply.text = ids.first().and_then(|id| page.items.get(id).cloned());
+        } else if select {
             let page = self.editor.loaded_current_page().ok_or(Reject::Stale)?;
             reply.selected_ink = SelectedInk::from_colors(ids.iter().filter_map(|id| page.items[id].stroke().map(|s| s.color)));
             reply.selection = crate::demo_view::Selection::from_ids(page, ids);
@@ -2329,7 +2373,7 @@ impl Live {
                 if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
                 self.editor.set_paper(choice, now)
             }
-            Direction::SwitchStart(dpi) => {
+            Direction::SwitchStart(dpi) | Direction::SetSetup(_, dpi) => {
                 let check = admit.ok_or(Reject::Protocol)?;
                 if dpi == 0 { return Err(Reject::Protocol); }
                 let mut frame = query_frame(&self.editor, key.frame).map_err(|_| Reject::HistoryNotDrawable)?;
@@ -2338,13 +2382,20 @@ impl Live {
                 let ink = page.items.values().filter_map(|item| match &item.body {
                     crate::model::Body::Image { rect, .. } => Some(*rect),
                     crate::model::Body::Ink(s) if !s.samples.is_empty() => Some(item.bounds),
+                    _ if crate::page_edit::text::Document::read(item).is_some() => Some(item.bounds),
                     _ => None,
                 }).reduce(|a, b| a.union(&b)).map(|r| (f64::from(r.x0), f64::from(r.x1)));
                 let width = f64::from(key.frame.spec.width) / (f64::from(dpi) / 72.0);
-                let start = frame.paper.start.switched(width, ink);
-                frame.paper.start = start;
+                let right = match key.direction {
+                    Direction::SetSetup(PageSetup::Infinite, _) => None,
+                    Direction::SetSetup(choice, _) => Some(choice == PageSetup::Right),
+                    _ => Some(!frame.paper.start.right()),
+                };
+                let mut next = self.editor.paper().ok_or(Reject::Stale)?.clone();
+                next.setup(right, width, ink);
+                frame.paper = *next.look();
                 if !check(&frame) { return Err(Reject::HistoryNotDrawable); }
-                self.editor.change_paper(now, |style| style.set_start(start))
+                self.editor.change_paper(now, |style| *style = next)
             }
             Direction::CyclePaper => {
                 // A new edit, not a replay of whatever is on the redo stack.
@@ -2463,9 +2514,9 @@ fn visible_rect(spec: ViewSpec) -> Result<Rect, FrameIssue> {
 }
 
 // A visible copy suppresses the landing jump, but other copies can be far off-screen.
-// A pan can newly exceed the sample budget only in a frame touching copied ink.
+// A pan can newly exceed the stroke or sample budget only in a frame touching copied ink.
 // Count a conservative envelope of those frames, not unrelated ink on a long page.
-fn duplicate_samples_fit(page: &Page, copies: &[Id], spec: ViewSpec) -> bool {
+fn duplicate_ink_fits(page: &Page, copies: &[Id], spec: ViewSpec) -> bool {
     let ink = copies.iter().map(|id| &page.items[id]).filter(|i| i.stroke().is_some())
         .fold(Rect::EMPTY, |r, i| r.union(&i.bounds));
     if ink.is_empty() { return true; }
@@ -2474,7 +2525,8 @@ fn duplicate_samples_fit(page: &Page, copies: &[Id], spec: ViewSpec) -> bool {
     let (w, h) = (frame.w() + 1., frame.h() + 1.);
     let area = Rect::new((ink.x0 - w, ink.y0 - h), (ink.x1 + w, ink.y1 + h));
     let mut samples = 0;
-    for stroke in page.near(area).filter_map(|item| item.stroke()) {
+    for (index, stroke) in page.near(area).filter_map(|item| item.stroke()).enumerate() {
+        if index == MAX_VISIBLE_STROKES { return false; }
         samples += stroke.samples.len();
         if samples > MAX_VISIBLE_SAMPLES { return false; }
     }
@@ -2519,7 +2571,8 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut out = Frame { paper_hints: PaperHints::default(), tag, paper, ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(),
+    let mut text_pixels = crate::image_asset::PAGE_PIXELS;
+    let mut out = Frame { paper_hints: PaperHints::default(), tag, paper, text_boxes: Vec::new(), ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(),
         lowest: None, scroll_min: page.scroll_min(), outside: None, width_span: None };
     let top = tag.spec.viewport.scroll_y_pt();
     let bottom = top + f64::from(tag.spec.height) / tag.spec.viewport.scale();
@@ -2536,7 +2589,8 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
         out.index_visits += 1;
         // The existing bounded band walk sees both sides before the horizontal cull.
         let b = item.bounds;
-        if f64::from(b.y1) >= top && f64::from(b.y0) <= bottom && !matches!(item.body, crate::model::Body::Unknown { .. }) {
+        let text = matches!(item.body, crate::model::Body::Unknown { kind: crate::page_edit::text::KIND, asset: None, .. });
+        if f64::from(b.y1) >= top && f64::from(b.y0) <= bottom && (text || !matches!(item.body, crate::model::Body::Unknown { .. })) {
             let (left, right) = out.width_span.get_or_insert((b.x0, b.x1));
             *left = left.min(b.x0);
             *right = right.max(b.x1);
@@ -2554,6 +2608,13 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
                 // A redo after switching pages reloads its asset before committing.
                 return Err(FrameIssue::Unsupported(item.id));
             }
+            continue;
+        }
+        if text {
+            if out.text_boxes.len() >= 256 || item.id <= 0 { return Err(FrameIssue::Density); }
+            let picture = crate::page_edit::text::picture(item, paper.paper, &mut text_pixels).ok_or(FrameIssue::Unsupported(item.id))?;
+            out.images.push(PlacedImage { id: item.id, asset: -item.id, z: item.z, rect: b, picture });
+            out.text_boxes.push(item.clone());
             continue;
         }
         let stroke = item.stroke().ok_or(FrameIssue::Unsupported(item.id))?;
@@ -2594,7 +2655,7 @@ mod tests {
     fn invalid_or_old_view_settings_do_not_change_the_opening_page() {
         for value in ["", "42:2:100", "41:1:0:100", "42:2:3:100:4", "42:1:-1:0", "42:1:0:NaN",
                       "42:1:0:1000001", "42:2:inf:0", "42:0:0:0", "42:5:0:0"] {
-            assert_eq!(decode_view(value, 42), None, "{value}");
+            assert_eq!(decode_view(value, 42, false), None, "{value}");
         }
     }
 
@@ -2806,6 +2867,124 @@ mod tests {
         b.mark_presented(tag).unwrap();
         tag
     }
+    #[test]
+    fn setup_mixed_library_keeps_old_pages_and_unknown_style_parts_after_reopen() {
+        let t = Temp::new();
+        let mut editor = Editor::open(&t.file(), 0).unwrap();
+        let plain = editor.page_id().unwrap();
+        let left = editor.paper().unwrap().clone();
+        let rtl = editor.apply_library_action(LibraryAction::NewPage, 1).unwrap().page.unwrap();
+        let right = crate::model::PageStyle::decode("dir=rtl;edge=187.25;size=360x900;keep=3+4;other=v");
+        editor.change_paper(2, |p| *p = right.clone()).unwrap();
+        let canvas = editor.apply_library_action(LibraryAction::NewPage, 3).unwrap().page.unwrap();
+        editor.change_paper(4, |p| p.setup(None, 800., None)).unwrap();
+        let expanded = editor.paper().unwrap().clone();
+        assert!(expanded.look().start.infinite());
+        assert!(matches!(editor.close(5), CloseOutcome::Closed(r) if r.clean()));
+        let mut editor = Editor::open(&t.file(), 6).unwrap();
+        for (page, expected) in [(plain, &left), (rtl, &right), (canvas, &expanded), (rtl, &right)] {
+            editor.select_page(page, 7).unwrap();
+            assert_eq!(editor.paper(), Some(expected));
+        }
+        editor.change_paper(8, |p| p.setup(Some(false), 340., Some((10., 240.)))).unwrap();
+        editor.change_paper(9, |p| p.setup(Some(true), 500., Some((200., 230.)))).unwrap();
+        assert_eq!(editor.paper().unwrap().look(), right.look());
+        assert!(editor.paper().unwrap().encode().contains("size=360x900;keep=3+4;other=v"));
+        editor.select_page(canvas, 10).unwrap();
+        assert_eq!(editor.paper(), Some(&expanded));
+        assert!(matches!(editor.close(11), CloseOutcome::Closed(r) if r.clean()));
+    }
+
+    #[test]
+    fn setup_history_freezes_item_bytes_in_every_quadrant_and_exports_the_same_cuts() {
+        use crate::export_layout::ExportMode;
+        use crate::ink::Sample;
+        use PageSetup::*;
+        let t = Temp::new();
+        let mut editor = Editor::open(&t.file(), 0).unwrap();
+        editor.change_paper(1, |style| {
+            *style = crate::model::PageStyle::decode("dir=rtl;edge=247.5;lines=grid;future=v;breaks=250");
+            style.setup(None, 400., None);
+        }).unwrap();
+        editor.flush(1);
+        let points = [(-4100., -1600.), (6100., -800.), (-215.25, 200.), (550., 980.)];
+        for (i, (x, y)) in points.into_iter().enumerate() {
+            let token = editor.reserve_contact(i as u64 + 1, 2).unwrap();
+            editor.accept_stroke(token, Stroke {
+                color: [222,210,210], width_pt: 2., highlighter: false,
+                samples: vec![Sample { x, y, p: 0.75 }, Sample { x: x + 24., y: y + 24., p: 0.9 }],
+            }, 2).unwrap();
+            assert_eq!(editor.flush(2).contact.unwrap().phase, ContactPhase::Durable);
+        }
+        assert!(matches!(editor.close(3), CloseOutcome::Closed(r) if r.clean()));
+        let bytes = || {
+            let db = sqlite::Db::open_existing(&t.file()).unwrap();
+            let mut rows = db.prepare("SELECT printf('%d:%d:%d:%!.26g:%!.26g:%!.26g:%!.26g:%s',id,page,z,x0,y0,x1,y1,hex(data)) FROM item ORDER BY id").unwrap();
+            let mut values = Vec::new();
+            while rows.next().unwrap() { values.push(rows.text(0)); }
+            values
+        };
+        let before = bytes();
+        assert_eq!(before.len(), points.len());
+        let (mut bridge, owner) = launch(t.file(), 4).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+        present(&mut bridge);
+        let initial = bridge.frame().unwrap().paper;
+        assert!(initial.start.infinite() && initial.start.right());
+        let set = |mode| Direction::SetSetup(mode, 96);
+        for (i, (action, mode)) in [
+            (set(Left), Left), (Direction::Undo, Infinite), (Direction::Redo, Left),
+            (set(Right), Right), (set(Infinite), Infinite), (set(Right), Right),
+            (set(Left), Left), (set(Right), Right), (set(Infinite), Infinite),
+        ].into_iter().enumerate() {
+            let now = 5 + i as i64 * 700;
+            let key = bridge.try_history_checked(action, now, |_| true).unwrap();
+            assert!(matches!(event(&mut bridge), Update::History(k, Ok(true)) if k == key));
+            bridge.drive(now + 600, true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                bridge.try_status(now + 600).unwrap();
+                let Update::Status(s) = event(&mut bridge) else { panic!("expected save proof") };
+                if s.history == Some(HistoryReceipt { key, phase: SavePhase::Durable }) { break; }
+                assert!(Instant::now() < deadline);
+            }
+            present(&mut bridge);
+            let look = bridge.frame().unwrap().paper;
+            assert_eq!(PageSetup::current(look.start), mode);
+            if mode != Left { assert_eq!(look.start.edge(), initial.start.edge()); }
+            assert_eq!(bytes(), before);
+        }
+        let frame = bridge.frame().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while frame.page_guides().is_none() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let cuts = frame.page_guides().unwrap();
+        let (_, plan) = frame.pdf_page().unwrap();
+        assert!(plan.sheets().eq(cuts.sheets()));
+        assert!(cuts.sheets()[0].start_y_pt < -1600.);
+        assert!(cuts.sheets()[0].end_y_pt < 0.);
+        let view = Viewport::with_offset(1., -4200., -1700.).unwrap();
+        assert_eq!(cuts.visible(view, 5000), plan.end_guides());
+        for pdf in [plan.replan(ExportMode::Continuous).unwrap(), plan.replan(ExportMode::A4).unwrap()] {
+            for (x, y) in points {
+                assert!(pdf.sheets().any(|sheet| sheet.source_left_pt < x as f64 && sheet.source_right_pt > x as f64 + 24.
+                    && sheet.source_top_pt < y as f64 && sheet.end_y_pt > y as f64 + 24.));
+            }
+            assert!(crate::export_pdf::encode_pdf(&pdf).unwrap().starts_with(b"%PDF-"));
+        }
+        bridge.try_close(10000).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, .. } if recovery.clean()));
+        let editor = Editor::open(&t.file(), 11000).unwrap();
+        assert!(editor.paper().unwrap().encode().contains("future=v;breaks=250"));
+        assert!(editor.paper().unwrap().look().start.infinite());
+        assert_eq!(editor.ink().len(), points.len());
+        assert_eq!(bytes(), before);
+        assert!(matches!(editor.close(12000), CloseOutcome::Closed(r) if r.clean()));
+    }
+
     #[test]
     fn direct_paper_refusal_and_no_change_do_not_enter_history() {
         use crate::page::Spacing;

@@ -62,6 +62,8 @@ fn faithful_shift(before: &Body, after: &Body, dy: f32) -> bool {
             b.w() > 0. && b.h() > 0. && a.x0 == b.x0 && a.x1 == b.x1
                 && [top - dy, bottom - dy, bottom - top].into_iter().all(|v| v.abs() < 1. / f64::from(GRID))
         }
+        // A readable text box carries its geometry in the item, not the payload.
+        (Body::Unknown { kind: super::text::KIND, .. }, _) => before == after,
         _ => false,
     }
 }
@@ -89,7 +91,7 @@ impl Room {
     pub fn distance(self) -> f32 { self.dy }
     pub fn lines(self) -> Option<i32> { self.step.map(|s| (f64::from(self.dy) / s).round() as i32) }
 
-    /// Never split a stroke or picture that crosses the line.
+    /// Never split a stroke, picture or text box that crosses the line.
     pub fn moves(self, b: Rect) -> bool {
         f64::from(b.y0).midpoint(f64::from(b.y1)) > f64::from(self.at)
     }
@@ -114,10 +116,10 @@ impl Room {
         if count == 0 { return None; }
         let dy = self.shift(stationary, top, edge).0;
         if dy > 0. && bottom + dy > MAX_COORD { return None; }
-        // On very long ruled pages guided_shift may need individual samples
-        // to decide whether to shift by a coarser pitch. Don't guess.
+        // Even on blank paper a move into a coarser range may lose part of
+        // the shift. Show the band alone; only the owner has every sample.
         let extent = (top + dy).abs().max((bottom + dy).abs());
-        if self.step.is_some() && extent.next_up() - extent > 1. / GRID { return None; }
+        if extent.next_up() - extent > 1. / GRID { return None; }
         Some(Self { dy, ..self })
     }
 
@@ -141,7 +143,7 @@ impl Room {
         (dy, safe_up)
     }
 
-    pub(super) fn plan(self, page: &Page) -> Result<Edit, EditError> {
+    pub(super) fn plan(self, page: &Page, edge: f32) -> Result<Edit, EditError> {
         if !page.loaded { return Err(EditError::NoPage); }
         if !self.at.is_finite() || !self.dy.is_finite() { return Err(EditError::InvalidInk); }
         if self.dy == 0. { return Ok(vec![]); }
@@ -167,6 +169,7 @@ impl Room {
                 }
                 Body::Image { rect, .. } if *rect == index && rect.w() > 0. && rect.h() > 0.
                     && [rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD) => *rect,
+                Body::Unknown { .. } if super::text::Document::read(item).is_some() => index,
                 _ => return Err(EditError::InvalidInk),
             };
             if !self.moves(b) {
@@ -189,7 +192,6 @@ impl Room {
         // marks. In particular a picture and its annotations stay together.
         // Use the same signed paper edge as a selection drag. On ordinary
         // pages this is zero; existing writing above zero stays reachable.
-        let edge = page.scroll_min().1 as f32;
         let (mut dy, safe_up) = self.shift(stationary, top, edge);
         if dy > 0. && bottom + dy > MAX_COORD {
             return Err(EditError::PageTooLong);
@@ -203,8 +205,18 @@ impl Room {
             if dy > 0. && bottom + dy > MAX_COORD { return Err(EditError::PageTooLong); }
         }
         let count = ids.len();
-        let action = PageEdit::Transform { ids, by: Xform::shift(0., dy) };
-        let (edit, _, _) = action.plan_selection(page, &[], || unreachable!("moves keep IDs"), MAX_ROOM_ITEMS)?;
+        // Text is not lasso-selectable. Move the validated boxes separately
+        // in this same atomic edit; never re-encode their style or future tail.
+        let by = Xform::shift(0., dy);
+        let (boxes, ids): (Vec<_>, Vec<_>) = ids.into_iter()
+            .partition(|id| matches!(page.items[id].body, Body::Unknown { .. }));
+        let action = PageEdit::Transform { ids, by };
+        let (mut edit, _, _) = action.plan_selection(page, &[], || unreachable!("moves keep IDs"), MAX_ROOM_ITEMS)?;
+        for id in boxes {
+            let moved = page.items[&id].transformed(by);
+            if moved.bounds == page.items[&id].bounds { return Ok(vec![]); }
+            edit.push(page.change(id, Some(moved.into())));
+        }
         // A tiny clamped blank-paper gap may round away at the far end
         // of a long f32 page. Never let a partial translation escape.
         if edit.len() != count { return Ok(vec![]); }

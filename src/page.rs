@@ -83,6 +83,7 @@ impl Page {
         let y = match &i.body {
             Body::Ink(s) if !s.samples.is_empty() => i.bounds.y1,
             Body::Image { rect, .. } => rect.y1,
+            Body::Unknown { .. } if crate::page_edit::text::Document::read(i).is_some() => i.bounds.y1,
             _ => return None,
         };
         y.is_finite().then_some((y, i.id))

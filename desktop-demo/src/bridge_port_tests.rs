@@ -534,6 +534,9 @@ fn permanent_sqlite_refusal_retains_accepted_ticket_and_actual_owner_without_cle
     });
     life.pump_after(After::default());
     assert_eq!(life.close(), Close::RetainingEdits);
+    let mut text = crate::demo_ui::text::State::default();
+    assert!(text.request_handoff(&mut life));
+    assert_eq!(life.close(), Close::OwnerHandoff);
     let (port, pending, keys, _) = life
         .into_owner(ExitReason::RequestedHandoff)
         .hand_to_owner();
@@ -3995,5 +3998,353 @@ mod selection_menu {
         assert_eq!(show(&mut life).1[0].color, color);
         assert!(menu(&mut life).1.cells.iter().any(|c| c.menu_cell() && c.text == "Copy"));
         quit(life, owner);
+    }
+}
+
+#[test]
+fn editable_shape_lasso_handle_adjustment_reopens_with_identical_ordinary_pdf_ink() {
+    use crate::shape_tool::Shape;
+    fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame(life);
+        paint(life, tag, false);
+        ink
+    }
+    fn drag(life: &mut Life<BridgePort>, t: u32, a: (f64,f64), b: (f64,f64)) {
+        for (i,(kind,(x,y))) in [(Kind::Down,a),(Kind::Move,b),(Kind::Up,b)].into_iter().enumerate() {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind,t+i as u32,x);
+            p.point.as_mut().unwrap().y = y;
+            life.packet(p);
+            life.pump_after(After::default());
+            life.finish_lasso(1.);
+            life.finish_shape();
+        }
+    }
+    fn pdf(life: &mut Life<BridgePort>) -> Vec<u8> {
+        let generation = life.desired().unwrap();
+        let (_, plan) = await_result(|| life.transport().pdf_page(generation).ok());
+        nightink::export_pdf::encode_pdf(&plan).unwrap()
+    }
+    let t = Temp::new();
+    let (mut life,owner,_) = open(&t.path());
+    display(&mut life);
+    life.select_shape(Shape::Arrow);
+    drag(&mut life,10,(10.,20.),(80.,20.));
+    let original = display(&mut life);
+    assert_eq!(original.len(),1);
+    life.select_lasso();
+    life.lasso.rectangle = true;
+    drag(&mut life,20,(1.,1.),(94.,93.));
+    assert_eq!(display(&mut life),original);
+    let arrow = life.selected_drawing().unwrap();
+    assert_eq!((arrow.kind,arrow.form.start,arrow.form.end), (Shape::Arrow,(10.,20.),(80.,20.)));
+    let ids = life.selection.as_ref().unwrap().ids.clone();
+    let mut bitmap = Renderer::default();
+    bitmap.render(96,96,life.viewport(),&[&original[0]],None).unwrap();
+    life.paint_selection(&mut bitmap,query(&life),life.selection_box(1.),1.);
+    let image = bitmap.front().unwrap();
+    for x in [10,80] {
+        let pixel = image.stride()*20+x*4;
+        assert_eq!(&image.bytes()[pixel..pixel+3], &[255;3]);
+    }
+    drag(&mut life,25,(45.,20.),(45.,30.));
+    let moved = display(&mut life);
+    assert_eq!(life.selection.as_ref().unwrap().ids,ids);
+    assert_eq!(life.selected_drawing().unwrap().form.start,(10.,30.));
+    let mut exact = original.clone();
+    for p in &mut exact[0].samples { p.y += 10.; }
+    assert_eq!(moved,exact);
+    drag(&mut life,30,(80.,30.),(83.,67.));
+    let stretched = display(&mut life);
+    assert_ne!(stretched,original);
+    let mut next = life.selected_drawing().unwrap();
+    assert_eq!((next.form.start,next.form.end), ((10.,30.),(83.,67.)));
+    next.toggle_dash();
+    next.set_kind(Shape::DoubleArrow);
+    next.step_width(true);
+    life.adjust_shape(next);
+    let dashed = display(&mut life);
+    assert!(dashed.len() > 1);
+    assert_eq!(life.selected_drawing(),Some(next));
+    assert!(life.history(History::Undo));
+    assert_eq!(display(&mut life),stretched);
+    assert!(life.history(History::Redo));
+    assert_eq!(display(&mut life),dashed);
+    let expected = pdf(&mut life);
+    quit(life,owner);
+    let (mut life,owner,_) = open(&t.path());
+    assert_eq!(display(&mut life),dashed);
+    assert_eq!(pdf(&mut life),expected);
+    life.select_all();
+    assert_eq!(display(&mut life),dashed);
+    assert_eq!(life.selected_drawing(),Some(next));
+    quit(life,owner);
+    // Dropping only the new table leaves the same ordinary V1 page and PDF.
+    let db = Db::open_existing(&t.path()).unwrap();
+    db.exec("DROP TABLE shape_part").unwrap();
+    drop(db);
+    let (mut life,owner,_) = open(&t.path());
+    assert_eq!(display(&mut life),dashed);
+    assert_eq!(pdf(&mut life),expected);
+    life.select_all();
+    display(&mut life);
+    assert!(life.selected_drawing().is_none());
+    quit(life,owner);
+}
+
+#[test]
+fn picture_import_selected_in_view_saved_as_pixels_only_pdf_and_one_undo() {
+    use crate::picture::{read, tests::jpeg_fixture, Follow, Target};
+    let temp = Temp::new();
+    let file = temp.0.join("synthetic-private-location.JPG");
+    std::fs::write(&file, jpeg_fixture(6, 3, 2)).unwrap();
+    // Substitute only the Windows pixel decoder. The file, EXIF transform,
+    // paste, owner, SQLite, selected frame, PDF and history are real.
+    let load = || read(&file, |_, info| info.upright((1..=6).flat_map(|x| [30,20,x,255]).collect())).unwrap();
+    let (mut life, owner, _) = open(&temp.path());
+    let tag = frame(&mut life).0;
+    assert!(Target::capture(&life, tag).is_none());
+    paint(&mut life, tag, false);
+    let target = Target::capture(&life, tag).unwrap();
+    life.retire_frame();
+    let tag = frame(&mut life).0;
+    paint(&mut life, tag, false);
+    assert!(target.insert(&mut life, load()).is_none());
+    assert!(life.pending().is_none());
+    let target = Target::capture(&life, tag).unwrap();
+    let mut follow = Some(target.insert(&mut life, load()).unwrap());
+    settle(&mut life);
+    let tag = frame(&mut life).0;
+    let view = query(&life);
+    Follow::select(&mut follow, &mut life, view);
+    let selected = life.selection.take().unwrap();
+    let image = &life.transport().images(false)[0];
+    assert_eq!(selected.ids, [image.id]);
+    assert!(selected.has_picture && selected.bounds == image.rect);
+    assert!(image.rect.x0 > 0. && image.rect.x1 < 96. && image.rect.y0 > 0. && image.rect.y1 < 96.);
+    assert_eq!(image.picture.pixels(), [4,1,5,2,6,3].map(|r| [r,20,30]));
+    paint(&mut life, tag, false);
+    let (_, plan) = await_result(|| life.transport().pdf_page(tag.generation).ok());
+    let pdf = nightink::export_pdf::encode_pdf(&plan).unwrap();
+    let descriptor = b"/Subtype /Image /Width 2 /Height 3";
+    assert!(pdf.windows(descriptor.len()).any(|s| s == descriptor));
+    for (direction, count) in [(History::Undo, 0), (History::Redo, 1)] {
+        assert!(life.history(direction));
+        settle(&mut life);
+        let tag = frame(&mut life).0;
+        assert_eq!(life.transport().images(false).len(), count);
+        paint(&mut life, tag, false);
+    }
+    quit(life, owner);
+    let marker = b"synthetic-private-location";
+    for bytes in [std::fs::read(temp.path()).unwrap(), pdf] {
+        assert!(!bytes.windows(marker.len()).any(|s| s == marker));
+    }
+    std::fs::remove_file(file).unwrap();
+    let (mut life, owner, _) = open(&temp.path());
+    frame(&mut life);
+    assert_eq!(life.transport().images(false)[0].picture.pixels(), [4,1,5,2,6,3].map(|r| [r,20,30]));
+    quit(life, owner);
+}
+
+#[test]
+fn picture_roll_newest_since_launch_no_fallback_to_old_or_oversize() {
+    use crate::picture::{latest, read, tests::PNG};
+    use std::time::UNIX_EPOCH;
+    let temp = Temp::new();
+    let old = temp.0.join("old.png");
+    let now = temp.0.join("new.JpEg");
+    let since = UNIX_EPOCH + Duration::from_secs(1000);
+    std::fs::write(&old, PNG).unwrap();
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(UNIX_EPOCH).unwrap();
+    std::fs::write(temp.0.join("movie.mp4"), [0]).unwrap();
+    std::fs::create_dir(temp.0.join("folder.bmp")).unwrap();
+    assert!(latest(&temp.0, since).is_err());
+    std::fs::write(&now, PNG).unwrap();
+    assert_eq!(latest(&temp.0, since).unwrap(), now);
+    assert!(read(&now, |_,_| panic!("wrong type")).is_err());
+    std::fs::write(&now, [0;100]).unwrap();
+    assert!(read(&now, |_,_| panic!("broken file")).is_err());
+    std::fs::File::create(&now).unwrap().set_len(64 * 1024 * 1024 + 1).unwrap();
+    assert_eq!(read(&now, |_,_| panic!("oversize file")).unwrap_err(), "Picture too large");
+    assert!(read(&old, |_,_| Err("decoder error")).is_err());
+}
+
+#[test]
+fn limits38_real_shape_draft_handle_move_duplicate_and_clipboard_at_page_edges() {
+    use crate::shape_tool::Shape;
+    use crate::demo_lifecycle::SelectionAction;
+    use bridge::PageSetup;
+    fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame(life);
+        paint(life, tag, false);
+        ink
+    }
+    fn drag(life: &mut Life<BridgePort>, t: u32, a: (f64,f64), b: (f64,f64)) {
+        for (i,(kind,(x,y))) in [(Kind::Down,a),(Kind::Move,b),(Kind::Up,b)].into_iter().enumerate() {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind,t+i as u32,x);
+            p.point.as_mut().unwrap().y = y;
+            life.packet(p);
+            life.pump_after(After::default());
+            life.finish_lasso(1.);
+            life.finish_shape();
+        }
+    }
+    for (mode, x, y) in [
+        (PageSetup::Infinite,-8500.,-180.), (PageSetup::Infinite,3073.,300.),
+        (PageSetup::Infinite,-1_000_000.,-1_000_000.), (PageSetup::Infinite,999904.,999904.),
+        (PageSetup::Left,0.,0.), (PageSetup::Right,2976.,0.),
+    ] {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        display(&mut life);
+        if mode != PageSetup::Left {
+            assert!(life.history(History::SetSetup(mode,96)));
+            display(&mut life);
+        }
+        let v = Viewport::with_offset(1.,x,y).unwrap();
+        assert!(life.set_viewport(v));
+        display(&mut life);
+        life.select_shape(Shape::Arrow);
+        drag(&mut life,10,(10.,20.),(80.,20.));
+        let first = display(&mut life);
+        assert_eq!(first.len(),1,"{mode:?} at {x},{y}");
+        life.select_lasso();
+        life.lasso.rectangle = true;
+        drag(&mut life,20,(1.,1.),(94.,93.));
+        assert_eq!(display(&mut life),first);
+        let form = life.selected_drawing().unwrap().form;
+        assert_eq!(form.start,(x as f32 + 10.,y as f32 + 20.));
+        drag(&mut life,25,(45.,20.),(45.,30.));
+        display(&mut life);
+        drag(&mut life,30,(80.,30.),(87.,67.));
+        let stretched = display(&mut life);
+        let form = life.selected_drawing().unwrap().form;
+        assert_eq!(form.start,(x as f32 + 10.,y as f32 + 30.));
+        assert_eq!(form.end,(x as f32 + 87.,y as f32 + 67.));
+        life.selection_action(SelectionAction::Remember(65));
+        display(&mut life);
+        life.selection_action(SelectionAction::Duplicate);
+        let pair = display(&mut life);
+        assert_eq!(pair.len(),2,"{mode:?} at {x},{y}");
+        assert!(life.history(History::Undo));
+        assert_eq!(display(&mut life),stretched);
+        assert!(life.history(History::Redo));
+        assert_eq!(display(&mut life),pair);
+        life.paste_selection();
+        let all = display(&mut life);
+        assert_eq!(all.len(),3);
+        let start = life.transport().paper().start;
+        assert!(all.iter().all(|s| start.item_bounds((0.,0.)).contains(&nightink::model::ink_bounds(s))));
+        if mode == PageSetup::Infinite {
+            assert!(life.history(History::SetSetup(PageSetup::Right,96)));
+            assert_eq!(display(&mut life),all);
+        }
+        quit(life,owner);
+        let (mut life, owner, _) = open(&t.path());
+        assert!(life.set_viewport(v));
+        assert_eq!(display(&mut life),all);
+        quit(life,owner);
+    }
+}
+
+mod switched_shape {
+    use super::*;
+    use crate::shape_tool::Shape;
+    use bridge::PageSetup;
+    fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame(life);
+        paint(life, tag, false);
+        ink
+    }
+    fn drag(life: &mut Life<BridgePort>, t: u32, a: (f64,f64), b: (f64,f64)) {
+        for (i,(kind,(x,y))) in [(Kind::Down,a),(Kind::Move,b),(Kind::Up,b)].into_iter().enumerate() {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind,t+i as u32,x);
+            p.point.as_mut().unwrap().y = y;
+            life.packet(p);
+            if kind == Kind::Move && life.shape.is_some() && life.viewport().scroll_x_pt() > 3072.
+                && !life.transport().paper().start.infinite() {
+                assert!(life.preview().is_none());
+            }
+            life.pump_after(After::default());
+            life.finish_lasso(1.);
+            life.finish_shape();
+        }
+    }
+
+    fn switched(x: f64, side: PageSetup) -> (Temp, Life<BridgePort>, Supervisor) {
+        let t = Temp::new();
+        let (mut life, owner, _) = open(&t.path());
+        display(&mut life);
+        assert!(life.history(History::SetSetup(PageSetup::Infinite,96)));
+        display(&mut life);
+        let v = Viewport::with_offset(1.,x,0.).unwrap();
+        assert!(life.set_viewport(v));
+        display(&mut life);
+        life.select_shape(Shape::Line);
+        drag(&mut life,10,(10.,20.),(80.,20.));
+        let first = display(&mut life);
+        assert_eq!(first.len(),1);
+        assert!(life.history(History::SetSetup(side,96)));
+        assert_eq!(display(&mut life),first);
+        assert_eq!(life.viewport(), v);
+        (t,life,owner)
+    }
+
+    #[test]
+    fn review38_grips_match_editable_shapes_only_after_switch() {
+        for side in [PageSetup::Left, PageSetup::Right] {
+            for x in [100.,8000.] {
+                let (_t,mut life,owner) = switched(x,side);
+                life.select_lasso();
+                life.lasso.rectangle = true;
+                drag(&mut life,20,(1.,1.),(94.,93.));
+                let ink = display(&mut life);
+                let q = query(&life);
+                let ids = life.selection.as_ref().unwrap().ids.clone();
+                let outline = life.selection_box(1.).unwrap();
+                let mut actual = Renderer::default();
+                let mut plain = Renderer::default();
+                for r in [&mut actual, &mut plain] { r.render(96,96,q.viewport,&[&ink[0]],None).unwrap(); }
+                life.paint_selection(&mut actual,q,Some(outline),1.);
+                plain.settled_selection(q.viewport,outline.0,1.,&ids,life.transport().visible_frame(q).unwrap());
+                let grips = life.selected_drawing().is_some();
+                assert_eq!(grips,x < 3072.);
+                assert_eq!(actual.front().unwrap().bytes() != plain.front().unwrap().bytes(),grips);
+                quit(life,owner);
+            }
+        }
+    }
+
+    #[test]
+    fn review38_no_new_line_from_overhang_but_inside_drag_still_clamps() {
+        for side in [PageSetup::Left, PageSetup::Right] {
+            let (_t,mut life,owner) = switched(8000.,side);
+            life.select_shape(Shape::Line);
+            let cut = life.edit_cut();
+            for (time,end) in [(20,(10.,80.)),(23,(80.,10.)),(26,(50.,80.))] {
+                drag(&mut life,time,(10.,10.),end);
+                display(&mut life);
+                assert_eq!(life.edit_cut(),cut);
+                assert!(life.window_title("", "", "").contains("Outside page"));
+            }
+            assert!(life.set_viewport(Viewport::with_offset(1.,3024.,0.).unwrap()));
+            assert!(display(&mut life).is_empty());
+            drag(&mut life,30,(10.,10.),(90.,80.));
+            let ink = display(&mut life);
+            assert_eq!(ink.len(),1);
+            assert!(nightink::model::ink_bounds(&ink[0]).x1 <= 3072.);
+            drag(&mut life,40,(55.,10.),(20.,80.)); // starts outside, reaches back in
+            assert_eq!(display(&mut life).len(),2);
+            quit(life,owner);
+        }
     }
 }

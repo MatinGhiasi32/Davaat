@@ -768,7 +768,7 @@ fn select_all_resize_checks_hidden_width_before_writing_and_reopens() {
         assert_eq!(ids.len(), 2);
         Act::CopyInk.edit_ink(&mut life, || SEQUENCE);
         present(&mut life);
-        let by = Xform { sx: 2., sy: 2., dx: -bounds.x0, dy: -bounds.y0 };
+        let by = Xform { sx: 2., sy: 2., dx: f64::from(-bounds.x0), dy: f64::from(-bounds.y0) };
         life.selection_action(SelectionAction::Transform(by));
         let visible = present(&mut life).1;
         if width == 142. {
@@ -870,4 +870,36 @@ fn select_all_refuses_a_visible_extended_picture_instead_of_selecting_only_ink()
     assert!(life.selection.is_none());
     assert_eq!(count(&t.path(), src), 2);
     quit(life, owner);
+}
+
+#[test]
+fn limits38_duplicate_rejects_too_many_nearby_hidden_strokes_before_commit() {
+    use nightink::model::Item;
+    use nightink::store::{Op, Store};
+    let t = Temp::new();
+    let e = Editor::open(&t.path(), 0).unwrap();
+    let page = e.page_id().unwrap();
+    assert!(matches!(e.close(1), CloseOutcome::Closed(r) if r.clean()));
+    let (store, _) = Store::open(&t.path(), || {}).unwrap();
+    let n = bridge::MAX_VISIBLE_STROKES as i64;
+    // Only the first mark is in view. An 80-point pan after Duplicate would
+    // expose all the copies and the dense column in one otherwise valid frame.
+    let marks: Vec<_> = (1..=n).map(|id| Item::ink(id,id,stroke(if id == 1 { 100. } else { 1240. }, 50.))).collect();
+    store.save(marks.iter().map(|m| Op::PutItem { page, item: m.clone().into() }).collect());
+    assert!(store.close().is_ok());
+    let (mut life, owner, _) = open(&t.path());
+    let (tag, ink) = present(&mut life);
+    assert_eq!(ink.len(), 1);
+    let path = [(70., 10.), (140., 10.), (140., 80.), (70., 80.)];
+    life.selection = life.transport().lasso(tag.generation, &path).unwrap();
+    let ids = life.selection.as_ref().unwrap().ids.clone();
+    life.selection_action(SelectionAction::Duplicate);
+    assert_eq!(present(&mut life).1, ink);
+    assert!(life.transport().save_warning().unwrap().contains("drawing limits"));
+    assert_eq!(life.selection.as_ref().unwrap().ids, ids);
+    assert_eq!(count(&t.path(), page), n);
+    quit(life, owner);
+    let (store, _) = Store::open(&t.path(), || {}).unwrap();
+    assert_eq!(store.read_page(page).unwrap(), marks);
+    assert!(store.close().is_ok());
 }

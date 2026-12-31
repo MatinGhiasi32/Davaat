@@ -1,8 +1,6 @@
 //! Choose a viewport, never a new translation. Run only on a proposed internal Paste,
 //! against the exact post-quantization items before the owner can consume a Cut.
 use super::{PasteLanding, ViewSpec, Viewport};
-use crate::demo_view::PAGE_WIDTH_PT;
-use crate::editor::MAX_COORD;
 use crate::ink::{radius, Sample, Stroke};
 use crate::model::{Body, Id, WritingStart};
 use crate::page::Page;
@@ -36,10 +34,10 @@ pub(super) fn reveal(page: &Page, pasted: &[Id], spec: ViewSpec, start: WritingS
         if best.is_none_or(|(old, _)| key < old) { best = Some((key, point)); }
     }
     let (_, (px, py)) = best?;
-    let (left, top) = page.scroll_min();
+    let limits = start.item_bounds(page.scroll_min());
     let center = |p: f32, size: f64, min: f64, end: f64| (f64::from(p) - size / 2.).clamp(min, (end - size).max(0.));
-    let checked = Viewport::with_offset(view.scale(), center(px, w, left, PAGE_WIDTH_PT),
-        center(py, h, top, f64::from(MAX_COORD))).ok()?;
+    let checked = Viewport::with_offset(view.scale(), center(px, w, limits.x0.into(), limits.x1.into()),
+        center(py, h, limits.y0.into(), limits.y1.into())).ok()?;
     Some(PasteLanding { submitted: spec, point: (px, py), checked })
 }
 
@@ -110,6 +108,18 @@ mod tests {
     fn ink(id: Id, xy: &[(f32, f32)]) -> Item {
         Item::ink(id, id, Stroke { samples: xy.iter().map(|&(x, y)| Sample { x, y, p: 0.5 }).collect(),
             width_pt: 2., color: [1, 3, 5], highlighter: false })
+    }
+
+    #[test]
+    fn limits38_landing_centres_far_copies_or_stops_at_the_signed_guard() {
+        let start = crate::model::PageStyle::decode("dir=rtl;canvas=infinite").look().start;
+        for (x,y,x0,y0) in [(-8000.,-50.,-8050.,-100.),(3090.,100.,3040.,50.),
+            (-999990.,999990.,-1000000.,999900.), (999990.,-999990.,999900.,-1000000.)] {
+            let mut page = Page::new(1);
+            page.load(vec![ink(2, &[(x,y)])]);
+            let landing = reveal(&page, &[2], area(), start).unwrap();
+            assert_eq!(landing.checked, Viewport::with_offset(1.,x0,y0).unwrap());
+        }
     }
 
     #[test]

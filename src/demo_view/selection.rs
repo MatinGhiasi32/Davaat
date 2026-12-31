@@ -1,5 +1,5 @@
 //! Transient, page-space selection. No item or history mutation here.
-use crate::model::{Body, Id, Rect, Xform};
+use crate::model::{Body, Id, Rect, WritingStart, Xform};
 use crate::page::Page;
 
 #[derive(Debug, PartialEq)]
@@ -54,6 +54,10 @@ impl Selection {
     }
 
     pub fn drag_in(&self, path: &[(f32, f32)], pt_per_dip: f32, min: (f64, f64)) -> Option<Xform> {
+        self.drag_with_limits(path, pt_per_dip, WritingStart::LEFT.item_bounds(min))
+    }
+
+    pub fn drag_with_limits(&self, path: &[(f32, f32)], pt_per_dip: f32, limits: Rect) -> Option<Xform> {
         let &(x, y) = path.first()?;
         let &(end_x, end_y) = path.last()?;
         let r = self.outline(pt_per_dip);
@@ -65,35 +69,65 @@ impl Selection {
         // Preserve the familiar stop on ordinary pages. An already-overhanging
         // group must never snap back to an edge at the start of a drag.
         if !handle {
-            let right = (super::PAGE_WIDTH_PT as f32 - b.x1).max(0.0);
-            let left = (min.0 as f32 - b.x0).min(0.);
-            let top = (min.1 as f32 - b.y0).min(0.);
-            return Some(Xform::shift(dx.clamp(left, right), dy.max(top)));
+            let right = (limits.x1 - b.x1).max(0.0);
+            let left = (limits.x0 - b.x0).min(0.);
+            let top = (limits.y0 - b.y0).min(0.);
+            return Some(Xform::shift(dx.clamp(left, right), dy.clamp(top, (limits.y1 - b.y1).max(0.))));
         }
         let (w, h) = (b.w(), b.h());
         let diag2 = (w * w + h * h).max(0.001);
-        let widest = ((super::PAGE_WIDTH_PT as f32 - b.x0) / w.max(0.001)).clamp(1.0, 10.0);
+        // Round the maximum scale inward, not the offset. This keeps the
+        // opposite corner fixed even when the grip reaches a page edge.
+        let room = |lo: f32, hi: f32, end: f32| {
+            let lo = f64::from(lo);
+            (f64::from(end) - lo) / (f64::from(hi) - lo).max(0.001)
+        };
+        let max = room(b.x0, b.x1, limits.x1).min(room(b.y0, b.y1, limits.y1)).clamp(1., 10.);
+        let widest = if f64::from(max as f32) > max { (max as f32).next_down() } else { max as f32 };
         let scale = (1.0 + (dx * w + dy * h) / diag2).clamp(0.1, widest);
         // At minimum Surface zoom 2,400 pt occupies 1,600 px, leaving room
         // to circle a picture again. Don't shrink a larger group on a grow gesture.
         let scale = if self.has_picture { scale.min((2400.0 / w.max(h)).max(1.0)) } else { scale };
-        Some(Xform { sx: scale, sy: scale, dx: b.x0 * (1.0 - scale), dy: b.y0 * (1.0 - scale) })
+        let anchor = |lo: f32| f64::from(lo) - f64::from(lo) * f64::from(scale);
+        Some(Xform { sx: scale, sy: scale, dx: anchor(b.x0), dy: anchor(b.y0) })
     }
 
     /// Centre the group on the visible page. Snap the *translation*, not each
     /// item, so ink and pictures move together on the stored sample grid.
     pub fn paste_shift(bounds: Rect, view: Rect) -> Option<Xform> {
-        fn shift(lo: f32, hi: f32, start: f32, end: f32, limit: f32) -> Option<f32> {
+        Self::paste_on(bounds, view, WritingStart::LEFT)
+    }
+
+    pub fn paste_on(bounds: Rect, view: Rect, paper: WritingStart) -> Option<Xform> {
+        let limits = paper.item_bounds((view.x0.min(0.).into(), view.y0.min(0.).into()));
+        fn shift(lo: f32, hi: f32, start: f32, end: f32, floor: f32, limit: f32) -> Option<f32> {
             use crate::model::GRID;
+            let start = start.max(floor);
             let end = end.min(limit);
-            let min = ((start.min(0.) - lo) * GRID).ceil();
-            let max = ((limit - hi) * GRID).floor();
+            // A transfer across the origin can approach two million points.
+            // Round a single representable translation *inside* the interval.
+            let grid = f64::from(GRID);
+            let mut min = f64::from(floor) - f64::from(lo);
+            let mut max = f64::from(limit) - f64::from(hi);
+            // Far ink's f32 box may have rounded inward by half a pitch.
+            // Its radius is recomputed at the destination. Leave clearance
+            // when possible, without excluding an exact fit.
+            let far = lo.abs().max(hi.abs());
+            let pitch = f64::from(far.next_up() - far);
+            if pitch > 1. / grid && max - min > 4. * pitch {
+                min += pitch / 2.;
+                max -= pitch / 2.;
+            }
+            let min = (min * grid).ceil() / grid;
+            let max = (max * grid).floor() / grid;
+            let min = if f64::from(min as f32) < min { (min as f32).next_up() } else { min as f32 };
+            let max = if f64::from(max as f32) > max { (max as f32).next_down() } else { max as f32 };
             if start >= end || min > max { return None; }
-            let middle = ((start + end - lo - hi) * (GRID / 2.)).round();
-            Some(middle.clamp(min, max) / GRID)
+            let middle = (f64::from(start) + f64::from(end) - f64::from(lo) - f64::from(hi)) * 0.5;
+            Some((((middle * grid).round() / grid) as f32).clamp(min, max))
         }
-        let dx = shift(bounds.x0, bounds.x1, view.x0, view.x1, super::PAGE_WIDTH_PT as f32)?;
-        let dy = shift(bounds.y0, bounds.y1, view.y0, view.y1, crate::editor::MAX_COORD)?;
+        let dx = shift(bounds.x0, bounds.x1, view.x0, view.x1, limits.x0, limits.x1)?;
+        let dy = shift(bounds.y0, bounds.y1, view.y0, view.y1, limits.y0, limits.y1)?;
         Some(Xform::shift(dx, dy))
     }
 }

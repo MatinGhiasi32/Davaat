@@ -7,6 +7,9 @@ use super::{Act, Box2, CellPaint, Chrome, Geometry, Metrics, PenPalette, Role, S
 use crate::demo_adapter::DesktopPort;
 use crate::demo_lifecycle::{Life, Port, SelectionAction};
 use crate::demo_view::Viewport;
+use crate::shape_tool::{Drawing as ShapeDrawing, Shape};
+use super::band::Art;
+use super::shape_picker::GROUPS;
 use nightink::demo_bridge::SelectedInk;
 use nightink::model::Rect;
 
@@ -21,6 +24,7 @@ pub(crate) enum Picker {
     #[default]
     Main,
     Custom,
+    ShapeTypes,
     Fine(Rgb),
 }
 
@@ -32,6 +36,9 @@ pub(crate) enum Command {
     Step(usize, i8),
     Apply(Rgb),
     Cut,
+    ChangeType(Shape),
+    Width(bool),
+    Dash,
 }
 
 impl Command {
@@ -49,8 +56,26 @@ impl Command {
             },
             Self::Apply(color) => life.selection_action(SelectionAction::MenuColor(color)),
             Self::Cut => life.selection_action(SelectionAction::MenuCut(sequence())),
+            Self::ChangeType(_) | Self::Width(_) | Self::Dash => {
+                let Some(mut drawing) = life.selected_drawing() else { return };
+                match self {
+                    Self::ChangeType(kind) if group(drawing.kind).contains(&kind) => {
+                        life.selection_menu = State::default();
+                        if kind == drawing.kind { return; }
+                        drawing.set_kind(kind);
+                    }
+                    Self::Width(wider) => drawing.step_width(wider),
+                    Self::Dash => drawing.toggle_dash(),
+                    _ => return,
+                }
+                life.adjust_shape(drawing);
+            }
         }
     }
+}
+
+fn group(kind: Shape) -> &'static [Shape] {
+    GROUPS.iter().find(|(_, kinds)| kinds.contains(&kind)).map_or(&[], |(_, kinds)| *kinds)
 }
 
 struct Button {
@@ -67,7 +92,7 @@ fn swatch(color: Rgb) -> Button {
 }
 
 // Split rows, never shrink a target. Narrow columns can leave as little as 80 DIP.
-fn rows(pens: &PenPalette, ink: SelectedInk, picker: Picker, columns: usize, words: usize) -> Vec<Vec<Button>> {
+fn rows(pens: &PenPalette, ink: SelectedInk, picker: Picker, columns: usize, words: usize, shape: Option<ShapeDrawing>) -> Vec<Vec<Button>> {
     use Command::*;
     use Picker::*;
     let mut rows = Vec::new();
@@ -87,13 +112,25 @@ fn rows(pens: &PenPalette, ink: SelectedInk, picker: Picker, columns: usize, wor
                 cells.push(command("Custom", Show(Custom)));
                 add(cells, columns);
             }
+            if let Some(drawing) = shape {
+                let mm = format!("{:.2}", drawing.width_pt * 25.4 / 72.);
+                let label = format!("{} mm", mm.trim_end_matches('0').trim_end_matches('.'));
+                add(vec![command(drawing.kind.label(), Show(ShapeTypes)), command("−", Width(false)),
+                    Button { text: label, color: None, action: None }, command("+", Width(true)),
+                    command(if columns >= 6 { "Dashed" } else { "Dash" }, Dash)], columns);
+            }
             add(vec![
                 button("Copy", Act::CopyInk),
                 command("Cut", Cut),
                 button("Duplicate", Act::DuplicateInk),
                 button("Delete", Act::DeleteInk),
             ], words);
-            // Shape and text options can each append one add(vec![button(...), ...], words).
+        }
+        ShapeTypes => {
+            add(vec![command("Back", Back)], 1);
+            if let Some(drawing) = shape {
+                add(group(drawing.kind).iter().map(|&kind| command(kind.label(), ChangeType(kind))).collect(), columns);
+            }
         }
         Custom => {
             add(vec![command("Back", Back)], 1);
@@ -170,10 +207,16 @@ impl Chrome {
         if self.targets.ink.as_ref().is_none_or(|ids| ids.is_empty()) || life.selection.is_none()
             || self.targets.form.is_some() || !self.has_bitmap || life.editing_overlay() || life.lost_strokes() != 0
         { return; }
-        self.layout_menu(life.viewport(), outline, pens, life.selected_ink, life.selection_menu);
+        self.layout_with_shape(life.viewport(), outline, pens, life.selected_ink, life.selection_menu, life.selected_drawing());
     }
 
+    #[cfg(test)]
     fn layout_menu(&mut self, view: Viewport, outline: Rect, pens: &PenPalette, ink: SelectedInk, state: State) {
+        self.layout_with_shape(view, outline, pens, ink, state, None);
+    }
+
+    fn layout_with_shape(&mut self, view: Viewport, outline: Rect, pens: &PenPalette, ink: SelectedInk, state: State,
+        shape: Option<ShapeDrawing>) {
         let (c, m) = (self.geometry.canvas, self.geometry.metrics);
         let step = m.px(44);
         let pad = m.px(6).min((c.h - 2 * step) / 2).max(0);
@@ -182,7 +225,7 @@ impl Chrome {
         if inner < step || c.h < 2 * (step + pad) { return; }
         let columns = (inner / step) as usize;
         let words = (inner / m.px(64)).clamp(1, 4) as usize;
-        let rows = rows(pens, ink, state.picker, columns, words);
+        let rows = rows(pens, ink, state.picker, columns, words, shape);
         let room = (c.h - 2 * (m.px(8) + pad)) / step;
         let limit = room.max(2) as usize;
         let paged = rows.len() > limit;
@@ -201,13 +244,30 @@ impl Chrome {
             let y = frame.y + pad + i as i32 * step;
             let colors = row.iter().all(|b| b.color.is_some() || matches!(b.action, Some(Act::SelectionMenu(Command::Show(Picker::Custom)))));
             let count = row.len() as i32;
-            let edge = |j| frame.x + pad + if colors { j * step } else { j * inner / count };
+            let options = count == 5 && matches!(row[0].action, Some(Act::SelectionMenu(Command::Show(Picker::ShapeTypes))));
+            let edge = |j: i32| frame.x + pad + if colors { j * step }
+                else if options && columns >= 6 {
+                    // Seven cells wide: 2 for type, 3 for width, 2 for Dash.
+                    // On six cells use an icon alone for the type.
+                    if j == 0 { 0 } else if j == count { inner } else { inner - (6-j)*step }
+                } else { j * inner / count };
             for (j, b) in row.into_iter().enumerate() {
                 let x = edge(j as i32);
                 let rect = Box2 { x, y, w: edge(j as i32 + 1) - x, h: step };
                 let cell = self.add(rect, b.text, Role::SelectionButton, b.action);
+                if let (Some(d), Some(Act::SelectionMenu(action))) = (shape, cell.action.as_ref()) {
+                    match *action {
+                        Command::Show(Picker::ShapeTypes) => cell.art = Some(Art::ShapeTile(d.kind)),
+                        Command::ChangeType(kind) => {
+                            cell.art = Some(Art::ShapeTile(kind));
+                            cell.selected = kind == d.kind;
+                        }
+                        Command::Dash => cell.selected = d.form.dashed,
+                        _ => {}
+                    }
+                }
                 cell.swatch = b.color.map(Swatch::Tile);
-                cell.selected = b.color.is_some_and(|c| ink == SelectedInk::Solid(c) && cell.action.is_some());
+                cell.selected |= b.color.is_some_and(|c| ink == SelectedInk::Solid(c) && cell.action.is_some());
             }
         }
     }
@@ -227,7 +287,20 @@ pub(super) fn draw(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: 
         d.rounded(r, 8, EDGE, CHROME, false)?;
         return d.rounded(r.inset(line, line), 7, RAISED, EDGE, false);
     }
-    let bg = if cell.role == Role::SelectionPressed { PRESS } else { RAISED };
+    let pressed = cell.role == Role::SelectionPressed;
+    if let Some(art @ Art::ShapeTile(_)) = &cell.art {
+        let popup = matches!(cell.action, Some(Act::SelectionMenu(Command::Show(Picker::ShapeTypes))));
+        let icon = Box2 { w: r.w.min(m.px(44)), ..r };
+        let icon = Box2 { x: r.x + (r.w - icon.w) / 2 - if popup && r.w >= m.px(64) { m.px(8) } else { 0 }, ..icon };
+        let pic = super::shapes::Picture { art: art.clone(), metrics: m, w: icon.w, h: icon.h,
+            selected: pressed || cell.selected, disabled: false, captions: false };
+        d.out.patch(icon, d.cache.get(pic)?)?;
+        if popup && r.w >= m.px(64) {
+            d.out.label(Box2 { x: icon.x + icon.w, w: m.px(16), ..r }, "▾", TEXT, 12, 400, Align::Center)?;
+        }
+        return Ok(());
+    }
+    let bg = if pressed || cell.selected && matches!(cell.action, Some(Act::SelectionMenu(Command::Dash))) { PRESS } else { RAISED };
     if bg != RAISED { d.rounded(r, 6, bg, RAISED, false)?; }
     if matches!(cell.action, Some(Act::CopyInk | Act::CutInk | Act::DeleteInk | Act::DuplicateInk | Act::SelectionMenu(Command::Cut))) {
         d.out.fill(Box2 { h: m.px(1), ..r }, EDGE)?;
@@ -372,8 +445,36 @@ mod tests {
                 if cell.swatch.is_some() { assert_eq!((r.w, r.h), (44, 44)); }
                 if cell.text == "Copy" { assert_eq!((r.w, r.h), (77, 44)); }
             }
-            scene.hide_selection_menu();
+            scene.check_menu_layer_and_close();
             assert!(scene.cells.is_empty());
+        }
+    }
+
+    #[test]
+    fn shape_options_insert_one_row_and_only_offer_the_selected_group() {
+        use crate::ink::{Sample, Stroke};
+        let s = Stroke { color: [3;3], width_pt: 2., highlighter: false,
+            samples: vec![Sample { x: 20., y: 30., p: 0.5 }, Sample { x: 220., y: 160., p: 0.5 }] };
+        let pens = PenPalette::default();
+        for (width, strip) in [(320,true),(1200,true)] {
+            let g = Geometry::layout(Metrics::new(96), width, 730, strip).unwrap();
+            for (_, kinds) in GROUPS {
+                let shape = kinds[0].prepare(&s, 1., (0.,0.), crate::demo_view::PAGE_WIDTH_PT).unwrap();
+                let mut scene = empty(g);
+                let view = Viewport::new(1.,0.).unwrap();
+                let b = Rect::new((30.,40.),(110.,180.));
+                scene.layout_with_shape(view, b, &pens, SelectedInk::Mixed, State::default(), Some(shape));
+                let row = scene.cells.iter().find(|c| matches!(c.action, Some(Act::SelectionMenu(Command::Dash)))).unwrap().rect.y;
+                assert_eq!(scene.cells.iter().filter(|c| c.rect.y == row).count(), 5);
+                assert!(scene.cells.iter().filter(|c| c.action.is_some()).all(|c| c.rect.w >= 44 && c.rect.h >= 44));
+                scene.check_menu_layer_and_close();
+                scene.layout_with_shape(view, b, &pens, SelectedInk::Mixed, State { picker: Picker::ShapeTypes, page: 0 }, Some(shape));
+                let shown: Vec<_> = scene.cells.iter().filter_map(|c| match c.action {
+                    Some(Act::SelectionMenu(Command::ChangeType(kind))) => Some(kind), _ => None,
+                }).collect();
+                assert_eq!(shown, kinds);
+                scene.check_menu_layer_and_close();
+            }
         }
     }
 
@@ -414,6 +515,7 @@ mod tests {
                         }
                         Picker::Custom => assert_eq!(actions.len(), 26),
                         Picker::Fine(_) => assert_eq!(actions.len(), 14),
+                        Picker::ShapeTypes => unreachable!(),
                     }
                 }
             }

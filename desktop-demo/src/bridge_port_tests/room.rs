@@ -303,3 +303,150 @@ fn room_counts_the_hidden_tail_and_reports_each_limit_without_a_partial_move() {
         assert!(store.close().is_ok());
     }
 }
+
+#[test]
+fn limits38_room_preview_and_save_agree_on_hidden_thick_ink() {
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::ink::Sample;
+    use nightink::model::{Item, Lines};
+    use nightink::store::{Op, Store};
+    for (width, y, live) in [(300., 850., false), (256., 850., true), (300., -850., true)] {
+        let t = Temp::new();
+        let mut e = Editor::open(&t.path(),0).unwrap();
+        e.set_lines(Lines::Blank, 1).unwrap();
+        let page = e.page_id().unwrap();
+        assert!(matches!(e.close(2), CloseOutcome::Closed(r) if r.clean()));
+        let dot = |id, x, y, width_pt| Item::ink(id, id, Stroke { color: [15,123,32], highlighter: false,
+            width_pt, samples: vec![Sample { x, y, p: 0.5 }] });
+        let marks = [dot(1,20.,30.,2.), dot(2,800.,y,width)];
+        let (store, _) = Store::open(&t.path(), || {}).unwrap();
+        store.save(marks.iter().map(|m| Op::PutItem {page,item:m.clone().into()}).collect());
+        assert!(store.close().is_ok());
+        let (mut life, owner, _) = open(&t.path());
+        let before = display(&mut life);
+        assert_eq!(before.len(),1);
+        let q = query(&life);
+        await_result(|| life.transport().visible_frame(q)?.pdf_document().ok());
+        let paper = life.transport().paper();
+        select(&mut life);
+        send(&mut life, Kind::Down, 10, 5., false);
+        send(&mut life, Kind::Move, 11, 25., false);
+        assert_eq!(life.room_preview(q, paper, 1.).unwrap().live, live);
+        send(&mut life, Kind::Up, 12, 25., false);
+        assert_eq!(display(&mut life) != before,live);
+        if live {
+            assert!(life.history(History::Undo));
+            assert_eq!(display(&mut life),before);
+        } else { assert!(life.transport().save_warning().unwrap().contains("Nothing moved")); }
+        quit(life,owner);
+        let (store, _) = Store::open(&t.path(), || {}).unwrap();
+        assert_eq!(store.read_page(page).unwrap(), marks);
+        assert!(store.close().is_ok());
+    }
+}
+
+#[test]
+fn review38_room_text_above_below_and_crossing_agrees_with_preview() {
+    for y in [0., 64., 22., 26.] { room_with_text(y, true); }
+}
+
+#[test]
+fn review38_room_unreadable_text_anywhere_blocks_preview_and_save() {
+    for y in [0., 64.] { room_with_text(y, false); }
+}
+
+fn room_with_text(y: f32, readable: bool) {
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::ink::Sample;
+    use nightink::model::{Body, Item, Lines, Rect, Xform};
+    use nightink::page_edit::text::{Document, KIND};
+    use nightink::store::{Op, Store};
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    e.set_lines(Lines::Blank, 1).unwrap();
+    let page = e.page_id().unwrap();
+    assert!(matches!(e.close(2), CloseOutcome::Closed(r) if r.clean()));
+    let ink = Item::ink(1, 1, Stroke { color: [15,123,32], highlighter: false, width_pt: 2.,
+        samples: vec![Sample { x: 20., y: 58., p: 0.5 }] });
+    let mut text = ink.clone();
+    text.id = 2;
+    // Styled V1 box with an opaque future tail. Keep malformed text offscreen.
+    let x = if readable { 32. } else { 600. };
+    text.bounds = Rect::new((x,y),(x+60.,y+32.));
+    let version = if readable { 1 } else { 7 };
+    text.body = Body::Unknown { kind: KIND, asset: None,
+        data: vec![version,1,1,0,12,101,12,87,5,b'A',b'r',b'i',b'a',b'l',1,0,b'X',0xff,0x84] };
+    assert_eq!(Document::read(&text).is_some(), readable);
+    let marks = [ink, text];
+    let (store, _) = Store::open(&t.path(), || {}).unwrap();
+    store.save(marks.iter().map(|m| Op::PutItem { page, item:m.clone().into() }).collect());
+    assert!(store.close().is_ok());
+    let (mut life, owner, _) = open(&t.path());
+    let before = display(&mut life);
+    let q = query(&life);
+    assert_eq!(await_result(|| life.transport().visible_frame(q)?.overview()).is_ok(), readable);
+    let paper = life.transport().paper();
+    select(&mut life);
+    send(&mut life, Kind::Down, 10, 40., false);
+    send(&mut life, Kind::Move, 11, 60., false);
+    let preview = life.room_preview(q, paper, 1.).unwrap();
+    assert_eq!(preview.live, readable);
+    assert_eq!(preview.band.distance(),20.);
+    send(&mut life, Kind::Up, 12, 60., false);
+    let after = display(&mut life);
+    assert_eq!(after != before, readable, "box at {y}");
+    if readable {
+        assert!(life.history(History::Undo));
+        assert_eq!(display(&mut life),before);
+        assert!(life.history(History::Redo));
+        assert_eq!(display(&mut life),after);
+    } else { assert!(life.transport().save_warning().unwrap().contains("Nothing moved")); }
+    quit(life,owner);
+    let (store, _) = Store::open(&t.path(), || {}).unwrap();
+    let expected = marks.map(|m| if readable && m.bounds.center().1 > 40. {
+        m.transformed(Xform::shift(0.,20.))
+    } else { m });
+    assert_eq!(store.read_page(page).unwrap(), expected);
+    assert!(store.close().is_ok());
+}
+
+#[test]
+fn review38_unruled_far_tail_shows_only_the_band_even_for_a_safe_shift() {
+    use nightink::editor::{CloseOutcome, Editor};
+    use nightink::ink::Sample;
+    use nightink::model::{Item, Lines, Xform};
+    use nightink::store::{Op, Store};
+    for (tail, end, live, saves) in [(900.,25.03125,true,true),
+        (999900.,25.03125,false,false), (999900.,25.,false,true)] {
+        let t = Temp::new();
+        let mut e = Editor::open(&t.path(),0).unwrap();
+        e.set_lines(Lines::Blank, 1).unwrap();
+        let page = e.page_id().unwrap();
+        assert!(matches!(e.close(2), CloseOutcome::Closed(r) if r.clean()));
+        let dot = |id, y| Item::ink(id, id, Stroke { color: [15,123,32], highlighter: false,
+            width_pt: 2., samples: vec![Sample { x: 20., y, p: 0.5 }] });
+        let marks = [dot(1,30.), dot(2,tail)];
+        let (store, _) = Store::open(&t.path(), || {}).unwrap();
+        store.save(marks.iter().map(|m| Op::PutItem { page, item:m.clone().into() }).collect());
+        assert!(store.close().is_ok());
+        let (mut life, owner, _) = open(&t.path());
+        let before = display(&mut life);
+        let q = query(&life);
+        await_result(|| life.transport().visible_frame(q)?.pdf_document().ok());
+        let paper = life.transport().paper();
+        select(&mut life);
+        send(&mut life, Kind::Down, 10, 5., false);
+        send(&mut life, Kind::Move, 11, end, false);
+        let p = life.room_preview(q, paper, 1.).unwrap();
+        assert_eq!(p.band.distance(), end as f32 - 5.);
+        assert_eq!(p.live, live, "tail {tail}, end {end}");
+        send(&mut life, Kind::Up, 12, end, false);
+        assert_eq!(display(&mut life) != before,saves);
+        if !saves { assert!(life.transport().save_warning().unwrap().contains("Nothing moved")); }
+        quit(life,owner);
+        let (store, _) = Store::open(&t.path(), || {}).unwrap();
+        let expected = marks.map(|m| if saves { m.transformed(Xform::shift(0.,end as f32 - 5.)) } else { m });
+        assert_eq!(store.read_page(page).unwrap(),expected);
+        assert!(store.close().is_ok());
+    }
+}

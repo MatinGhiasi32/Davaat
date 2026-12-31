@@ -66,6 +66,7 @@ impl Targets {
                 Target::Page(self.scope, self.ink.clone())
             }
             (Some(Act::History(_) | Act::Jump(_) | Act::PageCuts | Act::Overview | Act::CloseOverview | Act::Sheet(..) | Act::TurnSheets(..)
+                | Act::Picture(_)
                 | Act::PasteInk | Act::OpenExport | Act::Paper | Act::Study(_)
                 | Act::Page(LibraryAction::NewPage | LibraryAction::NewSubpage { .. })), _) => Target::Page(self.scope, None),
             (Some(Act::ExportPdf(_) | Act::SavePicture { .. }), _) => Target::Pdf(self.scope, self.pdf_mode),

@@ -61,7 +61,7 @@ mod tests {
     fn ignores_future_items_but_never_skips_an_unavailable_picture() {
         let mut page = marks(1, 1);
         let r = Rect::new((10., 9000.), (20., 9020.));
-        let future = Item { id: 2, z: 2, bounds: r, body: Body::Unknown { kind: 8, asset: None, data: vec![1] } };
+        let future = Item { shape: None, id: 2, z: 2, bounds: r, body: Body::Unknown { kind: 8, asset: None, data: vec![1] } };
         page.load(vec![future]);
         assert_eq!(ids(&page), Ok(vec![1]));
         page.load(vec![Item::image(3, 3, 99, r)]);

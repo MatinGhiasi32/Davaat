@@ -317,6 +317,13 @@ fn tabs_keep_history_and_geometry_stable_and_never_redirect_selection_actions() 
                 let has = |act| plain.cells.iter().any(|c| c.rect.y == 0 && c.action.as_ref() == Some(&act));
                 assert!(has(Act::Paper) && has(Act::OpenExport));
                 assert_eq!(has(Act::PageCuts), width >= 544);
+                assert_eq!(has(Act::PageSetup), width >= 544);
+                let mut end = 0;
+                for action in [Act::Picture(crate::picture::Source::Gallery), Act::Picture(crate::picture::Source::Camera), Act::TextBox, Act::OpenExport] {
+                    let rect = plain.cells.iter().find(|c| c.rect.y == 0 && c.action.as_ref() == Some(&action)).unwrap().rect;
+                    assert!(rect.x >= end && rect.w + 1 >= m.px(44));
+                    end = rect.x + rect.w;
+                }
                 assert!(!has(Act::Lasso) && !has(Act::EditPen));
                 assert!(page.cells.iter().any(|c| c.nav == Some(Nav::Export) && c.disabled(false)));
                 let proof = PanelPaint::default();
@@ -347,14 +354,15 @@ fn page_group_moves_to_the_compact_panel_only_where_needed() {
         index: 0, total: 1, previous: None, next: None };
     for width in [320, 479, 480, 543, 544, 720, 1440] {
         let g = Geometry::new(Metrics::new(96), width, 232).unwrap();
-        let mut page = [false; 3];
+        let mut page = [false; 7];
         actions(|i| {
             let mut p = normal(&s);
             p.selected = None;
             p.position = Some(&pos);
             let frame = p.utility_scene(g, i, false, &pages::Widths::default(), Some(23), true);
             for c in frame.cells.iter().filter(|c| c.rect.y >= g.canvas.y) {
-                for (j, action) in [Act::Paper, Act::OpenExport, Act::PageCuts].into_iter().enumerate() {
+                for (j, action) in [Act::Paper, Act::OpenExport, Act::PageCuts, Act::PageSetup,
+                    Act::Picture(crate::picture::Source::Gallery), Act::Picture(crate::picture::Source::Camera), Act::TextBox].into_iter().enumerate() {
                     if c.action == Some(action) {
                         let r = c.rect;
                         assert!(frame.hit((r.x + 12).into(), (r.y + 12).into()).is_some());
@@ -365,7 +373,7 @@ fn page_group_moves_to_the_compact_panel_only_where_needed() {
             }
             frame
         });
-        assert_eq!(page, [width < 480, width < 480, width < 544]);
+        assert_eq!(page, [width < 480, width < 480, width < 544, width < 544, width < 480, width < 480, width < 480]);
     }
 }
 
@@ -924,8 +932,7 @@ fn paper_picker_has_both_axes_and_four_styles_across_sizes_dpi_warnings_and_rtl(
                         }
                     }
                     assert!(open.cells.iter().any(|c| c.text == "Back" && c.action.is_some()));
-                    let tall = g.panel.h >= m.px(316);
-                    assert_eq!(open.cells.iter().any(|c| c.text == "Starts right"), tall);
+                    assert!(!open.cells.iter().any(|c| matches!(c.text.as_str(), "Starts left" | "Starts right")));
                     let mut pixels = Drawing { page: g.canvas, patches: vec![] };
                     open.draw(&mut pixels, &mut Cache::default()).unwrap();
                     let loss = scene(&b, 1);

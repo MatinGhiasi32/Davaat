@@ -96,6 +96,7 @@ impl<P: DesktopPort> Shell<P> {
     }
 
     pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe, crossed: bool) {
+        if !self.text.can_navigate() { return; }
         let mut event = demo_input::touch(hwnd, msg, self.normal_scale * 72.0 / 25.4 * 30.0);
         let point = ViewSample { x: event.point.x, y: event.point.y, pressure: 0.5 };
         let hit = match self.input_surface(hwnd, Some(point), probe, msg, false, crossed) {
@@ -128,7 +129,7 @@ impl<P: DesktopPort> Shell<P> {
         let bound = self.life.bound();
         let viewport = self.life.viewport();
         let prior = self.life.ruler;
-        let ruler = self.life.ruler.as_mut().filter(|_| !self.browser.studying());
+        let ruler = self.life.ruler.as_mut().filter(|_| self.text.ruler_usable(self.browser.studying()));
         let hit = self.navigation.touch_with_ruler(event, viewport, limits, page, hit, bound.is_some(), study_button, ruler);
         self.dirty |= prior != self.life.ruler;
         if let Some(hit) = hit {
@@ -203,7 +204,7 @@ impl<P: DesktopPort> Shell<P> {
         match self.navigation.motion_frame(now, old, canvas.w, canvas.h, shown) {
             MotionFrame::Wait => return,
             // Projecting the last bitmap would pan and stretch the screen-fixed ruler.
-            MotionFrame::Preview(preview) if self.life.ruler.is_none() || self.browser.studying() =>
+            MotionFrame::Preview(preview) if self.life.ruler.is_none() || !self.text.ruler_usable(self.browser.studying()) =>
                 return self.show_preview(hwnd, canvas, preview),
             MotionFrame::Preview(_) | MotionFrame::Sharp => {}
         }
@@ -212,11 +213,12 @@ impl<P: DesktopPort> Shell<P> {
         let selected = self.life.selection.is_some();
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
-            bitmap.ruler = self.life.ruler.filter(|_| !self.browser.studying());
+            bitmap.ruler = self.life.ruler.filter(|_| self.text.ruler_usable(self.browser.studying()));
             self.life.transport().images(true).clone_into(&mut bitmap.images);
             self.life.transport().try_navigation(visible, |strokes, guides| {
                 let wait = self.navigation.request_age();
                 let raster = Instant::now();
+                self.text.sharp_overlay(&mut bitmap, target);
                 let cuts = self.browser.page_cuts && !self.browser.studying();
                 let a4 = self.pdf.mode == nightink::export_layout::ExportMode::A4;
                 let rows = if a4 && cuts && guides.is_none() {
@@ -284,6 +286,13 @@ impl<P: DesktopPort> Shell<P> {
     }
 
     fn copy_sharp(&mut self, hwnd: HWND, tag: PaintTag, canvas: Box2, fresh: Option<(Duration, Duration)>) {
+        // The private draft may have changed during a projected pan. A cancelled
+        // projection must rebuild the original view, not re-prove old text pixels.
+        if fresh.is_none() && self.text.enabled() {
+            self.withdraw();
+            self.dirty = true;
+            return;
+        }
         let damage = CB.with(|cb| {
             cb.motion.set(None);
             if self.life.selection.is_some() && !self.browser.studying() {
@@ -291,6 +300,12 @@ impl<P: DesktopPort> Shell<P> {
                 let palette = self.life.transport().library_version().map(|v| v.palette.clone());
                 if let (Some(scene), Some(pens)) = (cb.chrome.borrow_mut().as_mut(), palette) {
                     scene.selection_menu(&self.life, &pens, outline);
+                }
+            }
+            if self.text.enabled() && self.life.lost_strokes() == 0 {
+                let palette = self.life.transport().library_version().map(|v| v.palette.clone());
+                if let (Some(scene), Some(pens)) = (cb.chrome.borrow_mut().as_mut(), palette) {
+                    self.text.sharp_menu(scene, self.life.viewport(), &pens);
                 }
             }
             cb.painted.set(None);

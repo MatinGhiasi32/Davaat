@@ -98,6 +98,45 @@ impl Box2 {
 }
 
 impl Chrome {
+    // A label or a disabled button still covers paper, even without a hit target.
+    pub(crate) fn cells_over(&self, area: Box2) -> impl Iterator<Item = &CellPaint> {
+        self.cells.iter().filter(move |cell| {
+            let r = cell.rect;
+            r.w > 0 && r.h > 0 && r.x < area.x + area.w && area.x < r.x + r.w
+                && r.y < area.y + area.h && area.y < r.y + r.h
+        })
+    }
+
+    /// Never expose the background, gap, rim or bare text before its last
+    /// layer. Buffer only the damaged portion of each disjoint control arm.
+    /// Ordinary canvas updates (including live ink) still go straight out.
+    pub(crate) fn present_layers<T>(&self, clip: Box2,
+        mut stage: impl FnMut(Box2) -> Result<T, ()>,
+        mut draw: impl FnMut(Box2, bool, Option<&mut T>) -> Result<(), ()>,
+        mut copy: impl FnMut(Box2, T) -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        let g = self.geometry;
+        let header = Box2 { h: g.canvas.y, ..g.band };
+        let shelf = Box2 { x: 0, w: g.canvas.x, ..g.canvas };
+        for part in [g.canvas, header, shelf, g.panel] {
+            let x = part.x.max(clip.x);
+            let y = part.y.max(clip.y);
+            let w = (part.x + part.w).min(clip.x + clip.w) - x;
+            let h = (part.y + part.h).min(clip.y + clip.h) - y;
+            if w <= 0 || h <= 0 { continue; }
+            let r = Box2 { x, y, w, h };
+            let paper = part == g.canvas;
+            if paper && self.cells_over(r).next().is_none() {
+                draw(r, true, None)?;
+            } else {
+                let mut layer = stage(r)?;
+                draw(r, paper, Some(&mut layer))?;
+                copy(r, layer)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn draw(&self, out: &mut impl Surface, cache: &mut Cache) -> Result<(), ()> {
         let g = self.geometry;
         let m = g.metrics;
@@ -193,6 +232,8 @@ impl Chrome {
                     };
                     out.label(Box2 { y: m.px(y), h: m.px(20), ..r }, &cell.text, color, 12, 400, Align::Center)?;
                 }
+            } else if matches!(cell.role, Role::SetupTile(_) | Role::SetupButton) {
+                setup_card(out, cache, m, cell, disabled)?;
             } else if cell.role == Role::ShapeHeading {
                 out.label(r, &cell.text, SOFT, 12, 400, Align::Left)?;
             } else if cell.role == Role::Loss {
@@ -534,7 +575,7 @@ impl Chrome {
         // A wider section name can shift the popup over the canvas. A field
         // or header clip alone cannot erase the old popup or prove its new hits.
         if painted != current || g != next.geometry || !self.has_bitmap || !next.has_bitmap
-            || self.tab_popup() != next.tab_popup()
+            || self.cells_over(g.canvas).ne(next.cells_over(g.canvas))
         {
             return None;
         }
@@ -556,6 +597,14 @@ impl Chrome {
                 use super::{Nav, shelf::Tile};
                 let Some(old) = previous.next() else { return true };
                 if old.same_picture(cell) { return false; }
+                // Within one slot only the lifted card moves. Include its old
+                // position so the newly exposed label/gap is restored too.
+                if old.nav == cell.nav && matches!(cell.nav, Some(Nav::Lifted(..) | Nav::LiftedTab(..))) {
+                    let (a, b) = (old.rect, cell.rect);
+                    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                    damage.push(Box2 { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y });
+                    return false;
+                }
                 if old.rect == cell.rect && old.nav == cell.nav && !old.divider_after && !cell.divider_after
                     && matches!(cell.nav, Some(Nav::Shelf(Tile::Field(_) | Tile::Done(_))))
                 {
@@ -627,4 +676,70 @@ pub(crate) fn room_label(out: &mut impl Surface, cache: &mut Cache, g: super::Ge
     let badge = Box2 { x: g.canvas.x + (g.canvas.w - w) / 2, y: g.canvas.y + y - m.px(12), w, h: m.px(24) };
     super::page_paint::Drawing { out, cache, m }.rounded(badge, 6, CHROME, crate::demo_bitmap::ROOM_GROUND, false)?;
     out.label(badge, &text, TEXT, 14, 600, Align::Center)
+}
+
+fn setup_card(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &CellPaint, disabled: bool) -> Result<(), ()> {
+    use super::page_paint::Drawing;
+    use nightink::demo_bridge::PageSetup;
+    let mut d = Drawing { out, cache, m };
+    let r = cell.rect;
+    let ink = if disabled { OFF } else { TEXT };
+    let soft = if disabled { OFF } else { SOFT };
+    let Role::SetupTile(choice) = cell.role else {
+        let caption = r.h > m.px(44) && r.w >= m.px(72);
+        let bg = if cell.selected { PRESS } else { CHROME };
+        if cell.selected { d.rounded(r.inset(m.px(2), m.px(2)), 6, bg, CHROME, false)?; }
+        // Four arrows, also used in the Infinite tile.
+        let cx = r.x + r.w / 2;
+        let cy = r.y + if caption { m.px(24) } else { r.h / 2 };
+        for (glyph, x, y) in [
+            (super::page_paint::Glyph::Up, 0, -8), (super::page_paint::Glyph::Down, 0, 8),
+            (super::page_paint::Glyph::Left, -8, 0), (super::page_paint::Glyph::Right, 8, 0),
+        ] { d.icon(glyph, cx + m.px(x), cy + m.px(y), 12, ink, bg)?; }
+        if caption { d.out.label(Box2 { y: r.y + m.px(40), h: m.px(20), ..r }, &cell.text, soft, 12, 400, Align::Center)?; }
+        return Ok(());
+    };
+    let bg = if cell.selected { PRESS } else { RAISED };
+    if cell.selected {
+        d.rounded(r, 8, ink, CHROME, false)?;
+        d.rounded(r.inset(m.px(2), m.px(2)), 6, bg, ink, false)?;
+    } else { d.rounded(r, 8, bg, CHROME, false)?; }
+    if r.w < m.px(200) {
+        let title = match choice {
+            PageSetup::Left if r.w < m.px(100) => "LTR",
+            PageSetup::Right if r.w < m.px(100) => "RTL",
+            _ => &cell.text,
+        };
+        return d.out.label(r, title, ink, 14, 600, Align::Center);
+    }
+    let cy = r.y + r.h / 2;
+    let text = Box2 { x: r.x + m.px(74), y: cy - m.px(19), w: r.w - m.px(78), h: m.px(20) };
+    d.out.label(text, &cell.text, ink, 15, 600, Align::Left)?;
+    d.out.label(Box2 { y: cy, ..text }, cell.subtitle.as_deref().unwrap_or(""), soft, 12, 400, Align::Left)?;
+    let cx = r.x + m.px(37);
+    let h = m.px(48).min(r.h - m.px(8));
+    let w = m.px(56);
+    let sheet = Box2 { x: cx - w / 2, y: cy - h / 2, w, h };
+    let infinite = choice == PageSetup::Infinite;
+    let right = choice == PageSetup::Right;
+    let paper = if infinite { bg } else { CHROME };
+    if !infinite {
+        d.rounded(sheet, 4, soft, bg, false)?;
+        d.rounded(sheet.inset(m.px(1), m.px(1)), 3, paper, soft, false)?;
+    }
+    for y in [-12, 0, 12] {
+        let line = Box2 { y: cy + m.px(y), h: m.px(1), ..sheet };
+        d.out.fill(line.inset(m.px(if infinite { 0 } else { 4 }), 0), RIM)?;
+    }
+    use super::page_paint::Glyph;
+    if infinite {
+        for (glyph, x, y) in [(Glyph::Up, 0, -11), (Glyph::Down, 0, 11), (Glyph::Left, -16, 0), (Glyph::Right, 16, 0)] {
+            d.icon(glyph, cx + m.px(x), cy + m.px(y), 16, ink, paper)?;
+        }
+    } else {
+        let x = cx + m.px(if right { 17 } else { -17 });
+        d.out.fill(Box2 { x, w: m.px(2), ..sheet }.inset(0, m.px(3)), [201, 140, 113])?;
+        d.icon(if right { Glyph::Left } else { Glyph::Right }, cx, cy, 22, ink, paper)?;
+    }
+    Ok(())
 }

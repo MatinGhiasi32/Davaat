@@ -823,11 +823,11 @@ fn rtl_shelf_list_forms_bin_and_compact_tools_keep_the_same_page() {
         if width >= 480 { d.choose(Act::Toolbar(Tab::Page)); }
         for page in 0..8 {
             let scene = d.scene();
-            if scene.cells.iter().any(|c| c.action == Some(Act::Paper)) {
-                d.choose(Act::Paper);
+            if scene.cells.iter().any(|c| c.action == Some(Act::PageSetup)) {
+                d.choose(Act::PageSetup);
                 let chooser = d.scene();
-                assert!(chooser.cells.iter().any(|c| c.text == "Starts right" && c.selected));
-                assert!(chooser.cells.iter().any(|c| c.text == "Starts left" && c.action == Some(Act::History(History::SwitchStart(96)))));
+                assert!(chooser.cells.iter().any(|c| c.text == "Right to left" && c.selected));
+                assert!(chooser.cells.iter().any(|c| c.text == "Left to right" && c.action == Some(Act::History(History::SetSetup(nightink::demo_bridge::PageSetup::Left, 96)))));
                 break;
             }
             d.choose(Act::PanelPage(page + 1));
@@ -1002,7 +1002,15 @@ fn row_hold_reorders_all_three_lists_and_reopens_a_whole_page_group() {
         let moved = d.browser.route_at(s.geometry, action, false, None).unwrap();
         assert_eq!(moved, if id == first { A::DropPage { id, target: section, placement: Placement::End } }
             else { A::Move { id, parent, placement: Placement::End } });
+        let gap = s.cells[s.cells.len() - 2].rect;
+        let title = &s.cells.last().unwrap().text;
         d.commit(moved);
+        // Up leaves the lifted frame visible. Even if the canvas wins the
+        // race with the updated lists, the dropped label must not vanish.
+        let mut pending = d.current_scene();
+        d.browser.stabilize(&mut pending, Some(&s));
+        assert!(pending.cells.iter().any(|c| c.rect == gap && c.text == *title && c.action.is_none()),
+            "lost {title:?} at {gap:?} while waiting for the list");
     }
     quit(life, owner);
     let e = Editor::open(&t.path(), 5).unwrap();
@@ -1269,6 +1277,299 @@ fn row_hold_quick_swipe_scrolls_without_mutation_and_lost_contact_restores_both_
     assert!(h.tick(&mut d.browser, Some(&moved), false, |_| false, 1751));
     assert!(!h.active() && d.scene() == before);
     assert_eq!(d.browser.revision, rev);
+    quit(life, owner);
+}
+
+// Use only the admitted rows between Down and Up, just like repair does.
+fn page_edge_drag(dpi: u32, count: usize, group: bool, reverse: bool) {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let first = e.page_id().unwrap();
+    let section = e.nodes().find(|r| r.id == first).unwrap().parent.unwrap();
+    let mut ids = vec![first];
+    for i in 1..count - usize::from(group) { ids.push(blank(&mut e, Page, Some(section), &i.to_string())); }
+    if group { ids.insert(1, e.apply_library_action(A::NewSubpage { parent: first }, 1).unwrap().created.unwrap()); }
+    let last = *ids.last().unwrap();
+    let id = if reverse { last } else { first };
+    e.select_page(id, 2).unwrap();
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let mut d = Desk::new(&mut life, 1440);
+    d.scene();
+    let palette = d.life.transport().library_version().unwrap().palette.clone();
+    let m = Metrics::new(dpi);
+    let g = d.browser.geometry(m, m.px(1440), m.px(530), false).unwrap();
+    let scene = |b: &Browser| b.scene(g, Default::default(), Some(&palette), Look::default(),
+        Default::default(), Default::default(), None, 0, None);
+    let mut s = scene(&d.browser);
+    let i = held_row(&s, id);
+    let hit = d.browser.control_hit(&s, i, PaintTag { generation: 1, raster: 2 }).unwrap();
+    let mut h = crate::demo_ui::hold::RowHold::default();
+    let start = at_center(&s, i);
+    h.begin(&d.browser, &s, hit, None, start, 1000);
+    let edge = if reverse { g.panel.y + m.px(68) + 2 } else { g.client().h - m.px(4) };
+    h.track(&d.browser, &s, hit.tag, None, (start.0, edge.into()), 1600);
+    let mut steps = 0;
+    while h.tick(&mut d.browser, Some(&s), true, |_| false, 1600 + 151 * steps) {
+        steps += 1;
+        assert!(steps <= 64 && !d.browser.lists.refreshing());
+        s = scene(&d.browser);
+        h.decorate(&d.browser, &mut s, hit.tag);
+    }
+    let placement = if count > 64 {
+        // More would query another owner window. Stop above it, before
+        // the last loaded row; never substitute an unproved End.
+        assert!(matches!(h.finish(&d.browser, &s, hit), Some(None)));
+        let more = s.cells.iter().find(|c| c.rect.x == g.panel.x && c.text.contains("more pages")).unwrap();
+        h.track(&d.browser, &s, hit.tag, None, (start.0, (more.rect.y - 2).into()), 12000);
+        s = scene(&d.browser);
+        h.decorate(&d.browser, &mut s, hit.tag);
+        Placement::Before(ids[63])
+    } else if reverse { Placement::Before(first) } else { Placement::End };
+    let act = h.finish(&d.browser, &s, hit).unwrap().expect("painted gap");
+    let expected = A::DropPage { id, target: section, placement };
+    let Act::Page(ref shown) = act else { panic!("expected a page move") };
+    assert_eq!(shown, &expected, "dpi {dpi}, steps {steps}");
+    let gap = s.cells[s.cells.len() - 2].rect;
+    assert_eq!(gap.h, m.px(44));
+    assert!(gap.y + gap.h <= g.client().h);
+    if reverse { assert_eq!(gap.y + gap.h, s.cells[held_row(&s, first)].rect.y); }
+    else if count == 16 {
+        assert_eq!(steps, 10); // 9 regular scroll steps and one for the gap
+        assert_eq!(gap.y, s.cells[held_row(&s, last)].rect.y + gap.h);
+    }
+    d.browser.page_anchor = h.drop_anchor(&d.browser, &act);
+    s.cells.remove(s.cells.len() - 2);
+    assert!(matches!(h.finish(&d.browser, &s, hit), Some(None)), "no painted gap, no drop");
+    assert!(h.tick(&mut d.browser, Some(&s), false, |_| false, 13000));
+    let action = d.browser.route_at(g, act, false, None).unwrap();
+    assert_eq!(action, expected);
+    d.commit(action);
+    quit(life, owner);
+    let e = Editor::open(&t.path(), 3).unwrap();
+    let rows = e.library_snapshot(LibraryQuery::Children { parent: Some(section), offset: 0, limit: 64 }).unwrap().rows;
+    if reverse { ids.rotate_right(1); }
+    else if count > 64 { ids[..63].rotate_left(1); }
+    else { ids.rotate_left(1 + usize::from(group)); }
+    if group { assert_eq!(rows.last().unwrap().level, 1); }
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), ids[..count.min(64)]);
+    close_editor(e);
+}
+
+#[test]
+fn page_edge_first_to_end() { for dpi in [96, 144, 192] { page_edge_drag(dpi, 16, false, false); } }
+#[test]
+fn page_edge_group_to_end() { for dpi in [96, 144, 192] { page_edge_drag(dpi, 16, true, false); } }
+#[test]
+fn page_edge_more_to_load() { for dpi in [96, 144, 192] { page_edge_drag(dpi, 65, false, false); } }
+#[test]
+fn page_edge_last_to_start() { for dpi in [96, 144, 192] { page_edge_drag(dpi, 16, false, true); } }
+
+#[test]
+fn page_edge_grips_reach_both_visible_slots() {
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let first = e.page_id().unwrap();
+    let section = e.nodes().find(|r| r.id == first).unwrap().parent;
+    let mut ids = vec![first];
+    for i in 1..16 { ids.push(blank(&mut e, Page, section, &i.to_string())); }
+    e.select_page(first, 1).unwrap();
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let palette = life.transport().library_version().unwrap().palette.clone();
+    let mut d = Desk::new(&mut life, 1440);
+    d.scene();
+    for dpi in [96, 144, 192] {
+        let m = Metrics::new(dpi);
+        let g = d.browser.geometry(m, m.px(1440), m.px(530), false).unwrap();
+        for (from, to, anchor) in [(6, 0, 0), (0, 6, 7)] {
+            let mut s = d.browser.scene(g, Default::default(), Some(&palette), Look::default(),
+                Default::default(), Default::default(), None, 0, None);
+            let i = held_row(&s, ids[from]);
+            let hit = d.browser.control_hit(&s, i, PaintTag { generation: 1, raster: 2 }).unwrap();
+            let mut h = crate::demo_ui::hold::RowHold::default();
+            let at = |r: crate::demo_ui::Box2| (f64::from(r.x + 12), f64::from(r.y + if to == 0 { 2 } else { r.h - 2 }));
+            let target = s.cells[held_row(&s, ids[to])].rect;
+            h.begin(&d.browser, &s, hit, None, at(s.cells[i].rect), 1000);
+            h.track(&d.browser, &s, hit.tag, None, at(target), 1600);
+            h.decorate(&d.browser, &mut s, hit.tag);
+            let Some(Some(Act::Page(action))) = h.finish(&d.browser, &s, hit) else { panic!("no move") };
+            assert_eq!(action, A::DropPage {
+                id: ids[from], target: section.unwrap(), placement: Placement::Before(ids[anchor]),
+            }, "from {from}, to {to}, dpi {dpi}");
+            assert_eq!(s.cells[s.cells.len() - 2].rect.y, target.y);
+        }
+    }
+    quit(life, owner);
+}
+
+#[test]
+fn page_edge_shelf_last_sibling_before_add() {
+    for kind in [Section, Notebook] {
+        let t = Temp::new();
+        let mut e = Editor::open(&t.path(), 0).unwrap();
+        let page = e.page_id().unwrap();
+        let section = e.nodes().find(|r| r.id == page).unwrap().parent.unwrap();
+        let book = e.nodes().find(|r| r.id == section).unwrap().parent.unwrap();
+        let (id, parent) = if kind == Notebook { (book, None) } else { (section, Some(book)) };
+        let mut last = id;
+        for i in 1..16 { last = blank(&mut e, kind, parent, &i.to_string()); }
+        e.select_page(page, 4).unwrap();
+        close_editor(e);
+        let (mut life, owner, _) = open(&t.path());
+        let palette = life.transport().library_version().unwrap().palette.clone();
+        for dpi in [96, 144, 192] {
+            let m = Metrics::new(dpi);
+            let mut d = Desk::new(&mut life, 1440);
+            d.choose(Act::Shelf);
+            d.scene();
+            let g = d.browser.geometry(m, m.px(1440), m.px(530), false).unwrap();
+            let scene = |b: &Browser| b.scene(g, Default::default(), Some(&palette), Look::default(),
+                Default::default(), Default::default(), None, 0, None);
+            let mut s = scene(&d.browser);
+            let i = held_row(&s, id);
+            let hit = d.browser.control_hit(&s, i, PaintTag { generation: 1, raster: 2 }).unwrap();
+            let mut h = crate::demo_ui::hold::RowHold::default();
+            let start = at_center(&s, i);
+            h.begin(&d.browser, &s, hit, None, start, 1000);
+            h.track(&d.browser, &s, hit.tag, None, (start.0, (g.client().h - m.px(60) - 2).into()), 1600);
+            for i in 0..20 {
+                if !h.tick(&mut d.browser, Some(&s), true, |_| false, 1600 + 151 * i) { break; }
+                s = scene(&d.browser);
+                h.decorate(&d.browser, &mut s, hit.tag);
+            }
+            let r = s.cells[held_row(&s, last)].rect;
+            h.track(&d.browser, &s, hit.tag, None, (start.0, (r.y + r.h - 2).into()), 5000);
+            s = scene(&d.browser);
+            h.decorate(&d.browser, &mut s, hit.tag);
+            let Some(Some(Act::Page(action))) = h.finish(&d.browser, &s, hit) else { panic!("no move") };
+            assert_eq!(action, A::Move { id, parent, placement: Placement::End }, "{kind:?}, {dpi}");
+            assert_eq!(s.cells[s.cells.len() - 2].rect.y, r.y + r.h);
+        }
+        // Compact has no local edge scroll: the source remains in the same
+        // five-row reply, leaving one slot. Both ends are already reachable.
+        let mut d = Desk::new(&mut life, 420);
+        d.choose(Act::TogglePanel);
+        let g = d.scene().geometry;
+        d.browser.route_at(g, Act::Up, false, None);
+        if kind == Notebook { d.browser.route_at(g, Act::Up, false, None); }
+        d.browser.clear_list(11);
+        d.scene();
+        let first = d.browser.list.snapshot().unwrap().rows[0].id;
+        for (id, to, placement) in [(first, last, Placement::End), (last, first, Placement::Before(first))] {
+            let (mut h, mut s, hit, p) = row_press(&mut d, id, None);
+            let r = s.cells[held_row(&s, to)].rect;
+            let y = if to == last { r.y + r.h - 2 } else { r.y + 2 };
+            h.track(&d.browser, &s, hit.tag, None, (p.0, y.into()), 1600);
+            h.decorate(&d.browser, &mut s, hit.tag);
+            let Some(Some(Act::Page(action))) = h.finish(&d.browser, &s, hit) else { panic!("no compact move") };
+            assert_eq!(action, A::Move { id, parent, placement });
+        }
+        quit(life, owner);
+    }
+}
+
+#[test]
+fn short_panel_pagers_are_never_drop_targets() {
+    use crate::demo_ui::hold::RowHold;
+    let t = Temp::new();
+    let mut e = Editor::open(&t.path(), 0).unwrap();
+    let page = e.page_id().unwrap();
+    let parent = |id| e.nodes().find(|r| r.id == id).unwrap().parent.unwrap();
+    let section = parent(page);
+    let book = parent(section);
+    for i in 1..16 {
+        blank(&mut e, Page, Some(section), &format!("P{i}"));
+        blank(&mut e, Section, Some(book), &format!("S{i}"));
+        blank(&mut e, Notebook, None, &format!("N{i}"));
+    }
+    e.select_page(page, 4).unwrap();
+    close_editor(e);
+    let (mut life, owner, _) = open(&t.path());
+    let palette = life.transport().library_version().unwrap().palette.clone();
+    let scene = |b: &Browser, g| b.scene(g, Default::default(), Some(&palette), Look::default(),
+        Default::default(), Default::default(), None, 0, None);
+    for dpi in [96, 144, 192] {
+        let m = Metrics::new(dpi);
+        // A very short utility panel can split one owner reply across
+        // multiple local panels. Neither the header nor in-panel pager
+        // is a sibling, even if a different sibling remains offscreen.
+        for width in [420, 900] {
+            let mut d = Desk::new(&mut life, 420);
+            d.choose(Act::TogglePanel);
+            let g = d.browser.geometry(m, m.px(width), m.px(232), false).unwrap();
+            for kind in [Page, Section, Notebook] {
+                d.scene();
+                let (s, i) = (0..20).find_map(|panel| {
+                    d.browser.panel_page = panel;
+                    let s = scene(&d.browser, g);
+                    let i = s.cells.iter().position(|c| matches!(&c.action, Some(Act::Open(r)) if r.kind == kind))?;
+                    Some((s, i))
+                }).expect("compact row");
+                for name in ["Back", "More"] {
+                    let pager = s.cells.iter().position(|c| c.text == name && matches!(c.action, Some(Act::PanelPage(_)))).unwrap();
+                    let hit = d.browser.control_hit(&s, i, PaintTag { generation: 1, raster: 2 }).unwrap();
+                    let mut h = RowHold::default();
+                    h.begin(&d.browser, &s, hit, None, at_center(&s, i), 1000);
+                    h.track(&d.browser, &s, hit.tag, None, at_center(&s, pager), 1600);
+                    assert!(h.tick(&mut d.browser, Some(&s), true, |_| false, 1600));
+                    let mut over = scene(&d.browser, g);
+                    h.decorate(&d.browser, &mut over, hit.tag);
+                    assert!(matches!(h.finish(&d.browser, &over, hit), Some(None)));
+                    assert!(over == s);
+                }
+                d.browser.route_at(g, Act::Up, false, None);
+            }
+        }
+        let mut d = Desk::new(&mut life, 1440);
+        d.choose(Act::Shelf);
+        d.scene();
+        let g = d.browser.geometry(m, m.px(1440), m.px(530), false).unwrap();
+        for (kind, first) in [(Section, 2), (Notebook, 18), (Page, 2)] {
+            d.browser.shelf.first = Some(first);
+            let before = scene(&d.browser, g);
+            let area = |c: &&CellPaint| (c.rect.x == g.panel.x) == (kind == Page) && c.rect.y >= g.canvas.y;
+            let pager = |c: &&CellPaint| area(c) && matches!(c.action, Some(Act::PagePart(_)));
+            if kind == Page {
+                let more = before.cells.iter().find(pager).unwrap().action.clone().unwrap();
+                d.browser.route_at(g, more, false, None);
+            }
+            let s = scene(&d.browser, g);
+            let rows: Vec<_> = s.cells.iter().enumerate().filter(|(_, c)| area(c) && match &c.action {
+                Some(Act::ShelfBook(_)) => kind == Notebook,
+                Some(Act::Section(..)) => kind == Section,
+                Some(Act::Page(A::SelectPage { .. })) => kind == Page,
+                _ => false,
+            }).map(|(i, _)| i).collect();
+            assert!(rows.len() >= 3, "{kind:?} {dpi}");
+            let pagers: Vec<_> = s.cells.iter().filter(pager).collect();
+            assert_eq!(pagers.len(), 2, "{kind:?} {dpi}");
+            for (end, control) in pagers.iter().enumerate() {
+                let (source, target) = if end == 0 { (*rows.last().unwrap(), rows[0]) }
+                    else { (rows[0], *rows.last().unwrap()) };
+                let hit = d.browser.control_hit(&s, source, PaintTag { generation: 1, raster: 2 }).unwrap();
+                let mut h = RowHold::default();
+                h.begin(&d.browser, &s, hit, None, at_center(&s, source), 1000);
+                let r = s.cells[target].rect;
+                let y = if end == 0 { r.y + m.px(3) } else { r.y + r.h - m.px(3) };
+                h.track(&d.browser, &s, hit.tag, None, ((r.x + 12).into(), y.into()), 1600);
+                let mut shown = scene(&d.browser, g);
+                h.decorate(&d.browser, &mut shown, hit.tag);
+                assert!(matches!(h.finish(&d.browser, &shown, hit), Some(Some(Act::Page(_)))),
+                    "could not reach last visible {kind:?} slot near {}", control.text);
+                let gap = shown.cells[shown.cells.len() - 2].rect;
+                assert_eq!((gap.y, gap.h), (r.y, r.h), "gap must land in the visible slot");
+                let r = control.rect;
+                let at = (f64::from(r.x + 12), f64::from(r.y + r.h / 2));
+                h.track(&d.browser, &shown, hit.tag, None, at, 1601);
+                // An Up may arrive before another repair, or after it.
+                assert!(matches!(h.finish(&d.browser, &shown, hit), Some(None)), "stale drop on {}", control.text);
+                let mut over = scene(&d.browser, g);
+                h.decorate(&d.browser, &mut over, hit.tag);
+                assert!(matches!(h.finish(&d.browser, &over, hit), Some(None)), "drop on {}", control.text);
+            }
+        }
+    }
     quit(life, owner);
 }
 
@@ -1627,3 +1928,6 @@ fn section_tab_rename_keeps_the_browsed_book_without_switching_paper() {
     assert!(d.browser.shelf.open);
     quit(life, owner);
 }
+
+#[path = "flicker.rs"]
+mod flicker;

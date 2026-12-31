@@ -321,8 +321,7 @@ fn short_wide_header() {
             if strip {
                 d.browser.toggle_strip();
             }
-            // Find starts a fresh utility page. Six 44-DIP pitches fit, so
-            // the “Writing starts” row spills to page three even without rule spacing.
+            // Find starts a fresh utility page. Writing direction moved to Page setup.
             for page in 0..3 {
                 d.browser.panel_page = page;
                 let before = scene(&d.browser, 0);
@@ -342,15 +341,12 @@ fn short_wide_header() {
                 if w == 1440 && !strip {
                     let number = format!("{}/3", page + 1);
                     assert_eq!(before.cells.iter().any(|c| c.action == Some(Act::Find)), page == 1);
-                    assert_eq!(
-                        before.cells.iter().any(|c| matches!(c.action, Some(Act::History(History::SwitchStart(_))))),
-                        page == 2
-                    );
+                    assert!(!before.cells.iter().any(|c| matches!(c.action, Some(Act::History(History::SwitchStart(_))))));
                     assert!(!before.cells.iter().any(|c| c.action == Some(Act::History(History::CycleSpacing))));
                     for (label, x) in [("Saved", 920), ("Back", 1208), (number.as_str(), 1284), ("More", 1356)] {
                         assert!(
                             during.cells.iter().any(|c| c.text == label && c.rect.x == x && c.rect.y == 68),
-                            "{label}"
+                            "{label}: {:?}", header(&during).iter().map(|c| (&c.text, c.rect.x)).collect::<Vec<_>>()
                         );
                     }
                 }

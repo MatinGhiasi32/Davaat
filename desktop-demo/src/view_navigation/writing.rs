@@ -13,7 +13,7 @@ impl Navigation {
         let (x, y) = (f64::from(x), f64::from(y));
         if (0. ..w).contains(&(x - view.scroll_x_pt())) && (0. ..h).contains(&(y - view.scroll_y_pt())) { return; }
         // Limits also permits extra workspace on very wide screens. Land on paper.
-        let left = (x - w / 2.).min(crate::demo_view::PAGE_WIDTH_PT - w);
+        let left = if limits.infinite { x - w / 2. } else { (x - w / 2.).min(limits.page_width - w) };
         self.set_target(limits.bound(scale, left, y - h / 2.), view);
     }
 
@@ -27,33 +27,43 @@ impl Navigation {
     }
 
     pub(crate) fn place(&self, view: Viewport, normal: f64, start: WritingStart) -> Viewport {
+        self.place_after_edit(view, normal, start, false)
+    }
+
+    pub(crate) fn place_after_edit(&self, view: Viewport, normal: f64, start: WritingStart, written: bool) -> Viewport {
         if let Some(saved) = self.restore { return saved; }
         if start == self.start && !start.right() { return bookmark(Limits::uncovered(view, self.view_left), normal); }
         let width = self.canvas_width / view.scale();
         let mut x = view.scroll_x_pt();
         // Clean close can follow an accepted switch before its first display refresh.
         // Never save a left origin as a right bookmark (or vice versa).
-        if start != self.start { x = reveal(start, x, width); }
+        if start != self.start && !written && !start.infinite() { x = reveal(start, x, width); }
         // A right bookmark already measures the visible right edge. Removing the
         // shelf crop from it would charge the crop twice on the next open.
         if start.right() { x += width; }
-        else { x = (x - f64::from(self.view_left) / view.scale()).max(0.); }
+        else { x -= f64::from(self.view_left) / view.scale(); }
         Viewport::with_offset(view.scale() / normal, x, view.scroll_y_pt()).expect("bounded bookmark")
     }
 
     /// Compute from the last *applied* size, not from a possibly failed layout attempt.
     pub(crate) fn reflow(&self, limits: Limits, old: Viewport, scale: f64, start: WritingStart) -> Viewport {
+        let limits = limits.for_start(start);
         if let Some(saved) = self.restore {
             if !start.right() { return limits.restore(saved); }
             let scale = limits.scale(saved.scale() * limits.normal);
             // Opening a short right-starting sheet must not pan into any overhang.
-            let x = (saved.scroll_x_pt() - limits.width / scale).max(0.);
-            return limits.for_start(start).bound(scale, x, saved.scroll_y_pt());
+            let x = saved.scroll_x_pt() - limits.width / scale;
+            return limits.bound(scale, if start.infinite() { x } else { x.max(0.) }, saved.scroll_y_pt());
         }
         let scale = limits.scale(scale);
         let width = limits.width / scale;
         let mut x = old.scroll_x_pt();
         if start != self.start {
+            // A setup change is not a request to jump to a margin. Keep the
+            // exact canvas origin, even just beyond a newly shortened page.
+            if limits.has_writing || start.infinite() {
+                return Viewport::with_offset(scale, x, old.scroll_y_pt()).expect("existing pan");
+            }
             x = reveal(start, x, width);
         } else if !start.right() {
             if limits.shelf != f64::from(self.view_left) && scale == old.scale() {
@@ -79,7 +89,7 @@ impl Navigation {
                 x = edge - width;
             }
         }
-        limits.for_start(start).bound(scale, x, old.scroll_y_pt())
+        limits.bound(scale, x, old.scroll_y_pt())
     }
 
     pub(crate) fn applied(&mut self, limits: Limits, start: WritingStart) -> Option<&'static str> {
@@ -88,6 +98,7 @@ impl Navigation {
         self.restore = None;
         if start == self.start { return None; }
         self.start = start;
+        if start.infinite() { return Some("Infinite page"); }
         Some(if start.right() { "Writing starts at the right" } else { "Writing starts at the left" })
     }
 }
@@ -105,6 +116,8 @@ fn origin(start: WritingStart, width: f64) -> f64 {
 impl Limits {
     pub(crate) fn for_start(mut self, start: WritingStart) -> Self {
         self.right = start.right();
+        self.infinite = start.infinite();
+        self.page_width = if self.infinite { start.item_x_limit() } else { start.paper_width() };
         self
     }
 
@@ -114,7 +127,7 @@ impl Limits {
         let inset = 18. * self.normal / view.scale();
         let x = view.scroll_x_pt();
         let x = match left {
-            Some(edge) if (edge < 0. || x < 0.) && !(x..x + self.width / view.scale()).contains(&edge) => edge - inset,
+            Some(edge) if (self.infinite || edge < 0. || x < 0. || edge > crate::demo_view::PAGE_WIDTH_PT) && !(x..x + self.width / view.scale()).contains(&edge) => edge - inset,
             _ => x,
         };
         self.bound(view.scale(), x, top - inset)
@@ -122,6 +135,9 @@ impl Limits {
 
     pub(crate) fn page_jump(self, view: Viewport, jump: Jump, point: Option<(f32, f32)>, start: WritingStart) -> Viewport {
         if jump != Jump::Top { return self.jump(view, jump, point); }
+        if start.infinite() {
+            return self.bound(view.scale(), origin(start, self.width / view.scale()), 0.);
+        }
         let top = self.bound(view.scale(), origin(start, self.width / view.scale()), self.min.1);
         if view == top && self.min != (0., 0.) {
             if let Some((x, y)) = point {
@@ -492,5 +508,71 @@ mod tests {
             assert_eq!(pixels(start, v, l, lines), pixels(WritingStart::LEFT, v, l, lines));
         }
         assert_ne!(pixels(start, v, l, Lines::Ruled), pixels(WritingStart::LEFT, v, l, Lines::Ruled));
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    use nightink::model::{Lines, PageStyle};
+    use crate::demo_bitmap::Renderer;
+
+    #[test]
+    fn setup_scroll_and_bookmarks_are_signed_and_top_is_home() {
+        let plain = Limits::new(480, 360, 1.);
+        for raw in ["canvas=infinite", "dir=rtl;edge=240;canvas=infinite"] {
+            let start = PageStyle::decode(raw).look().start;
+            let limits = plain.with_content((-100., -400.)).for_start(start);
+            let home = limits.bound(2., origin(start, 240.), 0.);
+            let mut nav = Navigation::default();
+            nav.applied(limits, start);
+            for x in [-5200., 6200.] {
+                for y in [-7000., 3200.] {
+                    let v = limits.bound(2., x, y);
+                    assert_eq!(v.to_page(20., 60.), Ok(((x + 10.) as f32, (y + 30.) as f32)));
+                    let saved = nav.place(v, 1., start);
+                    nav.open(start, Some(saved));
+                    assert_eq!(nav.reflow(plain, home, 1., start), v);
+                    nav.applied(limits, start);
+                    assert_eq!(limits.page_jump(v, Jump::Top, Some((-75., -390.)), start), home);
+                    assert_eq!(limits.wheel(v, 120, None).scroll_y_pt(), y - 72.);
+                }
+            }
+            assert_eq!(limits.bound(1., -2e6, -2e6).to_page(0., 0.), Ok((-1e6, -1e6)));
+            assert_eq!(limits.bound(1., 2e6, 2e6).to_page(480., 360.), Ok((1e6, 1e6)));
+        }
+    }
+
+    #[test]
+    fn setup_written_switch_never_reveals_a_distant_margin() {
+        let limits = Limits::new(780, 600, 1.).with_writing(true);
+        let mut nav = Navigation::default();
+        for (x, y) in [(0., 120.), (2800., 520.), (-650., -200.), (5100., -300.)] {
+            let v = Viewport::with_offset(4., x, y).unwrap();
+            for raw in ["dir=rtl", "canvas=infinite;dir=rtl", "dir=ltr;edge=700", "dir=rtl;edge=60", ""] {
+                let start = PageStyle::decode(raw).look().start;
+                assert_eq!(nav.reflow(limits, v, v.scale(), start), v);
+                nav.applied(limits, start);
+            }
+        }
+        let right = PageStyle::decode("dir=ltr;canvas_right=6800").look().start;
+        assert_eq!(limits.for_start(right).bound(1., 7000., 0.).scroll_x_pt(), 6020.);
+    }
+
+    #[test]
+    fn setup_rule_phase_continues_across_both_axes() {
+        let pixels = |x, y, lines| {
+            let mut r = Renderer::default();
+            r.paper = *PageStyle::decode("canvas=infinite;spacing=24;rule_offset=3").look();
+            r.paper.lines = lines;
+            let view = Viewport::with_offset(2., x, y).unwrap();
+            r.render(160, 96, view, &[], None).unwrap();
+            r.front().unwrap().bytes().to_vec()
+        };
+        for lines in [Lines::Grid, Lines::Ruled, Lines::Dotted] {
+            let negative = pixels(-1212., -1212., lines);
+            assert_ne!(negative, pixels(-1212., -1212., Lines::Blank));
+            assert_eq!(negative, pixels(1188., 1188., lines));
+        }
     }
 }

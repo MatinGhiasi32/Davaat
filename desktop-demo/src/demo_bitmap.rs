@@ -897,6 +897,36 @@ impl Renderer {
     }
 
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn shape_selection(&mut self, view: Viewport, px: f64, handles: &[crate::shape_tool::Handle],
+        settled: Option<(&[Id], &nightink::demo_bridge::Frame)>, preview: &[Stroke]) {
+        let Some(b) = self.front.as_mut() else { return };
+        b.scroll = None;
+        if let Some((ids, frame)) = settled {
+            b.glow(view, px, ids, frame.ink.iter().map(|i| (i.id(), i.stroke())), &[]);
+        } else {
+            // Live, bounded glow of the replacement geometry over the unchanged page.
+            b.glow(view, px, &[0], preview.iter().map(|s| (0, s)), &[]);
+        }
+        let radius = 6.*px;
+        for handle in handles {
+            let Ok((x,y)) = view.to_view(handle.at.0,handle.at.1) else { continue };
+            for row in (y-radius).floor().max(0.) as usize..((y+radius).ceil() as usize).min(b.height() as usize) {
+                let offset = row * b.stride();
+                for col in (x-radius).floor().max(0.) as usize..((x+radius).ceil() as usize).min(b.width() as usize) {
+                    let dx = (col as f64 + 0.5 - x).abs();
+                    let dy = (row as f64 + 0.5 - y).abs();
+                    let distance = if handle.diamond() { dx+dy } else { dx.hypot(dy) };
+                    if distance > radius { continue; }
+                    let color = if distance > 4.5*px { [17,16,16] } else { [255;3] };
+                    let i = offset + col*4;
+                    b.bytes[i..i+4].copy_from_slice(&bgrx(color));
+                    b.ink_rows.insert(row);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     fn outline(&mut self, view: Viewport, r: Rect, px_per_dip: f64, quiet: bool) {
         let Some(b) = self.front.as_mut() else { return };
         b.scroll = None;

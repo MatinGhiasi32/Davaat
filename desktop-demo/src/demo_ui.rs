@@ -20,6 +20,7 @@ mod shelf_rows;
 mod row_actions;
 mod subpages;
 pub(crate) mod hold;
+pub(crate) mod text;
 mod search;
 pub(crate) mod backups;
 pub(crate) use search::FindEnter;
@@ -180,6 +181,10 @@ pub(crate) enum Act {
     Study(study::Command),
     PageCuts,
     Toolbar(Tab),
+    PageSetup,
+    Picture(crate::picture::Source),
+    TextBox,
+    Text(text::Command),
     Overview, CloseOverview, TurnSheets(usize, u64), Sheet(usize, u64),
     OpenExport, CloseExport, DismissReceipt, ExportCurrent(export::Choice), SavePicture { chooser: bool, revision: u64 },
     ExportMenu(LibraryRow), ExportRow(export::RowChoice), ExportTool(export::ToolChoice),
@@ -302,7 +307,7 @@ impl Act {
 
     /// A canvas-only action must leave the displayed panel unchanged.
     pub(crate) fn panel_status(&self, current: Status) -> Status {
-        if matches!(self, Self::Toolbar(_) | Self::Jump(_) | Self::PageCuts | Self::Overview | Self::CloseOverview | Self::TurnSheets(..) | Self::Sheet(..)
+        if matches!(self, Self::Toolbar(_) | Self::Jump(_) | Self::PageCuts | Self::PageSetup | Self::Overview | Self::CloseOverview | Self::TurnSheets(..) | Self::Sheet(..)
             | Self::OpenExport | Self::CloseExport | Self::ExportPdf(_) | Self::SavePicture { .. }
             | Self::ExportCurrent(_) | Self::ExportRow(_) | Self::Shapes | Self::OpenShapes
             | Self::BrowseShapes(_)
@@ -375,6 +380,8 @@ pub(crate) enum Role { Info, Name, Quiet, Button, Page, Pen, Tile, Disabled, Dis
     SelectionPressed,
     PaperTitle,
     PaperHeading,
+    SetupTile(nightink::demo_bridge::PageSetup),
+    SetupButton,
 }
 impl Role {
     pub(crate) fn size(self) -> i32 {
@@ -598,10 +605,6 @@ impl Panel<'_> {
             if geometry.strip { return out; }
             let mut rows = if tools { self.tools_rows(compact, listed_section, m.dpi()) }
                 else { self.browser_rows(compact, listed_section, m.dpi(), geometry.panel.h < m.px(200)) };
-            if geometry.panel.h >= m.px(316) {
-                // The tall Paper column has both writing-side buttons.
-                rows.retain(|r| !r.cells.iter().any(|c| matches!(c.action, Some(Act::History(History::SwitchStart(_))))));
-            }
             if self.palette.is_some() && self.position.is_some() {
                 let mut extra = Vec::new();
                 let mut moved = |text, action, on| {
@@ -827,7 +830,7 @@ impl Panel<'_> {
         rows
     }
 
-    fn append_tools(&self,rows:&mut Vec<Row>,compact:bool,palette:&PenPalette,collection:Option<&LibraryRow>,dpi:u32){
+    fn append_tools(&self,rows:&mut Vec<Row>,compact:bool,palette:&PenPalette,collection:Option<&LibraryRow>,_dpi:u32){
         let mut jumps = Row::new(BUTTON_H);
         jumps.divider = true;
         jumps.put(8, 58, "Top", Some(Act::Jump(Jump::Top)));
@@ -885,10 +888,6 @@ impl Panel<'_> {
             test.put(8, 232, "Test yourself", (!self.ink_selected && self.lost == 0).then_some(Act::Study(study::Command::Start)));
             rows.push(test);
         }
-        let mut start = Row::new(BUTTON_H);
-        let label = if self.paper.start.right() { "Writing starts: Right" } else { "Writing starts: Left" };
-        start.put(8, 232, label, Some(Act::History(History::SwitchStart(dpi))));
-        rows.push(start);
         if compact || self.ink_selected {
             // No cycling through colours to reach a hidden slot: with a selection
             // each intermediate tap would otherwise commit a recolour.
@@ -1478,7 +1477,8 @@ mod tests {
             let Some(n) = next else { break; };
             assert_eq!(n, page + 1);
             page = n;
-            assert!(page <= 32); // At minimum height each overflow tool needs its own page.
+            // At minimum height each tool needs a page. Four new commands replace one side switch.
+            assert!(page <= 35);
         }
         (actions, page + 1)
     }
@@ -2074,6 +2074,111 @@ mod tests {
                 assert!(canvas.canvas.contains(touch.x, touch.y));
                 canvas.to_canvas(&mut touch);
                 assert_eq!(view.to_page(touch.x, touch.y).unwrap(), (73.125, 50.125));
+            }
+        }
+    }
+}
+
+impl Chrome {
+    fn setup_column(&mut self, paper: Look, lost: usize) {
+        use nightink::demo_bridge::PageSetup;
+        let g = self.geometry;
+        let (m, col) = (g.metrics, g.panel);
+        for cell in &mut self.cells {
+            if cell.action == Some(Act::PageSetup) { cell.selected = true; }
+        }
+        let bottom = self.chooser_bottom();
+        let tall = col.h >= m.px(300);
+        let header_y = if tall { col.y + m.px(8) } else { g.band.h };
+        let rect = |x, w, y, h| Box2 { x: col.x + m.px(x), w: m.px(w), y, h };
+        if tall || lost == 0 {
+            let h = m.px(44);
+            self.add(rect(8, 76, header_y, h), "Back", Role::Quiet, Some(Act::ClosePaper));
+            self.add(rect(88, 144, header_y, h), "Page setup", Role::Info, None);
+        }
+        let top = if tall { col.y + m.px(64) } else { col.y.max(header_y + m.px(44)) };
+        let room = bottom - top;
+        let compact = room < 3 * m.px(44);
+        let gap = m.px(8).min(((room - 3 * m.px(44)) / 2).max(0));
+        let h = m.px(72).min((room - 2 * gap) / 3);
+        let choices = [
+            (PageSetup::Left, "Left to right", "Starts at the left"),
+            (PageSetup::Right, "Right to left", "Starts at the right"),
+            (PageSetup::Infinite, "Infinite", "Write in every direction"),
+        ];
+        for (i, (choice, label, detail)) in choices.into_iter().enumerate() {
+            // Shortest snap: two across, then Infinite on its own row.
+            let pos = if room < m.px(90) {
+                rect(8 + i as i32 * 76, 72, top, m.px(44))
+            } else if compact {
+                if i < 2 { rect(8 + i as i32 * 114, 110, top, m.px(44)) }
+                else { rect(8, 224, top + m.px(46), m.px(44)) }
+            } else { rect(8, 224, top + i as i32 * (h + gap), h) };
+            let selected = choice == PageSetup::current(paper.start);
+            let action = Act::History(History::SetSetup(choice, m.dpi()));
+            let c = self.add(pos, label, Role::SetupTile(choice), (!selected).then_some(action));
+            c.selected = selected;
+            c.subtitle = Some(detail.into());
+        }
+        if room >= m.px(264) {
+            self.add(rect(8, 224, top + m.px(240), m.px(22)), "Your writing stays where it is.", Role::ShapeHeading, None);
+        }
+    }
+}
+
+#[test]
+fn setup_column_routes_exact_choices_on_narrow_and_wide_pages() {
+    use nightink::demo_bridge::PageSetup;
+    use nightink::model::PageStyle;
+    struct Probe;
+    impl painter::Surface for Probe {
+        fn fill(&mut self, _: Box2, _: painter::Rgb) -> Result<(), ()> { Ok(()) }
+        fn patch(&mut self, r: Box2, pixels: &[u8]) -> Result<(), ()> {
+            assert_eq!(pixels.len(), (r.w * r.h * 4) as usize);
+            Ok(())
+        }
+        fn label(&mut self, _: Box2, _: &str, _: painter::Rgb, _: i32, _: i32, _: painter::Align) -> Result<(), ()> { Ok(()) }
+    }
+    let mut cache = painter::Cache::default();
+    let palette = PenPalette::default();
+    for (width, height) in [(320, 180), (320, 232), (480, 280), (720, 440), (1440, 900)] {
+        for dpi in [96, 144, 192] {
+            let m = Metrics::new(dpi);
+            for strip in [false, true] {
+                let mut b = browser::Browser::default();
+                b.strip = strip;
+                b.status = Status::Warning("Check the destination");
+                b.route(Act::PageSetup, false, None);
+                assert!(b.dismissal() == Some(Act::ClosePaper));
+                let g = b.geometry(m, m.px(width), m.px(height), false).unwrap();
+                for raw in ["", "dir=rtl", "dir=rtl;canvas=infinite"] {
+                    let paper = *PageStyle::decode(raw).look();
+                    let scene = b.scene(g, Default::default(), Some(&palette), paper,
+                        Default::default(), Default::default(), None, 0, None);
+                    tests::validate(&scene);
+                    scene.draw(&mut Probe, &mut cache).unwrap();
+                    let mut count = 0;
+                    for (i, cell) in scene.cells.iter().enumerate() {
+                        let Role::SetupTile(mode) = cell.role else { continue };
+                        let r = cell.rect;
+                        assert!(r.x >= g.panel.x && r.x + r.w <= g.panel.x + g.panel.w);
+                        assert!(r.y >= g.panel.y && r.y + r.h <= scene.chooser_bottom());
+                        assert!(r.h >= m.px(44));
+                        if height >= 440 { assert_eq!((r.w, r.h), (m.px(224), m.px(72))); }
+                        let chosen = mode == PageSetup::current(paper.start);
+                        assert_eq!(cell.selected, chosen);
+                        assert!(cell.action == (!chosen).then_some(Act::History(History::SetSetup(mode, dpi))));
+                        assert_eq!(scene.hit((r.x + r.w / 2) as f64, (r.y + r.h / 2) as f64), (!chosen).then_some(i));
+                        count += 1;
+                    }
+                    assert_eq!(count, 3);
+                }
+                b.route(Act::Paper, false, None);
+                let paper = b.scene(g, Default::default(), Some(&palette), Look::default(),
+                    Default::default(), Default::default(), None, 0, None);
+                assert!(!paper.cells.iter().any(|c| matches!(c.role, Role::SetupTile(_)) || c.text.starts_with("Starts ")));
+                b.route(Act::ClosePaper, false, None);
+                assert!(!b.chooser_open());
             }
         }
     }

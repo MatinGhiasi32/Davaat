@@ -23,6 +23,7 @@ pub(crate) struct Browser {
     pub(super) paper_open: bool,
     pub(super) paper_pane: paper_picker::Pane,
     pub(crate) paper_hints: nightink::demo_bridge::PaperHints,
+    setup: bool,
     pub(crate) study: Option<crate::demo_bitmap::study::Study>,
     pub(super) study_hint: &'static str,
     pub(super) study_paper: bool,
@@ -30,6 +31,7 @@ pub(crate) struct Browser {
     pub(crate) overview: overview::Overview,
     pub(crate) previous_view: Option<crate::view_navigation::JumpOrigin>,
     pub(crate) page_cuts: bool,
+    pub(crate) camera_since: Option<std::time::SystemTime>,
     pub(super) last_shape: Option<Shape>,
     first_pen: usize,
     pub(crate) toolbar: Tab,
@@ -369,7 +371,8 @@ impl Browser {
             out
         } else if (self.shapes_open || self.paper_open) && !controls_only && self.form.is_none() {
             let mut out = self.chooser_frame(geometry, panel, warning);
-            if self.paper_open { out.paper_column(paper, lost, self.paper_pane, self.paper_hints); } else { out.shape_column(shape, self.shape_anchor.or(shape).or(self.last_shape), lost); }
+            if self.paper_open && self.setup { out.setup_column(paper, lost); }
+            else if self.paper_open { out.paper_column(paper, lost, self.paper_pane, self.paper_hints); } else { out.shape_column(shape, self.shape_anchor.or(shape).or(self.last_shape), lost); }
             out
         } else if self.export_open && !controls_only && self.normal() && self.form.is_none() {
             self.export_scene(geometry, panel, warning)
@@ -508,6 +511,13 @@ impl Browser {
         // Bind the row only after layout: a bare panel has no authority to
         // start a job. Loss, pending queries and retired rows fail closed.
         for cell in &mut scene.cells {
+            // The Camera slot stays put, even on a narrow toolbar. A fresh painted
+            // command is required: the launch tap itself can never insert a file.
+            if let (Some(since), Some(Act::Picture(crate::picture::Source::Camera))) = (self.camera_since, &cell.action) {
+                cell.text = if cell.rect.w < geometry.metrics.px(100) { "Add photo" } else { "Insert latest" }.into();
+                if cell.art.is_some() { cell.art = Some(Art::Command(band::Icon::AddPhoto)); }
+                cell.action = Some(Act::Picture(crate::picture::Source::Latest(since)));
+            }
             // Bare Tools rows have no authority until bound to this scene.
             if let Some(Act::SavePicture { revision, .. }) = &mut cell.action { *revision = self.revision; }
             if matches!(cell.nav, Some(Nav::Shelf(shelf::Tile::Export { .. }))) {
@@ -541,6 +551,7 @@ impl Browser {
             let Some(action) = &cell.action else { continue };
             if busy && action.pdf_intent() && !matches!(action, Act::OpenExport)
                 || (lost != 0 || selection.is_some()) && matches!(action, Act::ExportPdf(_) | Act::ExportTool(_))
+                || matches!(action, Act::Picture(_)) && (controls_only || lost != 0 || self.action_pending)
                 || matches!(action, Act::SelectAllInk) && (!self.picture_available || controls_only || lost != 0)
                 || matches!(action, Act::SavePicture { .. }) && (!self.picture_available || controls_only
                     || self.scope.is_none_or(|s| s.page.is_none()) || self.form.is_some() || self.action_pending
@@ -770,12 +781,14 @@ impl Browser {
             self.close_chooser();
             self.shelf.tools = false;
         }
-        if action == Act::Paper {
+        if matches!(action, Act::Paper | Act::PageSetup) {
             if !controls_only && self.form.is_none() {
-                let open = !self.paper_open;
+                let setup = action == Act::PageSetup;
+                let open = !self.paper_open || self.setup != setup;
                 self.close_chooser();
                 self.shelf.search = None;
                 self.paper_open = open;
+                self.setup = setup;
             }
             return None;
         }

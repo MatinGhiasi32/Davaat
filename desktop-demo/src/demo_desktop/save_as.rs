@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::{
-    Common::COMDLG_FILTERSPEC, FOLDERID_Documents, FileSaveDialog, IFileSaveDialog, IShellItem,
+    Common::COMDLG_FILTERSPEC, FOLDERID_Documents, FileSaveDialog, IFileDialog, IFileSaveDialog, IShellItem,
     SHGetKnownFolderItem, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NOTESTFILECREATE, FOS_OVERWRITEPROMPT,
     FOS_PATHMUSTEXIST, FOS_STRICTFILETYPES, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
@@ -24,9 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 const CANCELLED: HRESULT = HRESULT::from_win32(ERROR_CANCELLED.0);
 thread_local! {
-    static SHOWING: RefCell<Option<(IFileSaveDialog, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+    static SHOWING: RefCell<Option<(IFileDialog, Arc<AtomicBool>)>> = const { RefCell::new(None) };
 }
-struct Apartment;
+pub(super) struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
@@ -78,6 +78,16 @@ fn choose(setup: Setup, title: &str, format: Format, cancel: Arc<AtomicBool>) ->
         if let Ok(documents) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) {
             let _ = dialog.SetDefaultFolder(&documents);
         }
+        show(&dialog, Some(setup), cancel)
+    }
+}
+
+// The Open dialog uses the same STA cancellation timer as Save As. Its owner
+// gate is already closed before launch; only Save As has a setup handshake.
+pub(super) fn show(dialog: &IFileDialog, setup: Option<Setup>, cancel: Arc<AtomicBool>)
+    -> windows::core::Result<Option<PathBuf>>
+{
+    unsafe {
         if cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -87,13 +97,13 @@ fn choose(setup: Setup, title: &str, format: Format, cancel: Arc<AtomicBool>) ->
         }
         let timer = Timer(timer);
         SHOWING.with(|s| s.replace(Some((dialog.clone(), cancel.clone()))));
-        if !setup.ready() || cancel.load(Ordering::Acquire) {
+        if setup.as_ref().is_some_and(|s| !s.ready()) || cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
         // The UI thread owns its own modality. No borrowed HWND, nested
         // editor pump or cross-thread EnableWindow, even during teardown.
         let result = dialog.Show(None);
-        if !setup.returned(result.is_ok()) {
+        if setup.is_some_and(|s| !s.returned(result.is_ok())) {
             return Ok(None);
         }
         drop(timer);

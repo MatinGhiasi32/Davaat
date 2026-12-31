@@ -7,12 +7,28 @@ use crate::defaults::{MARGIN_X_PT, PAGE_WIDTH_PT};
 pub struct WritingStart {
     right: bool,
     edge: f64,
+    infinite: bool,
+    // Extra room to revisit ink made past the usual right edge on Infinite paper.
+    extra_right: f64,
 }
 
 impl WritingStart {
-    pub const LEFT: Self = Self { right: false, edge: 0.0 };
-    pub const RIGHT: Self = Self { right: true, edge: PAGE_WIDTH_PT };
+    pub const LEFT: Self = Self { right: false, edge: 0.0, infinite: false, extra_right: 0. };
+    pub const RIGHT: Self = Self { right: true, edge: PAGE_WIDTH_PT, ..Self::LEFT };
 
+    pub fn infinite(self) -> bool { self.infinite }
+    /// On a bounded page overhang may still be viewed, not used to place new items.
+    pub fn paper_width(self) -> f64 { self.extra_right.max(PAGE_WIDTH_PT) }
+    pub fn item_x_limit(self) -> f64 {
+        if self.infinite { f64::from(crate::editor::MAX_COORD) } else { PAGE_WIDTH_PT }
+    }
+    /// The editable surface is not the scrollable overhang. Ordinary pages
+    /// keep the signed leading edge of their live marks, even on RTL paper.
+    pub fn item_bounds(self, overhang: (f64, f64)) -> super::Rect {
+        let max = crate::editor::MAX_COORD;
+        let (x0, y0) = if self.infinite { (-max, -max) } else { (overhang.0 as f32, overhang.1 as f32) };
+        super::Rect { x0, y0, x1: self.item_x_limit() as f32, y1: max }
+    }
     pub fn right(self) -> bool { self.right }
     pub fn edge(self) -> f64 { self.edge }
     pub fn margin(self) -> f64 {
@@ -25,6 +41,17 @@ impl WritingStart {
 
     // Invalid or ambiguous keys invalidate the pair. Keep the original text verbatim.
     pub(super) fn read(text: &str) -> Option<Self> {
+        let mut start = Self::read_anchor(text).unwrap_or_default();
+        for part in text.split(';') {
+            if let Some(value) = part.strip_prefix("canvas=") { start.infinite = value == "infinite"; }
+            if let Some(value) = part.strip_prefix("canvas_right=") {
+                start.extra_right = value.parse().ok().filter(|x| (PAGE_WIDTH_PT..=f64::from(crate::editor::MAX_COORD)).contains(x)).unwrap_or(0.);
+            }
+        }
+        Some(start)
+    }
+
+    fn read_anchor(text: &str) -> Option<Self> {
         let (mut dir, mut edge) = (None, None);
         for part in text.split(';') {
             match key_of(part) {
@@ -58,11 +85,48 @@ impl WritingStart {
         } else {
             (self.edge + v).max(right + 45.0).min(PAGE_WIDTH_PT)
         };
-        Self { right: !self.right, edge }
+        Self { right: !self.right, edge, ..Self::LEFT }
     }
 }
 
 impl PageStyle {
+    /// None means Infinite. Keep dir and edge as the home position, text direction
+    /// and fallback for old readers. The other edge belongs only to this page.
+    pub(crate) fn setup(&mut self, right: Option<bool>, width: f64, ink: Option<(f64, f64)>) {
+        let old = self.look.start;
+        let Some(right) = right else {
+            if !old.infinite {
+                self.put("canvas", Some("infinite"));
+                self.look.start.infinite = true;
+            }
+            return;
+        };
+        if !old.infinite && old.right == right { return; }
+        if old.infinite {
+            self.put("canvas", None);
+            self.look.start.infinite = false;
+            // Negative overhang is live-indexed. Leave ordinary positive limits in
+            // place unless an Infinite page actually extended past its right edge.
+            let end = ink.map_or(0., |(_, x)| x);
+            let reach = if end > PAGE_WIDTH_PT { (end + 24.).min(old.item_x_limit()) } else { 0. };
+            self.put("canvas_right", (reach > 0.).then(|| reach.to_string()).as_deref());
+            self.look.start.extra_right = reach;
+        }
+        if right == old.right { return; }
+        // Unlike recomputing from today's zoom/window/ink this is reversible,
+        // even for an imported page with a short custom origin.
+        let prefix = if right { "r:" } else { "l:" };
+        let saved = self.values("other_edge").last().and_then(|v| v.strip_prefix(prefix)?.parse::<f64>().ok())
+            .filter(|x| (0.0..=PAGE_WIDTH_PT).contains(x));
+        let mut next = old.switched(width, ink);
+        if let Some(edge) = saved { next.edge = edge; }
+        let previous = if old.right { "r" } else { "l" };
+        self.put("other_edge", Some(&format!("{previous}:{}", old.edge)));
+        let reach = self.look.start.extra_right;
+        self.set_start(next);
+        self.look.start.extra_right = reach;
+    }
+
     pub(crate) fn set_start(&mut self, start: WritingStart) {
         self.put("dir", Some(if start.right { "rtl" } else { "ltr" }));
         let natural = if start.right { WritingStart::RIGHT } else { WritingStart::LEFT };
@@ -125,5 +189,54 @@ mod tests {
         assert_eq!(PageStyle::decode(&style.encode()), style);
         assert!(style.encode().contains("future=abc;dir=ltr;edge=2172;keep=1+2;breaks=100"));
         assert_eq!(style.for_new_page().look().start, WritingStart::LEFT);
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    #[test]
+    fn setup_old_pages_round_trip_anchors_even_after_resize_and_ink() {
+        for original in ["", "dir=rtl", "dir=ltr;edge=113.75", "dir=rtl;edge=90.25"] {
+            let mut page = PageStyle::decode(&format!("{original};breaks=88;keep=1+2;size=180x360;future=keep;lines=grid"));
+            let old = *page.look();
+            let right = old.start.right();
+            for i in 0..10 {
+                page.setup(Some(!right), 120. + i as f64, Some((320., 590.)));
+                assert_ne!(page.look().start.right(), right);
+                let other = page.look().start;
+                page.setup(None, 800., None);
+                let raw = page.encode();
+                // Build 36 reads the unchanged dir/edge pair and ignores the new keys.
+                assert_eq!(WritingStart::read_anchor(&raw), Some(other));
+                page = PageStyle::decode(&raw);
+                assert!(page.look().start.infinite());
+                assert_eq!(page.look().start.right(), other.right());
+                assert_eq!(page.look().start.edge(), other.edge());
+                page.setup(Some(right), 2000., Some((-90., 890.)));
+                assert_eq!(*page.look(), old);
+                assert_eq!(PageStyle::decode(&page.encode()), page);
+                assert!(page.encode().contains("breaks=88;keep=1+2;size=180x360;future=keep"));
+            }
+        }
+    }
+
+    #[test]
+    fn setup_infinite_preserves_home_and_does_not_change_default_paper() {
+        let mut page = PageStyle::decode("dir=rtl;edge=200;future=a");
+        page.setup(None, 300., None);
+        assert!(page.encode().contains("dir=rtl;edge=200;future=a"));
+        assert_eq!(page.look().start.item_x_limit(), 1_000_000.);
+        assert_eq!(page.for_new_page().look().start, WritingStart::RIGHT);
+        page.setup(Some(true), 500., Some((-1200., 7000.)));
+        assert_eq!(page.look().start.paper_width(), 7024.);
+        assert_eq!(page.look().start.item_x_limit(), 3072.);
+        assert_eq!(page.look().start.edge(), 200.);
+        assert_eq!(PageStyle::decode(&page.encode()), page);
+        assert_eq!(page.for_new_page().look().start, WritingStart::RIGHT);
+        for value in ["NaN", "-1", "inf", "1000001"] {
+            assert_eq!(PageStyle::decode(&format!("canvas_right={value}")).look().start, WritingStart::LEFT);
+        }
     }
 }

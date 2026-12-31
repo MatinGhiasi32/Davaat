@@ -92,6 +92,7 @@ impl Sheet {
                 && index.contains(&r);
             let kind = st.int(1);
             let asset = st.opt_int(8);
+            let (id, z) = (st.int(0), st.int(2));
             let data = st.blob(11);
             match decode_body(kind, asset, data) {
                 Body::Ink(s)
@@ -132,14 +133,22 @@ impl Sheet {
                         pictures.push((id, Arc::new(bytes.to_vec())));
                     }
                 }
+                // Self-contained text has no asset or item references. Keep the
+                // raw bytes like ink. Never guess what a future tail references.
+                body @ Body::Unknown {kind: crate::page_edit::text::KIND, asset: None, ..} => {
+                    let item = Item { id, z, bounds: index, body, shape: None };
+                    if !crate::page_edit::text::Document::read(&item).is_some_and(|doc| doc.self_contained()) {
+                        return Err(damaged());
+                    }
+                }
                 // Opaque future records can contain IDs. Never publish a partial page.
                 _ => return Err(damaged()),
             }
             let data = Arc::new(data.to_vec());
             items.push(Row {
-                id: st.int(0),
+                id,
                 kind,
-                z: st.int(2),
+                z,
                 bounds,
                 tall: st.int(7),
                 asset,

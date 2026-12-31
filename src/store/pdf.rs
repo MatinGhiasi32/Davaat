@@ -118,6 +118,8 @@ impl Snapshot {
                 }
                 samples += stroke.samples.len();
                 if samples > MAX_TOTAL_SAMPLES { return Err(ExportError::Limit(Limit::TotalSamples)); }
+            } else if crate::page_edit::text::Document::read(&item).is_some() {
+                // No asset: the planner rasterizes this pinned item on the CPU.
             } else if let Body::Image { asset, .. } = item.body {
                 images += 1;
                 if images > PAGE_IMAGES || rows.opt_int(8) != Some(asset) { return Err(invalid); }

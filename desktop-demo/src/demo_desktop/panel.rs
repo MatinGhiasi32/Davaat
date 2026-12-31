@@ -1,10 +1,68 @@
-//! The chrome is composed by demo_ui. This adapter does only text, opaque fills
-//! and native-sized top-down BGRX copies into the painting DC.
+//! Draw text, fills and patches into a top-down CPU bitmap. Only the
+//! completed clip reaches the window, using the existing opaque copy.
 use super::*;
 use crate::demo_ui::pages::{Lists, Widths};
 use crate::demo_ui::painter::{self, Align, Rgb};
 use windows::Win32::Foundation::SIZE;
-use windows::Win32::Graphics::Gdi::{GetTextExtentPoint32W, RectVisible, DT_RIGHT, DT_RTLREADING};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, GetTextExtentPoint32W,
+    RectVisible, SetViewportOrgEx, DT_RIGHT, DT_RTLREADING,
+};
+
+pub(super) struct Layer {
+    pub(super) dc: HDC,
+    bitmap: HGDIOBJ,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+    len: usize,
+}
+impl Drop for Layer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous.is_invalid() { SelectObject(self.dc, self.previous); }
+            let _ = DeleteDC(self.dc);
+            if !self.bitmap.is_invalid() { let _ = DeleteObject(self.bitmap); }
+        }
+    }
+}
+impl Layer {
+    pub(super) fn new(r: Box2) -> Result<Self, ()> {
+        let len = (r.w as usize).checked_mul(r.h as usize).and_then(|n| n.checked_mul(4)).ok_or(())?;
+        if r.w <= 0 || r.h <= 0 || len > MAX_FRAME_BYTES { return Err(()); }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: r.w, biHeight: -r.h,
+                biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, biSizeImage: len as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() { return Err(()); }
+            let mut layer = Self { dc, bitmap: HGDIOBJ::default(), previous: HGDIOBJ::default(),
+                bits: std::ptr::null_mut(), len };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|_| ())?;
+            layer.bitmap = HGDIOBJ(bitmap.0);
+            if bits.is_null() { return Err(()); }
+            layer.bits = bits.cast();
+            // Initialize the unused fourth byte too, before drawing into the DIB.
+            layer.bits.write_bytes(0, len);
+            layer.previous = SelectObject(dc, layer.bitmap);
+            if layer.previous.is_invalid() || !SetViewportOrgEx(dc, -r.x, -r.y, None).as_bool() { return Err(()); }
+            Ok(layer)
+        }
+    }
+    pub(super) fn copy(self, screen: HDC, r: Box2, covered: bool) -> Result<(), ()> {
+        if !covered && !unsafe { RectVisible(screen, &rect(r)) }.as_bool() { return Ok(()); }
+        // Finish GDI writes before reading the mapped bytes. The layer owns
+        // the allocation until after the synchronous top-down copy.
+        if !unsafe { GdiFlush() }.as_bool() { return Err(()); }
+        let pixels = unsafe { std::slice::from_raw_parts(self.bits, self.len) };
+        copy_pixels(screen, r, pixels, covered)
+    }
+}
 
 fn extent(hdc: HDC, text: &str) -> Result<i32, ()> {
     if text.is_empty() {

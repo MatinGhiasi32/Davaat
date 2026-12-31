@@ -414,7 +414,7 @@ impl BridgePort {
                         Some(Ack::NoChange(ticket))
                     }
                     Err(nightink::demo_bridge::Reject::HistoryNotDrawable) => {
-                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_) | Direction::Background(_) | Direction::Distance(_)
+                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_) | Direction::SetSetup(..) | Direction::Background(_) | Direction::Distance(_)
                             | Direction::SetPaper(_) | Direction::UseForNewPages) {
                             "Paper change would exceed this view's drawing limits; nothing changed"
                         } else { "Undo or redo would exceed this view's drawing limits; nothing changed" });
@@ -423,7 +423,7 @@ impl BridgePort {
                     }
                     Err(Reject::Editor(nightink::editor::EditError::SaveBlocked)) => {
                         // The writer refused this transaction before moving either history stack.
-                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_) | Direction::Background(_) | Direction::Distance(_)
+                        self.save_warning = Some(if matches!(key.direction, Direction::SwitchStart(_) | Direction::SetSetup(..) | Direction::Background(_) | Direction::Distance(_)
                             | Direction::SetPaper(_) | Direction::UseForNewPages) {
                             "Paper change not saved; nothing changed"
                         } else { "Undo or redo not saved; nothing changed" });
@@ -662,6 +662,10 @@ impl Port for BridgePort {
     }
 
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit {
+        self.try_submit_drawing(ticket, edit, None)
+    }
+
+    fn try_submit_drawing(&mut self, ticket: Ticket, edit: &Edit, form: Option<nightink::model::ShapeForm>) -> Submit {
         if Some(ticket.token.scope) != self.scope {
             return Submit::Rejected;
         }
@@ -697,7 +701,7 @@ impl Port for BridgePort {
                         }
                         if self
                             .bridge
-                            .publish_captured_lift(key, Arc::new(stroke.clone()))
+                            .publish_drawing(key, Arc::new(stroke.clone()), form)
                             .is_err()
                         {
                             self.failed = true;
@@ -742,6 +746,7 @@ impl Port for BridgePort {
                             History::CyclePaper => Direction::CyclePaper,
                             History::CycleSpacing => Direction::CycleSpacing,
                             History::SwitchStart(dpi) => Direction::SwitchStart(*dpi),
+                            History::SetSetup(choice, dpi) => Direction::SetSetup(*choice, *dpi),
                             History::SetPaper(choice) => Direction::SetPaper(*choice),
                             History::Background(rgb) => Direction::Background(*rgb),
                             History::Distance(mm10) => Direction::Distance(*mm10),
@@ -1425,6 +1430,91 @@ mod admission_tests {
             assert_eq!(text.contains("not offered or saved"), ordinary);
             assert!(!text.contains("whole completed stroke") && !text.contains("Unacknowledged ink loss"));
         }
+    }
+
+    #[test]
+    fn setup_round_trip_restores_exact_ink_and_ruling_pixels() {
+        use nightink::demo_bridge::PageSetup::{Left, Right, Infinite};
+        let t = Temp::new();
+        let mut editor = Editor::open(&t.path(), 0).unwrap();
+        let pen = editor.reserve_contact(1, 0).unwrap();
+        editor.accept_stroke(pen, mark([24., 68., 96.]), 1).unwrap();
+        assert_eq!(editor.flush(2).waiting_ops, 0);
+        assert!(matches!(editor.close(3), CloseOutcome::Closed(r) if r.clean()));
+        let (mut port, owner) = open(&t.path());
+        let mut original = vec![];
+        for (idx, mode) in [Left, Right, Infinite, Left, Infinite, Right, Left].into_iter().enumerate() {
+            let generation = idx as u64 + 1;
+            if idx > 0 {
+                let prev = generation - 1;
+                let tag = PaintTag { generation: prev, raster: prev };
+                let edit = ticket(&port, prev);
+                assert_eq!(offer_history(&mut port, tag, edit, History::SetSetup(mode, 96)),
+                    Ack::Offer(edit, Disposition::Adopted));
+                port.set_test_time(800 * generation as i64);
+                assert_eq!(ack(&mut port), Ack::Durable(edit));
+            }
+            let (tag, count, _) = frame(&mut port, generation, 800);
+            assert_eq!(count, 1);
+            assert!(port.commit_presentation(tag));
+            let frame = port.bridge.frame().unwrap();
+            let mut r = Renderer::default();
+            r.paper = frame.paper;
+            r.render(800, 400, frame.tag.spec.viewport, &[frame.ink[0].stroke()], None).unwrap();
+            let pixels = r.front().unwrap().bytes();
+            if original.is_empty() { original = pixels.to_vec(); }
+            if mode == Left { assert!(pixels == original.as_slice()); }
+        }
+        close(port, owner);
+    }
+
+    #[test]
+    fn setup_history_and_signed_pen_ink_reach_the_owner_and_reopen() {
+        use nightink::demo_bridge::PageSetup;
+        use crate::view_navigation::Limits;
+        let t = Temp::new();
+        let (mut port, owner) = open(&t.path());
+        let (tag, _, _) = frame(&mut port, 1, 800);
+        assert!(port.commit_presentation(tag));
+        let edit = ticket(&port, 1);
+        let setup = History::SetSetup(PageSetup::Infinite, 96);
+        assert_eq!(offer_history(&mut port, tag, edit, setup), Ack::Offer(edit, Disposition::Adopted));
+        port.set_test_time(700);
+        assert_eq!(ack(&mut port), Ack::Durable(edit));
+        let start = port.library_version().unwrap().start;
+        assert!(start.infinite());
+        let limits = Limits::new(300, 240, 1.).for_start(start);
+        let viewport = limits.bound(1., -4100., -990.);
+        let visible = Visible { scope: port.scope().unwrap(), generation: 2, viewport, width: 300, height: 240 };
+        wait(|| {
+            port.try_ack();
+            match port.try_snapshot(visible, |_, _| ()) {
+                Snapshot::Ready(()) => Some(()), Snapshot::Pending => None,
+                Snapshot::Rejected => panic!("expected drawable signed page"),
+            }
+        });
+        assert!(port.commit_presentation(PaintTag { generation: 2, raster: 2 }));
+        let pen = ticket(&port, 2);
+        assert!(port.try_begin_contact(pen.token, 2));
+        wait(|| { port.try_ack(); port.reservation_ready(pen.token).then_some(()) });
+        let (x, y) = viewport.to_page(40., 50.).unwrap();
+        assert!(x < 0. && y < 0.);
+        let stroke = Stroke { color: [225; 3], width_pt: 2., highlighter: false,
+            samples: vec![Sample { x, y, p: 0.5 }, Sample { x: x + 5., y, p: 0.5 }] };
+        assert_eq!(port.try_submit(pen, &Edit::Ink(stroke)), Submit::Queued);
+        assert_eq!(ack(&mut port), Ack::Offer(pen, Disposition::Adopted));
+        port.set_test_time(1500);
+        assert_eq!(ack(&mut port), Ack::Durable(pen));
+        port.remember_on_close(visible.scope, viewport);
+        close(port, owner);
+        let (port, owner) = open(&t.path());
+        assert_eq!(port.library_version().unwrap().resume, Some(viewport));
+        close(port, owner);
+        let e = Editor::open(&t.path(), 0).unwrap();
+        let mut expected = Sample { x, y, p: 0.5 };
+        nightink::model::quantize(&mut expected);
+        assert_eq!(e.ink()[0].stroke.samples[0], expected);
+        assert!(matches!(e.close(1), CloseOutcome::Closed(r) if r.clean()));
     }
 
     #[test]

@@ -112,6 +112,7 @@ impl Input {
         for item in page.items.values() {
             let count = match &item.body {
                 crate::model::Body::Ink(s) => s.samples.len(),
+                crate::model::Body::Unknown {kind: crate::page_edit::text::KIND, asset: None, data} => data.len().div_ceil(12),
                 crate::model::Body::Image { asset, more, .. } if more.is_empty() && page.pictures.contains_key(asset) => 0,
                 _ => return None,
             };

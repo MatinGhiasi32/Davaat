@@ -216,7 +216,7 @@ fn startup_to_unpaged_targets_and_tools() {
             for cell in &tools.cells {
                 match cell.action {
                     Some(Act::Paper) => paper = true,
-                    Some(Act::History(History::SwitchStart(n))) if n == dpi => start = true,
+                    Some(Act::PageSetup) => start = true,
                     Some(Act::Pen(n)) => {
                         pens.insert(n);
                     }
@@ -229,7 +229,7 @@ fn startup_to_unpaged_targets_and_tools() {
         }
         assert!(paper, "{w}x{h}@{dpi}");
         let tools = fit(&mut d, dpi, w, h, false, A4);
-        assert_eq!(start, tools.geometry.panel.h < m.px(316));
+        assert!(start, "missing Page setup {w}x{h}@{dpi}");
         d.browser.route(Act::Paper, false, None);
         let mut chooser = fit(&mut d, dpi, w, h, false, A4);
         for label in ["Lines", "Styles"] {
@@ -239,7 +239,10 @@ fn startup_to_unpaged_targets_and_tools() {
             }
         }
         assert!(chooser.cells.iter().any(|c| c.text == "Dots"));
-        assert_eq!(chooser.cells.iter().any(|c| c.action == Some(Act::History(History::SwitchStart(dpi)))), !start);
+        assert!(!chooser.cells.iter().any(|c| c.action == Some(Act::History(History::SwitchStart(dpi)))));
+        d.browser.route(Act::PageSetup, false, None);
+        let setup = fit(&mut d, dpi, w, h, false, A4);
+        assert!(setup.cells.iter().any(|c| c.action == Some(Act::History(History::SetSetup(nightink::demo_bridge::PageSetup::Right, dpi)))));
         d.browser.route(Act::ClosePaper, false, None);
         if w >= m.px(480) {
             route(&mut d, &tools, "Draw");

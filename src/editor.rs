@@ -442,7 +442,7 @@ impl Editor {
         let Some(page) = &self.page else { return vec![] };
         let mut ids: Vec<_> = page.items.values().filter(|item| match item.body {
             Body::Image { asset, .. } => !page.pictures.contains_key(&asset),
-            _ => display_ink(item).is_none(),
+            _ => display_ink(item).is_none() && crate::page_edit::text::Document::read(item).is_none(),
         }).map(|item| item.id).collect();
         ids.sort_unstable();
         ids
@@ -642,6 +642,11 @@ impl Editor {
     /// Transfer the whole Stroke from a successful ink lift. Success means this editor owns it,
     /// not that it is durable. Query the token's phase; never resend an accepted lift on retry.
     pub fn accept_stroke(&mut self, token: ContactToken, stroke: Stroke, now: i64) -> Result<ContactStatus, UnacceptedStroke> {
+        self.accept_with_form(token, stroke, now, None)
+    }
+
+    pub(crate) fn accept_with_form(&mut self, token: ContactToken, stroke: Stroke, now: i64,
+        form: Option<crate::model::ShapeForm>) -> Result<ContactStatus, UnacceptedStroke> {
         self.advance(now);
         self.observe();
         let error = match self.contact_status() {
@@ -659,7 +664,7 @@ impl Editor {
             }
             return Err(UnacceptedStroke { error, stroke });
         }
-        let whole = Arc::new(Item::ink(token.id, token.z, stroke));
+        let whole = Arc::new(Item::ink(token.id, token.z, stroke).with_form(form));
         self.contact = Some(ContactSlot { status: ContactStatus { token, phase: ContactPhase::Held }, whole: Some(whole) });
         self.queue_held();
         Ok(self.contact_status().expect("accepted contact"))
@@ -740,7 +745,7 @@ impl Editor {
         let inserting = pasting || matches!(action, crate::page_edit::PageEdit::Duplicate { .. });
         let cutting = matches!(action, crate::page_edit::PageEdit::Cut { .. });
         let cap = if matches!(action, crate::page_edit::PageEdit::Room(_)) { MAX_ROOM_ITEMS } else { MAX_ATOMIC_ITEMS };
-        let (left, top) = page.scroll_min();
+        let limits = self.paper().ok_or(EditError::NoPage)?.look().start.item_bounds(page.scroll_min());
         let allocate = || {
             let id = first.saturating_add(i64::from(used));
             used += 1;
@@ -750,7 +755,7 @@ impl Editor {
         let (mut edit, copies, remembered) = if matches!(action, crate::page_edit::PageEdit::Erase { .. }) {
             action.plan(scratch.insert(page.clone()), &self.clipboard, allocate)?
         } else {
-            action.plan_items(page, &self.clipboard, allocate)?
+            action.plan_items_in(page, &self.clipboard, allocate, limits)?
         };
         if used > self.remaining_ids { return Err(EditError::IdsExhausted); }
         if edit.is_empty() {
@@ -767,14 +772,13 @@ impl Editor {
                     .is_some_and(|s| s.width_pt > crate::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT)
                 { return Err(EditError::InvalidInk); }
                 for item in before.iter().chain(after) {
-                    if inserting && (item.bounds.x0 < left as f32 || item.bounds.y0 < top as f32
-                        || item.bounds.x1 > crate::demo_view::PAGE_WIDTH_PT as f32 || item.bounds.y1 > MAX_COORD)
+                    if inserting && !limits.contains(&item.bounds)
                     { return Err(EditError::InvalidInk); }
                     if let Body::Image { rect, .. } = item.body {
                         if rect.w() <= 0. || rect.h() <= 0. || item.bounds != rect
                             || ![rect.x0, rect.x1, rect.y0, rect.y1].iter().all(|v| v.abs() <= MAX_COORD)
                         { return Err(EditError::InvalidInk); }
-                    } else if display_ink(item).is_none_or(|s| s.samples.len() > MAX_STROKE_SAMPLES) {
+                    } else if crate::page_edit::text::Document::read(item).is_none() && display_ink(item).is_none_or(|s| s.samples.len() > MAX_STROKE_SAMPLES) {
                         return Err(EditError::InvalidInk);
                     }
                 }
@@ -1302,7 +1306,9 @@ impl Editor {
     fn apply_history(&mut self, edit: &Edit, ops: Vec<Op>, cap: usize) -> Result<(), EditError> {
         check_atomic_ink(&ops, cap)?;
         if images::touches_picture(edit) { return self.replay_picture(edit, ops); }
-        if ops.len() > 1 {
+        let text = edit.iter().any(|change| matches!(change, Change::Item { before, after, .. }
+            if before.iter().chain(after).any(|i| matches!(i.body, Body::Unknown {kind: crate::page_edit::text::KIND, ..}))));
+        if ops.len() > 1 || text {
             self.commit_ink(ops, vec![])?;
             self.apply_changes(edit);
         } else {
@@ -1453,6 +1459,7 @@ fn loaded_page(store: &Store, id: Id, items: Vec<Item>) -> Page {
 #[cfg(test)]
 mod tests {
     mod pictures;
+    mod limits;
     mod room;
     use super::*;
     use crate::model::Rect;
@@ -1603,6 +1610,111 @@ mod tests {
         assert!(e.library.settings[key].starts_with("future=keep;"));
         assert!(e.undo(2).unwrap());
         assert_eq!(e.library.settings[key], old);
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn editable_shape_survives_adjust_transform_color_clipboard_undo_and_reopen() {
+        use crate::model::{ShapeForm, ShapePart, Xform};
+        use crate::page_edit::PageEdit::*;
+        let dir = Dir::new();
+        let mut e = Editor::open(&dir.file(), 0).unwrap();
+        let line = |x, end, width_pt| Stroke { color: [3,5,7], highlighter: true, width_pt,
+            samples: vec![Sample { x, y: 10., p: 0.5 }, Sample { x: end, y: 10., p: 0.5 }] };
+        let form = ShapeForm { kind: 0, dashed: false, start: (20.,10.), end: (60.,10.), control: (0.5,0.5) };
+        let part = |e: &Editor, ids: &[Id]| {
+            let p = e.loaded_current_page().unwrap();
+            ShapePart::complete(ids.iter().map(|id| p.items[id].as_ref())).map(|(p,s)| (p,s.clone()))
+        };
+        let token = e.reserve_contact(1,1).unwrap();
+        e.accept_with_form(token, line(20.,60.,2.), 2, Some(form)).unwrap();
+        e.flush(3);
+        let id = token.id();
+        assert_eq!(part(&e,&[id]).unwrap().0.form, form);
+        let dashed = ShapeForm { kind: 1, dashed: true, end: (70.,10.), ..form };
+        let draw = DrawShape { replace: vec![id], form: dashed, strokes: vec![line(20.,40.,3.),line(50.,70.,3.)] };
+        assert!(e.page_edit(draw.clone(),4, |_| false).is_err());
+        assert_eq!(part(&e,&[id]).unwrap().0.form, form);
+        let (_,ids) = e.page_edit(draw,5, |_| true).unwrap();
+        assert_eq!(part(&e,&ids).unwrap().0.form,dashed);
+        assert!(part(&e,&ids[..1]).is_none());
+        assert!(e.undo(6).unwrap());
+        assert_eq!(part(&e,&[id]).unwrap().0.form, form);
+        assert!(e.redo(7).unwrap());
+        assert_eq!(part(&e,&ids).unwrap().1.width_pt,3.);
+        let by = Xform { sx: 2., sy: 2., dx: 4., dy: 8. };
+        e.page_edit(Transform { ids: ids.clone(), by },8, |_| true).unwrap();
+        e.page_edit(Recolor { ids: ids.clone(), color: [9,8,7] },9, |_| true).unwrap();
+        let (p,s) = part(&e,&ids).unwrap();
+        assert_eq!((p.form.start,p.form.end), ((44.,28.),(144.,28.)));
+        assert_eq!((s.color,s.width_pt,s.highlighter), ([9,8,7],6.,true));
+        e.page_edit(Remember { ids: ids.clone() },10, |_| true).unwrap();
+        let (_,copies) = e.page_edit(Paste { dx: 1.,dy: 50. },11, |_| true).unwrap();
+        let (copy,_) = part(&e,&copies).unwrap();
+        assert_ne!(p.group,copy.group);
+        assert_eq!(copy.form.start,(45.,78.));
+        assert!(part(&e,&[ids[0], copies[1]]).is_none());
+        let (_,dup) = e.page_edit(Duplicate { ids: ids.clone(), dx: 1.,dy: 100. },12, |_| true).unwrap();
+        assert_eq!(part(&e,&dup).unwrap().0.form.start,(45.,128.));
+        e.page_edit(Erase { path: vec![(64.,28.)], radius_pt: 3., whole: false },13, |_| true).unwrap();
+        assert!(part(&e,&ids).is_none());
+        assert!(e.undo(14).unwrap());
+        assert_eq!(part(&e,&ids).unwrap().0,p);
+        e.page_edit(Erase { path: vec![(64.,28.)], radius_pt: 3., whole: true },15, |_| true).unwrap();
+        assert!(!e.loaded_current_page().unwrap().items.contains_key(&ids[0]));
+        assert!(part(&e,&ids[1..]).is_none());
+        assert!(closed(e).clean());
+        let e = Editor::open(&dir.file(),16).unwrap();
+        assert_eq!(part(&e,&copies).unwrap().0,copy);
+        assert!(part(&e,&ids[1..]).is_none());
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn text_box_durable_before_close_stale_refusal_undo_redo_and_print() {
+        use crate::page_edit::{PageEdit, text::{ChangeBox, Document, Editor as Text}};
+        use crate::store::pdf::{PdfTarget, Snapshot};
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let mut text = Text::default();
+        let mut change = ChangeBox { before: None, doc: text.doc.clone(), bounds: Rect::new((1.,1.), (210.,80.)) };
+        assert_eq!(e.page_edit(PageEdit::Text(change.clone()), 1, |_| true), Ok((false, vec![])));
+        for u in "سلام Davaat".encode_utf16() { assert!(text.type_unit(u)); }
+        change.doc = text.doc.clone();
+        let (_, ids) = e.page_edit(PageEdit::Text(change.clone()), 2, |_| true).unwrap();
+        let id = ids[0];
+        let saved = |e:&Editor| e.loaded_current_page().unwrap().items[&id].clone();
+        change.before = Some(saved(&e));
+        let old = change.clone();
+        change.bounds = Rect::new((-20.,25.), (230.,105.));
+        text.mark(0, false);
+        text.mark(4, true);
+        text.format(|s| {s.size=20; s.face="Tahoma".into(); s.color=[201,84,66];});
+        change.doc = text.doc.clone();
+        assert!(e.page_edit(PageEdit::Text(change.clone()), 3, |_| true).unwrap().0);
+        assert_eq!(e.page_edit(PageEdit::Text(old.clone()), 4, |_| true), Err(EditError::InvalidInk));
+        assert!(e.undo(5).unwrap());
+        assert_eq!(saved(&e), old.before.unwrap());
+        assert!(e.redo(6).unwrap());
+        assert_eq!(saved(&e).bounds, change.bounds);
+        // Independent reader on a live WAL: no close, timer or blur needed for durable bytes.
+        let page = e.page_id().unwrap();
+        let source = e.node_by_id(page).unwrap().clone();
+        let target = PdfTarget::Collection(source.parent.unwrap());
+        assert_eq!(e.store.sheet(source).unwrap().item_count(), 1);
+        let (_,plan) = Snapshot::open(&t.file(), target).unwrap().plan(crate::export_layout::ExportMode::A4).unwrap();
+        let pdf = plan.encode_pdf().unwrap();
+        assert!(pdf.windows(15).any(|p| p == b"/Subtype /Image"));
+        assert!(closed(e).clean());
+        let mut e = Editor::open(&t.file(), 7).unwrap();
+        assert_eq!(Document::read(&saved(&e)), Some(text.doc));
+        assert!(e.undisplayable_items().is_empty());
+        change.before = Some(saved(&e));
+        change.doc = Document::default();
+        assert!(e.page_edit(PageEdit::Text(change), 8, |_| true).unwrap().0);
+        assert!(!e.loaded_current_page().unwrap().items.contains_key(&id));
+        assert!(e.undo(9).unwrap());
+        assert_eq!(Document::read(&saved(&e)).unwrap().plain(), "سلام Davaat");
         assert!(closed(e).clean());
     }
 

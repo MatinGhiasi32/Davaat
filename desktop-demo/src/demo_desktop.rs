@@ -50,6 +50,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod navigation;
 mod overview;
 mod save_as;
+mod import;
+#[cfg(test)]
+pub(crate) use import::decode_fixture;
 mod panel;
 mod repair;
 
@@ -123,6 +126,9 @@ struct Callbacks {
     destroyed: Cell<bool>,
     mouse_capture: Cell<bool>,
     pen: Cell<Option<u32>>,
+    text_pen: Cell<Option<u32>>,
+    text_pen_loss: Cell<Option<u32>>,
+    text_prompt: Cell<Option<crate::demo_ui::text::DiscardPrompt>>,
     pen_down: Cell<Option<(HWND, PenDownVeto)>>,
 }
 impl Callbacks {
@@ -174,9 +180,12 @@ struct Shell<P: DesktopPort> {
     capture_fault: bool,
     raster: u64,
     browser: Browser,
+    text: crate::demo_ui::text::State,
     pdf: crate::pdf_export::PdfExport,
     pdf_repair: bool,
     modal_disabled: bool,
+    import: Option<import::Job>,
+    imported: Option<crate::picture::Follow>,
     library_path: std::path::PathBuf,
     export_exclusions: [crate::pdf_export::DirectoryId; 2],
 }
@@ -185,6 +194,7 @@ struct Shell<P: DesktopPort> {
 pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
     port: P, timings: &mut Option<crate::view_navigation::NavTimings>, library: &crate::local_library::LocalLibrary,
 ) -> RunExit<P> {
+    crate::demo_ui::text::gdi::install();
     let viewport = Viewport::new(BASE_PAGE_SCALE, 0.0).expect("fixed demo constants");
     let life = if let Some(scope) = port.scope() {
         Life::new(scope, viewport, port)
@@ -196,8 +206,10 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
     };
     let mut shell = Shell {
         loss_title: Default::default(),
+        text: Default::default(),
         life, dirty: true, scroll: 0.0, last_frame: None,
         last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(), pdf_repair: false, modal_disabled: false,
+        import: None, imported: None,
         library_path: library.path().to_owned(),
         export_exclusions: library.export_exclusions,
         row_hold: Default::default(),
@@ -222,6 +234,7 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
     }));
     let cleanup = catch_unwind(AssertUnwindSafe(|| {
         if let Some(hwnd) = window {
+            shell.import = None;
             shell.pdf.cancel_dialog();
             shell.restore_modal(hwnd);
             shell.release_capture(hwnd, true);
@@ -266,6 +279,16 @@ impl<P: DesktopPort> Shell<P> {
             }
             // TLS-only provisional veto state must precede every post-retrieval native query.
             self.arm_pen_down(hwnd, &msg);
+            // A disabled owner can still receive posted input, including a
+            // second Close. Suppress it before any dispatch or shortcut handling.
+            if msg.hwnd == hwnd && matches!(msg.message, WM_CLOSE | WM_SYSCOMMAND | WM_SYSKEYDOWN
+                | WM_KEYDOWN | WM_CHAR | WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP
+                | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+                && CB.with(|cb| cb.text_prompt.get().is_some_and(|p| p.blocks(msg.time, unsafe { GetTickCount64() })))
+            {
+                CB.with(|cb| cb.pen_down.set(None));
+                continue;
+            }
             let loss_escape = msg.hwnd == hwnd && msg.message == WM_KEYDOWN
                 && msg.wParam.0 == usize::from(VK_ESCAPE.0) && self.life.loss_needs_ack();
             let occupied_escape = loss_escape && self.navigation.blocks_loss_key();
@@ -320,7 +343,7 @@ impl<P: DesktopPort> Shell<P> {
                     }
                 });
             }
-            let signal = take_signals();
+            let signal = self.text_signals();
             let tail = msg.hwnd == hwnd && match self.life.bound() {
                 Some(Device::Pen { id, .. }) => matches!(msg.message, WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERLEAVE)
                     && demo_input::pointer_id(msg.wParam) == id,
@@ -358,7 +381,7 @@ impl<P: DesktopPort> Shell<P> {
                 self.probe_presentation(hwnd)
             } else { PaintProbe::default() };
             // Collect signals *after* the native probe, which may dispatch sent notifications.
-            let signal = take_signals();
+            let signal = self.text_signals();
             self.life.during_dispatch_with_capture(signal.close, signal.general_loss(), signal.capture_lost);
             self.publish_pen_binding();
             self.geometry_signal(hwnd, &signal);
@@ -410,21 +433,31 @@ impl<P: DesktopPort> Shell<P> {
             self.life.finish_eraser();
             let prior = self.life.viewport();
             self.life.finish_lasso(self.pt_per_dip());
+            self.dirty |= self.text.drive(&mut self.life, self.geometry);
+            if self.text.take_close() { CB.with(|cb| cb.close.set(true)); }
             if self.browser.finish_room(&mut self.life) { self.dirty = true; }
             if self.life.viewport() != prior {
                 if let Some(generation) = self.life.desired() { CB.with(|cb| cb.paint_fence.arm(generation)); }
                 self.dirty = true;
             }
-            if self.life.take_clipboard_success() && self.browser.status.text() == crate::demo_lifecycle::NOTHING_TO_PASTE {
-                self.browser.status = Status::default();
-                self.dirty = true;
+            if self.life.take_clipboard_success() {
+                self.text.forget_clip();
+                if self.browser.status.text() == crate::demo_lifecycle::NOTHING_TO_PASTE {
+                    self.browser.status = Status::default();
+                    self.dirty = true;
+                }
             }
             let drop_anchor = choice.as_ref().and_then(|(_, action, _)| self.row_hold.drop_anchor(&self.browser, action));
             // The existing timer also reaches this point with a stationary pointer.
             if self.row_hold.active() {
                 let update = CB.with(|cb| self.row_hold.tick(&mut self.browser, cb.chrome.borrow().as_ref(),
                     self.life.bound_to_control(), |id| self.navigation.knows(id), unsafe { GetTickCount64() } as u32));
-                if update && !self.repair_rows(hwnd) {
+                // On an accepted drop, choose() will refresh from the owner.
+                // Do not synchronously paint the old order between Up and
+                // submission. Keep a normal refresh due even on refusal.
+                let dropping = matches!(&choice, Some((_, Act::Page(LibraryAction::Move { .. }
+                    | LibraryAction::DropPage { .. }), _)));
+                if update && (dropping || !self.repair_rows(hwnd)) {
                     self.row_hold.cancel();
                     self.dirty = true;
                 }
@@ -438,7 +471,11 @@ impl<P: DesktopPort> Shell<P> {
             }
             // The final control proof preceded pump_after. Resolve against the owner
             // *after* that pump, and again on each turn while a single intent waits.
-            if CB.with(|cb| cb.cancel_dialog.take()) { self.pdf.cancel_dialog(); }
+            if CB.with(|cb| cb.cancel_dialog.take()) {
+                self.import = None;
+                self.pdf.cancel_dialog();
+            }
+            self.poll_picture(hwnd);
             // The existing WAKE_ID timer enters this path even without user
             // input. Never depend on WM_NULL (reserved for navigation).
             self.poll_save_as(hwnd);
@@ -453,7 +490,7 @@ impl<P: DesktopPort> Shell<P> {
                 crate::pdf_export::Change::Receipt => self.pdf_repair = true,
                 crate::pdf_export::Change::None => {}
             }
-            if !self.pdf.picking() { self.restore_modal(hwnd); }
+            if !self.pdf.picking() && !self.choosing_picture() { self.restore_modal(hwnd); }
             let library_synced = self.sync_library(hwnd);
             if library_synced && !self.controls_only() && !self.modal_disabled && !self.navigation.active()
                 && !self.navigation.holding_control() && self.browser.shelf.backups.is_some()
@@ -498,13 +535,56 @@ impl<P: DesktopPort> Shell<P> {
                     self.pdf_repair = false;
                 }
             }
+            // A refused *view* is not a failed owner. Give the usual save path
+            // one fresh chance to obtain a real presented page on each close.
+            let failed = self.life.loss_save_failed();
+            if self.text.close_needs_frame(self.canvas_refusal.is_some(), failed) {
+                self.life.resize_or_presentation_lost();
+                self.withdraw_canvas_geometry(hwnd);
+                self.dirty = true;
+            }
+            // A terminal owner can retire all canvas receipts permanently.
+            // Only here, after dispatch and with no RefCell borrow, may we ask.
+            if !self.modal_disabled && !CB.with(|cb| cb.destroyed.get()) {
+                if self.text.needs_prompt(failed) {
+                    self.text.cancel_drag();
+                    self.stop_navigation();
+                    if navigation::preview_visible() { self.withdraw(); }
+                    self.scroll = 0.;
+                    self.row_hold.cancel();
+                    self.life.cancel_touch_control();
+                    if self.life.bound().is_some() { self.life.cancel_without_ack(); }
+                    self.release_capture(hwnd, true);
+                }
+                self.dirty |= self.text.confirm_unavailable(failed, || {
+                    if CB.with(|cb| cb.destroyed.get()) || unsafe { GetCapture() } == hwnd { return false; }
+                    let mut prompt = CB.with(|cb| cb.text_prompt.get().unwrap_or_default());
+                    if !prompt.begin() || CB.with(|cb| cb.destroyed.get()) { return false; }
+                    CB.with(|cb| {
+                        cb.close.set(false); // coalesce any Close delivered during release
+                        cb.text_prompt.set(Some(prompt));
+                    });
+                    let answer = unsafe { MessageBoxW(Some(hwnd),
+                        w!("Discard the unsaved text draft?\n\nDavaat cannot retry here. This does not undo any changes already sent for saving. Choose No to keep the draft in this window."),
+                        w!("Davaat — Text save unconfirmed"), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) };
+                    let tick = unsafe { GetTickCount64() };
+                    CB.with(|cb| {
+                        let discard = prompt.finish(tick, answer == IDYES, cb.destroyed.get());
+                        cb.text_prompt.set(Some(prompt));
+                        discard
+                    })
+                });
+                if CB.with(|cb| cb.destroyed.get()) {
+                    return End::Owner(ExitReason::WindowDestroyed, "Unexpected window destruction");
+                }
+            }
             // Close is evaluated only AFTER disposing of the retrieved event and observing losses.
             match self.life.close() {
                 Close::Clean => {
                     if let Some(scope) = self.life.scope() {
                         let start = self.life.transport().library_version().map(|v| v.start).unwrap_or_default();
                         let view = self.study_place.map(|(_, _, saved)| saved).unwrap_or_else(||
-                            self.navigation.place(self.life.viewport(), self.page_dpi.page_scale(), start));
+                            self.navigation.place_after_edit(self.life.viewport(), self.page_dpi.page_scale(), start, self.life.has_writing()));
                         self.life.transport().remember_on_close(scope, view);
                     }
                     if unsafe { DestroyWindow(hwnd) }.is_ok() { return End::Clean; }
@@ -638,7 +718,7 @@ impl<P: DesktopPort> Shell<P> {
         self.stop_navigation();
         // Opening, moving and closing the popup changes paper pixels too.
         // A normal key edit below can repair just the field on the same page.
-        let popup = self.browser.editing_tab() || CB.with(|cb| cb.chrome.borrow().as_ref().and_then(Chrome::tab_popup).is_some());
+        let popup = self.browser.editing_tab() || CB.with(|cb| cb.chrome.borrow().as_ref().is_some_and(|s| s.cells_over(s.geometry.canvas).next().is_some()));
         if !popup && self.repair_controls(hwnd, false) { return; }
         // Retiring a paint receipt is not a geometry loss. The actual
         // geometry comparison in refresh owns any required resize.
@@ -761,6 +841,11 @@ impl<P: DesktopPort> Shell<P> {
             Some((action, frame.controls_only))
         })?;
         if matches!(action, Act::Acknowledge(_)) { return None; }
+        if self.text.enabled() && !matches!(action, Act::Text(_) | Act::TogglePanel | Act::ToggleList) {
+            self.text.finish();
+            self.dirty = true;
+            if self.text.unsaved() || action == Act::TextBox { return None; }
+        }
         if matches!(action, Act::History(_) | Act::PasteInk)
             && !self.allow_pen_action(hwnd, &action, controls_only) { return None; }
         // Use the accepted command once, never a second hit-test after closing.
@@ -858,6 +943,25 @@ impl<P: DesktopPort> Shell<P> {
             return;
         }
         if !self.browser.can_change(&mut self.life) || !self.allow_pen_action(hwnd, &action, controls_only) { return; }
+        if action == Act::TextBox {
+            if !controls_only && self.life.can_toggle_panel(hit.tag) && self.browser.can_open_text() {
+                if let Some(scope) = self.life.scope() {
+                    self.browser.prepare_text();
+                    self.life.selection = None;
+                    self.text.start(scope);
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
+        if let Act::Text(command) = action {
+            if !controls_only && self.text.enabled() {
+                if command == crate::demo_ui::text::Command::Paste { self.paste_text(hwnd); }
+                else { self.text.command(command, crate::clipboard_image::sequence()); }
+                self.dirty = true;
+            }
+            return;
+        }
         if !controls_only && action == Act::Backup(crate::demo_ui::backups::Command::Open) {
             self.browser.open_backups(&self.library_path);
             self.redraw_chrome(hwnd);
@@ -916,6 +1020,10 @@ impl<P: DesktopPort> Shell<P> {
         let mut mutation = None;
         match action {
             Act::History(_) | Act::Acknowledge(_) | Act::PanelPage(_) | Act::TogglePanel | Act::ToggleList | Act::PasteInk => unreachable!("handled above"),
+            Act::Picture(source) => {
+                self.start_picture(hwnd, hit.tag, source);
+                return;
+            }
             Act::Sheet(index, serial) => {
                 if self.life.can_scroll_page() && !self.browser.action_pending {
                     let Some((_, limits)) = self.navigation_canvas() else { return };
@@ -1080,6 +1188,19 @@ impl<P: DesktopPort> Shell<P> {
         self.navigation.interrupt_ok();
     }
 
+    fn text_signals(&mut self) -> Signals {
+        let mut signal = take_signals();
+        signal.close = self.text.guard_close(signal.close);
+        if let Some(id) = CB.with(|cb| cb.text_pen_loss.take()) {
+            self.dirty |= self.text.cancel_pen(id);
+        }
+        if signal.lost() || signal.focus_lost {
+            self.dirty |= !self.text.can_navigate();
+            self.text.cancel_drag();
+        }
+        signal
+    }
+
     fn geometry_signal(&mut self, hwnd: HWND, signal: &Signals) {
         if signal.lost() || signal.focus_lost || signal.close || signal.touch_losses.iter().any(|&id| id != 0)
             || CB.with(|cb| cb.title_interrupted.get())
@@ -1105,7 +1226,7 @@ impl<P: DesktopPort> Shell<P> {
     }
 
     fn fold_sent_signals(&mut self, hwnd: HWND) -> Signals {
-        let signal = take_signals();
+        let signal = self.text_signals();
         self.life.during_dispatch_with_capture(signal.close, signal.general_loss(), signal.capture_lost);
         self.publish_pen_binding();
         self.geometry_signal(hwnd, &signal);
@@ -1203,6 +1324,81 @@ impl<P: DesktopPort> Shell<P> {
         }
     }
 
+    // Only decoded, focused canvas contacts may reach the text tool. A menu
+    // press still uses the normal painted control receipt, not this hit test.
+    fn text_packet(&mut self, hwnd: HWND, p: crate::demo_lifecycle::Packet, surface: Surface, probe: PaintProbe) -> bool {
+        if !self.text.enabled() || self.life.bound().is_some() { return false; }
+        if p.kind == Kind::Down && self.text.owns(p.device) { self.text.cancel_drag(); }
+        let held = self.text.owns(p.device);
+        if !held && !matches!(surface, Surface::Canvas) { return false; }
+        if self.controls_only() || self.life.close() != Close::Open || unsafe { GetFocus() } != hwnd
+            || p.device == Device::Mouse && !p.captured_mouse
+        { self.text.cancel_drag(); return true; }
+        if !held && (p.kind != Kind::Down || !p.verified_start || !self.life.idle_for_library()
+            || !probe.front.is_some_and(|tag| probe.matches(tag, self.life.shown()))) { return true; }
+        let Some(g) = self.geometry else { return true };
+        let view = self.life.viewport();
+        let pt = self.pt_per_dip();
+        let mut point = p.point;
+        if point.is_none() && held && p.kind == Kind::Up {
+            point = pen_control_up(hwnd, p);
+            if let Some(q) = &mut point { g.to_canvas(q); }
+        }
+        // GetFocus and the final pen position query can deliver capture loss.
+        // Never commit a move/resize on Up before the usual signal drain sees it.
+        if held && CB.with(|cb| cb.lost() || cb.focus_lost.get()
+            || cb.text_pen_loss.get().is_some_and(|id| self.text.pen_id() == Some(id)))
+        {
+            self.text.cancel_drag();
+            self.dirty = true;
+            return true;
+        }
+        let at = point.and_then(|q| view.to_page(q.x, q.y).ok());
+        let Some(frame) = self.life.transport().scroll_frame() else { self.text.cancel_drag(); return true; };
+        self.text.pointer(p.device, p.kind, at, p.queued_ms, pt, frame.paper, frame.scroll_min, &frame.text_boxes);
+        if p.kind == Kind::Down && self.text.owns(p.device) {
+            self.stop_navigation();
+            self.scroll = 0.;
+        }
+        self.life.retire_unrouted(p.queued_ms);
+        self.dirty = true;
+        true
+    }
+
+    fn paste_text(&mut self, hwnd: HWND) {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{OpenClipboard, CloseClipboard, GetClipboardData};
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        if !self.text.accepts_paste() { return; }
+        let seq = crate::clipboard_image::sequence();
+        if self.text.local(seq) { self.text.paste(seq, None); return; }
+        let mut text = None;
+        // Read only CF_UNICODETEXT. Never publish notes to the system clipboard.
+        unsafe {
+            if OpenClipboard(Some(hwnd)).is_err() { return; }
+            if let Ok(handle) = GetClipboardData(13) {
+                let mem = HGLOBAL(handle.0);
+                let len = GlobalSize(mem);
+                if (2..=65536).contains(&len) {
+                    let ptr = GlobalLock(mem);
+                    if !ptr.is_null() {
+                        let units = std::slice::from_raw_parts(ptr.cast::<u16>(), len / 2);
+                        text = units.iter().position(|u| *u == 0).and_then(|n| String::from_utf16(&units[..n]).ok());
+                        let _ = GlobalUnlock(mem);
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        // A delayed clipboard provider may have dispatched loss or close.
+        // This method can also run after dispatch from the floating Paste command.
+        // Observe, but do not consume, a close or loss due to a delayed provider.
+        let focused = unsafe { GetFocus() } == hwnd;
+        if focused && !CB.with(|cb| cb.lost() || cb.close.get() || cb.focus_lost.get() || cb.rebuild.get() || cb.destroyed.get()) {
+            self.text.paste(seq, text.as_deref());
+        }
+    }
+
     fn pen_exit(&mut self, hwnd: HWND, msg: &MSG, device: Option<Device>) -> bool {
         let Some(g) = self.geometry else { return false };
         let Some(q) = demo_input::screen_point(hwnd, msg.lParam.0) else { return false };
@@ -1233,6 +1429,7 @@ impl<P: DesktopPort> Shell<P> {
             WM_POINTERENTER | WM_POINTERLEAVE => {
                 let id = demo_input::pointer_id(msg.wParam);
                 if msg.message == WM_POINTERLEAVE {
+                    self.dirty |= self.text.cancel_pen(id);
                     self.navigation.pen_left(id, msg.time);
                     if self.pen_exit(hwnd, msg, None) { self.dirty = true; }
                 } else if demo_input::pointer_type(msg.wParam) == Some(PT_PEN) {
@@ -1298,24 +1495,34 @@ impl<P: DesktopPort> Shell<P> {
                 if crossed && matches!(outcome, PenRead::Decoded(_)) && self.life.veto_copy_start(msg.time, surface) {
                     return true;
                 }
+                if self.text.enabled() && self.life.bound().is_none() {
+                    match outcome {
+                        PenRead::Decoded(p) if candidate.blocks(envelope) || self.text_packet(hwnd, p, surface, probe) => return true,
+                        PenRead::Failed(_) => { self.dirty |= self.text.cancel_pen(envelope.id); return true; }
+                        _ => {}
+                    }
+                }
                 self.life.pen_batch_on(envelope, outcome, candidate, surface, count, &history, edges);
                 self.dirty |= bound && !matches!(surface, Surface::Controls(_))
                     || !matches!(surface, Surface::Controls(_)) && matches!(outcome, PenRead::Decoded(_)) && envelope.kind == Kind::Down;
                 true
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                if promoted || !self.life.can_scroll_page() || self.browser.action_pending || self.browser.form.is_some() || self.browser.editing_tab() {
+                if promoted || !self.text.can_navigate() || !self.life.can_scroll_page() || self.browser.action_pending || self.browser.form.is_some() || self.browser.editing_tab() {
                     return true;
                 }
                 let horizontal = msg.message == WM_MOUSEHWHEEL;
                 let Some(wheel) = Wheel::decode(horizontal, msg.wParam.0) else { return true; };
+                if let Wheel::Vertical(delta) = wheel {
+                    if self.text.wheel(delta) { self.dirty = true; return true; }
+                }
                 if let Some((canvas, limits)) = self.navigation_canvas() {
-                    let at = if matches!(wheel, Wheel::Zoom(_)) || self.life.ruler.is_some() {
+                    let at = if matches!(wheel, Wheel::Zoom(_)) || self.life.ruler.is_some() && self.text.ruler_usable(false) {
                         demo_input::screen_point(hwnd, msg.lParam.0).filter(|p| canvas.contains(p.x, p.y))
                             .map(|p| Point { x: p.x - f64::from(canvas.x), y: p.y - f64::from(canvas.y) })
                     } else { None };
                     if let (Wheel::Vertical(delta), Some(p), Some(ruler)) = (wheel, at, &mut self.life.ruler) {
-                        if !self.browser.studying() && ruler.wheel((p.x, p.y), delta) {
+                        if self.text.ruler_usable(self.browser.studying()) && ruler.wheel((p.x, p.y), delta) {
                             self.dirty = true;
                             return true;
                         }
@@ -1358,7 +1565,7 @@ impl<P: DesktopPort> Shell<P> {
                 let captured = CB.with(|cb| cb.mouse_capture.get()) && unsafe { GetCapture() } == hwnd;
                 let held = msg.message != WM_MOUSEMOVE || msg.wParam.0 & MOUSE_LEFT_HELD != 0;
                 let kind = if down { Kind::Down } else if msg.message == WM_LBUTTONUP { Kind::Up } else { Kind::Move };
-                if down || bound {
+                if down || bound || self.text.owns(Device::Mouse) {
                     let mut packet = demo_input::mouse(msg, kind, focused_down, captured && held);
                     let point = packet.point;
                     let control = self.life.bound_to_control();
@@ -1374,12 +1581,20 @@ impl<P: DesktopPort> Shell<P> {
                         self.life.during_dispatch(false, true);
                     }
                     if !edges.outside { self.fold_sent_signals(hwnd); }
+                    if self.text_packet(hwnd, packet, surface, probe) { return true; }
                     self.life.packet_at(packet, surface, edges);
                     self.dirty |= !control && (bound || matches!(surface, Surface::Canvas));
                 } else if kind == Kind::Up {
                     // Loss may have cleared the binding during preflight. Dispose of the UP,
                     // but do not forget its queued time (also the mouse's native clock).
                     self.life.retire_unrouted(msg.time);
+                }
+                true
+            }
+            WM_CHAR if self.text.enabled() => {
+                if unsafe { GetFocus() } == hwnd && self.life.close() == Close::Open && !self.life.loss_save_failed() {
+                    self.text.unit(msg.wParam.0 as u16);
+                    self.dirty = true;
                 }
                 true
             }
@@ -1412,12 +1627,24 @@ impl<P: DesktopPort> Shell<P> {
         let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
         let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
         self.fold_sent_signals(hwnd);
+        let handoff = ctrl && shift && key == usize::from(VK_Q.0);
+        if self.text.enabled() && !self.life.loss_needs_ack() && self.life.close() == Close::Open
+            && !handoff && unsafe { GetFocus() } == hwnd
+        {
+            if ctrl && key == 86 && self.text.accepts_paste() { self.paste_text(hwnd); self.dirty = true; return true; }
+            let consumed = self.text.key(key, ctrl, shift, crate::clipboard_image::sequence());
+            self.dirty |= consumed;
+            return consumed; // printable keys still require TranslateMessage -> WM_CHAR
+        }
         if key == usize::from(VK_ESCAPE.0) && self.life.loss_needs_ack() && self.navigation.blocks_loss_key() {
             self.loss_title.invalidate();
             return true;
         }
-        if ctrl && shift && key == usize::from(VK_Q.0) {
-            if !repeat { let _ = self.life.request_handoff(); }
+        if handoff {
+            if !repeat {
+                let _ = self.text.request_handoff(&mut self.life);
+                self.dirty |= self.text.warning();
+            }
             return true;
         }
         // A loss Esc belongs to the title route, never to Study Done.
@@ -1589,6 +1816,25 @@ impl<P: DesktopPort> Shell<P> {
         if !self.life.idle_for_edit() || self.life.accepted().next().is_some()
             || self.browser.action_pending || self.navigation.target.is_some() || unsafe { GetFocus() } != hwnd
         { return; }
+        let seq = crate::clipboard_image::sequence();
+        if self.text.local(seq) {
+            // A busy owner must never turn a text paste into an older ink cut.
+            if !self.browser.can_open_text() || !self.life.idle_for_library() { return; }
+            if let (Some(g), Some(scope)) = (self.geometry, self.life.scope()) {
+                let start = self.life.transport().paper().start;
+                let right = start.right();
+                let x = if right { g.canvas.w - g.metrics.px(20) } else { g.metrics.px(20) };
+                let y = g.metrics.px(96).min(g.canvas.h / 3);
+                if let Ok(at) = self.life.viewport().to_page(x.into(), y.into()) {
+                    if self.text.paste_box(scope, seq, at, right, start.item_bounds(self.life.scroll_min())) {
+                        self.browser.prepare_text();
+                        self.life.selection = None;
+                        self.dirty = true;
+                    }
+                }
+            }
+            return;
+        }
         let generation = self.life.desired();
         // Preserve the typed empty/refused distinction before the lifecycle returns a message.
         let mut empty = false;
@@ -1619,12 +1865,17 @@ impl<P: DesktopPort> Shell<P> {
         CB.with(|cb| cb.pen_down.set(candidate));
     }
 
-    fn publish_pen_binding(&self) { CB.with(|cb| cb.pen.set(self.life.callback_pen_id())); }
+    fn publish_pen_binding(&self) {
+        CB.with(|cb| {
+            cb.pen.set(self.life.callback_pen_id());
+            cb.text_pen.set(self.text.pen_id());
+        });
+    }
 
     fn release_capture(&mut self, hwnd: HWND, all: bool) {
         let bound = if all { None } else { self.life.bound() };
-        if all { CB.with(|cb| { cb.pen.set(None); cb.pen_down.set(None); }); } else { self.publish_pen_binding(); }
-        if bound != Some(Device::Mouse) && CB.with(|cb| cb.mouse_capture.replace(false))
+        if all { CB.with(|cb| { cb.pen.set(None); cb.pen_down.set(None); cb.text_pen.set(None); }); } else { self.publish_pen_binding(); }
+        if bound != Some(Device::Mouse) && (all || !self.text.owns(Device::Mouse)) && CB.with(|cb| cb.mouse_capture.replace(false))
             && !CB.with(|cb| cb.destroyed.get()) && unsafe { GetCapture() } == hwnd
         {
             if unsafe { ReleaseCapture() }.is_err() {
@@ -1781,6 +2032,7 @@ impl<P: DesktopPort> Shell<P> {
         let height = client.bottom - client.top;
         let auto = self.geometry.is_none_or(|old| old.metrics != dpi || self.client_size.0 != width);
         self.browser.fit_client(dpi, width, height, auto, self.controls_only());
+        if !self.controls_only() { self.text.reserve_canvas(&mut self.browser, dpi, width); }
         let Some(geometry) = self.browser.geometry(dpi,width,height,self.controls_only()) else {
             self.geometry = None;
             self.frame_failure(hwnd, "Make the window larger.");
@@ -1806,7 +2058,7 @@ impl<P: DesktopPort> Shell<P> {
             let old = self.life.viewport();
             let scale = dpi.rescale_page(self.page_dpi, old.scale());
             let limits = Limits::new(geometry.canvas.w, geometry.canvas.h, self.normal_scale)
-                .with_shelf(geometry.canvas.x).with_content(self.life.scroll_min());
+                .with_shelf(geometry.canvas.x).with_content(self.life.scroll_min()).with_writing(self.life.has_writing());
             // A temporary right-edge crop is not a new bookmark. Restore the
             // exact pan (even past a short right-starting sheet) at like size.
             let viewport = returning.filter(|(g, _)| *g == geometry && start == self.navigation.start)
@@ -1847,6 +2099,7 @@ impl<P: DesktopPort> Shell<P> {
         let Some(palette) = self.life.transport().library_version().map(|v| v.palette.clone()) else { return };
         let paper = self.life.transport().paper();
         let query = Visible { scope, generation, viewport: self.life.viewport(), width, height };
+        crate::picture::Follow::select(&mut self.imported, &mut self.life, query);
         let a4 = self.pdf.mode == nightink::export_layout::ExportMode::A4;
         if self.browser.page_cuts && !self.browser.studying() && self.life.bound().is_none()
             && self.life.pending().is_none() && !self.life.has_local_overlay() && !self.life.transport().has_unverified_ink() {
@@ -1861,13 +2114,15 @@ impl<P: DesktopPort> Shell<P> {
         let editing = self.life.editing_overlay();
         let erased = self.life.erase_preview(query);
         let px = self.px_per_dip();
-        if let Some(r) = &mut self.life.ruler { r.fit(width.into(), height.into(), px); }
+        if self.text.ruler_usable(false) {
+            if let Some(r) = &mut self.life.ruler { r.fit(width.into(), height.into(), px); }
+        }
         let busy = self.life.bound().is_some() || self.life.pending().is_some() || self.life.close() != Close::Open;
         let pen = self.life.live_pen();
         let mut tail = None;
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
-            bitmap.ruler = self.life.ruler.filter(|_| study.is_none());
+            bitmap.ruler = self.life.ruler.filter(|_| self.text.ruler_usable(study.is_some()));
             let shown = if a4 { cb.guides.shown_rows(query) } else { GuideRows::default() };
             let compound = self.life.compound_drag();
             self.life.snapshot(|port, preview, following| {
@@ -1887,6 +2142,8 @@ impl<P: DesktopPort> Shell<P> {
                 let awaiting = a4 && (ready.is_none() && (cuts || rows.is_empty()) || self.browser.finding_cuts());
                 let exact = port.try_snapshot(query, |actual, strokes| {
                     query.exact(actual, strokes, |current| {
+                        // Never rasterize a text preview for a pending or mismatched snapshot.
+                        self.text.sharp_overlay(&mut bitmap, query.viewport);
                         if let Some(study) = study {
                             study.prepare(&mut bitmap, width, height, query.viewport, current, &rows)?;
                             bitmap.publish_prepared();
@@ -1981,8 +2238,11 @@ impl<P: DesktopPort> Shell<P> {
                     self.browser.stabilize(&mut scene, previous.as_ref().or_else(|| waiting.as_ref().map(|w| &w.0)));
                     self.browser.bind_loss(&mut scene, &self.life);
                     if authoritative { scene.selection_menu(&self.life, &palette, outline); }
+                    if authoritative && self.life.lost_strokes() == 0 {
+                        self.text.controls(&mut scene, query.viewport, &palette);
+                    }
                     // Floating controls are painted on top of the bitmap.
-                    if scene.tab_popup().is_some() || scene.menu_rect().is_some() { tail = None; }
+                    if scene.cells_over(canvas).next().is_some() { tail = None; }
                     *cb.chrome.borrow_mut() = Some(scene);
                     let tag = PaintTag { generation, raster };
                     if authoritative { self.life.stage_ruler(tag); }
@@ -2042,7 +2302,10 @@ impl<P: DesktopPort> Shell<P> {
             cb.bitmap.try_borrow().ok()?.front()?.late_guide_patch(&rows)
         });
         // The floating controls are not part of the underlying page bitmap.
-        let popup = CB.with(|cb| cb.chrome.borrow().as_ref().and_then(|scene| scene.menu_rect().or_else(|| scene.tab_popup())));
+        let popup = CB.with(|cb| cb.chrome.borrow().as_ref().and_then(|scene| {
+            scene.cells_over(frame.canvas).map(|c| (c.rect.y, c.rect.y + c.rect.h))
+                .reduce(|(a, b), (y, end)| (a.min(y), b.max(end)))
+        }));
         let mut copied = GuideRows::default();
         if let Some(patch) = patch.filter(|p| p.rows().next().is_some()) {
             // No RefCell borrow crosses the native boundary. A sent message or genuine reentrant
@@ -2052,9 +2315,9 @@ impl<P: DesktopPort> Shell<P> {
                 let hdc = unsafe { GetDC(Some(hwnd)) };
                 if !hdc.0.is_null() {
                     if canvas_clip_covered(hdc, frame.canvas) {
-                        let rows = patch.rows().filter(|(y, _)| popup.is_none_or(|r| {
+                        let rows = patch.rows().filter(|(y, _)| popup.is_none_or(|(top, bottom)| {
                             let y = frame.canvas.y + *y as i32;
-                            y < r.y || y >= r.y + r.h
+                            y < top || y >= bottom
                         }));
                         copied = copy_late_rows(rows, continuing,
                             |y, bytes| present_guide_row(hdc, frame.canvas, y, bytes));
@@ -2081,7 +2344,8 @@ impl<P: DesktopPort> Shell<P> {
         }
         // The extra exposed area may exceed the page budget. Give it back
         // before trying any fallback that would move or rescale the page.
-        if self.life.can_scroll_page() && !self.life.transport().has_unverified_ink() && self.browser.shrink_canvas(geometry) {
+        if !self.text.needs_strip(geometry.metrics, geometry.client().w) && self.life.can_scroll_page()
+            && !self.life.transport().has_unverified_ink() && self.browser.shrink_canvas(geometry) {
             self.redraw_chrome(hwnd);
             return;
         }
@@ -2194,7 +2458,16 @@ impl<P: DesktopPort> Shell<P> {
             self.browser.moved_to.as_deref().unwrap_or(library)
         } else { library };
         let (mut title, target) = self.life.title_notice(readiness, library, self.pdf.title(), advice);
-        title.push_str(" · Build 37");
+        if self.text.unsaved() && target.is_none() {
+            if self.life.loss_save_failed() {
+                title.insert_str(0, "Text save unconfirmed. Ctrl+Shift+Q for options. · ");
+            } else if self.controls_only() {
+                title.insert_str(0, "Text not saved. Resize or scroll to restore the page. · ");
+            } else if self.text.warning() {
+                title.insert_str(0, "Text not saved. Retry or Discard. · ");
+            }
+        }
+        title.push_str(" · Build 38");
         let now = if target.is_some() { unsafe { GetTickCount64() } } else { 0 };
         if !self.loss_title.prepare(self.title != title, target, now) { return; }
         if CB.with(|cb| cb.destroyed.get()) { return; }
@@ -2271,6 +2544,9 @@ fn record_pen_boundary(hwnd: HWND, wparam: WPARAM, kind: SentPenKind) {
     let _ = CB.try_with(|cb| {
         // Independent, sticky paths: a sent signal may match the existing binding, the retrieved
         // candidate, or both. The candidate must never masquerade as an admitted binding.
+        if matches!(kind, SentPenKind::CaptureChanged | SentPenKind::Up) && cb.text_pen.get() == Some(id) {
+            cb.text_pen_loss.set(Some(id));
+        }
         if pen_callback_loss(cb.pen.get(), id) {
             if matches!(kind, SentPenKind::CaptureChanged) { cb.capture_lost.set(true); }
             else { cb.loss.set(true); }
@@ -2299,7 +2575,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             });
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        WM_CLOSE => { let _ = CB.try_with(|cb| cb.close.set(true)); },
+        WM_CLOSE => { let _ = CB.try_with(|cb| {
+            if !cb.text_prompt.get().is_some_and(|p| p.open) { cb.close.set(true); }
+        }); },
         // Preserve the existing shutdown veto. Never leave a modal picker
         // waiting for an owner which is trying to close.
         WM_QUERYENDSESSION => { let _ = CB.try_with(|cb| {
@@ -2336,6 +2614,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     proposed.right - proposed.left, proposed.bottom - proposed.top, SWP_NOZORDER | SWP_NOACTIVATE) };
             }
         },
+        WM_POINTERLEAVE => {
+            let id = demo_input::pointer_id(wparam);
+            let _ = CB.try_with(|cb| {
+                if cb.text_pen.get() == Some(id) { cb.text_pen_loss.set(Some(id)); }
+            });
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_POINTERCAPTURECHANGED => {
             record_pen_boundary(hwnd, wparam, SentPenKind::CaptureChanged);
             let id = demo_input::pointer_id(wparam);
@@ -2436,26 +2721,44 @@ fn paint_pixels(cb: &Callbacks, hdc: HDC, area: RECT) -> Result<Damage, ()> {
     };
     let canvas = scene.geometry.canvas;
     // Bounding edges alone cannot prove a complete copy in a complex clip.
-    let covered = canvas_clip_covered(hdc, Box2 { x: area.left, y: area.top,
-        w: area.right - area.left, h: area.bottom - area.top });
+    let clip = Box2 { x: area.left, y: area.top, w: area.right - area.left, h: area.bottom - area.top };
+    let covered = canvas_clip_covered(hdc, clip);
     let damage = Damage::new(PaintRect { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, scene.geometry, covered);
-    if damage.canvas && (covered || unsafe { windows::Win32::Graphics::Gdi::RectVisible(hdc, &rect(canvas)) }.as_bool()) {
-        if !scene.has_bitmap {
-            solid(hdc, brush, &rect(canvas), PAGE)?;
-        } else {
-            let owner = cb.bitmap.try_borrow().map_err(|_| ())?;
-            let frame = owner.front().ok_or(())?;
-            present(hdc, brush, area, frame, canvas, cb.motion.get(), covered)?;
-            if let Some(label) = frame.room_label.filter(|_| cb.motion.get().is_none()) {
-                let mut cache = cb.pictures.try_borrow_mut().map_err(|_| ())?;
-                panel::room(hdc, brush, area, covered, scene, &mut cache, label)?;
+    scene.present_layers(clip, panel::Layer::new, |r, paper, layer| {
+        let area = rect(r);
+        let layered = layer.is_some();
+        let hdc = layer.map_or(hdc, |layer| layer.dc);
+        // The memory DC covers its entire patch. Only the actual paint DC's
+        // clip (above) and a successful final copy count for the receipt.
+        let covered = layered || covered;
+        if paper && (covered || unsafe { windows::Win32::Graphics::Gdi::RectVisible(hdc, &area) }.as_bool()) {
+            if !scene.has_bitmap {
+                solid(hdc, brush, &rect(canvas), PAGE)?;
+            } else {
+                let owner = cb.bitmap.try_borrow().map_err(|_| ())?;
+                let frame = owner.front().ok_or(())?;
+                present(hdc, brush, area, frame, canvas, cb.motion.get(), covered)?;
+                if let Some(label) = frame.room_label.filter(|_| cb.motion.get().is_none()) {
+                    let mut cache = cb.pictures.try_borrow_mut().map_err(|_| ())?;
+                    panel::room(hdc, brush, area, covered, scene, &mut cache, label)?;
+                }
             }
         }
-    }
-    if damage.panel || damage.canvas && (scene.tab_popup().is_some() || scene.menu_rect().is_some()) {
-        let mut cache = cb.pictures.try_borrow_mut().map_err(|_| ())?;
-        panel::draw(hdc, brush, area, covered, scene, &mut cache)?;
-    }
+        if layered {
+            let mut cache = cb.pictures.try_borrow_mut().map_err(|_| ())?;
+            panel::draw(hdc, brush, area, covered, scene, &mut cache)?;
+            for cell in &scene.cells {
+                let Some(Act::Text(crate::demo_ui::text::Command::Font(name))) = &cell.action else { continue };
+                let r = cell.rect;
+                if !unsafe { windows::Win32::Graphics::Gdi::RectVisible(hdc, &rect(r)) }.as_bool() { continue; }
+                if let Some(buf) = nightink::page_edit::text::font_patch(name, r.w as usize, r.h as usize,
+                    crate::demo_ui::painter::TEXT, [41, 39, 38]) {
+                    copy_pixels(hdc, r, &buf, covered && area.top <= r.y && area.bottom >= r.y + r.h)?;
+                }
+            }
+        }
+        Ok(())
+    }, |r, layer| layer.copy(hdc, r, covered))?;
     Ok(damage)
 }
 

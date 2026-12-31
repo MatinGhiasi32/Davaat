@@ -116,7 +116,12 @@ impl Band<'_> {
             if (pos - handle).abs() < 30. * px || pos.abs() < 32. * px { continue; }
             self.numeral(r.screen(pos, -15. * px), number, false, px, soft);
         }
-        self.numeral(r.center, r.degrees.round() as i32 % 180, true, px, text);
+        // A shortened lever can put the turn arrow over the readout.
+        // Keep the number on the reset side of the pivot in that case.
+        let (at, size) = if handle.abs() < 48. * px {
+            (r.screen(-14. * px * handle.signum(), 0.), 0.7 * px)
+        } else { (r.center, px) };
+        self.numeral(at, r.degrees.round() as i32 % 180, true, size, text);
     }
 }
 
@@ -156,6 +161,35 @@ mod tests {
                 }
                 assert!(far > 50);
             }
+        }
+    }
+
+    #[test]
+    fn short_panel_handle_arrow_and_angle_are_both_visible() {
+        let mut renderer = Renderer::default();
+        renderer.paper.lines = Lines::Blank;
+        let color = bgrx(crate::demo_ui::ruler_colors(renderer.paper.paper)[2]);
+        for px in [1., 1.5, 2.] {
+            let (w, h) = (80. * px, 96. * px);
+            let ruler = Ruler::new(w, h, px);
+            renderer.ruler = Some(ruler);
+            renderer.render(w as u32, h as u32, Viewport::new(px, 0.).unwrap(), &[], None).unwrap();
+            let pixels = renderer.front().unwrap().bytes().as_chunks::<4>().0;
+            // No graduations in this central band. Count the glyphs by
+            // their real hit targets rather than assuming fixed positions.
+            let mut reset = 0;
+            let mut turn = 0;
+            for y in (h / 2. - 11. * px) as usize..(h / 2. + 11. * px) as usize {
+                for x in 0..w as usize {
+                    if pixels[y * w as usize + x] != color { continue; }
+                    match ruler.drag_at((x as f64 + 0.5, y as f64 + 0.5)) {
+                        Some(crate::ruler::Drag::Angle) => reset += 1,
+                        Some(crate::ruler::Drag::Turn) => turn += 1,
+                        _ => (),
+                    }
+                }
+            }
+            assert!(reset > 10 && turn > 10, "{px}x: reset {reset}, turn {turn}");
         }
     }
 

@@ -341,12 +341,19 @@ fn ruler_mouse_move_turn_reset_and_pen_started_elsewhere_remains_freehand() {
     assert_eq!(life.edit_cut(), 0);
     life.ruler.as_mut().unwrap().fit(96., 96., 1.);
     let tip = PenButtons::default();
-    send(&mut life, Kind::Down, 15, 8., 4., tip);
+    // The top edge is at y=28. Start one pixel beyond its 24-DIP catch.
+    send(&mut life, Kind::Down, 15, 8., 3., tip);
     send(&mut life, Kind::Move, 16, 25., 24., tip);
     send(&mut life, Kind::Move, 17, 33., 52., tip);
     send(&mut life, Kind::Up, 18, 0., 0., tip);
     let raw = saved(&mut life);
-    assert_eq!(raw[0].samples.iter().map(|p| p.y).collect::<Vec<_>>(), [4., 24., 52.]);
+    assert_eq!(raw[0].samples.iter().map(|p| p.y).collect::<Vec<_>>(), [3., 24., 52.]);
+    // One pixel closer is exactly the new boundary. The whole stroke latches.
+    send(&mut life, Kind::Down, 25, 8., 4., tip);
+    send(&mut life, Kind::Move, 26, 33., 52., tip);
+    assert_eq!(life.preview().unwrap().samples.iter().map(|p| p.y).collect::<Vec<_>>(), [28., 28.]);
+    send(&mut life, Kind::Up, 27, 0., 0., tip);
+    assert_eq!(saved(&mut life).len(), 2);
     quit(life, owner);
 }
 

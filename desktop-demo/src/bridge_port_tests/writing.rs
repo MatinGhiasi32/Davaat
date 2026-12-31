@@ -319,13 +319,14 @@ fn menu_hit_uses_the_painted_width_and_dpi_not_zoom_and_shows_the_new_side() {
     assert!(browser.route_at(g, Act::Toolbar(crate::demo_ui::Tab::Page), false, None).is_none());
     assert!(scene(&browser, &mut life).cells.iter().any(|c| c.rect.y == 0 && c.action == Some(Act::Paper)));
     assert!(browser.route_at(g, Act::Paper, false, None).is_none());
+    assert!(scene(&browser, &mut life).cells.iter().any(|c| c.text == "11.7 mm" && !c.disabled(false)));
+    assert!(browser.route_at(g, Act::PageSetup, false, None).is_none());
     let chooser = scene(&browser, &mut life);
-    let c = chooser.cells.iter().find(|c| c.text == "Starts right").unwrap();
-    assert!(chooser.cells.iter().any(|c| c.text == "Starts left" && c.selected));
-    assert!(chooser.cells.iter().any(|c| c.text == "11.7 mm" && !c.disabled(false)));
+    let c = chooser.cells.iter().find(|c| c.text == "Right to left").unwrap();
+    assert!(chooser.cells.iter().any(|c| c.text == "Left to right" && c.selected));
     let (x, y) = (f64::from(c.rect.x + c.rect.w / 2), f64::from(c.rect.y + c.rect.h / 2));
     let index = chooser.hit(x, y).unwrap();
-    assert!(chooser.cells[index].action == Some(Act::History(History::SwitchStart(144))));
+    assert!(chooser.cells[index].action == Some(Act::History(History::SetSetup(nightink::demo_bridge::PageSetup::Right, 144))));
     let hit = PaintHit { ok: None, restore: None, export: false, tag, index, lost: 0 };
     for (tick, kind) in [(21, Kind::Down), (22, Kind::Up)] {
         life.pump_before(Before::default());
@@ -348,7 +349,7 @@ fn menu_hit_uses_the_painted_width_and_dpi_not_zoom_and_shows_the_new_side() {
     let message = nav.applied(limits, start).unwrap();
     browser.status = crate::demo_ui::Status::Info(message);
     let updated = scene(&browser, &mut life);
-    let selected = updated.cells.iter().find(|c| c.text == "Starts right").unwrap();
+    let selected = updated.cells.iter().find(|c| c.text == "Right to left").unwrap();
     assert!(selected.rect.contains(x, y) && selected.selected && updated.hit(x, y).is_none());
     assert!(updated.cells.iter().any(|c| c.text == "Writing starts at the right"));
     quit(life, owner);

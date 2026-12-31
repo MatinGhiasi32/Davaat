@@ -74,14 +74,18 @@ impl Ruler {
             distance
         };
         let (right, left) = (reach(1.), reach(-1.));
-        let nearest = 48. * self.px;
-        if right >= 58. * self.px || right >= left { right.max(nearest) } else { -left.max(nearest) }
+        // A 48-DIP minimum lever can push the whole handle off a narrow
+        // sheet. Use the actual clearance; do not move the pivot or scale.
+        if right >= 58. * self.px || right >= left { right } else { -left }
     }
 
     pub(crate) fn drag_at(&self, point: XY) -> Option<Drag> {
         let (u, v) = self.local(point);
         if v.abs() > self.depth { return None; }
-        if (u - self.handle()).hypot(v) <= 22. * self.px { return Some(Drag::Turn); }
+        // On a very short lever the disc can cross the pivot. Keep the
+        // turn arrow on its side and the pivot and readout on the other.
+        let handle = self.handle();
+        if u * handle > 0. && (u - handle).hypot(v) <= 22. * self.px { return Some(Drag::Turn); }
         if u.abs() <= 24. * self.px && v.abs() <= 22. * self.px { return Some(Drag::Angle); }
         Some(Drag::Slide)
     }
@@ -89,7 +93,7 @@ impl Ruler {
     pub(crate) fn edge(&self, p: ViewSample) -> Option<Edge> {
         let (_, v) = self.local((p.x, p.y));
         // Tolerate roundoff when the tip lies exactly on a rotated edge.
-        (-1e-7..=12. * self.px + 1e-7).contains(&(v.abs() - self.depth))
+        (-1e-7..=24. * self.px + 1e-7).contains(&(v.abs() - self.depth))
             .then_some(if v < 0. { Edge::Top } else { Edge::Bottom })
     }
 
@@ -172,11 +176,14 @@ mod tests {
 
     #[test]
     fn both_edges_latch_in_dips_at_any_zoom_or_signed_page_origin() {
-        for px in [1., 1.5, 2.] {
+        for px in [1., 1.25, 1.5, 1.75, 2., 3.] {
             let mut r = Ruler::new(900. * px, 560. * px, px);
             for angle in [0., 27., 45., 90., 135., 200.] {
                 r.reset();
                 r.turn(angle);
+                assert_eq!(r.drag_at(r.center), Some(Drag::Angle));
+                assert_eq!(r.drag_at(r.screen(r.handle(), 0.)), Some(Drag::Turn));
+                assert_eq!(r.drag_at(r.screen(-120. * px, 35.99 * px)), Some(Drag::Slide));
                 for (v, side) in [(-1., Edge::Top), (1., Edge::Bottom)] {
                     let sample = |u, a| {
                         let (x, y) = r.screen(u * px, a * px * v);
@@ -184,12 +191,19 @@ mod tests {
                     };
                     assert_eq!(r.edge(sample(120., 36.)), Some(side));
                     assert_eq!(r.edge(sample(120., 48.)), Some(side));
+                    assert_eq!(r.edge(sample(120., 59.99)), Some(side));
+                    assert_eq!(r.edge(sample(120., 60.)), Some(side));
                     assert_eq!(r.edge(sample(241., 42.)), Some(side));
-                    for p in [sample(0., 35.), sample(30., 48.01)] {
+                    for p in [sample(0., 35.), sample(30., 60.01), sample(0., 95.)] {
                         assert!(r.edge(p).is_none());
                     }
                     for zoom in [0.35, 1., 1.8, 4.] {
                         let view = Viewport::with_offset(zoom * px, -630., 175.).unwrap();
+                        let tip = sample(-108., 59.99);
+                        let (x, y) = view.to_page(tip.x, tip.y).unwrap();
+                        let (x, y) = view.to_view(x, y).unwrap();
+                        assert_eq!(r.edge(ViewSample { x, y, ..tip }), Some(side));
+                        assert_eq!(r.drag_at((x, y)), None);
                         let p = r.project(sample(-108., -60.), side);
                         assert_eq!(p.pressure, 0.625);
                         let (x, y) = view.to_page(p.x, p.y).unwrap();
@@ -220,6 +234,38 @@ mod tests {
                         let (a, b) = r.local((q.x, q.y));
                         assert!((a - u).abs() < 1e-7 && (b - sign * r.depth).abs() < 1e-7);
                         assert_eq!(q.pressure, p.pressure);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_panel_handle_stays_inside_without_moving_the_line() {
+        use crate::demo_ui::{Geometry, Metrics};
+        for dpi in [96, 144, 192] {
+            let m = Metrics::new(dpi);
+            let px = f64::from(dpi) / 96.;
+            for (width, height) in [(320, 180), (320, 232), (342, 480), (375, 640), (420, 232), (1024, 720)] {
+                let g = Geometry::new(m, m.px(width), m.px(height)).unwrap();
+                let (w, h) = (f64::from(g.canvas.w), f64::from(g.canvas.h));
+                let mut r = Ruler::new(w, h, px);
+                for center in [(w / 2., h / 2.), (0., 0.), (w, h), (0., h), (w, 0.)] {
+                    r.place(center);
+                    for degrees in [0., 18., 45., 90., 135., 178., 225., 270., 333.] {
+                        r.reset();
+                        r.turn(degrees);
+                        let pose = r;
+                        let point = r.screen(r.handle(), 0.);
+                        let margin = 22. * px - 1e-6;
+                        assert!(point.0 >= margin && point.0 <= w - margin && point.1 >= margin && point.1 <= h - margin,
+                            "{width}x{height} at {dpi} dpi: {point:?} on {w}x{h}, {degrees} degrees");
+                        assert_eq!(r.drag_at(point), Some(Drag::Turn));
+                        let side = r.handle().signum();
+                        assert_eq!(r.drag_at(r.screen(r.handle() - side * 10. * px, 0.)), Some(Drag::Turn));
+                        assert_eq!(r.drag_at(r.center), Some(Drag::Angle));
+                        assert_eq!(r.drag_at(r.screen(-side * 14. * px, 0.)), Some(Drag::Angle));
+                        assert_eq!(r, pose);
                     }
                 }
             }

@@ -181,6 +181,18 @@ impl Browser {
         }
         for c in &old.cells {
             let Some(nav) = c.nav else { continue };
+            // The frame at drop still has a lifted card, not its ordinary
+            // row. Keep only the label in the promised slot while that list
+            // is missing, never a drop target, placement or command.
+            if old.geometry == next.geometry && match nav {
+                Nav::LiftedTab(..) => tabs,
+                Nav::Lifted(..) if c.rect.x < old.geometry.canvas.x => shelf,
+                Nav::Lifted(..) => pages,
+                _ => false,
+            } {
+                let slot = old.cells.iter().find(|c| matches!(c.nav, Some(Nav::RowGap(Some(_)))));
+                next.nav(slot.map_or(c.rect, |s| s.rect), &c.text, nav, None, false);
+            }
             if tabs && tab(nav) || shelf && shelf_row(nav) || pages && page(nav) {
                 next.nav(c.rect, &c.text, nav, None, false);
             }

@@ -103,18 +103,25 @@ impl Lane {
     }
     fn contains(&self, p: &Press) -> bool {
         let pos = self.coordinate(p);
+        // The pagers still scroll on hold, but neither an old gap nor a
+        // fresh one authorizes a drop there. Only Pages accepts blank space
+        // below the last sibling, and only up to the More row.
         self.zone.area(p.geometry).contains(p.point.0.into(), p.point.1.into())
-            && (self.zone == Zone::Pages || pos >= self.start && pos < self.end)
+            && pos >= self.start && pos < self.limit && (self.zone == Zone::Pages || pos < self.end)
     }
     // Compare against the *current* neighbours. After a swap, the displaced
     // row is on the other side of the gap. A 4-DIP dead band prevents chatter.
     fn slot(&self, p: &Press, previous: usize) -> usize {
         let margin = p.geometry.metrics.px(4);
+        // At a row-list edge there may be no travel left for an off-centre
+        // grip to cross the dead band. Still require the whole gap to fit.
+        if self.zone != Zone::Tabs && p.point.1 < self.start + margin { return 0; }
+        let bottom = self.zone != Zone::Tabs && p.point.1 >= self.end.min(self.limit) - margin;
         let center = self.lifted(p) + self.size / 2;
         let mut cursor = self.start;
         for (i, r) in self.peers().enumerate() {
             let boundary = cursor + r.size / 2 + if i < previous { -margin } else { self.span + margin };
-            if center < boundary || cursor + r.span + self.size > self.limit { return i; }
+            if (!bottom && center < boundary) || cursor + r.span + self.size > self.limit { return i; }
             cursor += r.span;
         }
         self.peers().count()
@@ -284,9 +291,24 @@ impl Press {
         let area = zone.area(self.geometry);
         let pager = if forward { Nav::Later } else { Nav::Earlier };
         let action = scene.cells.iter().find(|c| c.rect.x == area.x && c.nav == Some(pager)
-            && matches!(c.action, Some(Act::PagePart(Part::Pages { .. } | Part::Shelf(_)))))?.action.as_ref()?;
+            && matches!(c.action, Some(Act::PagePart(Part::Pages { .. } | Part::Shelf(_)))))
+            .and_then(|c| c.action.as_ref());
+        // The last full slice has no More row. If the lifted group is off
+        // screen, make room for its gap with one extra local step. Use the
+        // unshifted lane: the painted gap can have displaced the last row.
+        if action.is_none() && forward && zone == Zone::Pages && self.zone == zone && self.phase == Phase::Dragging {
+            let measured;
+            let lane = if let Some((lane, _)) = &self.shown { lane } else {
+                measured = Lane::measure(self, b, scene, zone)?;
+                &measured
+            };
+            if lane.end + lane.size <= lane.limit || lane.blocks.iter().any(|r| r.moving)
+                || lane.placement(self, b, lane.blocks.len()) != Some((Placement::End, 0)) { return None; }
+            let offset = self.rows(b)?.offset;
+            return Some(Part::Pages { offset, first: offset + lane.blocks.first()?.index + 1 });
+        }
         let next = |i: usize| if forward { i + count } else { i.saturating_sub(count) };
-        match (zone, action) {
+        match (zone, action?) {
             (Zone::Pages, Act::PagePart(part @ Part::Pages { offset, .. })) => {
                 let rows = b.lists.rows(Page)?;
                 if rows.offset != *offset { return (self.phase == Phase::Swipe).then_some(*part); }

@@ -56,22 +56,27 @@ impl Rect {
 pub struct Xform {
     pub sx: f32,
     pub sy: f32,
-    pub dx: f32,
-    pub dy: f32,
+    // A resize offset can be ten times the page coordinate. Rounding it
+    // before cancellation would move even the fixed corner of a selection.
+    pub dx: f64,
+    pub dy: f64,
 }
 
 impl Xform {
     pub const ID: Xform = Xform { sx: 1.0, sy: 1.0, dx: 0.0, dy: 0.0 };
     pub fn shift(dx: f32, dy: f32) -> Xform {
-        Xform { sx: 1.0, sy: 1.0, dx, dy }
+        Xform { sx: 1.0, sy: 1.0, dx: dx.into(), dy: dy.into() }
     }
     /// Maps rectangle `a` onto rectangle `b`.
     pub fn fit(a: Rect, b: Rect) -> Xform {
         let (sx, sy) = (b.w() / a.w().max(1e-3), b.h() / a.h().max(1e-3));
-        Xform { sx, sy, dx: b.x0 - a.x0 * sx, dy: b.y0 - a.y0 * sy }
+        Xform { sx, sy, dx: f64::from(b.x0) - f64::from(a.x0) * f64::from(sx),
+            dy: f64::from(b.y0) - f64::from(a.y0) * f64::from(sy) }
     }
     pub fn point(&self, x: f32, y: f32) -> (f32, f32) {
-        (x * self.sx + self.dx, y * self.sy + self.dy)
+        // One rounding after the offset, shared by ink, shapes and rectangles.
+        ((f64::from(x) * f64::from(self.sx) + self.dx) as f32,
+         (f64::from(y) * f64::from(self.sy) + self.dy) as f32)
     }
     pub fn rect(&self, r: Rect) -> Rect {
         Rect::new(self.point(r.x0, r.y0), self.point(r.x1, r.y1))
@@ -87,6 +92,42 @@ pub enum Body {
     Unknown { kind: i64, asset: Option<Id>, data: Vec<u8> },
 }
 
+/// Optional construction data, never the source of the visible ink. `kind` is
+/// the stable tool number, and `control` is relative to the two drag anchors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeForm {
+    pub kind: u8,
+    pub dashed: bool,
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+    pub control: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapePart {
+    pub form: ShapeForm,
+    pub group: Id,
+    pub count: u16,
+}
+
+impl ShapePart {
+    // Never reconstruct missing strokes. A partial selection, an erased dash,
+    // or a member edited separately (even in an older build) is ordinary ink.
+    pub(crate) fn complete<'a>(mut items: impl Iterator<Item = &'a Item>) -> Option<(Self, &'a Stroke)> {
+        let first = items.next()?;
+        let part = *first.shape.as_deref()?;
+        let ink = first.stroke()?;
+        let mut count = 1;
+        for item in items {
+            let s = item.stroke()?;
+            if item.shape.as_deref() != Some(&part) || s.color != ink.color
+                || s.highlighter != ink.highlighter || s.width_pt != ink.width_pt { return None; }
+            count += 1;
+        }
+        (count == usize::from(part.count)).then_some((part, ink))
+    }
+}
+
 /// Anything placed on a page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -95,15 +136,20 @@ pub struct Item {
     pub z: i64,
     pub bounds: Rect,
     pub body: Body,
+    pub shape: Option<Box<ShapePart>>,
 }
 
 impl Item {
     pub fn ink(id: Id, z: i64, mut s: Stroke) -> Item {
         s.samples.iter_mut().for_each(quantize);
-        Item { id, z, bounds: ink_bounds(&s), body: Body::Ink(s) }
+        Item { id, z, shape: None, bounds: ink_bounds(&s), body: Body::Ink(s) }
+    }
+    pub(crate) fn with_form(mut self, form: Option<ShapeForm>) -> Self {
+        self.shape = form.map(|form| Box::new(ShapePart { form, group: self.id, count: 1 }));
+        self
     }
     pub fn image(id: Id, z: i64, asset: Id, rect: Rect) -> Item {
-        Item { id, z, bounds: rect, body: Body::Image { asset, rect, more: vec![] } }
+        Item { id, z, shape: None, bounds: rect, body: Body::Image { asset, rect, more: vec![] } }
     }
     pub fn transformed(&self, t: Xform) -> Item {
         let mut out = self.clone();
@@ -113,7 +159,15 @@ impl Item {
                     (p.x, p.y) = t.point(p.x, p.y);
                 }
                 s.width_pt *= (t.sx * t.sy).abs().sqrt();
-                return Item::ink(self.id, self.z, s.clone());
+                s.samples.iter_mut().for_each(quantize);
+                out.bounds = ink_bounds(s);
+                if t.sx == t.sy && t.sx > 0. {
+                    if let Some(part) = &mut out.shape {
+                        let f = &mut part.form;
+                        f.start = t.point(f.start.0, f.start.1);
+                        f.end = t.point(f.end.0, f.end.1);
+                    }
+                } else { out.shape = None; }
             }
             Body::Image { rect, .. } => {
                 *rect = t.rect(*rect);

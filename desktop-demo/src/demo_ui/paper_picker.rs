@@ -69,7 +69,6 @@ impl Chrome {
         let lines = matches!(pane, Pane::Lines | Pane::Styles);
         let colors = full || !lines;
         let custom = matches!(pane, Pane::Custom(..));
-        let has_side = col.h >= m.px(316);
         let use_default = |out: &mut Chrome, r| {
             let used = hints.used_for_new_pages;
             let label = if used { "Used for new pages" } else { "Use for new pages" };
@@ -159,9 +158,9 @@ impl Chrome {
         }
         if full || lines {
             if full { heading(self, &mut top, "Lines"); }
-            h = button.min((bottom - top) / if tiny { 2 } else if !full && has_side { 4 } else { 3 });
+            h = button.min((bottom - top) / if tiny { 2 } else { 3 });
             let space = if full || tiny { gap } else {
-                let n = if has_side { 4 } else { 3 };
+                let n = 3;
                 gap.min((bottom - top - n * h) / (n - 1))
             };
             let horizontal = paper.lines.horizontal();
@@ -199,16 +198,6 @@ impl Chrome {
                 c.selected = selected;
             }
             top += tile_h + space;
-            if has_side {
-                for (x, label, right) in [(8, "Starts left", false), (122, "Starts right", true)] {
-                    let selected = right == paper.start.right();
-                    let c = self.add(rect(x, 110, top, h), label, Role::Button,
-                        (!selected).then_some(Act::History(History::SwitchStart(m.dpi()))));
-                    c.art = Some(Art::PaperField);
-                    c.selected = selected;
-                }
-                top += h + space;
-            }
         }
         if colors && !tiny { use_default(self, rect(8, 224, top, button)); top += button + gap; }
         if paper.paper_guides().divider_x_pt.is_some() && col.h >= m.px(370) {

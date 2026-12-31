@@ -53,11 +53,11 @@ impl Editor {
             let edge = start.edge() as f32;
             (edge - width, edge)
         } else { (0., width) };
-        let mut rect = picture.fit(view, sheet).ok_or(EditError::PictureLimit)?;
+        let mut rect = picture.fit_on(view, sheet, start).ok_or(EditError::PictureLimit)?;
         // A sliver of the right sheet can fit mathematically but cover no pixel centre.
         // Preserve the exact historic placement on left pages, including narrow slivers.
-        if start.right() && f64::from(rect.w().min(rect.h())) * scale < 1. {
-            rect = picture.fit(view, (0., crate::defaults::PAGE_WIDTH_PT as f32)).ok_or(EditError::PictureLimit)?;
+        if !start.infinite() && start.right() && f64::from(rect.w().min(rect.h())) * scale < 1. {
+            rect = picture.fit_on(view, (0., start.item_x_limit() as f32), start).ok_or(EditError::PictureLimit)?;
         }
         let page = self.page.as_mut().ok_or(EditError::NoPage)?;
         trim(page);

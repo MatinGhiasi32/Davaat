@@ -37,7 +37,18 @@ impl Picture {
         &self.rgb
     }
 
+    #[cfg(test)]
     pub(crate) fn fit(&self, view: Rect, sheet: (f32, f32)) -> Option<Rect> {
+        self.fit_on(view, sheet, crate::model::WritingStart::LEFT)
+    }
+
+    pub(crate) fn fit_on(&self, mut view: Rect, sheet: (f32, f32), start: crate::model::WritingStart) -> Option<Rect> {
+        let limits = start.item_bounds((view.x0.min(0.).into(), view.y0.min(0.).into()));
+        if start.infinite() {
+            view.y0 = view.y0.max(limits.y0);
+            view.y1 = view.y1.min(limits.y1);
+            if view.y1 <= view.y0 { return None; }
+        }
         let place = |(left, right): (f32, f32)| {
             let left = view.x0.max(left);
             let right = view.x1.min(right);
@@ -50,7 +61,8 @@ impl Picture {
             (rect.w() > 0.0 && rect.h() > 0.0 && view.contains(&rect)).then_some(rect)
         };
         // Panned past the sheet, or its visible sliver cannot hold a nonempty rectangle.
-        place(sheet).or_else(|| place((view.x0.min(0.), crate::defaults::PAGE_WIDTH_PT as f32)))
+        let full = (limits.x0, limits.x1);
+        if start.infinite() { place(full) } else { place(sheet).or_else(|| place(full)) }
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {

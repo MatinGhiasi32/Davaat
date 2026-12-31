@@ -66,6 +66,7 @@ const READ_DRAFTS: &str = "SELECT id,page,z,data FROM draft";
 const READ_ITEMS: &str = "SELECT id,z,x0,y0,x1,y1,kind,data,asset FROM item";
 const READ_ASSET: &str = "SELECT data FROM asset WHERE id=?";
 
+const SHAPES: &str = "CREATE TABLE IF NOT EXISTS shape_part(stroke INTEGER PRIMARY KEY, form BLOB NOT NULL, ink BLOB NOT NULL)";
 const SCHEMA: &str = "
 CREATE TABLE node(
   id INTEGER PRIMARY KEY, parent INTEGER, kind INTEGER NOT NULL, name TEXT NOT NULL, pos REAL NOT NULL,
@@ -613,6 +614,7 @@ fn setup(db: &Db) -> Result<(bool, Id)> {
             check_owner(app, version)?;
         }
         db.exec(ADDED)?;
+        db.exec(SHAPES)?;
         // A backup that is opened may get new notes, so from now on it is a library and is never cleaned up.
         db.exec("UPDATE identity SET origin=NULL WHERE origin IS NOT NULL")?;
         Ok((new, take_numbers(db)?))
@@ -739,6 +741,36 @@ pub fn unix_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+// V1 ink rejects even a single trailing byte. Leave it byte-for-byte alone.
+// A separate table (per VERSION) binds each construction to *exactly* its
+// ordinary encoded stroke. Build 36 knows nothing about this table. Its edits
+// cannot silently resurrect the old geometry: the byte comparison fails.
+fn encode_part(part: &ShapePart) -> Vec<u8> {
+    let f = part.form;
+    let mut bytes = vec![1, f.kind, u8::from(f.dashed)];
+    bytes.extend(part.group.to_le_bytes());
+    bytes.extend(part.count.to_le_bytes());
+    for (x,y) in [f.start, f.end, f.control] {
+        bytes.extend(x.to_le_bytes());
+        bytes.extend(y.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_part(bytes: &[u8]) -> Option<Box<ShapePart>> {
+    if bytes.len() != 37 || bytes[0] != 1 || bytes[2] > 1 { return None; }
+    let group = Id::from_le_bytes(bytes[3..11].try_into().ok()?);
+    let count = u16::from_le_bytes(bytes[11..13].try_into().ok()?);
+    let mut fields = bytes[13..].chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap()));
+    let form = ShapeForm { kind: bytes[1], dashed: bytes[2] != 0,
+        start: (fields.next()?, fields.next()?), end: (fields.next()?, fields.next()?),
+        control: (fields.next()?, fields.next()?) };
+    if group <= 0 || count == 0 || usize::from(count) > crate::editor::MAX_ATOMIC_ITEMS
+        || ![form.start, form.end].iter().all(|&(x,y)| x.abs() <= crate::editor::MAX_COORD && y.abs() <= crate::editor::MAX_COORD)
+        || ![form.control.0, form.control.1].iter().all(|v| (0.0..=1.0).contains(v)) { return None; }
+    Some(Box::new(ShapePart { group, count, form }))
+}
+
 fn put_item(db: &Db, page: Id, i: &Item) -> Result<()> {
     let (kind, data) = encode_body(&i.body);
     let asset = match i.body {
@@ -746,6 +778,11 @@ fn put_item(db: &Db, page: Id, i: &Item) -> Result<()> {
         Body::Image { asset, .. } => Some(asset),
         Body::Unknown { asset, .. } => asset,
     };
+    if let Some(part) = &i.shape {
+        let form = encode_part(part);
+        db.run("INSERT OR REPLACE INTO shape_part(stroke,form,ink) VALUES(?,?,?)",
+            &[i.id.into(), form.as_slice().into(), data.as_slice().into()])?;
+    }
     let b = i.bounds;
     db.run(
         "INSERT OR REPLACE INTO item(id,page,kind,z,x0,y0,x1,y1,tall,asset,modified,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -771,7 +808,8 @@ fn confirm_ink_intents(db: &Db, intents: &[Op]) -> Result<Vec<Option<&'static st
 
 fn check_item_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
     let id = match op {
-        Op::PutItem { item, .. } if matches!(item.body, Body::Ink(_) | Body::Image { .. }) => item.id,
+        Op::PutItem { item, .. } if matches!(item.body, Body::Ink(_) | Body::Image { .. })
+            || crate::page_edit::text::Document::read(item).is_some() => item.id,
         Op::DeleteItem { id } => *id,
         _ => return Err(Error { code: -8, message: "not an item intent".into() }),
     };
@@ -798,6 +836,12 @@ fn check_item_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
         None => return Ok(Some("the expected ink row is missing")),
         Some(1) => {}
         Some(_) => return Ok(Some("the stored row differs from the intended ink")),
+    }
+    if let Some(part) = &item.shape {
+        if db.int("SELECT 1 FROM shape_part WHERE stroke=? AND form=? AND ink=?",
+            &[id.into(), encode_part(part).as_slice().into(), data.as_slice().into()])?.is_none() {
+            return Ok(Some("the shape differs from its stored ink"));
+        }
     }
     // Mirror the portable editor's supported_page + alive policy, not just the leaf kind.
     let reachable = db.int(
@@ -844,7 +888,10 @@ fn save_image_edit(db: &Db, mut ops: Vec<Op>, #[cfg(test)] fault: Option<ImageFa
         let changes = || db.int("SELECT total_changes()", &[])?.ok_or_else(|| library_db_error("missing write count"));
         let before = changes()?;
         for op in &ops { save_one(db, op)?; }
-        if changes()? - before != ops.len() as i64 { return Err(library_db_error("unexpected picture edits")); }
+        // A mixed picture/shape transform writes one construction row per
+        // shaped stroke as well as its item. Both are verified below.
+        let forms = ops.iter().filter(|op| matches!(op, Op::PutItem { item, .. } if item.shape.is_some())).count();
+        if changes()? - before != (ops.len() + forms) as i64 { return Err(library_db_error("unexpected picture edits")); }
         // Both the staged and the committed snapshot must match every ink and picture row.
         ops.retain(|op| matches!(op, Op::DeleteItem { .. } | Op::PutItem { .. }));
         for op in &ops {
@@ -1247,15 +1294,20 @@ fn apply_library_atomic_with(db: &Db, plan: &LibraryPlan, mut checkpoint: impl F
 /// bring back an item that needs its image. So could an edit that was not saved, or was refused, even after opening
 /// the library again. After a crash it waits for the next time.
 fn drop_unused_assets(db: &Db) -> Result<()> {
+    db.exec("DELETE FROM shape_part WHERE NOT EXISTS (SELECT 1 FROM item WHERE item.id=stroke AND item.data=ink)")?;
     db.exec("DELETE FROM asset WHERE NOT EXISTS (SELECT 1 FROM item WHERE item.asset=asset.id)")
 }
 
 fn read_items(db: &Db, filter: &str, args: &[Arg]) -> Result<Vec<Item>> {
-    let mut st = db.prepare(&format!("{READ_ITEMS} WHERE {filter}"))?;
+    let mut st = db.prepare(&format!("SELECT id,z,x0,y0,x1,y1,kind,data,asset,
+        (SELECT form FROM shape_part WHERE stroke=item.id AND length(form)=37 AND ink=item.data)
+        FROM item WHERE {filter}"))?;
     st.bind(args)?;
     let mut out = vec![];
     while st.next()? {
-        out.push(read_item(&mut st));
+        let mut item = read_item(&mut st);
+        if item.stroke().is_some() { item.shape = decode_part(st.blob(9)); }
+        out.push(item);
     }
     Ok(out)
 }
@@ -1273,6 +1325,7 @@ fn read_item(st: &mut crate::sqlite::Stmt<'_>) -> Item {
         id: st.int(0),
         z: st.int(1),
         bounds: Rect { x0: st.real(2) as f32, y0: st.real(3) as f32, x1: st.real(4) as f32, y1: st.real(5) as f32 },
+        shape: None,
         body: decode_body(st.int(6), st.opt_int(8), st.blob(7)),
     }
 }
@@ -1550,7 +1603,7 @@ fn is_final(code: i32) -> bool {
 pub(crate) fn estimated_op_bytes(op: &Op) -> usize {
     let more = match op {
         Op::PutItem { item, .. } | Op::Draft { item, .. } => size_of::<Item>().saturating_add(match &item.body {
-            Body::Ink(s) => size_of_val(&s.samples[..]),
+            Body::Ink(s) => size_of_val(&s.samples[..]) + item.shape.as_deref().map_or(0, size_of_val),
             Body::Unknown { data, .. } => data.len(),
             Body::Image { more, .. } => more.len(),
         }),
@@ -1788,6 +1841,7 @@ mod tests {
         };
         let db = Db::open(&t.0.join("notes.db")).unwrap();
         db.exec(SCHEMA).unwrap();
+        db.exec(SHAPES).unwrap();
         db.exec("INSERT INTO node VALUES
             (1,NULL,1,'Book',0,0,'AABBCC',1,1,NULL,''), (2,1,2,'Section',0,0,'AABBCC',1,1,NULL,''),
             (3,2,3,'First',0,0,'AABBCC',1,1,NULL,''), (4,2,3,'Next',1,0,'AABBCC',1,1,NULL,'')").unwrap();
@@ -1877,6 +1931,43 @@ mod tests {
                 assert_eq!(v("SELECT count(*) FROM setting"), 0);
             });
         }
+    }
+
+    #[test]
+    fn shape_build36_reads_plain_v1_ink_and_invalidates_only_edited_parts() {
+        use crate::ink::{Sample, Stroke};
+        atomic_two_row_fixture(|db, _| {
+            let form = ShapeForm { kind: 0, dashed: false, start: (20.,10.), end: (60.,10.), control: (0.5,0.5) };
+            let s = Stroke { color: [3,5,7], highlighter: false, width_pt: 2.,
+                samples: vec![Sample { x: 20., y: 10., p: 0.5 }, Sample { x: 60., y: 10., p: 0.5 }] };
+            let item = Item::ink(90, 1, s.clone()).with_form(Some(form));
+            put_item(db, 4, &item).unwrap();
+            // Exactly the Build 36 SELECT and strict decoder: no new kind, flag,
+            // suffix, or hidden stroke. The decoder still rejects trailing data.
+            let mut rows = db.prepare(READ_ITEMS).unwrap();
+            assert!(rows.next().unwrap());
+            let mut bytes = rows.blob(7).to_vec();
+            assert_eq!(rows.int(6), 1);
+            assert_eq!(bytes, encode_ink(&s));
+            assert_eq!(decode_ink(&bytes), Some(s.clone()));
+            bytes.push(0);
+            assert!(decode_ink(&bytes).is_none());
+            let old = read_item(&mut rows);
+            assert!(old.shape.is_none());
+            assert_eq!(old.stroke(), Some(&s));
+            assert!(!rows.next().unwrap());
+            drop(rows);
+            assert_eq!(read_full_page(db, 4).unwrap(), [item]);
+            // Build 36's ordinary ink write does not touch the additional table.
+            let moved = old.transformed(Xform::shift(4.,5.));
+            put_item(db, 4, &moved).unwrap();
+            assert_eq!(db.int("SELECT count(*) FROM shape_part", &[]).unwrap(), Some(1));
+            assert_eq!(read_full_page(db, 4).unwrap(), [moved]);
+            // Matching geometry without a descriptor (old pages) is never recognized.
+            let plain = Item::ink(91,2,s);
+            put_item(db, 4, &plain).unwrap();
+            assert_eq!(read_full_page(db, 4).unwrap()[1], plain);
+        });
     }
 
     #[test]

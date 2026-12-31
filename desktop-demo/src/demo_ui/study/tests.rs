@@ -37,7 +37,8 @@ fn study_tools_entry_follows_paper_and_tall_picker_preserves_warnings() {
                 panel.paper = paper;
                 let rows = panel.tools_rows(compact, Some(23), dpi);
                 let idx = rows.iter().position(|row| row.cells[0].action == Some(Act::Paper)).unwrap();
-                assert_eq!(rows[idx + 1].cells[0].action == Some(Act::Study(Command::Start)), eligible);
+                let study = rows.iter().position(|row| row.cells[0].action == Some(Act::Study(Command::Start)));
+                assert_eq!(study, eligible.then_some(idx + 1));
                 panel.ink_selected = true;
                 assert!(!panel.tools_rows(compact, Some(23), dpi).iter().flat_map(|row| &row.cells)
                     .any(|c| matches!(c.action, Some(Act::Study(_)))));

@@ -74,6 +74,20 @@ fn icon(mark: Icon) -> &'static [&'static [Point]] {
         Icon::Undo | Icon::Redo => &[
             &[(9.,5.),(4.5,9.5),(9.,14.)],
             &[(4.5,9.5),(14.2,9.5),(16.4,9.9),(18.,11.),(19.1,12.5),(19.5,14.5),(19.1,16.5),(18.,18.),(16.4,19.1),(14.2,19.5),(10.,19.5)]],
+        Icon::Picture => &[
+            &[(4.,4.),(20.,4.),(22.,6.),(22.,18.),(20.,20.),(4.,20.),(2.,18.),(2.,6.),(4.,4.)],
+            &[(2.,17.),(8.,11.),(14.,17.)], &[(12.,15.),(17.,10.),(22.,15.)],
+            &[(14.,8.),(14.5,8.5),(14.,9.),(13.5,8.5),(14.,8.)]],
+        Icon::Camera => &[
+            &[(4.,7.),(7.,7.),(9.,4.),(15.,4.),(17.,7.),(20.,7.),(22.,9.),(22.,18.),(20.,20.),(4.,20.),(2.,18.),(2.,9.),(4.,7.)],
+            &[(12.,9.),(15.,10.),(16.,13.),(15.,16.),(12.,17.),(9.,16.),(8.,13.),(9.,10.),(12.,9.)]],
+        Icon::TextBox => &[
+            &[(3.,4.),(21.,4.),(21.,20.),(3.,20.),(3.,4.)],
+            &[(8.,8.5),(16.,8.5)], &[(12.,8.5),(12.,16.)]],
+        Icon::AddPhoto => &[
+            &[(12.,4.),(4.,4.),(2.,6.),(2.,18.),(4.,20.),(20.,20.),(22.,18.),(22.,13.)],
+            &[(2.,17.),(8.,11.),(14.,17.)], &[(12.,15.),(15.,12.),(20.,17.)],
+            &[(18.,2.),(18.,10.)], &[(14.,6.),(22.,6.)]],
         Icon::PageCuts => &[
             &[(4.,10.),(4.,2.),(15.,2.),(20.,7.),(20.,10.),(4.,10.)],
             &[(15.,2.),(15.,7.),(20.,7.)], &[(4.,14.),(20.,14.),(20.,22.),(4.,22.),(4.,14.)]],
@@ -338,6 +352,8 @@ impl Picture {
             Art::Mark(mark) => mark.pixel(x, y, self.w as f32 / s, self.h as f32 / s, s),
             Art::PaperTile(..) | Art::PaperField | Art::PaperSpacing => self.paper_pixel(x, y, s),
             Art::Command(mark) => {
+                if *mark == Icon::Picture && x * s + self.w as f32 * 0.5 < self.metrics.px(1) as f32
+                    && (y - self.h as f32 / (2. * s)).abs() < 16. { return super::painter::EDGE; }
                 let cy = if self.captions {
                     26.
                 } else if slim {
@@ -345,7 +361,7 @@ impl Picture {
                 } else {
                     32.
                 };
-                let bg = if self.selected && matches!(*mark, Icon::Paper | Icon::PageCuts | Icon::Ruler) {
+                let bg = if self.selected && matches!(*mark, Icon::Paper | Icon::PageCuts | Icon::Ruler | Icon::TextBox) {
                     let d = corner(self.w as f32 / (2. * s) - 2. - x.abs(), 18. - (y - cy).abs(), 8.);
                     mix(CHROME, PRESS, d * s + 0.5)
                 } else { CHROME };
@@ -458,5 +474,22 @@ impl Picture {
             }
         }
         Ok(bytes)
+    }
+}
+
+#[test]
+fn picture_commands_distinct_and_divider_fits_at_both_heights() {
+    for (width, height) in [(44,44), (44,64), (72,64), (88,64)] {
+        let draw = |icon| Picture {
+            art: Art::Command(icon), metrics: Metrics::new(96), w: width, h: height,
+            selected: false, disabled: false, captions: width >= 72,
+        }.render().unwrap();
+        let [gallery, camera, add] = [Icon::Picture, Icon::Camera, Icon::AddPhoto].map(draw);
+        assert!(gallery != camera && add != camera && gallery != add);
+        let [r,g,b] = super::painter::EDGE;
+        assert_eq!(gallery.chunks_exact(4*width as usize).filter(|row| row[..3] == [b,g,r]).count(),32);
+        for pixels in [gallery, camera, add] {
+            assert!(pixels.chunks_exact(4).filter(|p| p[0] > 170).count() > 40);
+        }
     }
 }

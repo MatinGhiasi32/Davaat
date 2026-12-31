@@ -6,7 +6,8 @@ pub use crate::paint_receipt::{PaintProbe, PaintTag, ReceiptAction};
 use crate::paint_receipt::Provisional;
 use crate::tool::PenButtons;
 use crate::demo_view::Selection;
-use crate::shape_tool::Shape;
+use crate::shape_tool::{Drawing, Shape};
+use nightink::model::ShapeForm;
 use crate::ruler::{Drag, Edge, Ruler};
 use nightink::model::{Rect, Xform};
 use nightink::page_edit::{PageEdit, Room};
@@ -38,6 +39,8 @@ pub(crate) struct RoomPreview {
 }
 
 enum AfterEdit {
+    ShapeShift(Xform),
+    Text,
     Select,
     Clear,
     Room,
@@ -76,6 +79,7 @@ pub enum History {
     Background([u8; 3]),
     Distance(u16),
     UseForNewPages,
+    SetSetup(nightink::demo_bridge::PageSetup, u32),
 }
 
 #[derive(Debug, PartialEq)]
@@ -129,6 +133,9 @@ pub trait Port {
     fn failed(&self) -> bool { false }
     fn library_action_in_flight(&self) -> bool { false }
     fn try_submit(&mut self, ticket: Ticket, edit: &Edit) -> Submit;
+    fn try_submit_drawing(&mut self, ticket: Ticket, edit: &Edit, _form: Option<ShapeForm>) -> Submit {
+        self.try_submit(ticket, edit)
+    }
     fn try_drain(&mut self);
     fn try_ack(&mut self) -> Option<Ack>;
 }
@@ -312,11 +319,11 @@ impl PenDownVeto {
             && self.candidate.is_some_and(|candidate| candidate.id == id);
     }
 
-    fn blocks(self, message: PenMessage) -> bool { self.matched && self.candidate == Some(message) }
+    pub(crate) fn blocks(self, message: PenMessage) -> bool { self.matched && self.candidate == Some(message) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, Cut, PasteTooWide, RasterLimit, RasterUnverified, LiftHeld, HandoffBlocked }
+pub enum Notice { Idle, Drawing, NotReady, Busy, Closing, Cancelled, Unsupported, Invalid, Cut, PasteTooWide, OutsidePage, RasterLimit, RasterUnverified, LiftHeld, HandoffBlocked }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missed { FrameNotReady, EditorBusy, Closing, CaptureUnverified, ClockUnverified, PenUnreadable(PenFailure) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,7 +461,11 @@ pub struct Life<P: Port> {
     contact: Option<Bound>,
     pub(crate) shape: Option<Shape>,
     shape_preview: Vec<Stroke>,
-    shape_lift: Option<Vec<Stroke>>,
+    shape_lift: Option<(ShapeForm, Vec<Stroke>)>,
+    shape_form: Option<ShapeForm>,
+    // Like pending/waiting, at most three single-stroke reservations. Retrying
+    // must use the shape at lift, not the currently selected tool.
+    forms: Vec<(Token, ShapeForm)>,
     pub(crate) ruler: Option<Ruler>,
     ruler_staged: Option<(PaintTag, Ruler)>,
     ruler_shown: Option<Ruler>,
@@ -472,6 +483,7 @@ pub struct Life<P: Port> {
     clipboard: Option<Clipboard>,
     clipboard_succeeded: bool,
     after_edit: AfterEdit,
+    pub(crate) text_reply: Option<Result<Option<Arc<nightink::model::Item>>, nightink::demo_bridge::Reject>>,
     paste_follow: Option<PasteFollow>,
     /// Queue-clock high water for future starts, not validation of a currently bound packet.
     /// A tie cannot start another contact, including after a queue-only orphan observation.
@@ -523,11 +535,11 @@ impl<P: Port> Life<P> {
         Self {
             port, scope, recovery_opening, seq: 0, edit_cut: 0, draft_reset: 0, view: DemoView::new(viewport), contact: None, fence: None,
             ruler: None, ruler_staged: None, ruler_shown: None,
-            shape: None, shape_preview: Vec::new(), shape_lift: None, pixels_per_dip: 1., eraser, eraser_trail: None,
+            shape: None, shape_preview: Vec::new(), shape_lift: None, shape_form: None, forms: vec![], pixels_per_dip: 1., eraser, eraser_trail: None,
             selected_ink: SelectedInk::default(),
             #[cfg(any(test, all(windows, feature = "nightink_demo")))]
             selection_menu: Default::default(),
-            lasso: Lasso::default(), selection: None, lasso_lift: None, room_pull: false, room_reply: false, clipboard: None, clipboard_succeeded: false, after_edit: AfterEdit::Clear,
+            lasso: Lasso::default(), selection: None, lasso_lift: None, room_pull: false, room_reply: false, clipboard: None, clipboard_succeeded: false, text_reply: None, after_edit: AfterEdit::Clear,
             paste_follow: None,
             epochs: Epochs::default(), turn: 0, packet_used: false, dispatching: false,
             discard_retrieved: false, lift_in_dispatch: None, edge_in_dispatch: false, history_in_dispatch: false, control_in_dispatch: None,
@@ -562,6 +574,10 @@ impl<P: Port> Life<P> {
             Some(Device::Pen { id, .. }) => Some(id),
             _ => None,
         }
+    }
+    pub(crate) fn placement_notice(&mut self, refused: bool) {
+        if refused { self.notice = Notice::OutsidePage; }
+        else if self.notice == Notice::OutsidePage { self.notice = Notice::Idle; }
     }
     pub fn notice(&self) -> Notice {
         if let Some(reason) = self.refused_ink { return reason; }
@@ -710,7 +726,11 @@ impl<P: Port> Life<P> {
         let resolved = self.port.visible_frame(view).and_then(|frame| {
             let (_, document) = frame.pdf_document().ok()?;
             let bounds = || document.item_bounds_for(frame.tag.scope.page);
-            let band = pull.preview(bounds()?, frame.scroll_min.1 as f32)?;
+            // The save checks every moved stroke against the demo width cap,
+            // not just those in the visible frame. A stationary wide mark is OK.
+            if document.item_bounds()?.any(|(b, ink)| ink.is_some_and(|s|
+                s.width_pt > nightink::demo_bridge::MAX_DEMO_STROKE_WIDTH_PT && pull.moves(b))) { return None; }
+            let band = pull.preview(bounds()?, frame.paper.start.item_bounds(frame.scroll_min).y0)?;
             let mut live = true;
             if band.distance() < 0. {
                 let (w, h) = (f64::from(view.width), f64::from(view.height));
@@ -729,6 +749,54 @@ impl<P: Port> Life<P> {
         self.eraser_trail.is_some() || self.view.lasso_trail().is_some() || self.compound_drag()
     }
 
+    fn item_start(&self) -> nightink::model::WritingStart {
+        self.port.scroll_frame().map_or_else(Default::default, |f| f.paper.start)
+    }
+    fn item_limits(&self) -> Rect { self.item_start().item_bounds(self.scroll_min()) }
+    fn item_min(&self) -> (f64, f64) {
+        let limits = self.item_limits();
+        (limits.x0.into(), limits.y0.into())
+    }
+    fn shape_max_x(&self) -> f64 { self.item_start().item_x_limit() }
+
+    pub(crate) fn selected_drawing(&self) -> Option<Drawing> {
+        self.drawing_on(self.port.scroll_frame()?)
+    }
+
+    fn drawing_on(&self, frame: &nightink::demo_bridge::Frame) -> Option<Drawing> {
+        let selection = self.selection.as_ref()?;
+        // A far shape on a page switched back to a side remains selectable,
+        // but fitting its grips to ordinary paper would teleport it to the edge.
+        if selection.bounds.x1 > frame.paper.start.item_x_limit() as f32 { return None; }
+        let (form, ink) = frame.selected_shape(&selection.ids)?;
+        Drawing::from_ink(form, ink)
+    }
+
+    // Shape grips replace the generic resize handle, including during preview.
+    fn shape_drag(&self, a: (f32,f32), b: (f32,f32), dip: f32) -> Option<(Drawing, Option<Xform>)> {
+        let mut d = self.selected_drawing()?;
+        let min = self.item_min();
+        if let Some(resized) = d.drag(a,b,dip,min,self.shape_max_x()) { return Some((resized, None)); }
+        let selection = self.selection.as_ref()?;
+        if !selection.outline(dip).has(a.0,a.1) { return None; }
+        let bounds = selection.bounds;
+        if (b.0-a.0).hypot(b.1-a.1) >= 2.*dip {
+            let dx = (b.0-a.0).clamp((min.0 as f32 - bounds.x0).min(0.),
+                (self.shape_max_x() as f32 - bounds.x1).max(0.));
+            let dy = (b.1-a.1).clamp((min.1 as f32 - bounds.y0).min(0.), (DEMO_COORD_PT-bounds.y1).max(0.));
+            for p in [&mut d.form.start, &mut d.form.end] { p.0 += dx; p.1 += dy; }
+            return Some((d, Some(Xform::shift(dx, dy))));
+        }
+        Some((d, Some(Xform::ID)))
+    }
+
+    fn dragging_shape(&self, dip: f32) -> Option<Drawing> {
+        let trail = self.view.lasso_trail()?;
+        let a = trail.samples.first()?;
+        let b = trail.samples.last()?;
+        self.shape_drag((a.x,a.y), (b.x,b.y), dip).map(|(drawing,_)| drawing)
+    }
+
     /// Only the moving outline is painted while moving/resizing, never speculative ink.
     pub(crate) fn selection_box(&self, pt_per_dip: f32) -> Option<(Rect, bool)> {
         if self.room_pull { return None; }
@@ -737,8 +805,13 @@ impl<P: Port> Life<P> {
             let b = trail.samples.last()?;
             let ends = [(a.x, a.y), (b.x, b.y)];
             if let Some(selected) = &self.selection {
-                if let Some(by) = selected.drag_in(&ends, pt_per_dip, self.scroll_min()) {
-                    return Some((by.rect(selected.bounds).grow(12.0 * pt_per_dip), true));
+                if let Some(d) = self.dragging_shape(pt_per_dip) {
+                    return Some((Rect::new(d.form.start,d.form.end).grow(12.*pt_per_dip), true));
+                }
+                if self.selected_drawing().is_none() {
+                    if let Some(by) = selected.drag_with_limits(&ends, pt_per_dip, self.item_limits()) {
+                        return Some((by.rect(selected.bounds).grow(12.0 * pt_per_dip), true));
+                    }
                 }
             }
             return None; // A fresh loop or rectangle has no resize handle.
@@ -755,8 +828,17 @@ impl<P: Port> Life<P> {
             }
             return;
         };
+        let dip = (px / query.viewport.scale()) as f32;
+        if let Some(d) = moving.then(|| self.dragging_shape(dip)).flatten() {
+            bitmap.shape_selection(query.viewport, px, &d.handles(dip), None, &d.render(self.item_min(), self.shape_max_x()));
+            return;
+        }
         if !moving {
             if let (Some(s), Some(frame)) = (&self.selection, self.port.visible_frame(query)) {
+                if let Some(d) = self.drawing_on(frame) {
+                    bitmap.shape_selection(query.viewport, px, &d.handles(dip), Some((&s.ids, frame)), &[]);
+                    return;
+                }
                 bitmap.settled_selection(query.viewport, r, px, &s.ids, frame);
                 return;
             }
@@ -916,6 +998,10 @@ impl<P: Port> Life<P> {
             && !self.port.library_action_in_flight()
     }
 
+    pub(crate) fn has_writing(&self) -> bool {
+        self.port.scroll_frame().is_none_or(|frame| frame.has_content())
+    }
+
     pub(crate) fn scroll_min(&self) -> (f64, f64) {
         // A layout retry can temporarily have no frame. Hold the current pan,
         // never borrow another page's limits. Edits take effect on the next pan.
@@ -929,8 +1015,9 @@ impl<P: Port> Life<P> {
         if self.dispatching || !self.can_scroll_page() || !delta_pt.is_finite() { return false; }
         let old = self.viewport();
         // An idle pump is not a request to snap back after removing the last overhang.
-        if delta_pt == 0. && (old.scroll_x_pt() < 0. || old.scroll_y_pt() < 0.) { return false; }
-        let (left, top) = self.scroll_min();
+        let infinite = self.item_start().infinite();
+        if delta_pt == 0. && (infinite || old.scroll_x_pt() < 0. || old.scroll_y_pt() < 0.) { return false; }
+        let (left, top) = self.item_min();
         let x = old.scroll_x_pt().max(left);
         let max_y = f64::from(DEMO_COORD_PT) - f64::from(crate::demo_bitmap::MAX_DIMENSION) / old.scale();
         let y = (old.scroll_y_pt() + delta_pt).clamp(top, max_y);
@@ -1529,9 +1616,9 @@ impl<P: Port> Life<P> {
                 // Defer the whole edit until dispatch loss has had a chance to veto it.
                 self.epochs.record_tail(p);
                 self.contact = None;
-                self.notice = Notice::Idle;
+                if self.notice != Notice::OutsidePage { self.notice = Notice::Idle; }
                 if !self.shape_preview.is_empty() {
-                    self.shape_lift = Some(std::mem::take(&mut self.shape_preview));
+                    self.shape_lift = self.shape_form.take().map(|form| (form, std::mem::take(&mut self.shape_preview)));
                     self.edge_in_dispatch = clipped;
                     self.lift_in_dispatch = Some(p.device);
                 }
@@ -1545,9 +1632,13 @@ impl<P: Port> Life<P> {
                     // conversion. A tap or a drag back to the start places nothing.
                     let Some(outline) = self.shape_preview.pop() else {
                         if !waiting { self.port.retire_contact(token); }
-                        self.notice = Notice::Idle;
+                        if self.notice != Notice::OutsidePage { self.notice = Notice::Idle; }
                         return;
                     };
+                    if let Some(form) = self.shape_form.take() {
+                        self.forms.retain(|(t,_)| self.pending.iter().chain(&self.waiting).any(|p| p.ticket.token == *t));
+                        self.forms.push((token,form));
+                    }
                     outline
                 } else { stroke };
                 if clipped { self.edge_in_dispatch = true; }
@@ -1716,10 +1807,23 @@ impl<P: Port> Life<P> {
         if let Some(shape) = self.shape {
             self.view.keep_freehand(); // Never apply hold-to-straighten to shape input.
             let view = self.viewport();
-            let (left, top) = self.scroll_min();
-            let min = (left.min(view.scroll_x_pt()), top.min(view.scroll_y_pt()));
-            self.shape_preview = self.view.draft().and_then(|d|
-                shape.strokes(d.stroke, view.scale() / self.pixels_per_dip, min)).unwrap_or_default();
+            let limits = self.item_limits();
+            let min = (limits.x0.into(), limits.y0.into());
+            let draft = self.view.draft();
+            // Test the raw endpoints before fitting. A drag back onto the
+            // page is valid; a line wholly in the overhang must not jump.
+            if draft.as_ref().and_then(|d| d.stroke.samples.first().zip(d.stroke.samples.last()))
+                .is_some_and(|(a,b)| !limits.intersects(&Rect::new((a.x,a.y),(b.x,b.y))))
+            {
+                self.shape_form = None;
+                self.shape_preview.clear();
+                self.placement_notice(true);
+                return;
+            }
+            let drawing = draft.and_then(|d|
+                shape.prepare(d.stroke, view.scale() / self.pixels_per_dip, min, limits.x1.into()));
+            self.shape_form = drawing.map(|d| d.form);
+            self.shape_preview = drawing.map(|d| d.render(min, limits.x1.into())).unwrap_or_default();
         }
         self.notice = match p { Progress::Draft | Progress::Lasso => Notice::Drawing, Progress::Unsupported(_) => Notice::Unsupported };
     }
@@ -1827,7 +1931,8 @@ impl<P: Port> Life<P> {
         let Some(attempt) = p.ticket.attempt.checked_add(1) else { p.hold = Hold::Rejected; return };
         let next = Ticket { attempt, ..p.ticket };
         // Failed enqueue never consumed this attempt. Its absence cannot later produce an ack.
-        match self.port.try_submit(next, &p.edit) {
+        let form = self.forms.iter().find(|(t,_)| *t == next.token).map(|(_,f)| *f);
+        match self.port.try_submit_drawing(next, &p.edit, form) {
             Submit::Queued => { p.ticket = next; p.hold = Hold::InFlight; }
             Submit::Full => {}
             Submit::Rejected => self.reject(),
@@ -2064,6 +2169,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             Notice::Busy if self.missed.is_none() => parts.push(if retry_input { "Busy. Try again shortly." } else { "Busy." }),
             Notice::Cut => parts.push("Cut. Paste to move."),
             Notice::PasteTooWide => parts.push("Selection does not fit the page."),
+            Notice::OutsidePage => parts.push("Outside page. Try Infinite."),
             Notice::HandoffBlocked if self.loss.is_none() => parts.push("Finish the stroke first."),
             _ => {}
         }
@@ -2098,8 +2204,8 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
     /// Release only after the final loss check, against the same painted page.
     pub(crate) fn finish_shape(&mut self) {
         if self.dispatching { return; }
-        if let Some(strokes) = self.shape_lift.take() {
-            self.submit_page_edit(PageEdit::Shape(strokes), AfterEdit::Clear);
+        if let Some((form, strokes)) = self.shape_lift.take() {
+            self.submit_page_edit(PageEdit::DrawShape { replace: vec![], form, strokes }, AfterEdit::Clear);
         }
     }
 
@@ -2117,6 +2223,10 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             let effect = std::mem::replace(&mut self.after_edit, AfterEdit::Clear);
             let follow = self.paste_follow.take();
             self.room_reply = matches!(effect, AfterEdit::Room);
+            if matches!(effect, AfterEdit::Text) {
+                self.text_reply = Some(result.map(|reply| reply.text));
+                return;
+            }
             // No clipboard or selection change on a refused save.
             if let Ok(nightink::demo_bridge::PageEditResult { ids, reveal, selection, selected_ink, .. }) = result {
                 self.clipboard_succeeded |= matches!(effect, AfterEdit::Remember(_) | AfterEdit::Cut(..) | AfterEdit::SelectCopies(..));
@@ -2133,6 +2243,9 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                     }
                 }
                 match effect {
+                    AfterEdit::ShapeShift(by) => if let Some(selected) = &mut self.selection {
+                        selected.bounds = by.rect(selected.bounds);
+                    },
                     AfterEdit::Select => if let Some(selected) = selection {
                         self.shape = None;
                         self.eraser.selected = false;
@@ -2162,6 +2275,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                         self.eraser.selected = false;
                         self.selection = None;
                     }
+                    AfterEdit::Text => unreachable!(),
                     AfterEdit::Room => {},
                     AfterEdit::Clear => self.selection = None,
                 }
@@ -2179,7 +2293,21 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             }
             return;
         }
-        if let Some(by) = self.selection.as_ref().and_then(|s| s.drag_in(&path, pt_per_dip, self.scroll_min())) {
+        if let (Some(&a),Some(&b)) = (path.first(),path.last()) {
+            if let Some((drawing, shift)) = self.shape_drag(a,b,pt_per_dip) {
+                if let Some(by) = shift {
+                    // Moving must preserve the exact samples, dash count and item IDs,
+                    // even after a group resize. Only a grip edit rebuilds the outline.
+                    if by != Xform::ID {
+                        let ids = self.selection.as_ref().unwrap().ids.clone();
+                        self.submit_page_edit(PageEdit::Transform { ids, by }, AfterEdit::ShapeShift(by));
+                    }
+                } else { self.adjust_shape(drawing); }
+                return;
+            }
+        }
+        if let Some(by) = self.selection.as_ref().filter(|_| self.selected_drawing().is_none())
+            .and_then(|s| s.drag_with_limits(&path, pt_per_dip, self.item_limits())) {
             if by != Xform::ID { self.selection_action(SelectionAction::Transform(by)); }
         } else if let Some(g) = self.shown {
             let corners;
@@ -2207,6 +2335,17 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         }
     }
 
+    pub(crate) fn adjust_shape(&mut self, mut drawing: Drawing) {
+        let Some(old) = self.selected_drawing() else { return };
+        if old == drawing { return; }
+        let min = self.item_min();
+        drawing.fit(min, self.shape_max_x());
+        let strokes = drawing.render(min, self.shape_max_x());
+        if strokes.is_empty() { return; }
+        let replace = self.selection.as_ref().unwrap().ids.clone();
+        self.submit_page_edit(PageEdit::DrawShape { replace, form: drawing.form, strokes }, AfterEdit::Select);
+    }
+
     pub(crate) fn select_all(&mut self) {
         self.submit_page_edit(PageEdit::SelectAll, AfterEdit::Select);
     }
@@ -2224,9 +2363,12 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             SelectionAction::Duplicate => {
                 // Leave the originals in place and the new group ready to drag.
                 let b = selected.bounds;
-                let dx = if b.x1 + 12. <= crate::demo_view::PAGE_WIDTH_PT as f32 { 12. }
-                    else if b.x0 >= 12. { -12. } else { 0. };
-                let dy = if b.y1 + 12. <= DEMO_COORD_PT { 12. } else { -12. };
+                let limits = self.item_limits();
+                let dx = if b.x1 + 12. <= limits.x1 { 12. }
+                    else if b.x0 - 12. >= limits.x0 { -12. } else { 0. };
+                let dy = if b.y1 + 12. <= limits.y1 { 12. }
+                    else if b.y0 - 12. >= limits.y0 { -12. } else { 0. };
+                if dx == 0. && dy == 0. { self.notice = Notice::PasteTooWide; return; }
                 (PageEdit::Duplicate { ids, dx, dy }, AfterEdit::Select)
             }
             SelectionAction::Remember(seq) => (PageEdit::Remember { ids }, AfterEdit::Remember(clip(seq))),
@@ -2260,8 +2402,8 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
     pub(crate) fn paste_selection(&mut self) {
         let Some(clip) = self.clipboard else { return };
         let Some(view) = self.wanted.and_then(|g| self.port.paste_view(g)) else { self.notice = Notice::Busy; return };
-        let Some(by) = Selection::paste_shift(clip.bounds, view) else { self.notice = Notice::PasteTooWide; return };
-        self.submit_page_edit(PageEdit::Paste { dx: by.dx, dy: by.dy }, AfterEdit::SelectCopies(clip, by));
+        let Some(by) = Selection::paste_on(clip.bounds, view, self.item_start()) else { self.notice = Notice::PasteTooWide; return };
+        self.submit_page_edit(PageEdit::Paste { dx: by.dx as f32, dy: by.dy as f32 }, AfterEdit::SelectCopies(clip, by));
     }
 
     pub(crate) fn take_paste_point(&mut self) -> Option<(f32, f32)> {
@@ -2271,6 +2413,12 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         if !self.is_current() || (self.contact.is_none() && self.port.owner_needs_settlement()) { return None; }
         let follow = self.paste_follow.take()?;
         (self.scope == Some(follow.scope) && self.navigation_generation().is_some()).then_some(point)
+    }
+
+    pub(crate) fn submit_text(&mut self, change: nightink::page_edit::text::ChangeBox) -> bool {
+        let cut = self.edit_cut;
+        self.submit_page_edit(PageEdit::Text(change), AfterEdit::Text);
+        self.edit_cut != cut
     }
 
     fn submit_page_edit(&mut self, edit: PageEdit, effect: AfterEdit) {
