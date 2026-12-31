@@ -52,7 +52,7 @@ pub(crate) enum StartupArgError { Usage, LocalAppData }
 impl StartupArgError {
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Usage => r"Usage: nightink_demo --allow-cpu-demo --library <LocalAppData\NightInkCpuDemoV1\notes.db> [--nav-timings]",
+            Self::Usage => r"Usage: Davaat.exe --allow-cpu-demo --library <LocalAppData\NightInkCpuDemoV1\notes.db> [--nav-timings]",
             Self::LocalAppData => "LOCALAPPDATA is missing or not an ordinary demo path. No library was opened.",
         }
     }
@@ -140,6 +140,7 @@ mod tests {
 
     #[test]
     fn double_click_names_only_the_wrapper_library() {
+        assert!(StartupArgError::Usage.message().starts_with("Usage: Davaat.exe --allow-cpu-demo --library "));
         let local = r"C:\Users\Demo Name-2\AppData\Local";
         let expected = Path::new(r"C:\Users\Demo Name-2\AppData\Local\NightInkCpuDemoV1\notes.db");
         let picked = startup_path(std::iter::empty(), || Some(local.into())).ok().unwrap();

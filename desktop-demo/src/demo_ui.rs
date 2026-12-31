@@ -5,6 +5,7 @@ use crate::demo_lifecycle::{Eraser, History, Lasso};
 use crate::view_navigation::Jump;
 use crate::demo_view::{ViewSample, MAX_SCALE, MIN_SCALE};
 use nightink::demo_presets::PenPalette;
+use nightink::demo_presets::LaserStyle;
 use nightink::export_layout::ExportMode;
 use nightink::library::{LibraryAction, LibraryError, LibraryKind, LibraryRow, LibrarySnapshot, PagePosition, Placement};
 use nightink::model::{ Id, Lines, Look, PenKind};
@@ -29,12 +30,17 @@ pub(crate) mod selection_menu;
 mod export;
 mod pdf_receipt;
 mod band;
+mod tray;
 mod page_tab;
 pub(crate) use page_tab::Tab;
 pub(crate) mod pages;
 mod page_paint;
 mod shapes;
+pub(crate) fn laser_edge(color: painter::Rgb, paper: painter::Rgb) -> Option<painter::Rgb> {
+    shapes::low_contrast(color, paper).then(|| if shapes::luminance(paper) < 0.23 { painter::TEXT } else { painter::CHROME })
+}
 mod shape_picker;
+mod laser_picker;
 mod overview;
 pub(crate) mod cuts;
 mod paper_picker;
@@ -78,6 +84,7 @@ const MIN_CLIENT_W: i32 = 320;
 const MIN_CLIENT_H: i32 = 232;
 const BUTTON_H: i32 = 40;
 const INFO_H: i32 = 28;
+const BUILD_LABEL: &str = "Davaat · Build 39";
 const PAD: i32 = 8;
 const GAP: i32 = 4;
 
@@ -177,9 +184,14 @@ pub(crate) enum Part { Pages { offset: usize, first: usize }, Shelf(usize), Wind
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Act {
+    Laser,
+    EditLaser,
+    LaserPane(laser_picker::Pane),
+    SetLaser(LaserStyle),
     History(History), Acknowledge(usize), TogglePanel, Jump(Jump),
     Study(study::Command),
     PageCuts,
+    ResetCuts(bool),
     Toolbar(Tab),
     PageSetup,
     Picture(crate::picture::Source),
@@ -250,7 +262,7 @@ impl Status {
         match self {
             Self::Info(text) => (text, false),
             Self::Warning(text) => (text, true),
-            // Keep the full instruction in the title for longer warnings.
+            // The message line uses text() for the full instruction.
             Self::Brief { title, panel } => (if title.len() <= 28 { title } else { panel }, true),
             Self::Uncertain => ("Save uncertain. Keep open.", true),
         }
@@ -265,6 +277,8 @@ impl Status {
 }
 impl Act {
     pub(crate) fn select_tool<P: crate::demo_lifecycle::Port>(&self, life: &mut crate::demo_lifecycle::Life<P>) {
+        if matches!(self, Act::Laser | Act::EditLaser) { life.select_laser(); return; }
+        life.laser.leave();
         match self {
             Act::Eraser => {
                 life.shape = None;
@@ -369,12 +383,14 @@ impl Form {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Swatch {
+    ManualCut,
     Tile([u8; 3]),
     Paper(Option<[u8; 3]>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role { Info, Name, Quiet, Button, Page, Pen, Tile, Disabled, DisabledName, Warning, Loss,
     ShapeHeading,
+    BuildLabel,
     SelectionFrame,
     SelectionButton,
     SelectionPressed,
@@ -409,6 +425,9 @@ pub(crate) struct CellPaint {
     pub role: Role, pub selected: bool, pub divider_after: bool,
 }
 impl CellPaint {
+    pub(crate) fn floating_message(&self, g: Geometry) -> bool {
+        g.strip && self.nav == Some(Nav::Message) && self.rect.x < g.canvas.x + g.canvas.w
+    }
     // Dispatch IDs, preset steps and other command targets are not paint.
     // The painter only inspects the action variant (or its absence).
     fn same_picture(&self, other: &Self) -> bool {
@@ -534,6 +553,8 @@ fn menu_rows(rows: Vec<Row>) -> Vec<Row> {
 }
 
 pub(crate) struct Panel<'a> {
+    pub laser: LaserStyle,
+    pub laser_selected: bool,
     pub eraser: Eraser,
     pub paper: Look,
     pub lasso: Lasso,
@@ -605,6 +626,11 @@ impl Panel<'_> {
             if geometry.strip { return out; }
             let mut rows = if tools { self.tools_rows(compact, listed_section, m.dpi()) }
                 else { self.browser_rows(compact, listed_section, m.dpi(), geometry.panel.h < m.px(200)) };
+            // A long bank can overflow even with Paste still on the band.
+            // Retain the full clipboard row only for an active ink selection.
+            if compact && !self.ink_selected && self.toolbar == Tab::Draw && geometry.band.w >= m.px(900) {
+                rows.retain(|r| !r.cells.iter().any(|c| c.action == Some(Act::PasteInk)));
+            }
             if self.palette.is_some() && self.position.is_some() {
                 let mut extra = Vec::new();
                 let mut moved = |text, action, on| {
@@ -612,6 +638,10 @@ impl Panel<'_> {
                     row.put(8, 232, text, Some(action)).selected = on;
                     extra.push(row);
                 };
+                if geometry.band.w < m.px(900) {
+                    moved("Laser pointer", if self.laser_selected { Act::EditLaser } else { Act::Laser }, self.laser_selected);
+                }
+                if geometry.band.w < m.px(700) { moved("Page cuts", Act::PageCuts, false); }
                 if !geometry.show_ruler() { moved("Ruler", Act::Ruler, false); }
                 if geometry.overflow_shapes() {
                     moved("Insert space", Act::InsertSpace, self.lasso.in_room() && !self.ink_selected);
@@ -624,7 +654,26 @@ impl Panel<'_> {
                     rows.splice(index..=index, extra);
                 }
             }
-            if menu { menu_rows(rows) } else { rows }
+            let mut rows = if menu { menu_rows(rows) } else { rows };
+            if tools {
+                // The long menu already expands grouped actions. Align full-width
+                // overflow and compact rows with it, leaving the colour grid intact.
+                for row in &mut rows {
+                    if row.height < BUTTON_H { continue; }
+                    if let [cell] = row.cells.as_mut_slice() {
+                        if cell.swatch.is_none() && cell.nav.is_none() {
+                            row.height = 44;
+                            cell.left = 0;
+                            cell.right = PANEL_W;
+                            cell.nav = Some(Nav::Menu);
+                        }
+                    }
+                }
+                let mut footer = Row::new(INFO_H);
+                footer.label(18, PANEL_W - 8, BUILD_LABEL, Role::BuildLabel);
+                rows.push(footer);
+            }
+            rows
         };
         let panel = geometry.panel;
         let top = panel.y + m.px(if panel.h >= m.px(460) { 12 } else { 2 });
@@ -1038,6 +1087,7 @@ mod tests {
     pub(super) fn normal(s: &LibrarySnapshot) -> Panel<'_> {
         Panel {
             toolbar: Tab::Draw,
+            laser: LaserStyle::default(), laser_selected: false,
             eraser: Eraser::default(), paper: Look::default(), lasso: Lasso::default(), shape: None, first_pen: 0, ink_selected: false, lost: 0,
             pdf_mode: ExportMode::default(), receipt_row: None,
             position: None, title: "Pages: Synthetic notebook / Long section".into(), snapshot: Some(s), palette: Some(&s.pens),
@@ -1510,7 +1560,7 @@ mod tests {
         use super::band::Tool;
         let s = fixture();
         // A maximum-size pen bank needs a wider client to retain its readout.
-        let g = Geometry::new(Metrics::new(96), 1600,880).unwrap();
+        let g = Geometry::new(Metrics::new(96), 1616,880).unwrap();
         for whole in [false, true] {
             let mut p = normal(&s);
             p.eraser = Eraser { whole, selected: true };
@@ -1534,7 +1584,7 @@ mod tests {
         use super::band::Tool;
         let s = fixture();
         // A maximum-size pen bank needs a wider client to retain its readout.
-        let g = Geometry::new(Metrics::new(96), 1600,880).unwrap();
+        let g = Geometry::new(Metrics::new(96), 1616,880).unwrap();
         for rectangle in [false, true] {
             let mut p = normal(&s);
             p.lasso = Lasso { rectangle, selected: true, room: false };
@@ -2180,6 +2230,221 @@ fn setup_column_routes_exact_choices_on_narrow_and_wide_pages() {
                 b.route(Act::ClosePaper, false, None);
                 assert!(!b.chooser_open());
             }
+        }
+    }
+}
+
+// A pill owns its contact through lift. This never borrows a drawing tool,
+// the eraser, selection, clipboard or a stroke reservation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CutPointer { Tool(crate::demo_lifecycle::Device), Finger(u32) }
+
+// A retained pill can veto a Down, never grant permission to move a cut.
+// Keep the veto through the tail even if the replacement frame is painted.
+#[derive(Default)]
+pub(crate) struct CutVeto(Option<crate::demo_lifecycle::Device>);
+impl CutVeto {
+    // A live key must match the view. Without one only the same displayed
+    // bitmap is eligible, never a resized canvas or a moving projection.
+    pub(crate) fn matches_frame(front: Option<(Box2, Option<crate::guide_paint::GuideKey>)>,
+        g: Geometry, view: crate::demo_adapter::Visible, displayed: impl FnOnce() -> Option<Geometry>) -> bool {
+        if let Some((canvas, key)) = front {
+            if canvas != g.canvas { return false; }
+            if let Some(key) = key {
+                return key.view == (crate::demo_adapter::Visible { generation: key.view.generation, ..view });
+            }
+        }
+        displayed() == Some(g)
+    }
+
+    pub(crate) fn retained(&mut self, owner: CutPointer, point: ViewSample, guides: &crate::guide_paint::GuidePaint,
+        view: crate::demo_adapter::Visible, right: bool) -> bool {
+        if guides.shown_rows(view).cut_at(view.width as usize, right, point.x, point.y).is_none() {
+            return false;
+        }
+        if let CutPointer::Tool(device) = owner { self.0 = Some(device); }
+        true
+    }
+
+    pub(crate) fn pen_id(&self) -> Option<u32> {
+        match self.0 { Some(crate::demo_lifecycle::Device::Pen { id, .. }) => Some(id), _ => None }
+    }
+
+    // None is a window-wide loss. A pointer loss must not cancel another pen.
+    pub(crate) fn lost(&mut self, pen: Option<u32>) {
+        if pen.is_none() || pen == self.pen_id() { self.0 = None; }
+    }
+
+    // Only the terminal retires queue time. In particular a hover is not
+    // evidence against a new Down retrieved in the same millisecond.
+    pub(crate) fn route(&mut self, life: &mut crate::demo_lifecycle::Life<impl crate::demo_lifecycle::Port>,
+        device: crate::demo_lifecycle::Device, kind: crate::demo_lifecycle::Kind, contact: bool, queued_ms: u32) -> bool {
+        use crate::demo_lifecycle::{Device, Kind};
+        let Some(owner) = self.0 else { return false; };
+        if kind == Kind::Down {
+            // A pen handle can acquire a different pointer ID, or vice versa.
+            if owner == device || matches!((owner,device), (Device::Pen { id, native_device },
+                Device::Pen { id: other, native_device: handle }) if id == other || native_device == handle) {
+                self.0 = None;
+            }
+            return false;
+        }
+        if owner != device { return false; }
+        if life.bound() == Some(device) { self.0 = None; return false; }
+        if kind == Kind::Move && contact { return true; }
+        self.0 = None;
+        if kind != Kind::Up { return false; }
+        life.retire_unrouted(queued_ms);
+        true
+    }
+
+    pub(crate) fn pen_failure(&mut self, life: &mut crate::demo_lifecycle::Life<impl crate::demo_lifecycle::Port>,
+        msg: crate::demo_lifecycle::PenMessage, why: crate::demo_lifecycle::PenFailure) -> bool {
+        use crate::demo_lifecycle::{Kind, PenFailure};
+        if self.pen_id() != Some(msg.id) { return false; }
+        if msg.kind == Kind::Down { self.0 = None; return false; }
+        if msg.kind == Kind::Up || why == PenFailure::Cancelled {
+            self.0 = None;
+            life.retire_unrouted(msg.queued_ms);
+        }
+        true
+    }
+}
+
+pub(crate) struct CutPull {
+    pub owner: CutPointer,
+    pub counter: u64,
+    pub scope: crate::demo_lifecycle::Scope,
+    pub plan: crate::demo_view::PageGuides,
+    pub index: usize,
+    pub released: bool,
+    pub moved: bool,
+    px: f64,
+    from: f64,
+    offset: f64,
+    y: f64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct CutPreview {
+    pub index: usize,
+    pub chosen: Option<f32>,
+    pub text: String,
+}
+
+impl CutPull {
+    pub(crate) fn new(owner: CutPointer, scope: crate::demo_lifecycle::Scope, plan: crate::demo_view::PageGuides,
+        index: usize, view: crate::demo_view::Viewport, y: f64, px: f64) -> Self {
+        let offset = y - view.guide_y(plan.sheets()[index].end_y_pt);
+        Self { owner, scope, plan, index, counter: 0, released: false, moved: false, px, from: y, offset, y }
+    }
+
+    pub(crate) fn update(&mut self, y: Option<f64>, up: bool) {
+        if self.released { return; }
+        if let Some(y) = y.filter(|v| v.is_finite()) {
+            self.y = y;
+            self.moved |= (y - self.from).abs() >= 4. * self.px;
+        }
+        self.released = up;
+    }
+
+    pub(crate) fn scroll(&self, height: f64, seconds: f64) -> f64 {
+        if !self.moved || self.released { return 0.; }
+        let step = 480. * self.px * seconds.min(0.1);
+        if self.y < 44. * self.px { -step }
+        else if self.y > height - 44. * self.px { step } else { 0. }
+    }
+
+    pub(crate) fn preview(&self, view: crate::demo_view::Viewport) -> Option<CutPreview> {
+        if !self.moved { return None; }
+        let map = self.plan.cuts();
+        let stop = map.stops[self.index];
+        let y = self.y - self.offset;
+        let wanted = view.scroll_y_pt() + y / view.scale();
+        let min = stop.top + 3. * 72. / 2.54 / stop.scale;
+        let chosen = if y >= view.guide_y(stop.automatic) - 8. * self.px { None }
+            else { map.nearest(self.index, wanted) };
+        let cm = (chosen.map(f64::from).unwrap_or(stop.automatic) - stop.top) * stop.scale * 2.54 / 72.;
+        let text = if wanted >= stop.top + 841.89 / stop.scale { "A4 is full".into() }
+            else if wanted <= min { "3 cm minimum".into() }
+            else { format!("{cm:.0} cm") };
+        Some(CutPreview { index: self.index, chosen, text })
+    }
+
+    pub(crate) fn menu(&self) -> bool { self.released && !self.moved && self.plan.cuts().has_cuts() }
+
+    pub(crate) fn finish(&self, view: crate::demo_view::Viewport) -> Option<nightink::page_edit::PageEdit> {
+        if !self.released { return None; }
+        self.plan.cuts().change(self.index, self.preview(view)?.chosen)
+    }
+}
+
+impl Chrome {
+    pub(crate) fn cut_menu(&mut self, pull: &CutPull, view: crate::demo_view::Viewport, right: bool) {
+        if !pull.menu() || self.menu_rect().is_some() { return; }
+        let g = self.geometry;
+        let m = g.metrics;
+        let pad = m.px(6);
+        let step = m.px(44);
+        let one = pull.plan.cuts().stops[pull.index].stored.is_some();
+        let h = if one { 2 * step } else { step } + 2 * pad;
+        let w = m.px(200).min(g.canvas.w);
+        if w < step + 2 * pad || h > g.canvas.h { return; }
+        let inset = m.px(12).min(g.canvas.w - w);
+        let x = if right { g.canvas.x + inset } else { g.canvas.x + g.canvas.w - inset - w };
+        let line = g.canvas.y + view.guide_y(pull.plan.sheets()[pull.index].end_y_pt).round() as i32;
+        let below = line + m.px(22);
+        let end = g.canvas.y + g.canvas.h;
+        let y = if below + h <= end { below } else { line - m.px(22) - h }.clamp(g.canvas.y, end - h);
+        self.add(Box2 { x, y, w, h }, "", Role::SelectionFrame, None);
+        let row = |i| Box2 { x: x + pad, y: y + pad + i * step, w: w - 2 * pad, h: step };
+        let narrow = w < m.px(152);
+        if one {
+            self.add(row(0), if narrow { "Reset" } else { "Make automatic" }, Role::SelectionButton, Some(Act::ResetCuts(false)));
+        }
+        self.add(row(i32::from(one)), if narrow { "All" } else { "All cuts automatic" },
+            Role::SelectionButton, Some(Act::ResetCuts(true)));
+    }
+}
+
+pub(crate) fn cut_colors(paper: painter::Rgb) -> (painter::Rgb, painter::Rgb, painter::Rgb) {
+    use painter::{CHROME, TEXT, RIM};
+    if shapes::luminance(paper) > 0.25 { (CHROME, TEXT, RIM) } else { (TEXT, CHROME, RIM) }
+}
+
+#[cfg(test)]
+#[test]
+fn page_cuts_menu_uses_existing_frame_and_export_note_is_a4_only() {
+    use nightink::export_layout::{ExportDocument, ExportPageInput, plan};
+    use crate::demo_view::{Viewport, PageGuides};
+    use crate::demo_lifecycle::Scope;
+    let style = nightink::model::PageStyle::decode("breaks=240");
+    let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &[] }]).unwrap();
+    let guides = PageGuides::from_plan(&plan(&doc,ExportMode::A4).unwrap(),1).unwrap();
+    let scope = Scope { session: 1, library: 2, page: 1, activation: 3 };
+    let view = Viewport::new(1.,0.).unwrap();
+    let mut tap = CutPull::new(CutPointer::Finger(3),scope,guides,0,view,240.,1.);
+    tap.update(Some(241.),true);
+    let pens = tests::fixture().pens;
+    for width in [1440,1136,1025,640] {
+        let mut b = browser::Browser::default();
+        b.position = Some(PagePosition { notebook: (17,"Notebook".into()), section: (23,"First".into()),
+            index: 0, total: 1, previous: None, next: None });
+        let m = Metrics::new(192);
+        let g = b.geometry(m,m.px(width),m.px(800),false).unwrap();
+        let scene = |b: &browser::Browser,mode| b.scene(g,mode,Some(&pens),Default::default(),Default::default(),Default::default(),None,0,None);
+        let mut menu = scene(&b,ExportMode::A4);
+        menu.cut_menu(&tap,view,false);
+        assert!(menu.menu_rect().is_some());
+        for all in [true,false] {
+            let button = menu.cells.iter().find(|c| c.action == Some(Act::ResetCuts(all))).unwrap();
+            assert_eq!(button.rect.h,m.px(44));
+        }
+        b.export_open = true;
+        let g = b.geometry(m,m.px(width),m.px(800),false).unwrap();
+        for mode in [ExportMode::A4,ExportMode::Continuous] {
+            let page = b.scene(g,mode,Some(&pens),Default::default(),Default::default(),Default::default(),None,0,None);
+            assert_eq!(page.cells.iter().any(|c| c.text == "Uses your page cuts"),mode == ExportMode::A4);
         }
     }
 }

@@ -245,6 +245,14 @@ impl Browser {
         let bottom = out.chooser_bottom();
         let room = bottom - g.panel.y - inset;
         let cards = card_count(m, g.panel.h - inset);
+        // Keep the caption next to the format and the page, not below the
+        // picture export or under an in-flight export receipt.
+        let note = pdf_mode == ExportMode::A4 && (tall || room >= m.px(210));
+        if note {
+            let y = g.panel.y + if tall { m.px(52) } else { inset };
+            let line = Box2 { x: g.panel.x + m.px(12), y, w: g.panel.w - m.px(24), h: m.px(18) };
+            out.add(line, "Uses your page cuts", Role::PaperHeading, None);
+        }
         for (i, ((text, name, chip), root)) in [
             ("Export current page", page_name, None),
             ("Export whole section", section, chip),
@@ -258,9 +266,10 @@ impl Browser {
             let i = i as i32;
             if i >= cards { break; }
             let (top, h) = if tall {
-                (m.px(64 + i * 76), m.px(64))
+                let shift = if note && i == 0 { m.px(8) } else { 0 };
+                (m.px(64 + i * 76) + shift, m.px(64) - shift)
             } else if room >= m.px(192) {
-                (m.px(4 + i * 62), m.px(56))
+                (m.px(4 + i * 62 + if note { 18 } else { 0 }), m.px(56))
             } else if room >= m.px(2 + (cards - 1) * 48) + m.px(44) {
                 (m.px(2 + i * 48), m.px(44))
             } else {

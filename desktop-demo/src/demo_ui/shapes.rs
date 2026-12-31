@@ -258,7 +258,7 @@ fn slot_pixel(tool: &Tool, paper: Rgb, x: f32, y: f32, s: f32, color: Rgb, rim: 
     let d = (x.abs() - 34.).max(0.).hypot(((y - 34.).abs() - 18.).max(0.));
     let bg = mix(CHROME, RAISED, (8. - d) * s + 0.5);
     // Only the sample sits on paper. Keep the caption on its dark button.
-    let bg = if matches!(tool, Tool::Pen(_) | Tool::Shape(..)) {
+    let bg = if matches!(tool, Tool::Pen(_) | Tool::Shape(..) | Tool::Laser(_)) {
         let d = corner(36. - x.abs(), 12. - (y - 27.).abs(), 5.);
         mix(bg, paper, d * s + 0.5)
     } else { bg };
@@ -266,6 +266,11 @@ fn slot_pixel(tool: &Tool, paper: Rgb, x: f32, y: f32, s: f32, color: Rgb, rim: 
         return bg;
     }
     match tool {
+        Tool::Laser(style) => {
+            let d = f32::from(style.width) * 0.5 - (y - 27.).abs();
+            let bg = if low_contrast(style.color, paper) { mix(bg, RIM, (d + 1.) * s + 0.5) } else { bg };
+            mix(bg, style.color, d * s + 0.5)
+        }
         Tool::Eraser(whole) => {
             let end = if *whole { 26. - x.abs() } else { (26. - x.abs()).min(x.abs() - 9.) };
             mix(bg, if *whole { OFF } else { SOFT }, (1.2 - (y - 28.).abs()).min(end) * s + 0.5)
@@ -299,24 +304,37 @@ pub(super) struct Picture {
 }
 impl Picture {
     pub fn render(&self) -> Result<Vec<u8>, ()> {
-        if !(1..=512).contains(&self.w) || !(1..=512).contains(&self.h) {
+        self.render_mask(None)
+    }
+
+    pub(super) fn tip(&self, level: f32) -> i32 {
+        let (rest, travel) = if self.h == self.metrics.px(44) { (32., 8.) } else { (48., 14.) };
+        ((rest + travel * level) * self.metrics.dpi() as f32 / 96.).round() as i32
+    }
+
+    // A moving item captures both layers at the raised position, so even
+    // the glow beyond the selected tip fits in the mask before translation.
+    pub(super) fn render_mask(&self, unlit: Option<&mut Vec<u8>>) -> Result<Vec<u8>, ()> {
+        let max_width = if matches!(self.art, Art::LaserSample(..)) { 1024 } else { 512 };
+        if !(1..=max_width).contains(&self.w) || !(1..=512).contains(&self.h) {
             return Err(());
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact((self.w * self.h * 4) as usize).map_err(|_| ())?;
         let s = self.metrics.dpi() as f32 / 96.;
         let slim = self.h == self.metrics.px(44);
-        let (k, rest, down) = if slim { (0.9, 32, 42) } else { (1., 50, 66) };
-        let tip = self.metrics.px(if self.selected { down } else { rest }) as f32 / s;
+        let k = if slim { 0.9 } else { 1. };
+        let tip = self.tip(if self.selected && unlit.is_none() { 1. } else { 0. }) as f32 / s;
         // Snap the upright edges and levels once. An odd cell has a pixel on its axis.
         let offset = (self.w % 2) as f32 * 0.5;
         let across = |v: f32| ((v * k * s - offset).round() + offset) / s;
         let up = |v: f32| (v * k * s).round() / s;
         let line = s.round().max(1.) / s;
         // Outer half widths of barrel and point; levels of neck and cross line.
-        let pen = (across(11.), 3.5 * k, up(8.5), up(23.));
-        let marker = (across(13.), across(6.5), up(11.), up(25.));
-        let eraser = (across(12.), across(9.), up(10.), up(24.));
+        let barrel = |v: f32| ((v * s - offset).round() + offset) / s;
+        let pen = (barrel(11.), 3.5 * k, up(8.5), up(23.));
+        let marker = (barrel(13.), across(6.5), up(11.), up(25.));
+        let eraser = (barrel(12.), across(9.), up(10.), up(24.));
         let shoulder = up(34.);
         let write = matches!(&self.art, Art::Write(..));
         let (ink, rim) = match &self.art {
@@ -333,7 +351,11 @@ impl Picture {
             }
             _ => (TEXT, false),
         };
+        // Every hanging tool is a single span on each scanline, including
+        // the hollow neck. Reuse that silhouette for the external glow.
+        let inside = std::cell::Cell::new(false);
         let outlined = |d: f32, color| {
+            inside.set(d >= 0.);
             let edge = mix(CHROME, TEXT, d * s + 0.5);
             mix(edge, color, (d - line) * s + 0.5)
         };
@@ -348,13 +370,33 @@ impl Picture {
             };
             outlined(d, fill)
         };
+        let laser = if let Art::LaserSample(style, paper) = self.art {
+            Some(crate::demo_lifecycle::laser::paint::Brush::new(style, paper, s))
+        } else { None };
         let pixel = |x: f32, y: f32| match &self.art {
+            Art::LaserSample(_, paper) => {
+                let distance = (x.abs() - 82.).max(0.).hypot(y - 28.);
+                laser.as_ref().unwrap().sample(*paper, distance * s)
+            }
+            Art::LaserDot(color, width) => {
+                let d = corner(self.w as f32 / (2. * s) - x.abs(), 22. - (y - 22.).abs(), 8.);
+                let bg = mix(CHROME, if self.selected { PRESS } else { RAISED }, d * s + 0.5);
+                let r = f32::from(*width) * 0.5 - x.hypot(y - 22.);
+                let bg = if self.selected { mix(bg, TEXT, (1. - (r + 4.).abs()) * s + 0.5) } else { bg };
+                mix(bg, *color, r * s + 0.5)
+            }
             Art::Mark(mark) => mark.pixel(x, y, self.w as f32 / s, self.h as f32 / s, s),
             Art::PaperTile(..) | Art::PaperField | Art::PaperSpacing => self.paper_pixel(x, y, s),
+            Art::CutDot(bg) => {
+                let radius = self.w as f32 * 0.5;
+                mix(*bg, TEXT, radius + 0.5 - (x * s).hypot(y * s - radius))
+            }
             Art::Command(mark) => {
                 if *mark == Icon::Picture && x * s + self.w as f32 * 0.5 < self.metrics.px(1) as f32
                     && (y - self.h as f32 / (2. * s)).abs() < 16. { return super::painter::EDGE; }
-                let cy = if self.captions {
+                let cy = if self.captions && *mark == Icon::PageCuts {
+                    20.
+                } else if self.captions {
                     26.
                 } else if slim {
                     22.
@@ -362,7 +404,8 @@ impl Picture {
                     32.
                 };
                 let bg = if self.selected && matches!(*mark, Icon::Paper | Icon::PageCuts | Icon::Ruler | Icon::TextBox) {
-                    let d = corner(self.w as f32 / (2. * s) - 2. - x.abs(), 18. - (y - cy).abs(), 8.);
+                    let (center, half) = if self.captions { (34., 26.) } else { (cy, 18.) };
+                    let d = corner(self.w as f32 / (2. * s) - 2. - x.abs(), half - (y - center).abs(), 8.);
                     mix(CHROME, PRESS, d * s + 0.5)
                 } else { CHROME };
                 if x.abs() > 11. || (y - cy).abs() > 11. { return bg; }
@@ -423,7 +466,9 @@ impl Picture {
                 if y < nib {
                     if chisel {
                         let slope = 5.2 / (2. * top);
-                        let floor = normal_distance(y - (x + top) * slope, slope);
+                        // Align the *rounded* bottom of the chisel with the tip.
+                        let lift = 1.2 * (1. + slope - (1. + slope * slope).sqrt());
+                        let floor = normal_distance(y + lift - (x + top) * slope, slope);
                         return outlined(corner(top - side, floor, 1.2), ink);
                     }
                     // Rounded bullet, independent of the width shown in the slot.
@@ -446,6 +491,21 @@ impl Picture {
                 };
                 body(normal_distance(width - side, slope).min(y - nib), y, cut, ink, CHROME)
             }
+            Art::Tool(Tool::Laser(style)) => {
+                let y = tip - y;
+                if y < 0. { return CHROME; }
+                if y < 5. {
+                    let d = 3. - x.hypot(y - 3.);
+                    inside.set(d >= 0.);
+                    return mix(CHROME, style.color, d * s + 0.5);
+                }
+                if y < 10. {
+                    let nozzle = outlined(corner(barrel(4.5) - x.abs(), y - 5., 1.), PRESS);
+                    return mix(nozzle, style.color, (3. - x.hypot(y - 3.)) * s + 0.5);
+                }
+                let fill = if (22. ..26.).contains(&y) { style.color } else { PRESS };
+                outlined(corner(barrel(8.) - x.abs(), y - 10., 2.), fill)
+            }
             Art::Tool(Tool::Eraser(whole)) => {
                 let (half, top, nib, cut) = eraser;
                 let y = tip - y;
@@ -463,15 +523,33 @@ impl Picture {
             }
             Art::Slot(tool, paper) => slot_pixel(tool, *paper, x, y, s, ink, rim),
         };
+        let halo = match &self.art {
+            Art::Tool(Tool::Pen(p)) => Some(p.color),
+            Art::Tool(Tool::Eraser(_)) => Some(TEXT),
+            Art::Tool(Tool::Laser(style)) => Some(style.color),
+            _ => None,
+        }.filter(|_| self.selected || unlit.is_some());
+        let mut spans = Vec::new();
         for y in 0..self.h {
+            let mut span = (self.w, -1);
             for x in 0..self.w {
+                inside.set(false);
                 let mut color = pixel((x as f32 + 0.5 - self.w as f32 * 0.5) / s, (y as f32 + 0.5) / s);
+                if inside.get() { span = (span.0.min(x), x); }
                 if self.disabled {
                     color = mix(CHROME, color, 0.4);
                 }
                 let [r, g, b] = color;
                 bytes.extend_from_slice(&[b, g, r, 0]);
             }
+            if halo.is_some() { spans.push(span); }
+        }
+        if let Some(layer) = unlit {
+            layer.try_reserve_exact(bytes.len()).map_err(|_| ())?;
+            layer.extend_from_slice(&bytes);
+        }
+        if let Some(color) = halo {
+            super::tray::glow(&mut bytes, self.w, &spans, s, color, if self.disabled { 0.4 } else { 1. });
         }
         Ok(bytes)
     }

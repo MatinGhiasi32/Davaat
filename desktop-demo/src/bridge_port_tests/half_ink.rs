@@ -7,6 +7,9 @@ use crate::demo_ui::{browser::Browser, Act, Chrome, Geometry, Metrics};
 use crate::guide_paint::PaintRect;
 use crate::view_navigation::{Limits, Navigation, Point, Touch, TouchPhase};
 
+// At 720 DIP the fixed group ends at 368. Five 40-wide pens are visible.
+fn pen_center(slot: usize) -> f64 { 368. + 20. + 40. * slot as f64 }
+
 fn toolbar(browser: &Browser, life: &mut Life<BridgePort>, selected: bool) -> Chrome {
     toolbar_at(browser, life, selected, 720)
 }
@@ -56,7 +59,8 @@ fn half_screen_mouse_and_touch_cannot_cross_the_command_switch_either_way() {
         assert_eq!(permissions.painted(damage(108), Some(next)), None);
         assert_eq!(permissions.painted(damage(0), Some(next)), Some(next));
         permissions.presented_commands(up, || 500);
-        for (x, slot) in [(422., 0), (510., 2), (598., 4)] {
+        for slot in [0, 2, 4] {
+            let x = pen_center(slot);
             let index = down.hit(x, 32.).unwrap();
             assert_eq!(up.hit(x, 32.), Some(index));
             assert_eq!(plain.cells[index].rect, ink.cells[index].rect);
@@ -236,7 +240,7 @@ fn queued_press(input: Input, through_form: bool) {
             scene
         });
         for hover in [false, true] {
-            for x in [422., 510., 598.] {
+            for x in [0, 2, 4].map(pen_center) {
                 let mut nav = Navigation::default();
                 let proof = PanelPaint::default();
                 let all = || Damage::new(PaintRect { left: 0, top: 0, right: 720, bottom: 880 }, new.geometry, true);
@@ -365,13 +369,13 @@ fn switch_guard_wraps_and_never_delays_canvas_ink_or_unchanged_tools() {
     proof.presented_commands(&plain, || u64::from(stamp));
     for (delta, allowed) in [(-1, false), (0, false), (199, false), (200, true), (201, true)] {
         let at = stamp.wrapping_add_signed(delta);
-        assert_eq!(proof.command_hit(&plain, 598., 32., Some(at), || u64::from(stamp) + 250).is_some(), allowed);
+        assert_eq!(proof.command_hit(&plain, pen_center(4), 32., Some(at), || u64::from(stamp) + 250).is_some(), allowed);
     }
     for x in [26., 70., 118., 162.] {
         assert!(proof.command_hit(&plain, x, 32., Some(stamp), || u64::from(stamp)).is_some());
     }
     // A selected-ink pen was a recolour command, not the new choice or editor.
-    for x in [422., 554.] {
+    for x in [0, 3].map(pen_center) {
         assert!(proof.command_hit(&plain, x, 32., Some(stamp), || u64::from(stamp)).is_none());
         assert!(proof.command_hit(&plain, x, 32., Some(stamp.wrapping_add(200)), || u64::from(stamp) + 200).is_some());
     }
@@ -896,6 +900,9 @@ fn page_undo(next: bool) {
         change(&mut b, &mut life, A::SelectPage { id: a });
     }
     let proof = PanelPaint::default();
+    let draw_proof = PanelPaint::default();
+    let draw_before = toolbar_at(&b, &mut life, false, 888);
+    accepted(&draw_proof, &draw_before, present(&mut life).0, 500);
     b.toolbar = crate::demo_ui::Tab::Page;
     let before = toolbar_at(&b, &mut life, false, 888);
     accepted(&proof, &before, present(&mut life).0, 500);
@@ -912,7 +919,13 @@ fn page_undo(next: bool) {
         assert!(life.history(h));
     }
     assert_eq!(present(&mut life).1, original, "queued Undo removed ink on the new page");
-    for act in [undo.clone(), Act::History(History::Redo), Act::OpenExport, Act::Paper, Act::PageCuts] {
+    b.toolbar = crate::demo_ui::Tab::Draw;
+    let draw_after = toolbar_at(&b, &mut life, false, 888);
+    accepted(&draw_proof, &draw_after, tag, 1500);
+    assert!(press_at(&draw_proof, &draw_after, Act::PageCuts, 1699).is_none());
+    assert!(press_at(&draw_proof, &draw_after, Act::PageCuts, 1700).is_some());
+    b.toolbar = crate::demo_ui::Tab::Page;
+    for act in [undo.clone(), Act::History(History::Redo), Act::OpenExport, Act::Paper, Act::PageSetup] {
         assert!(press_at(&proof, &after, act.clone(), 1699).is_none());
         assert!(press_at(&proof, &after, act, 1700).is_some());
     }

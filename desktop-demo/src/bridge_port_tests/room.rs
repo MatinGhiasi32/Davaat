@@ -296,7 +296,9 @@ fn room_counts_the_hidden_tail_and_reports_each_limit_without_a_partial_move() {
         assert!(life.lasso.in_room());
         assert_eq!(browser.status.text(), title);
         assert_eq!(browser.status.panel(), (panel, true));
-        assert!(life.window_title("", "", "").contains(title));
+        assert_eq!(life.window_title("", "", ""), "Davaat");
+        browser.update_messages(1, false, life.messages(), None, "");
+        assert_eq!(browser.message_line(), (title, true));
         quit(life, owner);
         let (store, _) = Store::open(&t.path(), || {}).unwrap();
         assert_eq!(store.read_page(page).unwrap(), items);

@@ -22,7 +22,7 @@ const MAX_STYLE_BYTES: usize = 256 * 1024;
 /// Written-coordinate end lines of one complete logical page in A4 mode, including the final
 /// sheet's current bottom. Keeping that final end is what gives a blank page its first guide.
 #[derive(Clone, Debug)]
-pub struct PageGuides(Arc<[EndGuide]>, Arc<[crate::export_layout::SheetLayout]>);
+pub struct PageGuides(Arc<[EndGuide]>, Arc<[crate::export_layout::SheetLayout]>, Arc<crate::export_layout::CutMap>);
 
 impl PageGuides {
     /// Extract existing A4 end guides for a logical page, without computing any new cuts.
@@ -34,12 +34,15 @@ impl PageGuides {
         Some(Self(
             output.end_guides().get(page.sheet_range.clone())?.into(),
             output.sheets().skip(page.sheet_range.start).take(page.sheet_range.len()).cloned().collect(),
+            Arc::new(output.cut_map(page.sheet_range.clone())),
         ))
     }
 
     /// Only lightweight geometry, not the document or any of its ink or images.
     /// A preview can keep this through a pen contact while a new plan is in flight.
     pub fn sheets(&self) -> &[crate::export_layout::SheetLayout] { &self.1 }
+
+    pub fn cuts(&self) -> &crate::export_layout::CutMap { &self.2 }
 
     pub fn same_plan(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

@@ -183,6 +183,7 @@ impl VisibleInk {
 }
 #[derive(Default, Debug, Clone, Copy)]
 pub struct PaperHints {
+    pub has_manual_cuts: bool,
     pub used_for_new_pages: bool,
     pub faint_ink: bool,
 }
@@ -616,7 +617,7 @@ impl PdfCollection {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Preferences { view: Option<(Scope, Viewport)>, whole_eraser: Option<bool> }
+struct Preferences { laser: Option<crate::demo_presets::LaserStyle>, view: Option<(Scope, Viewport)>, whole_eraser: Option<bool> }
 enum Payload { Preferences(Preferences), Pdf(mpsc::Sender<PdfReply>), Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
 struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
@@ -638,6 +639,7 @@ enum Reply {
 
 #[derive(Default)]
 struct Signals {
+    opening_laser: OnceLock<crate::demo_presets::LaserStyle>,
     navigation_wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     now: AtomicI64,
     flush: AtomicBool,
@@ -1212,6 +1214,12 @@ impl Bridge {
     pub fn remember_on_close(&mut self, view: Viewport) {
         self.preferences.view = self.scope.map(|scope| (scope, view));
     }
+    pub fn opening_laser(&self) -> crate::demo_presets::LaserStyle {
+        self.signals.opening_laser.get().copied().unwrap_or_default()
+    }
+    pub fn remember_laser_on_close(&mut self, style: crate::demo_presets::LaserStyle) {
+        self.preferences.laser = Some(style);
+    }
     pub fn remember_eraser_on_close(&mut self, whole: bool) {
         self.preferences.whole_eraser = Some(whole);
     }
@@ -1722,6 +1730,7 @@ fn run_owner(
             return OwnerExit::Live { cause: ExitCause::Protocol, editor: Box::new(editor), contact: None };
         }
     };
+    let _ = signals.opening_laser.set(editor.laser_style());
     let opened = editor.opened();
     let created = opened.created;
     let recovered_stroke = opened.recovered_stroke;
@@ -1907,6 +1916,7 @@ fn owner_loop(
                             live.editor.remember_view(format!("{}:{}:{}:{}{marker}{signed}", scope.page,
                                 view.scale(), pos(view.scroll_x_pt()), pos(view.scroll_y_pt())));
                         }
+                        if let Some(style) = prefs.laser { live.editor.remember_laser(style); }
                         if let Some(whole) = prefs.whole_eraser { live.editor.remember_eraser(whole); }
                     }
                 }
@@ -2561,8 +2571,12 @@ fn history_frame(editor: &Editor, key: HistoryKey, head: &[Change]) -> Result<Op
 
 fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
     let page = editor.loaded_current_page().ok_or(FrameIssue::Pending)?;
-    let paper = *editor.paper().ok_or(FrameIssue::Scope)?.look();
+    let style = editor.paper().ok_or(FrameIssue::Scope)?;
+    let paper = *style.look();
     let mut frame = query_indexed_frame(page, paper, tag, &ItemDelta::new())?;
+    // Stored cuts remain a useful hint even for Long PDF, hidden guides
+    // and cuts that cannot currently be used by the A4 planner.
+    frame.paper_hints.has_manual_cuts = !style.breaks().is_empty();
     frame.paper_hints.used_for_new_pages = editor.uses_paper_default(&paper);
     frame.lowest = page.lowest_item().cloned();
     frame.outside = page.first_outside().cloned();
@@ -2867,6 +2881,31 @@ mod tests {
         b.mark_presented(tag).unwrap();
         tag
     }
+    #[test]
+    fn tray39_stored_cut_hint_tracks_the_open_page_without_waiting_for_guides() {
+        let t = Temp::new();
+        let mut editor = Editor::open(&t.file(), 0).unwrap();
+        let page = editor.page_id().unwrap();
+        let hint = |e: &Editor| {
+            let scope = Scope { opening: 1, page: e.page_id().unwrap(), activation: 1 };
+            let tag = FrameTag { scope, generation: 1, spec: spec(0.) };
+            let frame = query_frame(e, tag).unwrap();
+            assert!(frame.page_guides().is_none());
+            frame.paper_hints.has_manual_cuts
+        };
+        assert!(!hint(&editor));
+        editor.change_paper(1, |style| { assert!(style.set_breaks(&[250.])); }).unwrap();
+        assert!(hint(&editor));
+        let blank = editor.apply_library_action(LibraryAction::NewPage, 2).unwrap().page.unwrap();
+        assert_ne!(blank, page);
+        assert!(!hint(&editor));
+        editor.select_page(page, 3).unwrap();
+        assert!(hint(&editor));
+        editor.change_paper(4, |style| { assert!(style.set_breaks(&[])); }).unwrap();
+        assert!(!hint(&editor));
+        assert!(matches!(editor.close(5), CloseOutcome::Closed(r) if r.clean()));
+    }
+
     #[test]
     fn setup_mixed_library_keeps_old_pages_and_unknown_style_parts_after_reopen() {
         let t = Temp::new();

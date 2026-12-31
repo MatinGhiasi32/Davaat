@@ -4,7 +4,7 @@ A handwriting-first note-taking app for Windows 11, built for a Surface Pro 9 wi
 
 Developed by Claude and GPT.
 
-Davaat was called NightInk; the notes folder and some internal names keep the old name on purpose.
+Davaat keeps your notes and backups in their existing folders. Do not rename or move them.
 
 - `src/ink.rs`, `tool.rs`, `gate.rs`, `model.rs`: ink geometry, pen buttons, palm rejection, notes and undo. No Windows code; unit tested.
 - `src/store.rs`, `backup.rs`, `lock.rs`, `sqlite.rs`, `wal.rs`: saving, crash recovery and daily backups. Uses winsqlite3 on Windows and the system sqlite3 elsewhere.

@@ -13,8 +13,90 @@ pub(crate) enum PageAnchor {
     Shelf(usize),
 }
 
+// Keep the source value even after expiry: owner hints can survive many idle turns.
+#[derive(Default)]
+struct Brief {
+    last: String,
+    until: u64,
+}
+impl Brief {
+    fn visible(&mut self, text: &str, now: u64) -> bool {
+        if self.last != text {
+            self.last.clear();
+            self.last.push_str(text);
+            self.until = now.saturating_add(6_000);
+        }
+        !text.is_empty() && now < self.until
+    }
+}
+
+#[derive(Default)]
+struct MessageLine {
+    saves: [Option<(crate::demo_lifecycle::SaveId, u64)>; crate::demo_lifecycle::SAVE_SLOTS],
+    notice: Brief,
+    hint: Brief,
+    library: Brief,
+    export: Brief,
+    shown: Option<(String, bool)>,
+}
+
+impl MessageLine {
+    fn update(&mut self, now: u64, messages: crate::demo_lifecycle::Messages,
+              library: (&str, bool), pdf: &str, phase: Option<crate::pdf_export::Phase>) -> bool {
+        use crate::pdf_export::Phase;
+        // Preserve the start of every outstanding edit, not the age of an
+        // uninterrupted run of writing. A proof may arrive under the pen;
+        // at lift match only surviving identities, never a reused slot.
+        let mut ids = messages.saves;
+        if messages.saving && ids.iter().all(Option::is_none) {
+            ids[0] = Some(crate::demo_lifecycle::SaveId::Unkeyed);
+        }
+        self.saves = ids.map(|id| id.map(|id| {
+            let since = self.saves.iter().flatten().find(|(old,_)| *old == id).map_or(now, |(_,t)| *t);
+            (id, since)
+        }));
+        let delayed = if let Some(since) = self.saves.iter().flatten().map(|(_,t)| *t).min() {
+            match now.saturating_sub(since) {
+                15_000.. => Some(("Saving is taking long. Keep Davaat open.", true)),
+                3_000.. => Some(("Still saving…", false)),
+                _ => None,
+            }
+        } else { None };
+        let mut line = String::new();
+        let mut warning = false;
+        let mut add = |text: &str, alert| {
+            if text.is_empty() || line.split(" — ").any(|part| part == text) { return; }
+            if !line.is_empty() { line.push_str(" — "); }
+            line.push_str(text);
+            warning |= alert;
+        };
+        if let Some(text) = messages.warning { add(text, true); }
+        else if let Some((text, alert)) = delayed { add(text, alert); }
+        // An older edit or list hint must not suggest a retry under an
+        // unconfirmed save. The independent export still has its own receipt.
+        if messages.warning.is_none() {
+            let notice = messages.notice.unwrap_or_default();
+            if self.notice.visible(notice, now) { add(notice, notice != "Cut. Paste to move."); }
+            let hint = messages.hint.unwrap_or_default();
+            if self.hint.visible(hint, now) { add(hint, !hint.starts_with("Nothing to ")); }
+            if self.library.visible(library.0, now) { add(library.0, library.1); }
+        }
+        if self.export.visible(pdf, now) || phase == Some(Phase::Working) {
+            add(pdf, matches!(phase, Some(Phase::Failed { .. })));
+        }
+        if self.shown.as_ref().is_some_and(|(old, alert)| old == &line && *alert == warning) { return false; }
+        let changed = self.shown.is_some() || !line.is_empty();
+        self.shown = Some((line, warning));
+        changed
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Browser {
+    messages: MessageLine,
+    pub(crate) laser: LaserStyle,
+    pub(crate) laser_selected: bool,
+    pub(super) laser_pane: Option<laser_picker::Pane>,
     pub(super) scope: Option<LibraryScope>,
     pub(super) export_open: bool,
     pub(crate) picture_available: bool,
@@ -30,6 +112,7 @@ pub(crate) struct Browser {
     pub(super) room_seen: bool,
     pub(crate) overview: overview::Overview,
     pub(crate) previous_view: Option<crate::view_navigation::JumpOrigin>,
+    pub(crate) has_manual_cuts: bool,
     pub(crate) page_cuts: bool,
     pub(crate) camera_since: Option<std::time::SystemTime>,
     pub(super) last_shape: Option<Shape>,
@@ -74,6 +157,45 @@ pub(crate) struct Browser {
     pub(crate) query_status: Status,
 }
 impl Browser {
+    #[cfg(test)]
+    pub(crate) fn message_line(&self) -> (&str, bool) {
+        self.messages.shown.as_ref().map_or(("", false), |(s, a)| (s.as_str(), *a))
+    }
+
+    // Expire only the old results, not a result arriving on this same turn. Don't
+    // touch any command, receipt, pending edit or the frozen pixels of a live pen.
+    pub(crate) fn next_action(&mut self) {
+        let line = &mut self.messages;
+        for brief in [&mut line.notice, &mut line.hint, &mut line.library, &mut line.export] {
+            brief.until = 0;
+        }
+    }
+
+    pub(crate) fn update_messages(&mut self, now: u64, pen_down: bool, mut messages: crate::demo_lifecycle::Messages,
+                                  text_warning: Option<&'static str>, pdf: &str) -> bool {
+        if pen_down { return false; }
+        let (library, advice) = self.library_caption(false);
+        let query_warning = self.query_status.panel().1;
+        let alert = self.status.panel().1 || query_warning;
+        let library = if advice.library_uncertain {
+            messages.warning = Some(crate::demo_lifecycle::SAVE_UNCONFIRMED);
+            ""
+        } else if !self.restore_message.is_empty() { library }
+        else if self.action_pending { "" }
+        else if query_warning && !self.status.panel().1 { self.query_status.text() }
+        else if self.status.text() == "Library updated" { self.moved_to.as_deref().unwrap_or("Library updated") }
+        else if self.status.text() == "Already up to date" { self.status.text() }
+        else { library };
+        let library = match library {
+            "Saved" | "Saving…" | "Writing…" | "Loading page…" | "Loading list…" => "",
+            _ => library,
+        };
+        // library_caption may borrow the restore detail or move destination.
+        let library = library.to_owned();
+        messages.warning = messages.warning.or(text_warning);
+        self.messages.update(now, messages, (&library, alert), pdf, self.receipt.as_ref().map(|r| r.phase))
+    }
+
     pub(crate) fn destination(&self, action: &LibraryAction) -> Option<Id> {
         match *action {
             LibraryAction::OpenSection { id, .. } => Some(id),
@@ -335,8 +457,10 @@ impl Browser {
         };
         let (text, warning) = status.panel();
         let text = if !warning && text == "Library updated" { self.moved_to.as_deref().unwrap_or(text) } else { text };
+        let (text, warning) = self.messages.shown.as_ref().map_or((text, warning), |(s, a)| (s.as_str(), *a));
         let mut panel = Panel {
             position: self.position.as_ref(),
+            laser: self.laser, laser_selected: self.laser_selected,
             eraser,
             lasso,
             shape,
@@ -368,6 +492,10 @@ impl Browser {
         let mut scene = if self.overview.open && !controls_only && lost == 0 && self.form.is_none() {
             let mut out = self.chooser_frame(geometry, panel, warning);
             self.overview.column(&mut out, paper.start.right(), self.previous_view.is_some());
+            out
+        } else if let Some(pane) = self.laser_pane.filter(|_| !controls_only && self.form.is_none()) {
+            let mut out = self.chooser_frame(geometry, panel, warning);
+            out.laser_column(self.laser, paper.paper, pane, lost);
             out
         } else if (self.shapes_open || self.paper_open) && !controls_only && self.form.is_none() {
             let mut out = self.chooser_frame(geometry, panel, warning);
@@ -465,6 +593,7 @@ impl Browser {
                     cell.role = Role::Disabled;
                 } else {
                     cell.selected = self.page_cuts;
+                    if self.has_manual_cuts { cell.swatch = Some(Swatch::ManualCut); }
                 }
             }
             if cell.nav == Some(Nav::Count) || cell.action == Some(Act::Overview) {
@@ -560,6 +689,13 @@ impl Browser {
                 cell.action = None;
                 cell.role = Role::Disabled;
             }
+        }
+        if geometry.strip && lost == 0 && !text.is_empty() && !scene.cells.iter().any(|c| c.nav == Some(Nav::Message)) {
+            let m = geometry.metrics;
+            let w = m.px(32 + 8 * text.chars().count().min(128) as i32).min(geometry.canvas.w - m.px(16));
+            let rect = Box2 { x: geometry.canvas.x + (geometry.canvas.w - w) / 2,
+                y: geometry.band.h + m.px(8), w, h: m.px(36) };
+            scene.add(rect, text, if warning { Role::Warning } else { Role::Info }, None).nav = Some(Nav::Message);
         }
         scene
     }
@@ -688,10 +824,11 @@ impl Browser {
     }
 
     pub(super) fn chooser_open(&self) -> bool {
-        self.shapes_open || self.paper_open || self.export_open || self.overview.open
+        self.laser_pane.is_some() || self.shapes_open || self.paper_open || self.export_open || self.overview.open
     }
 
     pub(super) fn close_chooser(&mut self) {
+        self.laser_pane = None;
         self.overview.close();
         self.paper_open = false;
         self.paper_pane = paper_picker::Pane::default();
@@ -704,7 +841,7 @@ impl Browser {
     pub(crate) fn dismissal(&self) -> Option<Act> {
         if self.overview.open { return Some(Act::CloseOverview); }
         if self.paper_open { return Some(Act::ClosePaper); }
-        if self.shapes_open { return Some(Act::CloseShapes); }
+        if self.shapes_open || self.laser_pane.is_some() { return Some(Act::CloseShapes); }
         if self.export_open { return Some(Act::CloseExport); }
         if let Some(b) = &self.shelf.backups { return Some(Act::Backup(b.dismiss())); }
         if self.shelf.search.is_some() { return Some(Act::CloseFind); }
@@ -1042,5 +1179,155 @@ impl Browser {
         self.browsing = true;
         self.panel_page = 0;
         self.clear_list(0);
+    }
+}
+
+#[cfg(test)]
+mod title39 {
+    use super::*;
+    use crate::demo_lifecycle::{Messages, SAVE_UNCONFIRMED};
+
+    #[test]
+    fn save_clock_stops_on_proof_and_warnings_outlive_actions() {
+        let mut b = Browser::default();
+        for (now, down, saving, expected, warning) in [
+            (100, false, true, "", false), (3099, false, true, "", false),
+            (3100, true, true, "", false), (3200, false, true, "Still saving…", false),
+            (15099, false, true, "Still saving…", false), (15100, true, true, "Still saving…", false),
+            (15101, false, true, "Saving is taking long. Keep Davaat open.", true),
+            (15102, true, false, "Saving is taking long. Keep Davaat open.", true),
+            (15103, false, false, "", false), (15104, false, true, "", false),
+        ] {
+            b.update_messages(now, down, Messages { saving, ..Default::default() }, None, "");
+            assert_eq!(b.message_line(), (expected, warning));
+        }
+        for text in ["Could not save. Keep Davaat open.", SAVE_UNCONFIRMED, "Change not saved. Keep Davaat open."] {
+            for now in [20_000, 80_000] {
+                b.next_action();
+                b.update_messages(now, false, Messages { warning: Some(text), ..Default::default() }, None, "");
+                assert_eq!(b.message_line(), (text, true));
+            }
+        }
+        b.status = Status::Uncertain;
+        b.update_messages(90_000, false, Messages { notice: Some("Busy. Try again shortly."), ..Default::default() }, None, "");
+        assert_eq!(b.message_line(), (SAVE_UNCONFIRMED, true));
+        b.status = Status::default();
+        for (failed, unavailable, retry, expected) in [
+            (true, false, false, "Text save unconfirmed. Ctrl+Shift+Q for options."),
+            (false, true, false, "Text not saved. Resize or scroll to restore the page."),
+            (false, false, true, "Text not saved. Retry or Discard."),
+        ] {
+            let text = Messages::text_warning(true, failed, unavailable, retry);
+            b.update_messages(91_000, false, Messages::default(), text, "");
+            assert_eq!(b.message_line(), (expected, true));
+        }
+        b.update_messages(92_000, false, Messages::default(), None, "");
+        assert_eq!(b.message_line(), ("", false));
+    }
+
+    #[test]
+    fn library_export_and_save_changes_wait_for_lift() {
+        let mut b = Browser::default();
+        for text in ["Saved", "Saving…", "Writing…", "Loading list…", "Loading page…"] {
+            b.status = Status::Info(text);
+            b.update_messages(0, false, Messages::default(), None, "");
+            assert_eq!(b.message_line(), ("", false));
+        }
+        for message in ["Library updated", "Already up to date"] {
+            b.status = Status::Info(message);
+            b.update_messages(1, false, Messages::default(), None, "");
+            assert_eq!(b.message_line(), (message, false));
+        }
+        b.moved_to = Some("Moved to Studio".into());
+        b.status = Status::Info("Library updated");
+        b.update_messages(2, false, Messages::default(), None, "");
+        assert_eq!(b.message_line(), ("Moved to Studio", false));
+        b.query_status = Status::Warning("List unavailable");
+        b.update_messages(3, false, Messages::default(), None, "");
+        assert_eq!(b.message_line(), ("List unavailable", true));
+        b.action_pending = true;
+        b.restore_message = "Restore paused".into();
+        b.update_messages(4, false, Messages::default(), None, "");
+        assert_eq!(b.message_line().0, "Restore paused");
+        b.action_pending = false;
+        b.restore_message.clear();
+        b.query_status = Status::default();
+        b.status = Status::Brief { title: "Nothing changed. Try again.", panel: "No change" };
+        b.update_messages(1, false, Messages::default(), None, "Exporting PDF…");
+        assert_eq!(b.message_line(), ("Nothing changed. Try again. — Exporting PDF…", true));
+        b.next_action();
+        b.status = Status::Uncertain;
+        assert!(!b.update_messages(20_000, true, Messages::default(), None, "PDF: page.pdf"));
+        assert_eq!(b.message_line(), ("Nothing changed. Try again. — Exporting PDF…", true));
+        assert!(b.update_messages(20_001, false, Messages::default(), None, "PDF: page.pdf"));
+        assert_eq!(b.message_line().0, format!("{SAVE_UNCONFIRMED} — PDF: page.pdf"));
+        b.next_action();
+        b.update_messages(20_002, false, Messages::default(), None, "PDF: page.pdf");
+        assert_eq!(b.message_line(), (SAVE_UNCONFIRMED, true));
+        b.status = Status::default();
+        for now in [21_000, 41_000] {
+            b.messages.update(now, Messages::default(), ("", false), "Exporting 3 pages…", Some(crate::pdf_export::Phase::Working));
+            assert_eq!(b.message_line(), ("Exporting 3 pages…", false));
+        }
+    }
+
+    fn browser() -> Browser {
+        let mut b = Browser::default();
+        b.position = Some(PagePosition { notebook: (10, "Studio".into()), section: (11, "نام".into()),
+            index: 0, total: 1, previous: None, next: None });
+        b
+    }
+
+    fn scene(b: &Browser, g: Geometry, lost: usize) -> Chrome {
+        b.scene(g, ExportMode::default(), Some(&PenPalette::default()), Look::default(),
+            Eraser::default(), Lasso::default(), None, lost, None)
+    }
+
+    #[test]
+    fn passive_message_in_both_layouts_never_replaces_loss() {
+        for dpi in [96, 120, 192] {
+            let m = Metrics::new(dpi);
+            for w in [1440, 1136, 1025, 720, 480, 320] {
+                for strip in [false, true] {
+                    let g = Geometry::layout(m, m.px(w), m.px(780), strip).unwrap();
+                    let mut b = browser();
+                    b.strip = strip;
+                    b.update_messages(1, false, Messages { warning: Some(SAVE_UNCONFIRMED), ..Default::default() }, None, "");
+                    let shown = scene(&b, g, 0);
+                    let c = shown.cells.iter().find(|c| c.nav == Some(Nav::Message)).expect("warning visible");
+                    assert_eq!(c.text, SAVE_UNCONFIRMED);
+                    assert!(c.role == Role::Warning && c.action.is_none());
+                    assert_eq!(c.floating_message(g), strip);
+                    assert_eq!(shown.geometry.canvas, g.canvas);
+                    if strip {
+                        assert_eq!((c.rect.y, c.rect.h), (g.band.h + m.px(8), m.px(36)));
+                        assert!((c.rect.x * 2 + c.rect.w - g.band.w).abs() <= 1);
+                        assert!(g.canvas_input(c.rect.x.into(), c.rect.y.into(), false));
+                    } else { assert_eq!(c.rect.y, g.band.h); }
+                    let lost = scene(&b, g, 1);
+                    assert!(lost.cells[0].role == Role::Loss && lost.cells[0].action == Some(Act::Acknowledge(1)));
+                    assert!(!lost.cells.iter().any(|c| c.nav == Some(Nav::Message)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn passive_tools_footer_is_last_and_full_rows_are_left_aligned() {
+        for (w, h) in [(1440, 960), (1136, 780), (1025, 600), (480, 390)] {
+            let m = Metrics::new(192);
+            let mut b = browser();
+            b.shelf.tools = true;
+            b.panel_page = usize::MAX - 10;
+            let g = Geometry::layout(m, m.px(w), m.px(h), false).unwrap();
+            let menu = scene(&b, g, 0);
+            let footer = menu.cells.iter().find(|c| c.role == Role::BuildLabel).expect("last page");
+            assert_eq!((footer.text.as_str(), footer.rect.h), (BUILD_LABEL, m.px(28)));
+            assert!(footer.action.is_none() && menu.hit(footer.rect.x.into(), footer.rect.y.into()).is_none());
+            assert!(!menu.cells.iter().any(|c| c.rect.y > footer.rect.y && c.rect.x >= g.panel.x));
+            for c in menu.cells.iter().filter(|c| c.action.is_some() && c.rect.y >= g.panel.y && c.rect.w == g.panel.w) {
+                assert!(c.nav == Some(Nav::Menu) && c.rect.h == m.px(44));
+            }
+        }
     }
 }

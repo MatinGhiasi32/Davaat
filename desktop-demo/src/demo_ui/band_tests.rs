@@ -57,21 +57,23 @@ fn exact_full_layout_and_cached_patches_at_each_scale() {
         assert_eq!(hit(x + 120).rect, Box2 { x: lasso.x + 2 * lasso.w, w: m.px(48), ..lasso });
         assert_eq!(hit(x + 120).text, "Insert space");
         assert!(matches!(hit(x + 168).action, Some(Act::Eraser)));
-        assert!(matches!(hit(x + 216).action, Some(Act::Shapes)));
-        assert!(matches!(hit(x + 264).action, Some(Act::Ruler)));
-        assert_eq!(hit(x + 264).text, "Ruler");
-        assert_eq!(hit(x + 264).rect.w, m.px(48));
+        assert!(matches!(hit(1184).action, Some(Act::Shapes)));
+        assert!(matches!(hit(1232).action, Some(Act::Ruler)));
+        assert_eq!(hit(1232).text, "Ruler");
+        assert_eq!(hit(1232).rect.w, m.px(48));
         let mut active = normal(&s).scene(g, 0);
         active.mark_ruler(true);
         assert!(active.cells.iter().any(|c| c.action == Some(Act::Ruler) && c.selected));
         active.mark_ruler(false);
         assert!(active == scene);
-        let pen_x = x + 296;
-        let readout = pen_x + 10 * 44 + 8;
+        assert_eq!(x, 256);
+        let pen_x = 464;
+        let readout = pen_x + 10 * 44 + 8 + 8 + 44 + 8;
         assert!(matches!(hit(readout + 18).action, Some(Act::EditPen)));
         assert_eq!(hit(readout + 18).rect.x, m.px(readout));
         assert_eq!(hit(readout + 18).text, "0.35 mm");
         for i in 0..10 {
+            let pen_x = pen_x + if i == 9 { 8 } else { 0 };
             let cell = hit(pen_x + 22 + i * 44);
             assert_eq!(cell.rect, Box2 { x: m.px(pen_x + i * 44), y: 0, w: m.px(44), h: m.px(68) });
             assert_eq!(cell.selected, i == 3);
@@ -89,9 +91,9 @@ fn exact_full_layout_and_cached_patches_at_each_scale() {
             out.patches
         };
         let first = draw(&scene);
-        // Six switch corners, four commands, six tools, ten pens, one readout,
+        // Six switch corners, five commands, seven tools, ten pens, one readout,
         // and four corners on the managed format field. Selection keeps all of them.
-        assert_eq!(first.len(), 6 + 4 + 6 + 10 + 1 + 4);
+        assert_eq!(first.len(), 6 + 5 + 7 + 10 + 1 + 4);
         assert_eq!(draw(&scene), first);
         let mut changed = normal(&s);
         changed.ink_selected = true;
@@ -116,7 +118,7 @@ fn toolbar_widths_keep_the_active_pen_and_all_wide_commands() {
         index: 0, total: 1, previous: None, next: None };
     for count in [10, 14, 15, 16] {
         s.pens = PenPalette::new(pens.presets()[..count].to_vec(), count - 1).unwrap();
-        for (width, capacity) in [(480, 2), (584, 5), (720, 6), (976, 10), (1244, 16), (1440, 16), (1600, 16)] {
+        for (width, capacity) in [(480, 2), (584, 5), (720, 5), (976, 9), (1025, 10), (1064, 10), (1136, 11), (1244, 14), (1440, 16), (1600, 16)] {
             for dpi in [96, 144, 192] {
                 let m = Metrics::new(dpi);
                 let g = Geometry::new(m, m.px(width), m.px(880)).unwrap();
@@ -126,7 +128,8 @@ fn toolbar_widths_keep_the_active_pen_and_all_wide_commands() {
                 validate(&scene);
                 let mut cells = scene.cells.iter().filter(|c| c.rect.y == 0).collect::<Vec<_>>();
                 cells.sort_by_key(|c| c.rect.x);
-                assert!(cells.iter().all(|c| c.rect.w >= m.px(44)));
+                assert!(cells.iter().all(|c| c.rect.w >= m.px(if matches!(c.art,
+                    Some(Art::Tool(Tool::Pen(_) | Tool::Laser(_)))) { 40 } else { 44 })));
                 assert_eq!(cells.iter().filter(|c| c.role == Role::Pen).count(), count.min(capacity));
                 assert!(cells.iter().any(|c| c.selected && c.action == Some(Act::EditPen)));
                 let labels: Vec<_> = cells.iter().filter(|c| c.role != Role::Pen && !matches!(c.art, Some(Art::Slot(..))))
@@ -134,12 +137,14 @@ fn toolbar_widths_keep_the_active_pen_and_all_wide_commands() {
                 let mut expected = vec!["Draw", "Page", "Undo", "Redo", "Lasso", "Select"];
                 if width >= 640 { expected.push("Insert space"); }
                 expected.push("Eraser");
+                if width >= 900 { expected.push("Laser pointer"); }
                 if width >= 640 { expected.push("Shapes"); }
-                if width >= 976 { expected.push("Ruler"); }
-                if width >= 932 { expected.push("Paste"); }
+                if width >= 1064 { expected.push("Ruler"); }
+                if width >= 700 { expected.push("Page cuts"); }
+                if width >= 900 { expected.push("Paste"); }
                 expected.push("Hide");
                 assert_eq!(labels, expected);
-                let readout = width >= 756 + count as i32 * 44;
+                let readout = width >= 912 + count as i32 * 44;
                 assert_eq!(cells.iter().any(|c| matches!(c.art, Some(Art::Slot(..)))), readout);
             }
         }
@@ -295,7 +300,8 @@ fn tabs_keep_history_and_geometry_stable_and_never_redirect_selection_actions() 
                 let draw = scene(&b, None);
                 assert_eq!(b.toolbar, Tab::Draw);
                 assert!(!draw.cells.iter().any(|c| c.rect.y == 0 && matches!(c.action,
-                    Some(Act::OpenExport | Act::PageCuts | Act::Paper))));
+                    Some(Act::OpenExport | Act::Paper))));
+                assert_eq!(draw.cells.iter().any(|c| c.rect.y == 0 && c.action == Some(Act::PageCuts)), width >= 700);
                 assert_eq!(draw.cells.iter().filter(|c| matches!(c.action, Some(Act::Toolbar(_)))).count(),
                     if width < 480 { 0 } else { 2 });
                 if width < 480 { continue; }
@@ -316,7 +322,7 @@ fn tabs_keep_history_and_geometry_stable_and_never_redirect_selection_actions() 
                 let plain = scene(&b, None);
                 let has = |act| plain.cells.iter().any(|c| c.rect.y == 0 && c.action.as_ref() == Some(&act));
                 assert!(has(Act::Paper) && has(Act::OpenExport));
-                assert_eq!(has(Act::PageCuts), width >= 544);
+                assert!(!has(Act::PageCuts));
                 assert_eq!(has(Act::PageSetup), width >= 544);
                 let mut end = 0;
                 for action in [Act::Picture(crate::picture::Source::Gallery), Act::Picture(crate::picture::Source::Camera), Act::TextBox, Act::OpenExport] {
@@ -373,7 +379,7 @@ fn page_group_moves_to_the_compact_panel_only_where_needed() {
             }
             frame
         });
-        assert_eq!(page, [width < 480, width < 480, width < 544, width < 544, width < 480, width < 480, width < 480]);
+        assert_eq!(page, [width < 480, width < 480, width < 700, width < 544, width < 480, width < 480, width < 480]);
     }
 }
 

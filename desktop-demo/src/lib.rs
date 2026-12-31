@@ -26,6 +26,8 @@ mod demo_desktop;
 mod demo_input;
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 mod demo_ui;
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+mod system_prefs;
 pub mod demo_lifecycle;
 mod shape_tool;
 mod ruler;

@@ -17,10 +17,20 @@ pub(super) const DANGER: Rgb = [255, 156, 148];
 pub(super) const EDGE: Rgb = [57, 54, 52];
 pub(super) const WARNING: Rgb = [255, 201, 163];
 
+/// Native caption attributes in dark mode, caption, text order. Never leave
+/// half of a custom theme applied when the system rejects one attribute.
+pub(crate) fn caption_colours(contrast: bool, inactive: bool, default: u32, mut set: impl FnMut(usize, u32) -> bool) {
+    let colorref = |[r, g, b]: Rgb| u32::from_le_bytes([r, g, b, 0]);
+    let theme = [1, colorref(CHROME), colorref(if inactive { RIM } else { TEXT })];
+    if !contrast && theme.into_iter().enumerate().all(|(i, value)| set(i, value)) { return; }
+    for (i, value) in [0, default, default].into_iter().enumerate() { set(i, value); }
+}
+
 // The shell owns the cache across paints. It is not part of scene equality.
 #[derive(Default)]
-pub(crate) struct Cache(VecDeque<(Picture, Vec<u8>)>, pub(super) super::preset::Preview);
+pub(crate) struct Cache(VecDeque<(Picture, Vec<u8>)>, pub(super) super::preset::Preview, super::tray::Motion);
 impl Cache {
+    pub(crate) fn tray(&mut self) -> &mut super::tray::Motion { &mut self.2 }
     pub(super) fn get(&mut self, picture: Picture) -> Result<&[u8], ()> {
         if let Some(i) = self.0.iter().position(|(key, _)| *key == picture) {
             return Ok(&self.0[i].1);
@@ -140,6 +150,7 @@ impl Chrome {
     pub(crate) fn draw(&self, out: &mut impl Surface, cache: &mut Cache) -> Result<(), ()> {
         let g = self.geometry;
         let m = g.metrics;
+        if cache.2.active() { cache.2.present(self, std::time::Instant::now()); }
         out.fill(Box2 { h: g.canvas.y, ..g.band }, CHROME)?;
         if g.canvas.x > 0 {
             out.fill(Box2 { x: 0, w: g.canvas.x, ..g.canvas }, CHROME)?;
@@ -153,6 +164,15 @@ impl Chrome {
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
         let captions = self.cells.iter().any(|c| matches!(c.art, Some(Art::Command(Icon::Undo))) && c.rect.w >= m.px(50));
         for cell in &self.cells {
+            if cell.nav == Some(super::Nav::Message) && cell.rect.h >= m.px(36) {
+                let (bounds, align) = if cell.floating_message(g) {
+                    super::selection_menu::frame(out, m, cell.rect)?;
+                    (cell.rect.inset(m.px(12), 0), Align::Center)
+                } else { (cell.rect, Align::Right) };
+                let ink = if cell.role == Role::Warning { WARNING } else { SOFT };
+                message_label(out, m, bounds, &cell.text, ink, align)?;
+                continue;
+            }
             if cell.menu_cell() {
                 super::selection_menu::draw(out, cache, m, cell)?;
                 continue;
@@ -191,6 +211,7 @@ impl Chrome {
                 let ink = if disabled { OFF } else if cell.selected { TEXT } else { SOFT };
                 out.label(r, &cell.text, ink, if wide { 14 } else { 12 }, if cell.selected { 600 } else { 400 }, Align::Center)?;
             } else if let Some(nav) = &cell.nav {
+                if *nav == super::Nav::Menu && cell.selected && !disabled { out.fill(r, PRESS)?; }
                 super::page_paint::draw(out, cache, g, cell, nav, disabled)?;
             } else if let Some(art) = &cell.art {
                 let captions = captions || r.y == 0 && r.h > m.px(44) && r.w >= m.px(72);
@@ -203,10 +224,12 @@ impl Chrome {
                     disabled,
                     captions,
                 };
-                out.patch(r, cache.get(pic)?)?;
+                if let Some(frame) = cache.2.pixels(r, &pic) { out.patch(r, frame)?; }
+                else { out.patch(r, cache.get(pic)?)?; }
                 if matches!(art, Art::ShapeTile(_)) { continue; }
-                if captions && matches!(art, Art::Tool(super::band::Tool::Room)) {
-                    for (y, word) in [(30, "Insert"), (45, "space")] {
+                if captions && matches!(art, Art::Tool(super::band::Tool::Room) | Art::Command(Icon::PageCuts)) {
+                    let words = if matches!(art, Art::Command(_)) { ["Page", "cuts"] } else { ["Insert", "space"] };
+                    for (y, word) in [30, 45].into_iter().zip(words) {
                         let label = Box2 { y: r.y + m.px(y), h: m.px(16), ..r };
                         out.label(label, word, if disabled { OFF } else { TEXT }, 12, 400, Align::Center)?;
                     }
@@ -234,7 +257,7 @@ impl Chrome {
                 }
             } else if matches!(cell.role, Role::SetupTile(_) | Role::SetupButton) {
                 setup_card(out, cache, m, cell, disabled)?;
-            } else if cell.role == Role::ShapeHeading {
+            } else if matches!(cell.role, Role::ShapeHeading | Role::BuildLabel) {
                 out.label(r, &cell.text, SOFT, 12, 400, Align::Left)?;
             } else if cell.role == Role::Loss {
                 super::page_paint::loss(out, cache, g, cell)?;
@@ -244,9 +267,33 @@ impl Chrome {
                 }
                 draw_cell(out, cache, m, cell, disabled)?;
             }
+            if cell.swatch == Some(Swatch::ManualCut) && !disabled {
+                // The same indicator follows the command into Tools. It is
+                // independent of whether the preview itself is currently on.
+                let bg = if cell.selected { PRESS } else if cell.art.is_some() { CHROME } else { RAISED };
+                let y = if r.h == m.px(44) { 10 } else if captions { 14 } else { 20 };
+                let w = m.px(5);
+                let dot = Box2 { x: r.x + r.w - m.px(9) - w / 2, y: r.y + m.px(y) - w / 2, w, h: w };
+                out.patch(dot, cache.get(Picture { art: Art::CutDot(bg), metrics: m, w, h: w,
+                    selected: false, disabled: false, captions: false })?)?;
+            }
         }
-        Ok(())
+        self.rail(out)
     }
+}
+
+// A short client or a pager can leave less than a full sentence. Use the
+// existing height for a second line rather than covering an adjacent command.
+fn message_label(out: &mut impl Surface, m: Metrics, r: Box2, text: &str, ink: Rgb, align: Align) -> Result<(), ()> {
+    if out.advance_at(text, m, 14)? > r.w {
+        let prefix = fit_name(text, r.w, |s| out.advance_at(s, m, 14))?;
+        if let Some(split) = prefix.rfind(' ') {
+            let h = r.h / 2;
+            out.label(Box2 { h, ..r }, &text[..split], ink, 14, 400, align)?;
+            return out.label(Box2 { y: r.y + h, h: r.h - h, ..r }, &text[split + 1..], ink, 14, 400, align);
+        }
+    }
+    out.label(r, text, ink, 14, 400, align)
 }
 
 fn draw_cell(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &CellPaint, disabled: bool) -> Result<(), ()> {
@@ -386,18 +433,18 @@ mod tests {
                     let data = pic.render().unwrap();
                     assert_eq!(data.len(), (pic.w * pic.h * 4) as usize);
                     let center = |y| pixel(&data, pic.w, pic.w / 2, y);
-                    let tip = m.px(if selected { 66 } else { 50 });
+                    let tip = m.px(if selected { 62 } else { 48 });
                     assert_eq!(center(0), color);
                     assert_eq!(center(m.px(10)), color);
                     assert_eq!(center(tip - m.px(5)), color);
-                    assert_eq!(center(tip + m.px(1)), CHROME);
+                    assert_eq!(center(tip + m.px(1)) != CHROME, selected);
                     if marker {
                         // At two DIP the new chisel shows its outline, not the fill.
                         let edge = pixel(&data, pic.w, m.px(18), tip - m.px(2));
                         assert!(edge != CHROME && edge != color);
                         assert_eq!(pixel(&data, pic.w, m.px(18), tip - m.px(4)), color);
-                        assert_eq!(pixel(&data, pic.w, m.px(26), tip - m.px(4)), CHROME);
-                        assert_eq!(pixel(&data, pic.w, m.px(26), tip - m.px(2)), CHROME);
+                        assert_eq!(pixel(&data, pic.w, m.px(27), tip - m.px(4)) != CHROME, selected);
+                        assert_eq!(pixel(&data, pic.w, m.px(27), tip - m.px(2)) != CHROME, selected);
                     }
                 }
             }
@@ -410,7 +457,7 @@ mod tests {
         for (dpi, line, nib, edge) in [(96, 1, 9, 11), (120, 1, 11, 14), (144, 2, 13, 16), (192, 2, 17, 22)] {
             let m = Metrics::new(dpi);
             let mid = m.px(44) / 2;
-            let tip = m.px(50);
+            let tip = m.px(48);
             let cut = tip - m.px(23);
             for color in [[255; 3], [0; 3]] {
                 let pen = Pen { color, width_mm: 0.35, kind: PenKind::Pen };
@@ -447,7 +494,7 @@ mod tests {
     fn hanging_tools_reach_the_tip_in_both_bands_and_show_the_eraser_mode() {
         for dpi in [96, 144, 192] {
             let m = Metrics::new(dpi);
-            for (height, selected, level) in [(68, false, 50), (68, true, 66), (44, false, 32), (44, true, 42)] {
+            for (height, selected, level) in [(68, false, 48), (68, true, 62), (44, false, 32), (44, true, 40)] {
                 let tip = m.px(level);
                 let color = PENS[1].color;
                 let pen = Pen { color, width_mm: 0.35, kind: PenKind::Pen };
@@ -456,7 +503,7 @@ mod tests {
                     let pic = tool_picture(tool.clone(), m, height, selected);
                     let data = pic.render().unwrap();
                     let center = |y| pixel(&data, pic.w, pic.w / 2, y);
-                    let last = (0..pic.h).rfind(|&y| (0..pic.w).any(|x| pixel(&data, pic.w, x, y) != CHROME));
+                    let last = (0..pic.h).rfind(|&y| (0..pic.w).any(|x| pixel(&data, pic.w, x, y)[0] > 80));
                     assert_eq!(last, Some(tip - 1));
                     if let Tool::Eraser(whole) = tool {
                         assert_eq!(center(0), [100, 97, 94]);
@@ -688,7 +735,10 @@ fn setup_card(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &Cell
     let Role::SetupTile(choice) = cell.role else {
         let caption = r.h > m.px(44) && r.w >= m.px(72);
         let bg = if cell.selected { PRESS } else { CHROME };
-        if cell.selected { d.rounded(r.inset(m.px(2), m.px(2)), 6, bg, CHROME, false)?; }
+        if cell.selected {
+            let (inset, radius) = if caption { (8, 8) } else { (2, 6) };
+            d.rounded(r.inset(m.px(2), m.px(inset)), radius, bg, CHROME, false)?;
+        }
         // Four arrows, also used in the Infinite tile.
         let cx = r.x + r.w / 2;
         let cy = r.y + if caption { m.px(24) } else { r.h / 2 };
@@ -742,4 +792,55 @@ fn setup_card(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &Cell
         d.icon(if right { Glyph::Left } else { Glyph::Right }, cx, cy, 22, ink, paper)?;
     }
     Ok(())
+}
+
+#[test]
+fn title39_native_colours_restore_all_defaults_on_contrast_or_failure() {
+    for inactive in [false, true] {
+        for contrast in [false, true] {
+            for failure in [None, Some(0), Some(1), Some(2)] {
+                let mut writes = vec![];
+                caption_colours(contrast, inactive, u32::MAX, |i, value| {
+                    writes.push((i, value));
+                    Some(i) != failure
+                });
+                let defaults = [(0, 0), (1, u32::MAX), (2, u32::MAX)];
+                if contrast { assert_eq!(writes, defaults); }
+                else if failure.is_some() { assert!(writes.ends_with(&defaults)); }
+                else { assert_eq!(writes, [(0, 1), (1, 0x00101011), (2, if inactive { 0x0080858a } else { 0x00edf1f4 })]); }
+            }
+        }
+    }
+}
+
+#[test]
+fn title39_frame_preserves_light_paper_and_long_warning_wraps() {
+    #[derive(Default)]
+    struct Probe { fills: Vec<(Box2, Rgb)>, labels: Vec<String> }
+    impl Surface for Probe {
+        fn fill(&mut self, r: Box2, color: Rgb) -> Result<(), ()> { self.fills.push((r, color)); Ok(()) }
+        fn patch(&mut self, _: Box2, _: &[u8]) -> Result<(), ()> { unreachable!() }
+        fn label(&mut self, _: Box2, text: &str, color: Rgb, size: i32, weight: i32, align: Align) -> Result<(), ()> {
+            assert_eq!((color, size, weight, align), (WARNING, 14, 400, Align::Center));
+            self.labels.push(text.to_owned());
+            Ok(())
+        }
+    }
+    for dpi in [96, 120, 192, 288] {
+        let m = Metrics::new(dpi);
+        let r = Box2 { x: 0, y: 0, w: m.px(304), h: m.px(36) };
+        let mut probe = Probe::default();
+        super::selection_menu::frame(&mut probe, m, r).unwrap();
+        let pixel = |x: i32, y: i32| probe.fills.iter().rev().find(|(b, _)| b.contains(x.into(), y.into())).map(|(_, c)| *c);
+        for x in [0, r.w - 1] {
+            for y in [0, r.h - 1] { assert_eq!(pixel(x, y), None); }
+            assert_eq!(pixel(x, r.h / 2), Some(EDGE));
+        }
+        assert_eq!(pixel(r.w / 2, 0), Some(EDGE));
+        assert_eq!(pixel(r.w / 2, m.px(1)), Some(RAISED));
+        let text = crate::demo_lifecycle::SAVE_UNCONFIRMED;
+        message_label(&mut probe, m, r.inset(m.px(12), 0), text, WARNING, Align::Center).unwrap();
+        assert_eq!(probe.labels.len(), 2);
+        assert_eq!(probe.labels.join(" "), text);
+    }
 }

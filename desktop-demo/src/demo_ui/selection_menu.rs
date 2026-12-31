@@ -279,14 +279,28 @@ impl CellPaint {
     }
 }
 
+/// Keep the paper visible outside the arcs. Opaque CHROME corner patches
+/// look like little black squares on light paper. Paint only the covered spans.
+pub(super) fn frame(out: &mut impl Surface, m: Metrics, r: Box2) -> Result<(), ()> {
+    let edge = m.px(1);
+    for (bounds, radius, color) in [(r, m.px(8), EDGE), (r.inset(edge, edge), m.px(8) - edge, RAISED)] {
+        let radius = radius.min(bounds.w / 2).min(bounds.h / 2);
+        if bounds.h > radius * 2 { out.fill(bounds.inset(0, radius), color)?; }
+        for row in 0..radius {
+            let dy = (radius - row) as f32 - 0.5;
+            let inset = radius - ((radius * radius) as f32 - dy * dy).sqrt().round() as i32;
+            for y in [bounds.y + row, bounds.y + bounds.h - row - 1] {
+                out.fill(Box2 { y, h: 1, ..bounds.inset(inset, 0) }, color)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn draw(out: &mut impl Surface, cache: &mut Cache, m: Metrics, cell: &CellPaint) -> Result<(), ()> {
     let r = cell.rect;
+    if cell.role == Role::SelectionFrame { return frame(out, m, r); }
     let mut d = Drawing { out, cache, m };
-    if cell.role == Role::SelectionFrame {
-        let line = m.px(1);
-        d.rounded(r, 8, EDGE, CHROME, false)?;
-        return d.rounded(r.inset(line, line), 7, RAISED, EDGE, false);
-    }
     let pressed = cell.role == Role::SelectionPressed;
     if let Some(art @ Art::ShapeTile(_)) = &cell.art {
         let popup = matches!(cell.action, Some(Act::SelectionMenu(Command::Show(Picker::ShapeTypes))));

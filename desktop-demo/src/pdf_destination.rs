@@ -202,7 +202,7 @@ impl Destination {
         // publish through the pinned volume, not a mutable drive mapping.
         let output = self.folder.stable.join(self.path.file_name().unwrap());
         for n in 0..128 {
-            let temp = output.with_file_name(format!(".nightink-{}-{n}.tmp", std::process::id()));
+            let temp = output.with_file_name(format!(".davaat-{}-{n}.tmp", std::process::id()));
             let parent = self.path.parent().unwrap();
             self.folder.verify(parent).map_err(failure)?;
             let mut file = match publish::create(&temp) {
@@ -268,8 +268,10 @@ mod tests {
             assert!(Destination::outside_library(dir.join("danger.pdf"), &library).is_err());
         }
         fs::remove_dir_all(private).unwrap();
-        let other = folder.join(format!(".nightink-{}-0.tmp", std::process::id()));
+        let other = folder.join(format!(".davaat-{}-0.tmp", std::process::id()));
         fs::write(&other, b"another job").unwrap();
+        let earlier = folder.join(format!(".nightink-{}-0.tmp", std::process::id()));
+        fs::write(&earlier, b"earlier job").unwrap();
         let new = Destination::chosen(chosen.clone()).unwrap();
         assert_eq!(new.save(b"prior").unwrap(), "Chosen.pdf");
         assert!(new.save(b"not confirmed").is_err());
@@ -297,7 +299,8 @@ mod tests {
         assert_eq!(fs::read(&spare).unwrap(), b"other");
         assert_eq!(fs::read(&chosen).unwrap(), b"prior");
         assert_eq!(fs::read(other).unwrap(), b"another job");
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+        assert_eq!(fs::read(earlier).unwrap(), b"earlier job");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
         for bad in ["skip.txt", "notes.db:stream.pdf", "wrong.pdf.exe"] {
             assert!(Destination::chosen(folder.join(bad)).is_err());
         }
@@ -463,7 +466,7 @@ mod b28_new_only {
         let dir = root(if fail { "cleanup" } else { "publish" });
         let path = dir.join("new.pdf");
         let d = Destination::chosen(path.clone()).unwrap();
-        let temp = dir.join(format!(".nightink-{}-0.tmp", std::process::id()));
+        let temp = dir.join(format!(".davaat-{}-0.tmp", std::process::id()));
         let result = d.write(|f| {
             f.write_all(b"mine")?;
             f.sync_all()?;

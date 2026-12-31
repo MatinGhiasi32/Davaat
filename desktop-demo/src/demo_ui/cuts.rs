@@ -58,7 +58,7 @@ mod tests {
     #[test]
     fn page_cuts_toggle_uses_the_wide_toolbar_and_reports_planning_long_and_refusal() {
         let mut b = Browser::default();
-        b.toolbar = crate::demo_ui::Tab::Page;
+        b.toolbar = crate::demo_ui::Tab::Draw;
         b.position = Some(PagePosition { notebook: (17, "Studio".into()), section: (23, "Light".into()),
             index: 0, total: 1, previous: None, next: None });
         let pens = fixture().pens;
@@ -68,13 +68,16 @@ mod tests {
             let ui = b.scene(g, ExportMode::A4, Some(&pens), Default::default(), Default::default(), Default::default(), None, 0, None);
             validate(&ui);
             let hit = ui.cells.iter().find(|c| c.action == Some(Act::PageCuts)).unwrap();
-            let paper = ui.cells.iter().find(|c| c.action == Some(Act::Paper)).unwrap();
+            let paste = ui.cells.iter().find(|c| c.action == Some(Act::PasteInk)).unwrap();
             assert_eq!(hit.text, "Page cuts");
-            assert_eq!(paper.rect.x + paper.rect.w, hit.rect.x);
+            assert_eq!(hit.rect.x + hit.rect.w, paste.rect.x);
             assert!(hit.rect.w >= m.px(44) && hit.rect.h >= m.px(44));
             assert_eq!(hit.selected, b.page_cuts);
+            assert_eq!(hit.swatch == Some(crate::demo_ui::Swatch::ManualCut), b.has_manual_cuts);
         };
         scene(&b, 96);
+        b.has_manual_cuts = true;
+        scene(&b, 192);
         b.toggle_cuts(ExportMode::A4);
         assert!(b.finding_cuts());
         scene(&b, 192);

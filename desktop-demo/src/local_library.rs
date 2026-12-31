@@ -513,7 +513,7 @@ pub fn validate(request: RequestedLibrary) -> Check<LocalLibrary> {
     let default = known(true)?;
     let requested = request.path().to_str().ok_or("Non-Unicode path refused")?;
     let selected = policy::select(&current, &default, requested)
-        .ok_or("Use the exact unredirected LocalAppData\\NightInkCpuDemoV1\\notes.db path")?;
+        .ok_or("Use Davaat's original notes.db path in LocalAppData. Redirected folders are not supported.")?;
     let root = &selected[..3];
     let guid = volume(root)?;
     let mut pins = Vec::new();

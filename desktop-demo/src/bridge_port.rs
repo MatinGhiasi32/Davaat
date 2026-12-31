@@ -32,7 +32,7 @@ enum Work {
     // or a pure list read. The keyed read still owns the mailbox until drained.
     InkWaiting { token: Token, frame: FrameTag, read: Option<LibraryKey> },
     Library { key: LibraryKey, action: bool },
-    PageEdit { key: HistoryKey, adopted: bool, room: bool, select_all: bool },
+    PageEdit { key: HistoryKey, adopted: bool, room: bool, select_all: bool, clipboard: bool },
     Ink {
         token: Token,
         key: ContactKey,
@@ -208,10 +208,10 @@ impl BridgePort {
     fn settle_reply(&mut self, reply: Update) -> Option<Ack> {
         match (self.work, reply) {
             (_, Update::Idle | Update::StaleFrame(_)) => None,
-            (Work::PageEdit { key, adopted: false, room, select_all }, Update::History(reply, result)) if key == reply => {
+            (Work::PageEdit { key, adopted: false, room, select_all, clipboard }, Update::History(reply, result)) if key == reply => {
                 if result == Ok(true) {
                     self.save_warning = None;
-                    self.work = Work::PageEdit { key, adopted: true, room, select_all };
+                    self.work = Work::PageEdit { key, adopted: true, room, select_all, clipboard };
                     return None;
                 }
                 let reply = self.bridge.take_page_edit_result();
@@ -538,6 +538,10 @@ impl Port for BridgePort {
         if port_scope(tag.scope) != Some(scope) { return None; }
         Some(InkBasis { scope, view: tag.spec, revision: self.bridge.library_version()?.revision })
     }
+    fn laser_style(&self) -> nightink::demo_presets::LaserStyle { self.bridge.opening_laser() }
+    fn remember_laser_on_close(&mut self, style: nightink::demo_presets::LaserStyle) {
+        self.bridge.remember_laser_on_close(style);
+    }
     fn whole_eraser(&self) -> bool {
         self.bridge.library_version().is_none_or(|v| v.whole_eraser)
     }
@@ -656,6 +660,15 @@ impl Port for BridgePort {
     }
     fn library_action_in_flight(&self) -> bool {
         !self.failed && matches!(self.work, Work::Library { action: true, .. })
+    }
+    fn save_in_flight(&self) -> Option<crate::demo_lifecycle::SaveId> {
+        use crate::demo_lifecycle::SaveId;
+        match self.work {
+            Work::Library { key, action: true } => Some(SaveId::Library(key.id)),
+            Work::PageEdit { key, select_all: false, clipboard: false, .. } => Some(SaveId::Page(key.serial)),
+            Work::History { ticket, .. } => Some(SaveId::Edit(ticket.token.serial)),
+            _ => None,
+        }
     }
     fn owner_needs_settlement(&self) -> bool {
         self.failed || !matches!(self.work, Work::Idle)
@@ -887,9 +900,12 @@ impl DesktopPort for BridgePort {
         if self.history_offer.is_some() || self.library_reply.is_some() { return Err(TryError::Busy); }
         let room = matches!(edit, nightink::page_edit::PageEdit::Room(_));
         let select_all = matches!(edit, nightink::page_edit::PageEdit::SelectAll);
+        // Copy and Cut only stage the internal clipboard; source removal
+        // is part of a later successful paste, never this read.
+        let clipboard = matches!(edit, nightink::page_edit::PageEdit::Remember { .. } | nightink::page_edit::PageEdit::Cut { .. });
         let key = self.bridge.try_page_edit(edit, self.now(), admit_history_frame)?;
         self.page_edit_reply = None;
-        self.work = Work::PageEdit { key, adopted: false, room, select_all };
+        self.work = Work::PageEdit { key, adopted: false, room, select_all, clipboard };
         self.forget_frame();
         Ok(())
     }

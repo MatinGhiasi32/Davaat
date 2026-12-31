@@ -56,7 +56,13 @@ fn visible(scene: &Chrome, cache: &mut Cache, names: &[&str]) -> Labels {
             c.text,
             c.rect
         );
-        assert!(x >= g.panel.x || x + w <= g.canvas.x || y + h <= g.canvas.y);
+        if c.floating_message(g) {
+            assert!(g.strip && c.action.is_none());
+            assert_eq!((y, h), (g.canvas.y + g.metrics.px(8), g.metrics.px(36)));
+            assert!(x >= g.canvas.x && x + w <= g.panel.x);
+        } else {
+            assert!(x >= g.panel.x || x + w <= g.canvas.x || y + h <= g.canvas.y);
+        }
         let hit = c.action.as_ref().map(|_| i);
         for (u, v) in [(0, 0), (w / 2, h / 2), (w - 1, h - 1)] {
             assert_eq!(scene.hit((x + u).into(), (y + v).into()), hit, "{} {:?} {g:?}", c.text, c.rect);
@@ -559,9 +565,12 @@ fn hidden_and_shown_export_share_one_slot_and_the_same_pen_bank() {
         for n in [1, 5, 6, 7, 8, 10, 16] {
             let palette = PenPalette::new(vec![pen.clone(); n], n - 1).unwrap();
             let bank = (7 + n as i32) * m.px(44);
-            let full = (bank + 6 * m.px(44) + m.px(8)).max(m.px(1020));
+            // Include the fixed laser; the compact pitch is 40. The ruler
+            // returns at 1064, so also exercise the bank just below it.
+            let full = m.px(624 + (n as i32 + 1) * 40).max(m.px(1020));
             let extra = full + m.px(44);
-            for w in [full - m.px(4), full - 1, full, (bank + m.px(96)).max(m.px(480)), full + m.px(64), extra - 1, extra] {
+            for w in [full - m.px(4), full - 1, full, (bank + m.px(96)).max(m.px(480)), full + m.px(64), extra - 1, extra,
+                m.px(1064) - 1, m.px(1064), m.px(8 + (13 + n as i32) * 44).max(m.px(1020))] {
                 let h = m.px(880);
                 d.browser.fit_client(m, w, h, true, false);
                 if !d.browser.strip {
@@ -584,7 +593,8 @@ fn hidden_and_shown_export_share_one_slot_and_the_same_pen_bank() {
                 d.browser.toolbar = Tab::Draw;
                 let draw = scene(&d, false);
                 assert_eq!(pens(&draw), pens(&scene(&d, true)));
-                if w >= full && w >= m.px(8 + (13 + n as i32) * 44) { assert_eq!(pens(&draw).len(), n); }
+                let fixed = if w >= m.px(1064) { 624 } else { 580 };
+                if w >= m.px(fixed + (n as i32 + 1) * 40) { assert_eq!(pens(&draw).len(), n); }
                 d.browser.toolbar = Tab::Page;
                 let hidden = scene(&d, false);
                 let entry = find(&hidden, "Export");

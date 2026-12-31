@@ -202,6 +202,7 @@ struct Page {
     look: Look,
     size: Size,
     hints: Vec<f32>,
+    written_over: Vec<bool>,
     malformed_hints: usize,
     // Closed, disjoint, vertically sorted protected intervals (entire strokes and groups).
     protected: Vec<Bounds>,
@@ -411,6 +412,22 @@ impl DocumentBuilder {
             }
 
             let mut spans: Vec<Bounds> = by_id.values().copied().collect();
+            // Distinguish writing over a cut from a keep-together group
+            // spanning an otherwise empty gap (the latter stays ignored).
+            let hints = input.style.breaks();
+            let mut written_over = vec![false; hints.len()];
+            if !hints.is_empty() {
+                let mut events = vec![0i32; hints.len() + 1];
+                for b in &spans {
+                    events[hints.partition_point(|&y| f64::from(y) < b.y0 - CLEARANCE_PT)] += 1;
+                    events[hints.partition_point(|&y| f64::from(y) <= b.y1 + CLEARANCE_PT)] -= 1;
+                }
+                let mut count = 0;
+                for (over, delta) in written_over.iter_mut().zip(events) {
+                    count += delta;
+                    *over = count > 0;
+                }
+            }
             for mut group in input.style.groups() {
                 group.sort_unstable();
                 group.dedup();
@@ -435,7 +452,7 @@ impl DocumentBuilder {
                 id: page_id,
                 look: *input.style.look(),
                 size: input.style.size(),
-                hints: input.style.breaks(),
+                hints, written_over,
                 malformed_hints,
                 protected,
                 ink,
@@ -510,6 +527,7 @@ impl SheetLayout {
 #[derive(Debug)]
 struct Sheet {
     layout: SheetLayout,
+    cut: CutStop,
     // The paper edge may be blank, especially on a short RTL sheet. Keep
     // the leftmost actual mark for signed navigation without a tap-time scan.
     content_left: Option<f64>,
@@ -644,6 +662,7 @@ impl ExportPlan {
             });
         }
         self.sheets.push(Sheet {
+            cut: CutStop::default(),
             layout,
             content_left: None,
             page_index,
@@ -691,7 +710,7 @@ pub(crate) fn plan_checked(document: &ExportDocument, mode: ExportMode, allow_pr
                     result => result?,
                 }
                 let planned_end = out.sheets.last().unwrap().layout.end_y_pt;
-                for &y_pt in hints.iter().filter(|&&y| y > planned_end) {
+                for &(_, y_pt) in hints.iter().filter(|&&(_, y)| y > planned_end) {
                     out.warnings.push(ExportWarning::IgnoredBreak {
                         page_id: page.id,
                         y_pt,
@@ -780,7 +799,108 @@ fn points(size: Size) -> (f64, f64) {
     }
 }
 
-fn safe_hints(page: &Page, warnings: &mut Vec<ExportWarning>) -> Vec<f64> {
+const THREE_CM: f64 = 3. * 72. / 2.54;
+
+// Closed protected intervals include the planner's clearance. When saving
+// the closest gap, round *outwards* on the storage lattice, not to nearest.
+fn before(y: f64) -> f32 {
+    let v = y as f32;
+    if f64::from(v) < y { v } else { v.next_down() }
+}
+fn after(y: f64) -> f32 {
+    let v = y as f32;
+    if f64::from(v) > y { v } else { v.next_up() }
+}
+
+/// The ordinary scale and limit before considering the chosen hint.
+/// A special oversized block can print at a different scale.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CutStop {
+    pub top: f64,
+    pub scale: f64,
+    pub automatic: f64,
+    pub ceiling: f64,
+    pub stored: Option<f32>,
+    end: f64,
+}
+
+/// Immutable drag geometry. No ink, images or database handles on the UI thread.
+#[derive(Debug)]
+pub struct CutMap {
+    page: Id,
+    hints: Vec<f32>,
+    blocked: Vec<(f64, f64)>,
+    pub stops: Vec<CutStop>,
+}
+
+impl ExportPlan {
+    pub(crate) fn cut_map(&self, range: Range<usize>) -> CutMap {
+        let sheets = &self.sheets[range];
+        let page = &self.document.pages[sheets[0].page_index];
+        CutMap { page: page.id, hints: page.hints.clone(),
+            blocked: page.protected.iter().map(|b| (b.y0, b.y1)).collect(),
+            stops: sheets.iter().map(|s| s.cut).collect() }
+    }
+}
+
+impl CutMap {
+    pub fn has_cuts(&self) -> bool { !self.hints.is_empty() }
+
+    /// Nearest representable free place. Walk only when a clear gap is
+    /// smaller than the f32 lattice. Negative breaks have no legacy encoding.
+    pub fn nearest(&self, index: usize, y: f64) -> Option<f32> {
+        let stop = self.stops.get(index)?;
+        let lo = after((stop.top + THREE_CM / stop.scale).next_down()).max(f32::MIN_POSITIVE);
+        // An ignored hint (e.g. no gap above writing) cannot pin the handle
+        // inside that very writing. Only the next effective cut limits a move.
+        let mut hi = before(stop.ceiling).min(1e6);
+        if let Some(next) = self.stops.get(index + 1).filter(|s| s.stored.is_some()) {
+            hi = hi.min(before((next.end - THREE_CM / stop.scale).next_up()));
+        }
+        if !y.is_finite() || lo > hi { return None; }
+        let want = (y as f32).clamp(lo, hi);
+        let i = self.blocked.partition_point(|&(_, end)| end < f64::from(want));
+        let mut a = want;
+        for &(start,end) in self.blocked.iter().take(i + 1).rev() {
+            if !(start..=end).contains(&f64::from(a)) || a < lo { break; }
+            a = before(start);
+        }
+        let mut b = want;
+        for &(start, end) in &self.blocked[i..] {
+            if f64::from(b) < start || b > hi { break; }
+            b = after(end);
+        }
+        [a,b].into_iter().filter(|v| (lo..=hi).contains(v))
+            .min_by(|a,b| (want-a).abs().total_cmp(&(want-b).abs()))
+    }
+
+    pub fn change(&self, index: usize, value: Option<f32>) -> Option<crate::page_edit::PageEdit> {
+        let old = self.stops.get(index)?.stored;
+        if old == value || value.is_some_and(|v| self.nearest(index, f64::from(v)) != Some(v)) { return None; }
+        let mut next = self.hints.clone();
+        if let Some(y) = old { next.retain(|v| *v != y); }
+        if let Some(y) = value { next.push(y); }
+        next.sort_by(f32::total_cmp);
+        Some(self.edit(next))
+    }
+
+    pub fn clear(&self) -> Option<crate::page_edit::PageEdit> {
+        self.has_cuts().then(|| self.edit(vec![]))
+    }
+
+    fn edit(&self, next: Vec<f32>) -> crate::page_edit::PageEdit {
+        crate::page_edit::PageEdit::PageCuts(CutChange { page: self.page, old: self.hints.clone(), next })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutChange {
+    pub(crate) page: Id,
+    pub(crate) old: Vec<f32>,
+    pub(crate) next: Vec<f32>,
+}
+
+fn safe_hints(page: &Page, warnings: &mut Vec<ExportWarning>) -> Vec<(f32, f64)> {
     if page.malformed_hints > 0 {
         warnings.push(ExportWarning::MalformedBreakHints {
             page_id: page.id,
@@ -788,17 +908,23 @@ fn safe_hints(page: &Page, warnings: &mut Vec<ExportWarning>) -> Vec<f64> {
         });
     }
     let mut safe = Vec::new();
-    for &y in &page.hints {
-        let y = f64::from(y);
+    for (&stored, &over) in page.hints.iter().zip(&page.written_over) {
+        let y = f64::from(stored);
         let next = page.protected.partition_point(|b| b.y1 < y);
         if page.protected.get(next).is_some_and(|b| b.y0 <= y) {
+            if over {
+                // The effective position is not saved. A later erase restores
+                // the chosen position without consuming another Undo slot.
+                safe.push((stored, page.protected[next].y0));
+                continue;
+            }
             warnings.push(ExportWarning::IgnoredBreak {
                 page_id: page.id,
                 y_pt: y,
                 reason: BreakRejection::InkOrKeepGroup,
             });
         } else {
-            safe.push(y);
+            safe.push((stored, y));
         }
     }
     safe
@@ -846,7 +972,7 @@ fn paginate(
     w: f64,
     h: f64,
     mut top: f64,
-    hints: &[f64],
+    hints: &[(f32, f64)],
 ) -> Result<(), ExportError> {
     let blocks = &page.protected;
     let mut i = 0;
@@ -886,13 +1012,17 @@ fn paginate(
                 break;
             }
         }
-        while hints.get(hint_index).is_some_and(|&y| y <= top) {
+        let mut cut = CutStop { top, scale: page_scale, automatic: special.map_or(bottom, |b| b.y1),
+            ceiling: bottom, stored: None, end: bottom };
+        while hints.get(hint_index).is_some_and(|&(stored,y)| y <= top
+            || (f64::from(stored) != y && (y - top) * page_scale < THREE_CM)) {
             hint_index += 1;
         }
         let (mut left, mut right, mut source_top, mut scale) = (page_left, page_right, top, page_scale);
         // An existing safe hint in the current interval also governs a final sheet with no
         // subsequent writing yet; appending non-intersecting ink must not activate it retroactively.
-        if let Some(y) = hints.get(hint_index).copied().filter(|&y| y <= bottom) {
+        if let Some((stored, y)) = hints.get(hint_index).copied().filter(|&(_,y)| y <= bottom) {
+            cut.stored = Some(stored);
             bottom = y;
             hint_index += 1;
         } else if let Some(b) = special {
@@ -918,6 +1048,8 @@ fn paginate(
             scale,
         };
         out.push(layout, page_index)?;
+        cut.end = bottom;
+        out.sheets.last_mut().unwrap().cut = cut;
         while blocks.get(i).is_some_and(|b| b.y1 <= bottom) {
             i += 1;
         }
@@ -1109,4 +1241,101 @@ fn a4_outliers_do_not_move_or_shrink_ordinary_rows() {
     let right = check("dir=rtl;edge=1500", &marks, 2);
     assert_eq!(left.sheets[1].ink, [1, 2]);
     assert_eq!(right.sheets[0].ink, [0, 1]);
+}
+
+#[cfg(test)]
+#[test]
+fn page_cuts_build38_no_hints_pdf() {
+    use crate::ink::Sample;
+    // Build 38 (5290936e) deterministic PDF bytes. Each pair is A4, Long.
+    let mut baseline = [9664736262376874467u64, 15094259785358554635,
+        11966546851171125472, 5626284486416992571, 14477717319427465211,
+        3346392535363863064, 14360648241366833287, 815179629096898405].into_iter();
+    for (name, style, x, ys) in [
+        ("ordinary", "lines=ruled", 100., vec![90., 240.]),
+        ("long", "lines=grid", 140., vec![120., 835., 1700., 3300.]),
+        ("rtl", "dir=rtl;lines=columns", 520., vec![20., 900.]),
+        ("infinite", "canvas=infinite", -230., vec![-120., 590., 1600.]),
+    ] {
+        let style = PageStyle::decode(style);
+        assert_eq!(style.look().start.infinite(), name == "infinite");
+        assert_eq!(style.look().start.right(), name == "rtl");
+        let items: Vec<_> = ys.into_iter().enumerate().map(|(i, y)| Item::ink(i as Id + 1, i as Id + 1,
+            Stroke { color: [55,110,220], width_pt: 3., highlighter: i == 1,
+                samples: vec![Sample { x, y, p: 0.6 }, Sample { x: x + 24., y: y + 22., p: 0.8 }] })).collect();
+        let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 7, style: &style, items: &items }]).unwrap();
+        for mode in [ExportMode::A4, ExportMode::Continuous] {
+            let pdf = crate::export_pdf::encode_pdf(&plan(&doc, mode).unwrap()).unwrap();
+            let fingerprint = pdf.iter().fold(0xcbf29ce484222325u64, |v,b| (v ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+            assert_eq!(fingerprint, baseline.next().unwrap(), "{name} {mode:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn page_cuts_gaps_limits_covered_places_and_collection() {
+    use crate::ink::Sample;
+    use crate::demo_view::PageGuides;
+    let mark = |id, a, b| Item::ink(id, id, Stroke { color: [15,25,55], width_pt: 4., highlighter: false,
+        samples: vec![Sample { x: 25., y: a, p: 0.9 }, Sample { x: 180., y: b, p: 0.8 }] });
+    let items = [mark(1, 200., 260.), mark(2, 920., 930.), mark(3, 1500., 1550.)];
+    let a = PageStyle::decode("breaks=230,500,1100;future=keep");
+    let b = PageStyle::decode("dir=rtl;breaks=280,560");
+    let doc = ExportDocument::try_new(&[
+        ExportPageInput { page_id: 7, style: &a, items: &items },
+        ExportPageInput { page_id: 8, style: &b, items: &[mark(4, 920., 930.)] }]).unwrap();
+    let plan = plan(&doc, ExportMode::A4).unwrap();
+    let first = PageGuides::from_plan(&plan, 7).unwrap();
+    let second = PageGuides::from_plan(&plan, 8).unwrap();
+    assert!((196.0..200.0).contains(&first.sheets()[0].end_y_pt));
+    assert_eq!(first.sheets()[1].end_y_pt, 500.);
+    assert_eq!(first.sheets()[2].end_y_pt, 1100.);
+    assert_eq!(second.sheets()[0].end_y_pt, 280.);
+    assert_eq!(second.sheets()[1].end_y_pt, 560.);
+    let map = first.cuts();
+    assert_eq!(map.stops[0].stored, Some(230.));
+    assert!(map.nearest(0, -900.).unwrap() >= THREE_CM as f32);
+    assert!(map.nearest(0, 960.).unwrap() < 500.);
+    assert!(map.nearest(0, 211.).unwrap() < 200.);
+    assert!(map.nearest(0, 251.).unwrap() > 260.);
+    assert!(map.change(0, Some(215.)).is_none());
+    assert!(map.change(0, Some(20.)).is_none());
+    assert!(map.change(0, Some(999.)).is_none());
+    assert!(map.change(0, Some(333.)).is_some());
+    assert_eq!(plan.replan(ExportMode::Continuous).unwrap().sheets().len(), 2);
+    assert_eq!(a, PageStyle::decode("breaks=230,500,1100;future=keep"));
+    let covered = [mark(1, 42., 280.), mark(2, 900., 915.)];
+    let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 7, style: &PageStyle::decode("breaks=230"), items: &covered }]).unwrap();
+    let auto = self::plan(&doc, ExportMode::A4).unwrap();
+    assert_eq!(auto.sheets().next().unwrap().end_y_pt, 841.89);
+    let map = auto.cut_map(0..2);
+    assert!(map.nearest(0, 99.).unwrap() > 280.);
+    assert!(map.nearest(0, 9999.).unwrap() < 841.89);
+    assert!(map.clear().is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn page_cuts_scaled_minimum_and_overwriting_then_erasing() {
+    use crate::ink::Sample;
+    let mark = |id, x, y| Item::ink(id, id, Stroke { color: [15,25,55], width_pt: 4., highlighter: false,
+        samples: vec![Sample { x, y, p: 0.9 }] });
+    let style = PageStyle::decode("breaks=310");
+    let items = [mark(1,930.,1800.), mark(2,55.,310.)];
+    let doc = |n| ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &items[..n] }]).unwrap();
+    let clean = plan(&doc(1), ExportMode::A4).unwrap();
+    let map = clean.cut_map(0..clean.sheets.len());
+    let scale = map.stops[0].scale;
+    assert!(scale < 0.7);
+    let minimum = map.nearest(0,0.).unwrap();
+    assert!(f64::from(minimum) * scale >= THREE_CM);
+    assert!(f64::from(minimum.next_down()) * scale < THREE_CM);
+    assert!(f64::from(map.nearest(0,9999.).unwrap()) * scale <= 841.89);
+    assert_eq!(clean.sheets[0].layout.end_y_pt,310.);
+    let covered = plan(&doc(2), ExportMode::A4).unwrap();
+    assert!((306.0..310.0).contains(&covered.sheets[0].layout.end_y_pt));
+    assert_eq!(covered.sheets[0].cut.stored, Some(310.));
+    assert_eq!(style.breaks(),[310.]);
+    assert_eq!(plan(&doc(1),ExportMode::A4).unwrap().sheets[0].layout.end_y_pt,310.);
 }

@@ -807,6 +807,13 @@ fn confirm_ink_intents(db: &Db, intents: &[Op]) -> Result<Vec<Option<&'static st
 }
 
 fn check_item_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
+    // Insert space can move page cuts in the very same item transaction.
+    // Verify their exact style bytes before COMMIT and on durable readback.
+    if let Op::PutNode(n) = op {
+        let found = db.int("SELECT 1 FROM node WHERE id=? AND kind=? AND deleted IS NULL AND style=?",
+            &[n.id.into(), Kind::Page.code().into(), n.style.encode().as_str().into()])?.is_some();
+        return Ok((!found).then_some("the stored page cuts differ"));
+    }
     let id = match op {
         Op::PutItem { item, .. } if matches!(item.body, Body::Ink(_) | Body::Image { .. })
             || crate::page_edit::text::Document::read(item).is_some() => item.id,
@@ -893,7 +900,7 @@ fn save_image_edit(db: &Db, mut ops: Vec<Op>, #[cfg(test)] fault: Option<ImageFa
         let forms = ops.iter().filter(|op| matches!(op, Op::PutItem { item, .. } if item.shape.is_some())).count();
         if changes()? - before != (ops.len() + forms) as i64 { return Err(library_db_error("unexpected picture edits")); }
         // Both the staged and the committed snapshot must match every ink and picture row.
-        ops.retain(|op| matches!(op, Op::DeleteItem { .. } | Op::PutItem { .. }));
+        ops.retain(|op| matches!(op, Op::DeleteItem { .. } | Op::PutItem { .. } | Op::PutNode(_)));
         for op in &ops {
             if let Some(why) = check_item_intent(db, op)? { return Err(library_db_error(why)); }
         }

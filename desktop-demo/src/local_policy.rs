@@ -902,7 +902,7 @@ pub(crate) mod acl {
 #[cfg(test)]
 #[test]
 fn adjacent_launcher_keeps_exact_arguments_and_process_status() {
-    let cmd = include_bytes!("../NightInk.cmd");
+    let cmd = include_bytes!("../Davaat.cmd");
     let text = std::str::from_utf8(cmd).unwrap();
     assert!(text.is_ascii() && text.ends_with("\r\n"));
     let lines: Vec<_> = text.strip_suffix("\r\n").unwrap().split("\r\n").collect();
@@ -954,12 +954,12 @@ fn adjacent_launcher_keeps_exact_arguments_and_process_status() {
     ] {
         assert!(!accepts(invalid), "{invalid:?}");
     }
-    let invoke = r#""%~dp0nightink_demo.exe" --allow-cpu-demo --library "%LOCALAPPDATA%\NightInkCpuDemoV1\notes.db""#;
+    let invoke = r#""%~dp0Davaat.exe" --allow-cpu-demo --library "%LOCALAPPDATA%\NightInkCpuDemoV1\notes.db""#;
     let i = lines.iter().position(|&l| l == invoke).unwrap();
     assert_eq!(
         lines
             .iter()
-            .filter(|l| l.contains("nightink_demo.exe"))
+            .filter(|l| l.contains("Davaat.exe"))
             .count(),
         1
     );

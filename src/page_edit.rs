@@ -17,6 +17,7 @@ pub enum PageEdit {
     DrawShape { replace: Vec<Id>, form: ShapeForm, strokes: Vec<crate::ink::Stroke> },
     Text(text::ChangeBox),
     Room(Room),
+    PageCuts(crate::export_layout::CutChange),
     Erase { path: Vec<(f32, f32)>, radius_pt: f32, whole: bool },
     SelectAll,
     Duplicate { ids: Vec<Id>, dx: f32, dy: f32 },
@@ -98,6 +99,7 @@ impl PageEdit {
                 change.plan(page, new_id)
             }
             Self::SelectAll => Ok((vec![], select_all::ids(page)?, vec![])),
+            Self::PageCuts(_) => Err(EditError::InvalidInk), // requires the owner’s page style
             Self::Room(room) => Ok((room.plan(page, limits.y0)?, vec![], vec![])),
             Self::DrawShape { mut replace, form, strokes } => {
                 if replace.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -161,7 +163,7 @@ impl PageEdit {
         let mut remembered = Vec::new();
         let mut selected = Vec::new();
         let ids: &[Id] = match &self {
-            Self::Erase { .. } | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) | Self::SelectAll => unreachable!("not a selection edit"),
+            Self::Erase { .. } | Self::PageCuts(_) | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) | Self::SelectAll => unreachable!("not a selection edit"),
             Self::Paste { .. } => {
                 if clipboard.is_empty() { return Err(EditError::InvalidInk); }
                 if clipboard.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -223,7 +225,7 @@ impl PageEdit {
                     copies.push(out.id);
                     out
                 }
-                Self::SelectAll | Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) => unreachable!(),
+                Self::SelectAll | Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::PageCuts(_) | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) => unreachable!(),
             };
             if after != **item { edit.push(page.change(after.id, Some(Arc::new(after)))); }
         }

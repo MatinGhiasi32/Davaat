@@ -161,6 +161,10 @@ impl Browser {
         let tabs = (pages || self.lists.rows(LibraryKind::Section).is_none())
             && old.geometry.band == next.geometry.band
             && old.geometry.canvas.y == next.geometry.canvas.y
+            // A new notice may have borrowed space previously used by tabs.
+            && !next.cells.iter().any(|message| message.nav == Some(Nav::Message)
+                && message.rect.y == next.geometry.band.h && old.cells.iter().any(|c|
+                    c.nav.is_some_and(tab) && c.rect.x + c.rect.w > message.rect.x))
             && old.cells.iter().any(|c| matches!(c.nav, Some(Nav::Tab { .. } | Nav::Overflow)));
         // When the shelf is open its rows use the same notebook/section
         // windows. Never overlay a draft or copy a delete/menu/selection tile.

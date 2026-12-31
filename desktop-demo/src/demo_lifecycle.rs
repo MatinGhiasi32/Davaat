@@ -1,4 +1,6 @@
 //! Portable UI state and Store-bridge protocol. No I/O, wall clock, spawned work, or Win32.
+#[path = "laser.rs"]
+pub(crate) mod laser;
 use crate::demo_view::{DemoView, Lift, Progress, ViewSample, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{Sample, Stroke};
 use crate::input_epoch::{older, strictly_after, Epochs, HALF};
@@ -116,6 +118,8 @@ pub trait Port {
     fn try_begin_contact(&mut self, _token: Token, _generation: u64) -> bool { true }
     /// Only a live, same-view ink frame can anchor a volatile follow-up. No lease implied.
     fn ink_basis(&self) -> Option<InkBasis> { None }
+    fn laser_style(&self) -> nightink::demo_presets::LaserStyle { Default::default() }
+    fn remember_laser_on_close(&mut self, _style: nightink::demo_presets::LaserStyle) {}
     fn whole_eraser(&self) -> bool { true }
     fn remember_eraser_on_close(&mut self, _whole: bool) {}
     fn scroll_frame(&self) -> Option<&Frame> { None }
@@ -129,6 +133,8 @@ pub trait Port {
     fn revoke_presentation(&mut self) {}
     /// Volatile bridge discard may still be in flight after Life has no active contact.
     fn owner_needs_settlement(&self) -> bool { false }
+    // Unlike settlement, a read-only list query must not start a slow-save clock.
+    fn save_in_flight(&self) -> Option<SaveId> { self.library_action_in_flight().then_some(SaveId::Unkeyed) }
     /// Terminal owner failure, not a recoverable save warning or a drawing limit.
     fn failed(&self) -> bool { false }
     fn library_action_in_flight(&self) -> bool { false }
@@ -254,6 +260,7 @@ impl Default for PenEdges {
 enum Binding {
     Canvas { token: Option<Token>, waiting: bool, edge: Option<Edge> },
     Ruler(Drag),
+    Laser,
     Eraser, Control(PaintHit),
 }
 #[derive(Clone, Copy)]
@@ -345,6 +352,34 @@ pub(crate) struct LossId {
 pub(crate) struct TitleAdvice {
     pub(crate) escape: bool,
     pub(crate) library_uncertain: bool,
+}
+
+// A token serial survives retries, waiting, adoption and slot changes. The
+// library and page command queues have independent serial number spaces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SaveId { Edit(u64), Library(u64), Page(u64), Unkeyed }
+// Four accepted, one offered, two completed lifts waiting, one owner command.
+const MAX_WAITING: usize = 2;
+pub(crate) const SAVE_SLOTS: usize = MAX_ACCEPTED + 1 + MAX_WAITING + 1;
+
+/// The tab row and caption share the save decision, never the acknowledgement receipt.
+#[derive(Default, Debug)]
+pub(crate) struct Messages {
+    pub(crate) saving: bool,
+    pub(crate) saves: [Option<SaveId>; SAVE_SLOTS],
+    pub(crate) warning: Option<&'static str>,
+    pub(crate) hint: Option<&'static str>,
+    pub(crate) notice: Option<&'static str>,
+}
+
+impl Messages {
+    pub(crate) fn text_warning(unsaved: bool, failed: bool, controls_only: bool, retry: bool) -> Option<&'static str> {
+        if !unsaved { None }
+        else if failed { Some("Text save unconfirmed. Ctrl+Shift+Q for options.") }
+        else if controls_only { Some("Text not saved. Resize or scroll to restore the page.") }
+        else if retry { Some("Text not saved. Retry or Discard.") }
+        else { None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -470,6 +505,7 @@ pub struct Life<P: Port> {
     ruler_staged: Option<(PaintTag, Ruler)>,
     ruler_shown: Option<Ruler>,
     pub(crate) pixels_per_dip: f64,
+    pub(crate) laser: laser::Laser,
     pub(crate) eraser: Eraser,
     eraser_trail: Option<EraserTrail>,
     pub(crate) lasso: Lasso,
@@ -533,6 +569,7 @@ impl<P: Port> Life<P> {
     fn new_inner(scope: Option<Scope>, recovery_opening: Option<(u64,u64)>, viewport: Viewport, port: P) -> Self {
         let eraser = Eraser { selected: false, whole: port.whole_eraser() };
         Self {
+            laser: laser::Laser::new(port.laser_style()),
             port, scope, recovery_opening, seq: 0, edit_cut: 0, draft_reset: 0, view: DemoView::new(viewport), contact: None, fence: None,
             ruler: None, ruler_staged: None, ruler_shown: None,
             shape: None, shape_preview: Vec::new(), shape_lift: None, shape_form: None, forms: vec![], pixels_per_dip: 1., eraser, eraser_trail: None,
@@ -558,6 +595,9 @@ impl<P: Port> Life<P> {
         if self.scope.is_none() || self.dispatching || self.contact.is_some() || !self.waiting.is_empty() { return false; }
         self.ink_run = None;
         self.view.set_pen(pen).is_ok()
+    }
+    pub(crate) fn pointing(&self) -> bool {
+        self.contact.is_some_and(|b| matches!(b.binding, Binding::Laser))
     }
     pub(crate) fn bound_to_control(&self) -> bool { self.contact.is_some_and(|b| matches!(b.binding, Binding::Control(_))) }
     // Study binds a control in client pixels, not a writing tool. The shell
@@ -698,13 +738,22 @@ impl<P: Port> Life<P> {
         self.notice = Notice::Idle;
         true
     }
+    pub(crate) fn select_laser(&mut self) {
+        self.selection = None;
+        self.lasso.selected = false;
+        self.eraser.selected = false;
+        self.shape = None;
+        self.laser.selected = true;
+    }
     pub(crate) fn select_shape(&mut self, shape: Shape) {
+        self.laser.leave();
         self.selection = None;
         self.lasso.selected = false;
         self.eraser.selected = false;
         self.shape = Some(shape);
     }
     pub(crate) fn select_lasso(&mut self) {
+        self.laser.leave();
         self.shape = None;
         if !self.lasso.selected { self.selection = None; }
         self.eraser.selected = false;
@@ -859,11 +908,34 @@ impl<P: Port> Life<P> {
             return false;
         }
         self.selection = None;
+        self.laser.clear();
         self.scope = Some(next);
         self.recovery_opening = None;
         self.view = DemoView::new(viewport);
         self.invalidate();
         true
+    }
+
+    pub(crate) fn begin_cut(&mut self, packet: Packet) -> bool {
+        if !self.idle_for_library() || self.provisional.is_some() || !packet.verified_start
+            || self.fence.is_some_and(|floor| !strictly_after(packet.queued_ms, floor))
+            || packet.kind != Kind::Down || packet.device == Device::Mouse && !packet.captured_mouse
+        { return false; }
+        let Some(admission) = self.epochs.prepare_start(packet) else { return false; };
+        self.epochs.admit(admission);
+        self.laser.clear();
+        self.retire_unrouted(packet.queued_ms);
+        true
+    }
+
+    pub(crate) fn continue_cut(&mut self, packet: Packet, counter: u64) -> bool {
+        let chronological = self.fence.is_none_or(|floor| !older(packet.queued_ms, floor));
+        self.retire_unrouted(packet.queued_ms);
+        chronological && !self.discard_retrieved && !self.closing && packet.kind != Kind::Down
+            && match packet.device {
+                Device::Mouse => packet.captured_mouse,
+                Device::Pen { .. } => self.epochs.permits_pen(packet, counter),
+            } && self.epochs.record_tail(packet)
     }
 
     pub(crate) fn idle_for_library(&self) -> bool { self.idle_for_control(0) }
@@ -957,6 +1029,7 @@ impl<P: Port> Life<P> {
         if self.wanted == Some(generation) { self.shown = Some(generation); }
     }
     pub fn resize_or_presentation_lost(&mut self) {
+        self.laser.clear();
         // A resize signal can precede both the Paste reply and the new layout.
         if let Some(follow) = &mut self.paste_follow { follow.size = None; }
         self.lose_contact();
@@ -1145,6 +1218,7 @@ impl<P: Port> Life<P> {
         self.control_in_dispatch = None;
     }
     fn signals(&mut self, close: bool, lost: bool) {
+        if close && self.pointing() { self.lose_contact(); }
         if close || lost { self.interrupt_ok(); }
         self.closing |= close;
         if lost || close { self.control_in_dispatch = None; }
@@ -1226,7 +1300,7 @@ impl<P: Port> Life<P> {
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     pub(crate) fn map_canvas(&self, g: crate::demo_ui::Geometry, p: &mut Packet, history: &mut [Packet]) -> PenEdges {
         let mut edges = PenEdges::default();
-        edges.ink_tail = p.kind != Kind::Down && self.bound() == Some(p.device) && self.view.draft().is_some();
+        edges.ink_tail = p.kind != Kind::Down && self.bound() == Some(p.device) && (self.pointing() || self.view.draft().is_some());
         if let Some(q) = &mut p.point {
             if edges.ink_tail {
                 let outside = |s: ViewSample| {
@@ -1255,7 +1329,7 @@ impl<P: Port> Life<P> {
         matches!(p.device, Device::Pen { .. }) && p.kind == Kind::Move && p.point.is_some()
             && p.buttons == PenButtons::default()
             && self.contact.is_some_and(|b| b.last.device == p.device && b.last.buttons == p.buttons)
-            && self.view.draft().is_some_and(|d| d.error.is_none() && d.stroke.samples.len() < MAX_DRAFT_SAMPLES / 2)
+            && (self.pointing() || self.view.draft().is_some_and(|d| d.error.is_none() && d.stroke.samples.len() < MAX_DRAFT_SAMPLES / 2))
     }
 
     /// Only the authoritative packet advances the epoch, contact and tool. The
@@ -1495,6 +1569,33 @@ impl<P: Port> Life<P> {
             }
             return;
         }
+        if let Binding::Laser = bound.binding {
+            let exit = earlier.as_ref().and(edges.exit);
+            let view = self.viewport();
+            // A late button never converts an optical mark to an edit. On the
+            // next Down, barrel and tail use the normal lasso and eraser paths.
+            if p.buttons != PenButtons::default() {
+                self.laser.clear();
+                self.contact = None;
+                self.epochs.record_tail(p);
+                return;
+            }
+            for q in earlier.as_deref().unwrap_or_default() {
+                self.laser.push(view, (q.x, q.y), self.pixels_per_dip);
+            }
+            let point = if let Some(i) = exit { history.get(i + 1).and_then(|q| q.point) }
+                else if edges.outside { None } else { p.point };
+            if let Some(q) = point { self.laser.trace(view, q, self.pixels_per_dip); }
+            self.epochs.record_tail(p);
+            if p.kind == Kind::Up || edges.outside || exit.is_some() {
+                self.contact = None;
+                self.laser.end();
+            } else {
+                let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
+                self.contact = Some(Bound { last: p, last_turn: self.turn, occurrence_counter, ..bound });
+            }
+            return;
+        }
         if let Binding::Ruler(mut drag) = bound.binding {
             // All ordinary capture, clock and source checks precede this branch.
             // A ruler gesture never reserves an ink token or enters DemoView.
@@ -1572,6 +1673,19 @@ impl<P: Port> Life<P> {
         self.finish_canvas(p, age, token, waiting, clipped);
     }
 
+    // Range loss over the page need not have an outside coordinate or an Up.
+    // Never use a leave from another pen (or an older contact) to finish ink.
+    pub(crate) fn laser_departed(&mut self, id: u32, queued_ms: u32) {
+        if !self.dispatching || self.packet_used || !self.pointing() { return; }
+        let Some(last) = self.contact.map(|b| b.last) else { return };
+        if matches!(last.device, Device::Pen { id: current, .. } if current == id)
+            && !older(queued_ms, last.queued_ms) {
+            self.packet_used = true;
+            self.observe_queue(queued_ms);
+            self.lose_contact();
+        }
+    }
+
     // An out-of-window leave, or a terminal whose native details are unavailable,
     // can still establish an exit. Never append its coordinates or advance the
     // native clock from an envelope alone. Only finish an already admitted draft.
@@ -1584,7 +1698,7 @@ impl<P: Port> Life<P> {
         let Some(bound) = self.contact else { return false };
         let p = bound.last;
         if !matches!(p.device, Device::Pen { id: current, .. } if current == id)
-            || older(queued_ms, p.queued_ms) || self.view.draft().is_none() { return false; }
+            || older(queued_ms, p.queued_ms) || !self.pointing() && self.view.draft().is_none() { return false; }
         self.packet_used = true;
         self.observe_queue(queued_ms);
         self.finish_prefix(bound);
@@ -1592,6 +1706,11 @@ impl<P: Port> Life<P> {
     }
 
     fn finish_prefix(&mut self, bound: Bound) {
+        if matches!(bound.binding, Binding::Laser) {
+            self.contact = None;
+            self.laser.end();
+            return;
+        }
         let Binding::Canvas { token, waiting, .. } = bound.binding else { return };
         self.view.keep_freehand();
         let age = bound.last.input_ms.wrapping_sub(bound.start.input_ms);
@@ -1708,8 +1827,8 @@ impl<P: Port> Life<P> {
         let idle = self.idle_for_capture(surface);
         let waiting = (!idle || self.provisional.is_some()) && matches!(surface, Surface::Canvas)
             && matches!(p.device, Device::Pen { native_device, .. } if self.ink_run.is_some_and(|(pen, _)| pen == native_device))
-            && p.buttons == PenButtons::default() && !self.eraser.selected && !self.lasso.selected && self.selection.is_none()
-            && self.waiting.len() < 2 && !self.save_failed && self.loss.is_none()
+            && p.buttons == PenButtons::default() && !self.laser.selected && !self.eraser.selected && !self.lasso.selected && self.selection.is_none()
+            && self.waiting.len() < MAX_WAITING && !self.save_failed && self.loss.is_none()
             && self.pending.as_ref().is_none_or(|p| matches!(p.edit, Edit::Ink(_)) && matches!(p.hold, Hold::Retryable | Hold::InFlight))
             && self.same_ink_run();
         if !waiting && !self.is_current() { self.miss(Missed::FrameNotReady, Notice::NotReady); return; }
@@ -1728,6 +1847,19 @@ impl<P: Port> Life<P> {
             self.missed = None;
             return;
         }
+        // Bind before ruler, ink, selection moves and editor reservation. The
+        // input epoch rules above apply equally to a mouse and a pen.
+        if self.laser.selected && p.buttons == PenButtons::default() {
+            // Barrel lasso, Select all and Paste may leave grips over the page.
+            // They never change the meaning of the next plain laser contact.
+            self.selection = None;
+            if let Some(admission) = pen_admission { self.epochs.admit(admission); }
+            self.laser.begin(self.viewport(), point, self.pixels_per_dip);
+            self.contact = Some(Bound { binding: Binding::Laser, start: p, last: p,
+                last_turn: self.turn, occurrence_counter: p.counter });
+            return;
+        }
+        self.laser.clear();
         // A new canvas contact interrupts the unpainted tail of a gesture.
         // Rebase once: Down, all history and the live preview use the same pose.
         if self.ruler.is_some() && self.ruler_shown.is_some() { self.ruler = self.ruler_shown; }
@@ -1795,6 +1927,8 @@ impl<P: Port> Life<P> {
         true
     }
     fn miss(&mut self, missed: Missed, notice: Notice) {
+        // An unavailable pointer gesture is not a missed writing attempt.
+        if self.laser.selected && self.selection.is_none() && self.view.draft().is_none() { return; }
         self.missed = Some(missed);
         self.notice = notice;
     }
@@ -1841,6 +1975,10 @@ impl<P: Port> Life<P> {
     fn lose_with(&mut self, reason: Loss) {
         self.room_pull = false;
         let preview = self.contact.take();
+        if preview.is_some_and(|b| matches!(b.binding, Binding::Laser)) {
+            self.laser.clear();
+            return;
+        }
         if self.eraser_trail.take().is_some() || self.lasso_lift.take().is_some() || self.shape_lift.take().is_some() {
             self.lift_in_dispatch = None;
             self.notice = Notice::Idle;
@@ -2028,6 +2166,7 @@ impl<P: Port> Life<P> {
     /// The caller can recover the whole Life on a premature close attempt, never just the port.
     pub fn take_clean(mut self) -> Result<P, Self> {
         if self.close() != Close::Clean { return Err(self); }
+        self.port.remember_laser_on_close(self.laser.style);
         self.port.remember_eraser_on_close(self.eraser.whole);
         Ok(self.port)
     }
@@ -2094,31 +2233,64 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         true
     }
 
-    /// Keep save progress out of the panel. A lift is not saved until its durable reply.
-    pub(crate) fn window_title(&self, readiness: &str, library: &str, pdf: &str) -> String {
-        self.title_notice(readiness, library, pdf, TitleAdvice::default()).0
+    pub(crate) fn message_hold(&self, text_pen: Option<u32>) -> bool {
+        matches!(self.bound(), Some(Device::Pen { .. })) || text_pen.is_some()
     }
 
-    pub(crate) fn title_notice(&self, readiness: &str, library: &str, pdf: &str,
-                               advice: TitleAdvice) -> (String, Option<LossId>) {
-        let mut action = None;
+    pub(crate) fn messages(&self) -> Messages {
         let pending = self.pending(); // includes completed strokes waiting behind the first one
         let accepted = self.accepted().next().is_some();
-        let saving = pending.is_some() || accepted || self.port.has_unverified_ink() || self.port.owner_needs_settlement();
-        let mut previous_hint = None;
+        let owner = self.port.save_in_flight();
+        let saving = pending.is_some() || accepted || self.port.has_unverified_ink() || owner.is_some();
+        let mut saves = [None; SAVE_SLOTS];
+        if saving {
+            let edits = self.accepted().chain(self.pending.iter().chain(&self.waiting).map(|p| p.ticket));
+            for (slot, ticket) in saves.iter_mut().zip(edits) {
+                *slot = Some(SaveId::Edit(ticket.token.serial));
+            }
+            saves[SAVE_SLOTS - 1] = owner;
+        }
         let warning = match pending.map(|p| p.hold) {
             Some(Hold::Rejected) => Some("Change not saved. Keep Davaat open."),
             Some(Hold::Uncertain) => Some(SAVE_UNCONFIRMED),
             _ if self.save_failed || self.port.failed() => Some(self.port.save_warning().unwrap_or(SAVE_UNCONFIRMED)),
-            // Until adoption the port may still carry a hint about the previous edit.
-            _ if saving && !accepted => None,
-            // After settlement, a prior edit hint belongs after the loss and how to acknowledge it.
-            _ if self.lost_strokes != 0 && !saving => {
-                previous_hint = self.port.save_warning();
-                None
-            }
-            _ => self.port.save_warning(),
+            // A blocked writer can still retry. Until adoption ignore the previous edit's hint.
+            _ if accepted => self.port.save_warning(),
+            _ => None,
         };
+        let hint = if !saving && warning.is_none() { self.port.save_warning() } else { None };
+        let notice = match self.notice() {
+            Notice::Busy if self.missed.is_none() => Some(if !self.closing && !self.loss_needs_ack() && !self.loss_save_failed() {
+                "Busy. Try again shortly."
+            } else { "Busy." }),
+            Notice::Cut => Some("Cut. Paste to move."),
+            Notice::PasteTooWide => Some("Selection does not fit the page."),
+            Notice::OutsidePage => Some("Outside page. Try Infinite."),
+            Notice::Invalid if self.loss.is_none() && warning.is_none() => Some("Change not saved."),
+            Notice::Unsupported => Some("Tool not supported. No ink added."),
+            _ if self.is_current() && self.navigation_limited && !saving => Some("Too much ink to show at this zoom."),
+            _ => None,
+        };
+        Messages { saving, saves, warning, hint, notice }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_title(&self, readiness: &str, library: &str, pdf: &str) -> String {
+        self.title_notice(readiness, library, pdf, TitleAdvice::default()).0
+    }
+
+    // Exercise the old caption inputs in regression tests. Export status now
+    // goes exclusively to the message line, never into a native caption.
+    #[cfg(test)]
+    pub(crate) fn title_notice(&self, readiness: &str, library: &str, _pdf: &str,
+                               advice: TitleAdvice) -> (String, Option<LossId>) {
+        self.warning_caption(readiness, library, None, advice)
+    }
+
+    pub(crate) fn warning_caption(&self, readiness: &str, library: &str, text_warning: Option<&str>,
+                                  advice: TitleAdvice) -> (String, Option<LossId>) {
+        let mut action = None;
+        let warning = self.messages().warning;
         let mut parts = Vec::new();
         if let Some(message) = warning { parts.push(message); }
         let can_retry = !self.closing && !advice.library_uncertain && !self.loss_save_failed();
@@ -2144,7 +2316,6 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                     }
                     else { "Press Esc. Rewrite the missing ink." });
             }
-            if let Some(hint) = previous_hint { parts.push(hint); }
         }
         // A missed input is separate from the loss. Don't append a conflicting retry.
         let retry_input = can_retry && !self.loss_needs_ack();
@@ -2157,7 +2328,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                     if retry_input { "Input missed. Try again." } else { "Input missed." },
             });
         }
-        if !readiness.is_empty() { parts.push(readiness); }
+        if !matches!(readiness, "" | "Loading page…" | "Loading list…") { parts.push(readiness); }
         match self.close() {
             Close::AwaitingContact if !self.bound_to_control() => parts.push("Finish the stroke to close."),
             Close::RetainingEdits if warning.is_none() => parts.push("Waiting to close. Save not confirmed."),
@@ -2166,24 +2337,15 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         match self.notice() {
             Notice::Unsupported => parts.push("Tool not supported. No ink added."),
             Notice::Invalid if warning.is_none() && self.loss.is_none() => parts.push("Change not saved."),
-            Notice::Busy if self.missed.is_none() => parts.push(if retry_input { "Busy. Try again shortly." } else { "Busy." }),
-            Notice::Cut => parts.push("Cut. Paste to move."),
-            Notice::PasteTooWide => parts.push("Selection does not fit the page."),
-            Notice::OutsidePage => parts.push("Outside page. Try Infinite."),
             Notice::HandoffBlocked if self.loss.is_none() => parts.push("Finish the stroke first."),
             _ => {}
         }
-        if !library.is_empty() && !parts.contains(&library) { parts.push(library); }
-        if warning.is_none() && !self.closing && (pending.is_some() || accepted) { parts.push("Saving…"); }
-        if !pdf.is_empty() {
-            if !parts.is_empty() { parts.push("—"); }
-            parts.push(pdf);
+        if (advice.library_uncertain || library == SAVE_UNCONFIRMED) && !parts.contains(&SAVE_UNCONFIRMED) {
+            parts.push(SAVE_UNCONFIRMED);
         }
-        if parts.is_empty() {
-            parts.push(if self.closing { "Closing…" } else if self.eraser_path().is_some() || self.preview().is_some() { "Writing…" }
-                else if saving { "Saving…" } else if !self.is_current() { "Loading page…" }
-                else if self.navigation_limited { "Too much ink to show at this zoom." } else { "Saved" });
-        }
+        // The independent, receipt-bound Esc instruction must stay first.
+        if let Some(text) = text_warning.filter(|_| action.is_none()) { parts.insert(0, text); }
+        if parts.is_empty() { return ("Davaat".into(), None); }
         parts.push("— Davaat");
         (parts.join(" "), action)
     }
@@ -2413,6 +2575,10 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
         if !self.is_current() || (self.contact.is_none() && self.port.owner_needs_settlement()) { return None; }
         let follow = self.paste_follow.take()?;
         (self.scope == Some(follow.scope) && self.navigation_generation().is_some()).then_some(point)
+    }
+
+    pub(crate) fn submit_cut(&mut self, edit: PageEdit) {
+        if matches!(edit, PageEdit::PageCuts(_)) { self.submit_page_edit(edit, AfterEdit::Clear); }
     }
 
     pub(crate) fn submit_text(&mut self, change: nightink::page_edit::text::ChangeBox) -> bool {
@@ -2722,4 +2888,90 @@ fn missed_and_refused_ink_keep_their_reasons_without_unsafe_retry_advice() {
     let (title, target) = life.title_notice("", SAVE_UNCONFIRMED, "", uncertain);
     assert!(target.is_some() && title.contains("Press Esc to acknowledge.") && title.contains(SAVE_UNCONFIRMED));
     assert!(!title.contains("write") && !title.contains("again"));
+}
+
+#[test]
+fn title39_loss_only_caption_and_transient_routes() {
+    use crate::demo_ui::browser::Browser;
+    let mut life = crate::pump_tests::closing_loss();
+    let advice = TitleAdvice { escape: true, library_uncertain: false };
+    let (title, id) = life.warning_caption("", "Library updated", Some("Text not saved. Retry or Discard."), advice);
+    assert!(title.contains("Press Esc to continue closing.") && id == life.settled_loss());
+    assert!(!title.contains("Build") && !title.contains("Text") && !title.contains("Library"));
+    life.clear_cancellation();
+    life.closing = false;
+    let mut browser = Browser::default();
+    for (notice, text) in [
+        (Notice::Cut, "Cut. Paste to move."),
+        (Notice::PasteTooWide, "Selection does not fit the page."),
+        (Notice::OutsidePage, "Outside page. Try Infinite."),
+        (Notice::Busy, "Busy. Try again shortly."),
+    ] {
+        life.notice = notice;
+        assert_eq!(life.window_title("", "", ""), "Davaat");
+        browser.update_messages(1, false, life.messages(), None, "");
+        assert_eq!(browser.message_line().0, text);
+        assert!(!browser.update_messages(6_000, false, life.messages(), None, ""));
+        assert!(browser.update_messages(6_001, false, life.messages(), None, ""));
+        assert_eq!(browser.message_line().0, "");
+    }
+    for notice in [Notice::Idle, Notice::Drawing, Notice::NotReady, Notice::LiftHeld, Notice::Closing] {
+        life.notice = notice;
+        assert_eq!(life.window_title("Loading page…", "Loading list…", "Exporting PDF…"), "Davaat");
+    }
+    for (notice, text) in [(Notice::Invalid, "Change not saved."), (Notice::Unsupported, "Tool not supported. No ink added."),
+                           (Notice::HandoffBlocked, "Finish the stroke first.")] {
+        life.notice = notice;
+        assert_eq!(life.window_title("", "", ""), format!("{text} — Davaat"));
+    }
+    life.notice = Notice::Idle;
+    for text in [Messages::text_warning(true, true, false, false), Messages::text_warning(true, false, true, false),
+                 Messages::text_warning(true, false, false, true)] {
+        let text = text.unwrap();
+        assert_eq!(life.warning_caption("", "", Some(text), advice).0, format!("{text} — Davaat"));
+    }
+    for why in ["Mouse input blocked.", "Editor unavailable", "Too much ink to show this page.", "Cannot refresh the page."] {
+        assert_eq!(life.window_title(why, "", ""), format!("{why} — Davaat"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn page_cuts_capture_never_starts_ink_or_an_eraser_and_refuses_stale_lift() {
+    struct NoInk;
+    impl Port for NoInk {
+        fn try_begin_contact(&mut self, _: Token, _: u64) -> bool { panic!("cut reserved a stroke") }
+        fn try_submit(&mut self, _: Ticket, _: &Edit) -> Submit { panic!("unexpected tool edit") }
+        fn try_drain(&mut self) {}
+        fn try_ack(&mut self) -> Option<Ack> { None }
+    }
+    let scope = Scope { session: 11, library: 22, page: 33, activation: 1 };
+    for device in [Device::Pen { id: 8, native_device: 90 }, Device::Mouse] {
+        for erase in [true,false] {
+            let mut life = Life::new(scope,Viewport::new(1.,0.).unwrap(),NoInk);
+            let packet = |kind, tick: u32| Packet { device, kind, queued_ms: tick, input_ms: tick,
+                counter: u64::from(tick), frame: tick, buttons: PenButtons { barrel: false, eraser: erase },
+                point: Some(ViewSample { x: 620., y: 430., pressure: 0.6 }), verified_start: kind == Kind::Down,
+                captured_mouse: device == Device::Mouse };
+            life.eraser.selected = erase;
+            if !erase {
+                life.select_laser();
+                life.laser.hover(Some((120., 200.)));
+                assert!(life.laser.visible());
+            }
+            life.show(1);
+            life.begin_dispatch(false,false);
+            assert!(life.begin_cut(packet(Kind::Down,10)));
+            assert_eq!(life.laser.selected, !erase);
+            assert!(!life.laser.visible() && !life.pointing());
+            life.end_dispatch(false,false);
+            life.begin_dispatch(false,false);
+            assert!(life.continue_cut(packet(Kind::Move,12),10));
+            assert!(!life.continue_cut(packet(Kind::Up,11),12));
+            life.end_dispatch(false,false);
+            assert!(life.preview().is_none() && life.eraser_path().is_none() && life.bound().is_none());
+            assert!(life.pending().is_none() && life.accepted().next().is_none());
+            assert_eq!(life.edit_cut(),0);
+        }
+    }
 }

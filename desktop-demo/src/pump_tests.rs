@@ -647,22 +647,41 @@ fn geometry_only_scroll_waits_for_contact_and_durability_and_rejects_close() {
 
 #[test]
 fn navigation_limit_is_title_only_and_yields_to_ink_and_new_views() {
+    // Historical name. The old title-only warning now goes to the same
+    // passive message line as other notices, never to the taskbar.
     let mut t = Trace::new();
     t.paint();
     t.life.navigation_limited = true;
-    assert!(t.life.window_title("", "", "").starts_with("Too much ink to show at this zoom."));
+    let mut b = crate::demo_ui::browser::Browser::default();
+    b.update_messages(1, false, t.life.messages(), None, "");
+    assert_eq!(b.message_line().0, "Too much ink to show at this zoom.");
+    assert_eq!(t.life.window_title("", "", ""), "Davaat");
+    assert!(t.life.set_viewport(Viewport::new(1.0, 10.).unwrap()));
+    t.paint();
+    b.update_messages(2, false, t.life.messages(), None, "");
+    assert_eq!(b.message_line().0, "");
+}
+
+#[test]
+fn navigation_limit_is_a_notice_and_yields_to_ink_and_new_views() {
+    let mut t = Trace::new();
+    t.paint();
+    t.life.navigation_limited = true;
+    assert_eq!(t.life.window_title("", "", ""), "Davaat");
+    assert_eq!(t.life.messages().notice, Some("Too much ink to show at this zoom."));
     assert_eq!(t.life.window_title("", SAVE_UNCONFIRMED, ""), format!("{SAVE_UNCONFIRMED} — Davaat"));
-    assert_eq!(t.life.window_title("", "Nothing changed. Try again.", "Saved to example.pdf"),
-        "Nothing changed. Try again. — Saved to example.pdf — Davaat");
+    assert_eq!(t.life.window_title("", "Nothing changed. Try again.", "Saved to example.pdf"), "Davaat");
     assert!(t.life.is_current());
     assert!(t.life.set_viewport(Viewport::new(1.0, 10.).unwrap()));
     t.paint();
-    assert_eq!(t.life.window_title("", "", ""), "Saved — Davaat");
+    assert_eq!(t.life.window_title("", "", ""), "Davaat");
     t.life.navigation_limited = true;
     t.event(pen(Kind::Down, 1, 21, 100));
-    assert_eq!(t.life.window_title("", "", ""), "Writing… — Davaat");
+    assert!(t.life.message_hold(None));
+    assert_eq!(t.life.window_title("", "", ""), "Davaat");
     t.event(pen(Kind::Up, 2, 22, 101));
-    assert_eq!(t.life.window_title("", "", ""), "Saving… — Davaat");
+    assert!(!t.life.message_hold(None) && t.life.message_hold(Some(8)));
+    assert_eq!(t.life.window_title("", "", ""), "Davaat");
     let first = t.life.pending().unwrap().ticket;
     t.ack(Ack::Offer(first, Disposition::Adopted));
     t.turn(Before::default(), None, After::default());
@@ -2546,3 +2565,59 @@ fn full_primary_never_retries_after_terminal_failure() {
         assert!(t.life.transport().submitted.is_empty());
     }
 }
+
+// Adoption is not durability. Keep sending real pump events while controlling
+// when the fake owner proves each exact ticket, including during a contact.
+fn writing_clock(overlap: bool, stuck: bool) {
+    let mut t = Trace::new();
+    let mut b = crate::demo_ui::browser::Browser::default();
+    let first = t.completed_a();
+    let mut last = first;
+    b.update_messages(0, false, t.life.messages(), None, "");
+    let mut previous = ("", false);
+    for (i, now) in [2_000, 2_999, 3_000, 5_000, 7_000, 9_000, 11_000, 13_000, 14_999, 15_000, 17_000].into_iter().enumerate() {
+        t.ack(Ack::Offer(last, Disposition::Adopted));
+        t.turn(Before::default(), None, After::default());
+        t.paint();
+        let tick = 10 + 3*i as u32;
+        t.event(pen(Kind::Down, tick, tick+20, u64::from(tick)+100));
+        assert_eq!(t.life.bound(), Some(PEN));
+        if !overlap && !(stuck && last == first) { t.ack(Ack::Durable(last)); }
+        t.event(pen(Kind::Move, tick+1, tick+21, u64::from(tick)+101));
+        assert!(!b.update_messages(now, true, t.life.messages(), None, ""));
+        assert_eq!(b.message_line(), previous);
+        t.event(pen(Kind::Up, tick+2, tick+22, u64::from(tick)+102));
+        let next = t.life.pending().unwrap().ticket;
+        assert!(t.life.messages().saving);
+        b.update_messages(now, false, t.life.messages(), None, "");
+        previous = match (stuck,now) {
+            (true,15_000..) => ("Saving is taking long. Keep Davaat open.", true),
+            (true,3_000..) => ("Still saving…", false),
+            _ => ("", false),
+        };
+        assert_eq!(b.message_line(), previous, "at {now}");
+        if overlap && !(stuck && last == first) {
+            t.ack(Ack::Durable(last));
+            t.turn(Before::default(), None, After::default());
+            assert!(t.life.messages().saving);
+            b.update_messages(now, false, t.life.messages(), None, "");
+            assert_eq!(b.message_line(), previous);
+        }
+        last = next;
+    }
+    if stuck {
+        t.ack(Ack::Durable(first));
+        t.turn(Before::default(), None, After::default());
+        b.update_messages(17_001, false, t.life.messages(), None, "");
+        assert_eq!(b.message_line(), ("", false));
+        b.update_messages(20_000, false, t.life.messages(), None, "");
+        assert_eq!(b.message_line(), ("Still saving…", false));
+    }
+}
+
+#[test]
+fn save_clock_short_writes_complete_under_the_next_pen() { writing_clock(false, false); }
+#[test]
+fn save_clock_short_writes_overlap_without_a_gap() { writing_clock(true, false); }
+#[test]
+fn save_clock_stuck_first_edit_warns_on_lift_until_its_proof() { writing_clock(true, true); }

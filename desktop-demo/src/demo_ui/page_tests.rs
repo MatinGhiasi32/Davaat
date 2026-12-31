@@ -256,7 +256,10 @@ fn persian_names_preserve_direction_half_spaces_and_logical_ellipsis() {
     widths.path = [80, 42];
     let scene = a.panel().notebook(g, &lists, &widths, None, false);
     let arrow = scene.cells.iter().find(|c| matches!(c.nav, Some(Nav::Separator))).unwrap();
-    assert_eq!(arrow.rect.x, 224 + 28 + 42 + 2);
+    // Ten presets, then Laser and its readout. Preserve the measured
+    // section width in the new spare space without moving a command.
+    let readout = scene.cells.iter().find(|c| matches!(c.art, Some(Art::Slot(..)))).unwrap();
+    assert_eq!(arrow.rect.x, readout.rect.x + readout.rect.w + 8 + 28 + 42 + 2);
 }
 
 #[test]

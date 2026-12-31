@@ -314,11 +314,15 @@ impl Panel<'_> {
         let Some(page) = pages.and_then(|r| r.snapshot.rows.iter().find(|row| Some(row.id) == r.snapshot.page)) else {
             return;
         };
-        let Some(redo) = out.cells.iter().find(|c| c.action == Some(Act::History(History::Redo))) else { return };
-        let left = redo.rect.x + redo.rect.w;
-        let Some(right) = out.cells.iter().find(|c| matches!(c.action, Some(Act::Lasso))).map(|c| c.rect.x) else {
+        // A hidden-panel breadcrumb uses only spare space. The left group
+        // is fixed now, so this is the gap before Shapes, no longer Redo.
+        let Some(right) = out.cells.iter().find(|c| c.action == Some(Act::Shapes)).map(|c| c.rect.x) else {
             return;
         };
+        let Some(end) = out.cells.iter().filter(|c| c.rect.y == 0 && c.rect.x < right)
+            .map(|c| c.rect.x + c.rect.w).max() else { return };
+        let left = end + m.px(8);
+        let right = right - m.px(8);
         if right - left < m.px(180) {
             return;
         }
@@ -357,10 +361,25 @@ impl Panel<'_> {
         } else { steps };
         out.nav(Box2 { x: w - m.px(96), w: m.px(44), ..row }, "", Nav::Down, p.next.map(page), false);
         out.nav(Box2 { x: w - m.px(48), w: m.px(40), ..row }, "", Nav::List, Some(Act::ToggleList), g.panel.w > 0);
-        let reserve = if w >= m.px(1000) { m.px(216) } else { 0 };
         let message = self.status;
-        if !message.is_empty() && (warning || reserve > 0) {
-            let left = if reserve == 0 { m.px(12) } else { steps - reserve };
+        // Let long instructions use spare tab space, leaving room for the book,
+        // one section and overflow. On narrow clients temporarily replace the tabs.
+        let reserve = if w >= m.px(1000) {
+            m.px(24 + 8 * message.chars().count().min(128) as i32).clamp(m.px(216), steps - m.px(320))
+        } else { 0 };
+        // A routine refresh must not temporarily hide every section. In
+        // compact mode reserve the row for actionable notices instead.
+        let routine = !warning && matches!(message, "Library updated" | "Already up to date");
+        if !message.is_empty() && (reserve > 0 || !routine) {
+            let mut left = if reserve == 0 { m.px(12) } else { steps - reserve };
+            if reserve == 0 && g.canvas.x > 0 {
+                // The selected notebook is also the shelf's tap-away target.
+                let color = lists.books.as_ref().and_then(|b| b.snapshot.rows.iter()
+                    .find(|r| r.id == p.notebook.0)).map_or(EDGE, |r| r.color);
+                let book = Box2 { w: m.px(100), ..row };
+                out.nav(book, &p.notebook.1, Nav::Book(color), Some(Act::Shelf), true);
+                left += book.w;
+            }
             let cell = out.add(
                 Box2 { x: left, w: steps - left - m.px(16), ..row },
                 message,

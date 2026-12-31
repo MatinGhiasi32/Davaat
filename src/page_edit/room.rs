@@ -144,6 +144,14 @@ impl Room {
     }
 
     pub(super) fn plan(self, page: &Page, edge: f32) -> Result<Edit, EditError> {
+        self.plan_with_shift(page, edge, None, &mut 0.)
+    }
+
+    // Return the accepted delta, including gap clamping and the exact
+    // far-page snap. Never infer it from a rounded item rectangle.
+    pub(crate) fn plan_with_shift(self, page: &Page, edge: f32, first_cut: Option<f32>, shift: &mut f32)
+        -> Result<Edit, EditError>
+    {
         if !page.loaded { return Err(EditError::NoPage); }
         if !self.at.is_finite() || !self.dy.is_finite() { return Err(EditError::InvalidInk); }
         if self.dy == 0. { return Ok(vec![]); }
@@ -187,7 +195,10 @@ impl Room {
                 bottom = bottom.max(b.y1);
             }
         }
-        if ids.is_empty() { return Ok(vec![]); }
+        if ids.is_empty() {
+            if let Some(y) = first_cut { *shift = self.shift(stationary, y, edge).0; }
+            return Ok(vec![]);
+        }
         // Like paste_shift, round the translation once, not the individual
         // marks. In particular a picture and its annotations stay together.
         // Use the same signed paper edge as a selection drag. On ordinary
@@ -230,6 +241,7 @@ impl Room {
             if dy > 0. && item.bounds.y1 > MAX_COORD { return Err(EditError::PageTooLong); }
             if dy < 0. && (item.bounds.y0 < edge || item.bounds.y0 <= stationary) { return Ok(vec![]); }
         }
+        *shift = dy;
         Ok(edit)
     }
 }

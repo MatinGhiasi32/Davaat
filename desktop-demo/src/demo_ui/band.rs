@@ -22,6 +22,7 @@ pub(super) enum Icon {
 
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum Tool {
+    Laser(LaserStyle),
     Pen(Pen),
     Eraser(bool),
     Lasso(bool),
@@ -33,12 +34,15 @@ pub(super) enum Tool {
 pub(super) enum Art {
     Mark(super::page_paint::Mark),
     Command(Icon),
+    CutDot(painter::Rgb),
     Tool(Tool),
     Slot(Tool, painter::Rgb),
     ShapeTile(Shape),
     PaperTile(Lines, bool),
     PaperField,
     PaperSpacing,
+    LaserSample(LaserStyle, painter::Rgb),
+    LaserDot(painter::Rgb, u8),
     Write(Shape, Pen, painter::Rgb),
 }
 
@@ -47,7 +51,7 @@ impl Geometry {
         self.band.w < self.metrics.px(640)
     }
 
-    pub(super) fn show_ruler(self) -> bool { self.band.w >= self.metrics.px(976) }
+    pub(super) fn show_ruler(self) -> bool { self.band.w >= self.metrics.px(1064) }
 }
 
 impl Chrome {
@@ -162,27 +166,36 @@ impl Panel<'_> {
         let tabs = at(480);
         let tiny = g.overflow_shapes();
         let ruler = g.show_ruler();
-        let paste = at(932);
-        let full = g.band.h > m.px(44) && ruler && at(664 + count * 44);
-        let readout = full && at(756 + count * 44);
+        let paste = at(900);
+        let fixed_laser = at(900);
+        let cuts = at(700);
+        let full = g.band.h > m.px(44) && ruler && at(820 + count * 44);
+        let readout = full && at(912 + count * 44);
         let margin = if full { 8 } else { 4 };
+        let gap = if full { 16 } else if paste { 8 } else if tabs { 4 } else { 0 };
         let command = if full { 56 } else { 44 };
-        let edge = |n: i32| g.band.w - m.px(margin + n * command);
-        let slot = |n| Box2 { x: edge(n), w: edge(n - 1) - edge(n), ..g.band };
+        let tool = if full { 48 } else { 44 };
+        // Both runs use DIP offsets from their own edge, leaving only the
+        // space immediately before Shapes free to grow with the window.
+        let right = |offset, width| {
+            let x = g.band.w - m.px(margin + offset + width);
+            Box2 { x, w: g.band.w - m.px(margin + offset) - x, ..g.band }
+        };
         if self.palette.is_some() || g.strip {
             let (name, icon) = if g.strip { ("Show", Icon::Show) } else { ("Hide", Icon::Hide) };
-            out.add(slot(1), name, Role::Button, Some(Act::TogglePanel)).art = Some(Art::Command(icon));
+            out.add(right(0, command), name, Role::Button, Some(Act::TogglePanel)).art = Some(Art::Command(icon));
         }
         let Some(palette) = self.palette else { return false };
         let mut left = margin;
-        let mut next = |width| {
-            let x = m.px(left);
-            left += width;
-            Box2 { x, w: m.px(left) - x, ..g.band }
+        let next = |left: &mut i32, width, space| {
+            *left += space;
+            let x = m.px(*left);
+            *left += width;
+            Box2 { x, w: m.px(*left) - x, ..g.band }
         };
         if tabs {
             for (name, tab) in [("Draw", Tab::Draw), ("Page", Tab::Page)] {
-                let c = out.add(next(command), name, Role::Quiet, Some(Act::Toolbar(tab)));
+                let c = out.add(next(&mut left, command, 0), name, Role::Quiet, Some(Act::Toolbar(tab)));
                 c.selected = self.toolbar == tab;
                 // A passive workspace hold keeps the toolbar's artwork, but
                 // never its actions. Bind the outer corner to the same scene.
@@ -193,36 +206,33 @@ impl Panel<'_> {
             }
         }
         for (label, icon, direction) in [("Undo", Icon::Undo, History::Undo), ("Redo", Icon::Redo, History::Redo)] {
-            let cell = out.add(next(if full { 52 } else { 44 }), label, Role::Button, Some(Act::History(direction)));
+            let cell = out.add(next(&mut left, if full { 52 } else { 44 }, if direction == History::Undo { gap } else { 0 }), label, Role::Button, Some(Act::History(direction)));
             cell.art = Some(Art::Command(icon));
         }
         if tabs && self.toolbar == Tab::Page {
-            self.page_buttons(out, left + if full { 8 } else { 0 }, slot(2));
+            self.page_buttons(out, left + if full { 8 } else { 0 }, right(command, command));
             return !full;
         }
+        let mut end = command;
         if paste {
-            out.add(slot(2), "Paste", Role::Button, Some(Act::PasteInk)).art = Some(Art::Command(Icon::Paste));
+            out.add(right(end, command), "Paste", Role::Button, Some(Act::PasteInk)).art = Some(Art::Command(Icon::Paste));
+            end += command;
         }
-        let right_count = if paste { 2 } else { 1 };
-        let tray = 296 + count * 44 + if readout { 92 } else { 0 };
-        let tray_x = if full {
-            ((g.band.w - m.px(tray)) / 2).clamp(m.px(left), edge(2) - m.px(tray))
-        } else { m.px(left) };
-        let tool_edge = |n| if full { tray_x + m.px(n * 48) } else { m.px(left + n * 44) };
-        let slots = if tiny { 3 } else if ruler { 6 } else { 5 };
-        let tools = if full { tray_x + m.px(296) } else { tool_edge(slots) };
-        let mut visible = count;
-        while !full && !at(left + (slots + right_count + visible) * 44 + margin) { visible -= 1; }
-        let pen_x = |n| m.px(n * 44).min(edge(right_count) - tools);
-        // Keep a visible pen under the tip. Move only far enough to reveal a
-        // hidden selection or to fill space after widening/removing pens.
-        let last = (count - visible) as usize;
-        let first = self.first_pen.min(last).min(palette.selected())
-            .max((palette.selected() + 1).saturating_sub(visible as usize));
-        out.targets.first_pen = Some(first);
-        let mut add = |x, w, name: &str, action, selected, art| {
+        if cuts {
+            let enabled = self.position.is_some();
+            let cell = out.add(right(end, tool), "Page cuts", if enabled { Role::Button } else { Role::Disabled },
+                enabled.then_some(Act::PageCuts));
+            cell.art = Some(Art::Command(Icon::PageCuts));
+            end += tool;
+            end += gap;
+        }
+        if ruler {
+            out.add(right(end, tool), "Ruler", Role::Button, Some(Act::Ruler)).art = Some(Art::Command(Icon::Ruler));
+            end += tool;
+        }
+        let mut add = |rect, name: &str, action, selected, art| {
             let cell = out.add(
-                Box2 { x, w, ..g.band },
+                rect,
                 name,
                 if matches!(action, Act::Pen(_)) || matches!(art, Art::Tool(Tool::Pen(_))) { Role::Pen } else { Role::Button },
                 Some(action),
@@ -234,27 +244,62 @@ impl Panel<'_> {
             cell.art = Some(art);
         };
         // A barrel lasso can leave a selection without changing the persistent tool.
-        let selecting = self.lasso.selected || self.ink_selected;
-        let erasing = self.eraser.selected && !selecting;
-        let inserting = self.lasso.in_room() && !self.ink_selected;
+        let laser = self.laser_selected;
+        let selecting = !laser && (self.lasso.selected || self.ink_selected);
+        let erasing = self.eraser.selected && !selecting && !laser;
+        let inserting = selecting && self.lasso.in_room() && !self.ink_selected;
         let lasso = Tool::Lasso(self.lasso.rectangle);
         let eraser = Tool::Eraser(self.eraser.whole);
-        let shape = self.shape.filter(|_| !selecting && !erasing);
-        let mut tool = |i, name, action, selected, art| {
-            add(tool_edge(i), tool_edge(i + 1) - tool_edge(i), name, action, selected, art);
-        };
-        tool(0, "Lasso", Act::Lasso, selecting && !inserting && !self.lasso.rectangle, Art::Tool(Tool::Lasso(false)));
-        tool(1, "Select", Act::SelectRectangle, selecting && !inserting && self.lasso.rectangle, Art::Tool(Tool::Lasso(true)));
-        if !tiny { tool(2, "Insert space", Act::InsertSpace, inserting, Art::Tool(Tool::Room)); }
-        tool(if tiny { 2 } else { 3 }, "Eraser", Act::Eraser, erasing, Art::Tool(eraser.clone()));
+        let shape = self.shape.filter(|_| !selecting && !erasing && !laser);
+        add(next(&mut left, tool, gap), "Lasso", Act::Lasso, selecting && !inserting && !self.lasso.rectangle, Art::Tool(Tool::Lasso(false)));
+        add(next(&mut left, tool, 0), "Select", Act::SelectRectangle, selecting && !inserting && self.lasso.rectangle, Art::Tool(Tool::Lasso(true)));
+        if !tiny { add(next(&mut left, tool, 0), "Insert space", Act::InsertSpace, inserting, Art::Tool(Tool::Room)); }
+        add(next(&mut left, tool, gap), "Eraser", Act::Eraser, erasing, Art::Tool(eraser.clone()));
         if !tiny {
             let icon = Tool::Shape(shape, palette.active_pen().clone());
-            tool(4, "Shapes", Act::Shapes, shape.is_some(), Art::Tool(icon));
+            add(right(end, tool), "Shapes", Act::Shapes, shape.is_some(), Art::Tool(icon));
+            end += tool;
         }
-        if ruler { tool(5, "Ruler", Act::Ruler, false, Art::Command(Icon::Ruler)); }
-        for i in 0..visible {
-            let slot = first + i as usize;
-            let selected = !erasing && !selecting && slot == palette.selected();
+
+        // Sort indices, never the palette: hits and recolours still refer to
+        // the original preset. Keep the viewport steady on any visible tap.
+        let mut order: Vec<_> = (0..count as usize).collect();
+        let marker = |i: usize| palette.presets()[i].kind == PenKind::Highlighter;
+        order.sort_by_key(|&i| marker(i));
+        let active = order.iter().position(|&i| i == palette.selected()).unwrap();
+        // Reserve the separator across a scrolling viewport, but never
+        // compress a single-kind bank for an absent separator.
+        let mixed = !marker(order[0]) && marker(order[order.len() - 1]);
+        let marker_gap = if !mixed || !tabs { 0 } else if full { 8 } else { 4 };
+        let fixed = left + marker_gap + gap + end + margin;
+        let slots = count + i32::from(fixed_laser);
+        let pitch = if !tabs || full || at(fixed + slots * 44) { 44 } else { 40 };
+        let mut visible = slots;
+        while !full && visible > 1 && !at(fixed + visible * pitch) { visible -= 1; }
+        // At fractional DPI two independently rounded edges can leave a
+        // 40-DIP hit one pixel short. Budget the minimum in physical pixels,
+        // borrowing first from the spare space ahead of Shapes.
+        let mut x = m.px(left);
+        if pitch == 40 {
+            let stop = g.band.w - m.px(end + margin);
+            while visible > 1 && x + m.px(marker_gap) + visible * m.px(40) > stop { visible -= 1; }
+        }
+        let mut slot_rect = |space| {
+            if pitch != 40 { return next(&mut left, pitch, space); }
+            x += m.px(space);
+            let r = Box2 { x, w: m.px(40), ..g.band };
+            x += r.w;
+            r
+        };
+        let visible = (visible - i32::from(fixed_laser)) as usize;
+        let last = order.len() - visible;
+        let first = self.first_pen.min(last).min(active).max((active + 1).saturating_sub(visible));
+        // Below 900 the laser borrows the last visible slot; do not scroll
+        // the other pens to make room for a now-inactive pen.
+        let visible = visible - usize::from(laser && !fixed_laser);
+        let split = |i: usize| i > 0 && marker(order[first + i]) && !marker(order[first + i - 1]);
+        for (i, &slot) in order[first..first + visible].iter().enumerate() {
+            let selected = !erasing && !selecting && !laser && slot == palette.selected();
             let action = if selected && shape.is_none() { Act::EditPen } else { Act::Pen(slot) };
             // Tiny strips borrow the active pen slot for the mode cue.
             // Its Pen(slot) hit still returns to writing, not the editor.
@@ -266,10 +311,18 @@ impl Panel<'_> {
             } else {
                 ("", Art::Tool(Tool::Pen(palette.presets()[slot].clone())))
             };
-            add(tools + pen_x(i), pen_x(i + 1) - pen_x(i), label, action, selected || room_slot, art);
+            add(slot_rect(if split(i) { marker_gap } else { 0 }), label, action, selected || room_slot, art);
         }
+        if fixed_laser || laser {
+            let space = if full { 8 } else if !fixed_laser && split(visible) { marker_gap } else { 0 };
+            add(slot_rect(space), "Laser pointer", if laser { Act::EditLaser } else { Act::Laser },
+                laser, Art::Tool(Tool::Laser(self.laser)));
+        }
+        out.targets.first_pen = Some(first);
         if readout {
-            let (tool, label, action) = if erasing {
+            let (tool, label, action) = if laser {
+                (Tool::Laser(self.laser), "Laser".into(), Some(Act::EditLaser))
+            } else if erasing {
                 (eraser, if self.eraser.whole { "Whole" } else { "Part" }.into(), Some(Act::Eraser))
             } else if inserting {
                 (Tool::Room, "Space".into(), Some(Act::InsertSpace))
@@ -281,10 +334,8 @@ impl Panel<'_> {
                 let pen = palette.active_pen();
                 (Tool::Pen(pen.clone()), format!("{} mm", pen.width_mm), Some(Act::EditPen))
             };
-            let slot_x = tray_x + m.px(tray - 84);
-            let rect = Box2 { x: slot_x, w: tray_x + m.px(tray) - slot_x, ..g.band };
-            out.add(rect, label, Role::Button, action).art = Some(Art::Slot(tool, self.paper.paper));
+            out.add(next(&mut left, 84, 8), label, Role::Button, action).art = Some(Art::Slot(tool, self.paper.paper));
         }
-        visible < count || !full
+        visible < order.len() || !paste
     }
 }

@@ -3,6 +3,34 @@
 
 use crate::model::{default_pens, Pen, PenKind};
 
+/// Screen-space pointer style, independent of the pen palette and ink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaserStyle { pub color: [u8; 3], pub width: u8 }
+
+impl LaserStyle {
+    pub const WIDTHS: [u8; 4] = [3, 5, 8, 12];
+    pub const COLORS: [[u8; 3]; 6] = [
+        [255, 45, 32], [232, 89, 12], [18, 161, 80], [47, 123, 255], [155, 92, 255], [240, 36, 154],
+    ];
+
+    pub(crate) fn decode(value: &str) -> Option<Self> {
+        let (rgb, size) = value.split_once(';')?;
+        if rgb.len() != 6 || !rgb.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+        let width = match size { "3" => 3, "5" => 5, "8" => 8, "12" => 12, _ => return None };
+        let [_, r, g, b] = u32::from_str_radix(rgb, 16).ok()?.to_be_bytes();
+        Some(Self { color: [r, g, b], width })
+    }
+
+    pub(crate) fn encode(self) -> String {
+        let [r, g, b] = self.color;
+        format!("{r:02X}{g:02X}{b:02X};{}", self.width)
+    }
+}
+
+impl Default for LaserStyle {
+    fn default() -> Self { Self { color: [255, 45, 32], width: 5 } }
+}
+
 pub const PEN_PALETTE_KEY: &str = "demo_pen_palette";
 pub const MAX_PRESETS: usize = 16;
 pub const MIN_WIDTH_MM: f32 = 0.05;

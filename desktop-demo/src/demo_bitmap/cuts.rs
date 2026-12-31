@@ -1,7 +1,7 @@
 //! Screen paper only. Retain the immutable geometry (not the PDF or any ink)
 //! and a small set of visible badges through a writing burst.
 use super::*;
-use crate::demo_ui::cuts::colors;
+use crate::demo_ui::{cuts::colors, cut_colors, CutPreview};
 use nightink::export_layout::SheetLayout;
 
 #[derive(Debug)]
@@ -11,11 +11,13 @@ pub(super) struct Layer {
     px: f64,
     lines: Vec<(f64, bool)>, // centre, provisional last end
     labels: Vec<Label>,
+    manual: Vec<bool>,
+    drag: Option<CutPreview>,
 }
 
 impl PartialEq for Layer {
     fn eq(&self, other: &Self) -> bool {
-        self.plan.same_plan(&other.plan) && self.view == other.view && self.px == other.px
+        self.plan.same_plan(&other.plan) && self.view == other.view && self.px == other.px && self.drag == other.drag
     }
 }
 impl Eq for Layer {}
@@ -23,7 +25,7 @@ impl Eq for Layer {}
 pub(super) fn same_source(old: &GuideRows, next: &GuideRows) -> bool {
     match (&old.cuts, &next.cuts) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.plan.same_plan(&b.plan) && a.px == b.px,
+        (Some(a), Some(b)) => a.plan.same_plan(&b.plan) && a.px == b.px && a.drag == b.drag,
         _ => false,
     }
 }
@@ -41,7 +43,7 @@ impl GuideRows {
     }
 
     fn page_cuts(plan: &PageGuides, view: Viewport, height: u32, px: f64) -> Self {
-        let cuts = Some(Arc::new(Layer::new(plan, view, height, px)));
+        let cuts = Some(Arc::new(Layer::new(plan, view, height, px, None)));
         Self { cuts, ..Self::default() }
     }
 
@@ -54,6 +56,25 @@ impl GuideRows {
         prior.cuts.as_ref().map_or_else(Self::default, |layer| {
             Self::page_cuts(&layer.plan, target.viewport, target.height, px)
         })
+    }
+
+    pub(crate) fn drag_cuts(plan: &PageGuides, view: Viewport, height: u32, px: f64, drag: CutPreview) -> Self {
+        let cuts = Some(Arc::new(Layer::new(plan, view, height, px, Some(drag))));
+        Self { cuts, ..Self::default() }
+    }
+
+    // Only the pill, never its line. Paint and hit-test share the exact same
+    // compact label and mirrored geometry, even in a narrow split view.
+    pub(crate) fn cut_at(&self, width: usize, right: bool, x: f64, y: f64) -> Option<(PageGuides, usize)> {
+        let layer = self.cuts.as_ref()?;
+        let px = layer.px;
+        let hit = layer.labels.iter().filter_map(|label| {
+            let index = label.index?;
+            let (left, w, _) = label.fit(width, right, px)?;
+            let dy = (y - (f64::from(label.top) + 16. * px)).abs();
+            (dy <= 22. * px && x >= left as f64 && x < (left + w) as f64).then_some((index,dy))
+        }).min_by(|a,b| a.1.total_cmp(&b.1))?;
+        Some((layer.plan.clone(), hit.0))
     }
 
     pub(crate) fn showing_cuts(&self) -> bool { self.cuts.is_some() }
@@ -72,40 +93,72 @@ fn caption(sheet: &SheetLayout, above: Option<&SheetLayout>) -> String {
 }
 
 impl Layer {
-    fn new(plan: &PageGuides, view: Viewport, height: u32, px: f64) -> Self {
-        let mut lines = Vec::new();
-        let mut labels = Vec::new();
+    fn new(plan: &PageGuides, view: Viewport, height: u32, px: f64, drag: Option<CutPreview>) -> Self {
+        let mut layer = Self { plan: plan.clone(), view, px, lines: vec![], manual: vec![], labels: vec![], drag: drag.clone() };
         let sheets = plan.sheets();
-        // Include a partially scrolled chip and the edge of a line. No item or
-        // off-screen page walk while painting or changing the viewport.
-        let first = sheets.partition_point(|s| view.guide_y(s.end_y_pt) + px < 0.);
-        for (i, sheet) in sheets.iter().enumerate().skip(first) {
-            let start = view.guide_y(sheet.start_y_pt);
-            if start >= height as f64 + px { break; }
-            let end = view.guide_y(sheet.end_y_pt);
-            if end < height as f64 + px { lines.push((end, i + 1 == sheets.len())); }
-            // Very close explicit breaks may have no room for a badge.
-            if start + 28. * px > 0. && end - start >= 29. * px {
-                let text = caption(sheet, i.checked_sub(1).map(|p| &sheets[p]));
-                labels.push(Label { top: (start + 4. * px).round() as i32, scaled: sheet.scale < 1.,
-                    short: format!("Page {}", sheet.sheet_number), text });
+        if let Some(first) = sheets.first() {
+            let top = view.guide_y(first.start_y_pt) + 4. * px;
+            if top > -32. * px && top < height as f64 {
+                layer.labels.push(Label { top: top.round() as i32, index: None, manual: false,
+                    scaled: first.scale < 1., short: "Page 1".into(), text: caption(first, None) });
             }
         }
-        Self { plan: plan.clone(), view, px, lines, labels }
+        let mut add = |y: f64, last: bool, manual: bool, i: usize, preview: Option<&CutPreview>| {
+            let center = view.guide_y(y);
+            if center < -16. * px || center > height as f64 + 16. * px { return; }
+            layer.lines.push((center, last));
+            layer.manual.push(manual);
+            // At overview zoom keep every line, but never stack pen targets.
+            // Prefer a live pull, then a chosen cut over an automatic label.
+            let top = (center - 16. * px).round() as i32;
+            if let Some(prev) = layer.labels.last().filter(|l| f64::from(top - l.top) < 44. * px) {
+                if prev.index.is_some() && preview.is_none() && (prev.manual || !manual && !last) { return; }
+                layer.labels.pop();
+            }
+            let short = format!("Page {}", i + 2);
+            let text = if let Some(d) = preview { d.text.clone() }
+                else if manual { format!("{short} · your cut") }
+                else if last { "Drag up to cut".into() }
+                else { caption(&sheets[i+1], Some(&sheets[i])) };
+            layer.labels.push(Label { top, index: Some(i), manual,
+                scaled: sheets.get(i+1).is_some_and(|s| s.scale < 1.), short, text });
+        };
+        let first = sheets.partition_point(|s| view.guide_y(s.end_y_pt) + 16. * px < 0.);
+        let limit = drag.as_ref().map_or(sheets.len(), |d| d.index);
+        for (i,sheet) in sheets.iter().enumerate().take(limit).skip(first) {
+            if view.guide_y(sheet.end_y_pt) > height as f64 + 16. * px { break; }
+            let manual = plan.cuts().stops[i].stored.is_some();
+            add(sheet.end_y_pt, !manual && i + 1 == sheets.len(), manual, i, None);
+        }
+        if let Some(d) = &drag {
+            let auto = plan.cuts().stops[d.index].automatic;
+            let y = d.chosen.map(f64::from).unwrap_or(auto);
+            add(y, d.chosen.is_none(), d.chosen.is_some(), d.index, Some(d));
+            if d.chosen.is_some() {
+                let center = view.guide_y(auto);
+                if center > -px && center < height as f64 + px {
+                    layer.lines.push((center,true));
+                    layer.manual.push(false);
+                }
+            }
+        }
+        layer
     }
 
     pub(super) fn scaled(&self, view: Viewport, layout: Layout, ratio: f64, mut rows: GuideRows) -> GuideRows {
-        rows.cuts = Some(Arc::new(Self::new(&self.plan, view, layout.h, self.px / ratio)));
+        rows.cuts = Some(Arc::new(Self::new(&self.plan, view, layout.h, self.px / ratio, self.drag.clone())));
         rows
     }
 
     pub(super) fn paint(&self, target: &mut Band<'_>) {
         let px = self.px;
-        let (line, _, _) = colors(target.paper.paper, false);
+        let (normal, _, _) = colors(target.paper.paper, false);
+        let (chosen, _, _) = cut_colors(target.paper.paper);
         let dash = (8. * px).round().max(1.) as usize;
         let step = (14. * px).round().max(2.) as usize;
-        for &(center, last) in &self.lines {
-            let half = (0.75 * px).max(0.5);
+        for (&(center, last), &manual) in self.lines.iter().zip(&self.manual) {
+            let line = if manual { chosen } else { normal };
+            let half = (if manual { px } else if last { 0.5 * px } else { 0.75 * px }).max(0.5);
             let range = pixels(center - half, center + half, target.layout.h);
             for y in range.start.max(target.rows.start)..range.end.min(target.rows.end) {
                 let offset = (y - target.rows.start) * target.layout.stride;
@@ -120,38 +173,55 @@ impl Layer {
 }
 
 #[derive(Debug)]
-struct Label { top: i32, scaled: bool, short: String, text: String }
+struct Label { top: i32, index: Option<usize>, manual: bool, scaled: bool, short: String, text: String }
 
 impl Label {
+    fn fit(&self, width: usize, right: bool, px: f64) -> Option<(usize, usize, &str)> {
+        let margin = (12. * px).round() as usize;
+        let available = width.saturating_sub(2 * margin);
+        let pad = if self.index.is_none() { 16. } else { 34. };
+        let size = |text: &str| ((text.chars().count() as f64 * 7. + pad).max(44.) * px).round() as usize;
+        let text = if size(&self.text) <= available { &self.text } else { &self.short };
+        let text = if size(text) > width { "" } else { text };
+        let w = size(text);
+        if w > width || w == 0 { return None; }
+        let margin = margin.min((width - w) / 2);
+        Some((if right { margin } else { width - margin - w }, w, text))
+    }
+
     fn paint(&self, target: &mut Band<'_>, px: f64) {
-        let h = (24. * px).round() as i32;
+        let h = (32. * px).round() as i32;
         let rows = self.top.max(target.rows.start as i32)..(self.top + h).min(target.rows.end as i32);
         if rows.is_empty() { return; }
-        let margin = (12. * px).round() as usize;
-        let available = (target.layout.w as usize).saturating_sub(2 * margin);
-        let size = |text: &str| ((text.chars().count() as f64 * 7. + 16.) * px).round() as usize;
-        let text = if size(&self.text) <= available { &self.text } else { &self.short };
-        let w = size(text);
-        let width = target.layout.w as usize;
-        if w > width || w == 0 { return; }
-        // A snapped window with its list open can leave only 80 DIP of canvas.
-        let margin = margin.min((width - w) / 2);
-        let left = if target.paper.start.right() { margin } else { width - margin - w };
+        let Some((left,w,text)) = self.fit(target.layout.w as usize, target.paper.start.right(), px) else { return };
+        let (chosen, lettering, rim) = cut_colors(target.paper.paper);
         let (_, fg, bg) = colors(target.paper.paper, self.scaled);
-        let radius = (6. * px).round() as usize;
+        let (fg,bg) = if self.manual { (lettering, chosen) } else { (fg,bg) };
+        let radius = (8. * px).round() as usize;
+        let border = if self.manual { 0 } else { px.round().max(1.) as usize };
         for y in rows {
             let offset = (y as usize - target.rows.start) * target.layout.stride + 4 * left;
             let row = target.bytes[offset..offset + w * 4].as_chunks_mut::<4>().0;
             let dy = (y - self.top) as usize;
-            let corner = radius.saturating_sub(dy.min(h as usize - dy - 1));
+            let depth = dy.min(h as usize - dy - 1);
+            let corner = radius.saturating_sub(depth);
             let trim = radius - (radius * radius - corner * corner).isqrt();
-            row[trim..w - trim].fill(bgrx(bg));
-            let v = ((dy as f64 + 0.5) / px - 7.) * 0.8;
+            row[trim..w - trim].fill(bgrx(rim));
+            if depth >= border && 2 * (trim + border) <= w {
+                row[trim + border..w - trim - border].fill(bgrx(bg));
+            }
+            let v = (dy as f64 + 0.5) / px;
+            if self.index.is_some() && (9.0..23.0).contains(&v) {
+                for x in [9.,14.] {
+                    row[(x * px).round() as usize..((x + 2.) * px).round() as usize].fill(bgrx(fg));
+                }
+            }
+            let v = (v - 11.) * 0.8;
             if !(0.0..8.).contains(&v) { continue; }
             for (i, ch) in text.chars().enumerate() {
                 let bits = glyph(ch)[v as usize];
                 if bits == 0 { continue; }
-                let x = 8. + i as f64 * 7.;
+                let x = if self.index.is_some() { 24. } else { 8. } + i as f64 * 7.;
                 for bit in 0..5 {
                     if bits & (16 >> bit) != 0 {
                         let start = x + bit as f64 * 1.2;
@@ -169,6 +239,8 @@ impl Label {
 // font can only be drawn over the finished page, obscuring pen strokes.
 fn glyph(ch: char) -> [u8; 8] {
     match ch {
+        'A' => [14,17,17,31,17,17,17,0], 'D' => [30,17,17,17,17,17,30,0],
+        'i' => [4,0,12,4,4,4,14,0],
         'P' => [30,17,17,30,16,16,16,0], 'a' => [0,0,14,1,15,17,15,0],
         'g' => [0,0,15,17,17,15,1,14], 'e' => [0,0,14,17,31,16,14,0],
         '0' => [14,17,19,21,25,17,14,0], '1' => [4,12,4,4,4,4,14,0],
@@ -220,7 +292,7 @@ mod tests {
             for (i, sheet) in pdf.sheets().enumerate() {
                 assert_eq!(layer.lines[i], (view.guide_y(sheet.end_y_pt), i + 1 == pdf.sheets().len()));
                 assert_eq!(layer.labels[i].short, format!("Page {}", sheet.sheet_number));
-                assert_eq!(layer.labels[i].top, (view.guide_y(sheet.start_y_pt) + 6.).round() as i32);
+                assert_eq!(layer.labels[i].top, (view.guide_y(sheet.start_y_pt) + if i == 0 { 6. } else { -24. }).round() as i32);
             }
             if wide {
                 let percent = (pdf.sheets().next().unwrap().scale * 100.).round();
@@ -314,12 +386,13 @@ mod tests {
         for rtl in [true, false] {
             renderer.paper.start = if rtl { WritingStart::RIGHT } else { WritingStart::LEFT };
             let (line, _, chip) = colors(renderer.paper.paper, false);
+            let (manual, _, _) = cut_colors(renderer.paper.paper);
             renderer.render_with_rows(360, 960, view, &[], None, &rows).unwrap();
             let (edge, opposite) = if rtl { (14, 345) } else { (345, 14) };
             assert_eq!(at(&renderer, edge, 16), bgrx(chip));
             assert_ne!(at(&renderer, opposite, 16), bgrx(chip));
-            assert_eq!(at(&renderer, edge, 116), bgrx(chip));
-            for x in [0, 10, 359] { assert_eq!(at(&renderer, x, 100), bgrx(line)); }
+            assert_eq!(at(&renderer, edge, 100), bgrx(manual));
+            for x in [0, 10, 359] { assert_eq!(at(&renderer, x, 100), bgrx(manual)); }
             assert_eq!(at(&renderer, 2, 941), bgrx(line));
             assert_ne!(at(&renderer, 10, 941), bgrx(line));
             let pen = stroke(325., 100., 100.);
@@ -334,4 +407,65 @@ mod tests {
             assert_eq!(at(&renderer, 12, 16), bgrx(chip));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn page_cuts_pill_only_drag_snap_escape_and_edge_scroll() {
+    use crate::demo_ui::{CutPointer, CutPull};
+    use crate::demo_lifecycle::{Device, Scope};
+    use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+    use nightink::model::{Item,PageStyle};
+    let style = PageStyle::decode("breaks=300,1100");
+    let items = [Item::ink(1,1,Stroke { color: [128,40,47], width_pt: 3., highlighter: false,
+        samples: vec![Sample { x: 65., y: 207., p: 0.6 }, Sample { x: 280., y: 259., p: 0.9 }] }),
+        Item::ink(2,2,Stroke { color: [128,40,47], width_pt: 3., highlighter: false,
+        samples: vec![Sample { x: 190., y: 1410., p: 0.6 }] })];
+    let before = items.clone();
+    let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &items }]).unwrap();
+    let plan = plan(&doc, ExportMode::A4).unwrap();
+    let guides = PageGuides::from_plan(&plan, 1).unwrap();
+    let scope = Scope { session: 1, library: 2, page: 1, activation: 3 };
+    let small = GuideRows::page_cuts(&guides, Viewport::new(0.04,0.).unwrap(), 800, 1.);
+    let small = small.cuts.unwrap();
+    assert_eq!(small.lines.len(), guides.sheets().len());
+    assert!(small.labels.windows(2).all(|p| p[1].top - p[0].top >= 44));
+    for px in [1.,2.] {
+        let view = Viewport::new(px,0.).unwrap();
+        let rows = GuideRows::page_cuts(&guides, view, 4000, px);
+        assert_eq!(rows.cuts.as_ref().unwrap().labels[1].text, "Page 2 · your cut");
+        assert_eq!(rows.cuts.as_ref().unwrap().labels.last().unwrap().text, "Drag up to cut");
+        for rtl in [true,false] {
+            let x = if rtl { 24. } else { 696. };
+            let at = |x,y| rows.cut_at((720. * px) as usize,rtl,x*px,y*px);
+            assert!(at(x,16.).is_none());
+            assert!(at(x,277.).is_none());
+            assert!(at(x,278.).is_some());
+            assert!(at(x,322.).is_some());
+            assert!(at(360.,300.).is_none());
+            for owner in [CutPointer::Tool(Device::Mouse),CutPointer::Tool(Device::Pen { id: 2, native_device: 4 }), CutPointer::Finger(9)] {
+                let (g,index) = at(x,300.).unwrap();
+                let mut pull = CutPull::new(owner,scope,g,index,view,300.*px,px);
+                assert!(pull.preview(view).is_none());
+                pull.update(Some(224.*px),false);
+                let d = pull.preview(view).unwrap();
+                assert!(d.chosen.unwrap() < 207.);
+                let live = GuideRows::drag_cuts(&guides,view,4000,px,d);
+                let layer = live.cuts.unwrap();
+                assert_eq!(layer.lines.len(),2);
+                assert_eq!(layer.lines[1],(841.89*px,true));
+                assert!(pull.finish(view).is_none()); // Escape drops the pull, no edit yet
+                pull.update(Some(40.*px),false);
+                assert_eq!(pull.scroll(900.*px,0.05),-24.*px);
+                assert_eq!(pull.preview(view).unwrap().text,"3 cm minimum");
+                pull.update(Some(882.*px),false);
+                assert_eq!(pull.scroll(900.*px,0.05),24.*px);
+                assert_eq!(pull.preview(view).unwrap().text,"A4 is full");
+                pull.update(Some((841.89 - 7.)*px),true);
+                assert_eq!(pull.preview(view).unwrap().chosen,None);
+                assert!(pull.finish(view).is_some());
+            }
+        }
+    }
+    assert_eq!(items,before);
 }

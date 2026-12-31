@@ -14,7 +14,6 @@ pub(crate) enum Tab {
 fn buttons() -> impl IntoIterator<Item = (&'static str, Act, Icon, i32)> {
     [
         ("Background & lines", Act::Paper, Icon::Paper, 480),
-        ("Page cuts", Act::PageCuts, Icon::PageCuts, 544),
         ("Page setup", Act::PageSetup, Icon::Paper, 544),
         ("Picture", Act::Picture(crate::picture::Source::Gallery), Icon::Picture, 480),
         ("Camera", Act::Picture(crate::picture::Source::Camera), Icon::Camera, 480),
@@ -81,7 +80,7 @@ impl Panel<'_> {
 #[test]
 fn setup_follows_page_cuts_and_overflows_below_544() {
     let mut list = buttons().into_iter();
-    assert!(list.any(|(_, act, _, _)| act == Act::PageCuts));
+    assert!(list.any(|(_, act, _, _)| act == Act::Paper));
     assert!(matches!(list.next(), Some(("Page setup", Act::PageSetup, _, 544))));
     for w in [320, 480, 543, 544, 720, 1440] {
         let m = Metrics::new(144);
@@ -98,7 +97,8 @@ fn setup_follows_page_cuts_and_overflows_below_544() {
             assert_eq!(button.is_some(), w >= 544);
             if let Some(c) = button {
                 assert!(c.role == Role::SetupButton && c.rect.w >= m.px(44));
-                let prev = out.cells.iter().find(|c| c.action == Some(Act::PageCuts)).unwrap();
+                assert!(!out.cells.iter().any(|c| c.action == Some(Act::PageCuts)));
+                let prev = out.cells.iter().find(|c| c.action == Some(Act::Paper)).unwrap();
                 assert_eq!(prev.rect.x + prev.rect.w, c.rect.x);
                 out.setup_column(Look::default(), 0);
                 assert!(out.cells.iter().any(|c| c.action == Some(Act::PageSetup) && c.selected));

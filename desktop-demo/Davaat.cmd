@@ -9,7 +9,7 @@ if defined NIGHTINK_UNSAFE set "NIGHTINK_UNSAFE=!NIGHTINK_UNSAFE: =!"
 if defined NIGHTINK_UNSAFE goto invalid_localappdata
 endlocal
 set "ERRORLEVEL="
-"%~dp0nightink_demo.exe" --allow-cpu-demo --library "%LOCALAPPDATA%\NightInkCpuDemoV1\notes.db"
+"%~dp0Davaat.exe" --allow-cpu-demo --library "%LOCALAPPDATA%\NightInkCpuDemoV1\notes.db"
 set "NIGHTINK_EXIT=%ERRORLEVEL%"
 if "%NIGHTINK_EXIT%"=="0" exit /b 0
 echo Davaat failed with exit code %NIGHTINK_EXIT%. 1>&2

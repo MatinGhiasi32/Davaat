@@ -29,6 +29,8 @@ mod images;
 use history::PageHistory;
 
 const VIEW_KEY: &str = "nightink.view.v1";
+use crate::demo_presets::LaserStyle;
+const LASER_KEY: &str = "davaat.laser.v1";
 const ERASER_KEY: &str = "nightink.eraser.v1";
 pub const RETRY_MS: i64 = 500;
 pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep Davaat open until they are saved.";
@@ -370,6 +372,17 @@ impl Editor {
     pub fn path(&self) -> &Path { &self.store.path }
     pub(crate) fn saved_view(&self) -> Option<&str> {
         self.library.settings.get(VIEW_KEY).map(String::as_str)
+    }
+
+    pub(crate) fn laser_style(&self) -> LaserStyle {
+        self.library.settings.get(LASER_KEY).and_then(|s| LaserStyle::decode(s)).unwrap_or_default()
+    }
+
+    pub(crate) fn remember_laser(&mut self, style: LaserStyle) {
+        // Using the pointer alone must not create or rewrite a preference.
+        if style != self.laser_style() && LaserStyle::WIDTHS.contains(&style.width) {
+            self.remember_setting(LASER_KEY, style.encode());
+        }
     }
 
     pub(crate) fn whole_eraser(&self) -> bool {
@@ -744,7 +757,8 @@ impl Editor {
         // A duplicate uses paste bounds but must not consume a pending cut or change the clipboard.
         let inserting = pasting || matches!(action, crate::page_edit::PageEdit::Duplicate { .. });
         let cutting = matches!(action, crate::page_edit::PageEdit::Cut { .. });
-        let cap = if matches!(action, crate::page_edit::PageEdit::Room(_)) { MAX_ROOM_ITEMS } else { MAX_ATOMIC_ITEMS };
+        use crate::page_edit::PageEdit;
+        let mut cap = if matches!(action, PageEdit::Room(_)) { MAX_ROOM_ITEMS } else { MAX_ATOMIC_ITEMS };
         let limits = self.paper().ok_or(EditError::NoPage)?.look().start.item_bounds(page.scroll_min());
         let allocate = || {
             let id = first.saturating_add(i64::from(used));
@@ -752,7 +766,31 @@ impl Editor {
             id
         };
         let mut scratch = None;
-        let (mut edit, copies, remembered) = if matches!(action, crate::page_edit::PageEdit::Erase { .. }) {
+        let (mut edit, copies, remembered) = if let PageEdit::PageCuts(change) = action {
+            let mut style = self.paper().ok_or(EditError::NoPage)?.clone();
+            if page.id != change.page || style.breaks() != change.old || !style.set_breaks(&change.next) {
+                return Err(EditError::InvalidInk);
+            }
+            // No re-indexing, item writes or coordinate transforms for a cut.
+            if !admit(page, &[]) { return Err(EditError::InvalidInk); }
+            return self.change_paper(now, |s| *s = style).map(|changed| (changed, vec![]));
+        } else if let PageEdit::Room(pull) = action {
+            let mut cuts = self.paper().unwrap().breaks();
+            let first = cuts.partition_point(|&y| y <= pull.at());
+            let mut dy = 0.;
+            let mut edit = pull.plan_with_shift(page, limits.y0, cuts.get(first).copied(), &mut dy)?;
+            if dy != 0. && first < cuts.len() {
+                for y in &mut cuts[first..] { *y += dy; }
+                let mut style = self.paper().unwrap().clone();
+                // No partial move or silent deletion at an encoding limit.
+                if cuts.windows(2).any(|p| p[0] >= p[1]) || !style.set_breaks(&cuts) {
+                    return Err(EditError::InvalidInk);
+                }
+                edit.extend(self.library.change(page.id, |node| node.style = style));
+                cap += 1; // one page alongside the original room item budget
+            }
+            (edit, vec![], vec![])
+        } else if matches!(action, PageEdit::Erase { .. }) {
             action.plan(scratch.insert(page.clone()), &self.clipboard, allocate)?
         } else {
             action.plan_items_in(page, &self.clipboard, allocate, limits)?
@@ -1535,6 +1573,142 @@ mod tests {
             CloseOutcome::Closed(r) => r,
             CloseOutcome::StillOpen { why, .. } => panic!("close unexpectedly retained the Store: {why}"),
         }
+    }
+
+    #[test]
+    fn laser_style_is_optional_strict_and_outside_history() {
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        assert_eq!(e.laser_style(), LaserStyle::default());
+        e.remember_laser(LaserStyle::default());
+        assert!(closed(e).clean());
+        let mut e = Editor::open(&t.file(), 1).unwrap();
+        assert!(!e.library.settings.contains_key(LASER_KEY));
+        for bad in ["", "XYZABC;5", "00000;3", "+12345;8", "000000;4", "FF0000;05", "FF0000;3;", "🙂AB;12"] {
+            assert_eq!(LaserStyle::decode(bad), None);
+        }
+        e.remember_setting(LASER_KEY, "112233;0".into());
+        assert!(closed(e).clean());
+        let mut e = Editor::open(&t.file(), 2).unwrap();
+        assert_eq!(e.laser_style(), LaserStyle::default());
+        let style = LaserStyle { color: [0, 7, 255], width: 12 };
+        e.remember_laser(style);
+        assert!(!e.can_undo() && !e.can_redo());
+        assert!(closed(e).clean());
+        let e = Editor::open(&t.file(), 3).unwrap();
+        assert_eq!(e.laser_style(), style);
+        assert_eq!(e.library.settings[LASER_KEY], "0007FF;12");
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn laser_unknown_library_setting_survives_normal_open_edit_and_close() {
+        use crate::demo_presets::{PenPalette, PEN_PALETTE_KEY};
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let mut pens = PenPalette::default();
+        assert!(pens.select(1));
+        e.apply_library_action(LibraryAction::SetPens { pens: pens.clone() }, 1).unwrap();
+        e.remember_setting("fixture.future.pointer", "FF2D20;5".into());
+        assert!(closed(e).clean());
+
+        let mut e = Editor::open(&t.file(), 2).unwrap();
+        assert_eq!(e.library.settings["fixture.future.pointer"], "FF2D20;5");
+        e.apply_library_action(LibraryAction::NewPage, 3).unwrap();
+        e.remember_eraser(false);
+        assert!(closed(e).clean());
+
+        let e = Editor::open(&t.file(), 4).unwrap();
+        assert_eq!(e.library.settings["fixture.future.pointer"].as_bytes(), b"FF2D20;5");
+        assert_eq!(e.library.settings[PEN_PALETTE_KEY], pens.encode());
+        assert!(!e.whole_eraser());
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn page_cuts_edit_undo_redo_room_and_reopen() {
+        use crate::page_edit::{PageEdit, Room};
+        use crate::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let page = e.page_id().unwrap();
+        let old = PageStyle::decode("dir=rtl;breaks=100,400,700;future=ok");
+        assert!(e.change_paper(1, |s| *s = old.clone()).unwrap());
+        e.flush(2);
+        let token = e.reserve_contact(1, 3).unwrap();
+        let stroke = Stroke { color: [50,70,100], width_pt: 2., highlighter: false,
+            samples: vec![Sample { x: 120., y: 920., p: 0.5 }] };
+        e.accept_stroke(token, stroke, 4).unwrap();
+        assert!(closed(e).clean());
+        let mut e = Editor::open(&t.file(), 5).unwrap();
+        assert_eq!(e.paper(), Some(&old));
+        let disk = |e: &Editor| e.store.read_page(page).unwrap();
+        let original = disk(&e);
+        let guides = |e: &Editor| {
+            let doc = ExportDocument::try_new(&[ExportPageInput { page_id: page, style: e.paper().unwrap(), items: &disk(e) }]).unwrap();
+            crate::demo_view::PageGuides::from_plan(&plan(&doc, ExportMode::A4).unwrap(), page).unwrap()
+        };
+        let change = guides(&e).cuts().change(1, Some(360.)).unwrap();
+        assert!(e.page_edit(change.clone(), 6, |_| true).unwrap().0);
+        assert!(e.page_edit(change, 7, |_| true).is_err());
+        assert_eq!(e.paper().unwrap().breaks(), [100.,360.,700.]);
+        assert!(e.undo(8).unwrap());
+        assert_eq!(e.paper(), Some(&old));
+        assert!(!e.can_undo());
+        assert!(e.redo(9).unwrap());
+        let reset = guides(&e).cuts().clear().unwrap();
+        assert!(e.page_edit(reset, 10, |_| true).unwrap().0);
+        assert!(e.paper().unwrap().breaks().is_empty());
+        assert!(e.undo(11).unwrap());
+        assert_eq!(disk(&e), original);
+        let room = Room::pull(crate::model::Look { spacing: 24., ..Default::default() }, 200., 250., 1.);
+        assert!(e.page_edit(PageEdit::Room(room), 12, |_| true).unwrap().0);
+        assert_eq!(e.paper().unwrap().breaks(), [100.,408.,748.]);
+        assert_eq!(disk(&e)[0].stroke().unwrap().samples[0].y, 968.);
+        assert!(e.undo(13).unwrap());
+        assert_eq!(e.paper().unwrap().breaks(), [100.,360.,700.]);
+        assert_eq!(disk(&e), original);
+        assert!(e.redo(14).unwrap());
+        assert!(closed(e).clean());
+        let e = Editor::open(&t.file(), 15).unwrap();
+        assert_eq!(e.paper().unwrap(), &PageStyle::decode("dir=rtl;breaks=100,408,748;future=ok"));
+        assert_eq!(disk(&e)[0].stroke().unwrap().samples[0].y, 968.);
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn page_cuts_room_picture_and_style_rollback_together() {
+        use crate::page_edit::{PageEdit, Room};
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let page = e.page_id().unwrap();
+        let mut dib = vec![0; 40 + 16 * 16 * 4];
+        dib[0] = 40; dib[4] = 16; dib[8] = 16; dib[12] = 1; dib[14] = 32;
+        let view = Rect::new((0., 300.), (100., 400.));
+        assert!(e.paste(crate::image_asset::parse_dib(&dib).unwrap().into(), view, 1., 1).unwrap());
+        assert!(e.change_paper(2, |s| assert!(s.set_breaks(&[120.,480.]))).unwrap());
+        e.flush(3);
+        let before = e.store.read_page(page).unwrap();
+        let pull = || PageEdit::Room(Room::pull(crate::model::Look { spacing: 24., ..Default::default() }, 200., 170., 1.));
+        let db = Db::open_existing(&t.file()).unwrap();
+        db.exec("CREATE TRIGGER refuse BEFORE INSERT ON node BEGIN SELECT RAISE(ABORT,'full'); END").unwrap();
+        assert_eq!(e.page_edit(pull(), 4, |_| true), Err(EditError::PictureNotSaved));
+        assert_eq!(e.store.read_page(page).unwrap(),before);
+        assert_eq!(e.paper().unwrap().breaks(), [120.,480.]);
+        db.exec("DROP TRIGGER refuse").unwrap();
+        drop(db);
+        assert!(e.page_edit(pull(),5, |_| true).unwrap().0);
+        assert_eq!(e.store.read_page(page).unwrap()[0].bounds.y0,before[0].bounds.y0 - 24.);
+        assert_eq!(e.paper().unwrap().breaks(), [120.,456.]);
+        assert!(e.undo(6).unwrap());
+        assert_eq!(e.store.read_page(page).unwrap(),before);
+        assert_eq!(e.paper().unwrap().breaks(), [120.,480.]);
+        assert!(e.redo(7).unwrap());
+        assert!(closed(e).clean());
+        let e = Editor::open(&t.file(),8).unwrap();
+        assert_eq!(e.paper().unwrap().breaks(), [120.,456.]);
+        assert_eq!(e.store.read_page(page).unwrap()[0].bounds.y0,before[0].bounds.y0 - 24.);
+        assert!(closed(e).clean());
     }
 
     #[test]
