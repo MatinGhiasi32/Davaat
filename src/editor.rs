@@ -31,6 +31,7 @@ use history::PageHistory;
 const VIEW_KEY: &str = "nightink.view.v1";
 use crate::demo_presets::LaserStyle;
 const LASER_KEY: &str = "davaat.laser.v1";
+const TYPOGRAPHY_KEY: &str = "nightink.typography.v1";
 const ERASER_KEY: &str = "nightink.eraser.v1";
 pub const RETRY_MS: i64 = 500;
 pub const VOLATILE_INK_NOTICE: &str = "An in-progress stroke is not saved. A hard exit can lose it. Completed strokes save automatically; keep Davaat open until they are saved.";
@@ -417,6 +418,14 @@ impl Editor {
         }
     }
 
+    pub(crate) fn typography(&self) -> Option<&str> {
+        self.library.settings.get(TYPOGRAPHY_KEY).map(String::as_str).filter(|s| s.len() <= 1024)
+    }
+
+    pub(crate) fn remember_typography(&mut self, value: String) {
+        if value.len() <= 1024 { self.remember_setting(TYPOGRAPHY_KEY, value); }
+    }
+
     pub(crate) fn whole_eraser(&self) -> bool {
         self.library.settings.get(ERASER_KEY).map(String::as_str) != Some("part")
     }
@@ -459,6 +468,7 @@ impl Editor {
         let mut h = crate::model::PageHeading {
             name: name.into(), clipped: name.len() != node.name.len(), created_ms: node.created,
             created: None, created_utc: false, date: node.style.page_date(), top_pt: None,
+            title_look: node.style.title_look(),
             export: self.library.settings.get(crate::library::EXPORT_TITLE_DATE).is_some_and(|v| v == "1"),
         };
         let mut pin = match self.heading_pin.filter(|p| p.matches(page.id, start)) {
@@ -662,6 +672,15 @@ impl Editor {
                 if !plan.edit.is_empty() {
                     self.library.apply(&plan.edit);
                     self.library.update_folds(&plan.page_orders, plan.reveal);
+                    // A row rename is outside page history, so its committed name wins
+                    // over any earlier or pending title-name change on that page.
+                    for change in &plan.edit {
+                        if let Change::Node { id, before: Some(before), after: Some(after) } = change {
+                            if before.kind == Kind::Page && after.kind == Kind::Page && before.name != after.name {
+                                self.history.rebase_page_name(*id, &after.name);
+                            }
+                        }
+                    }
                 }
                 for setting in &plan.settings { self.library.settings.insert(setting.key.clone(), setting.after.clone()); }
                 let receipt = plan.receipt.clone();
@@ -795,6 +814,28 @@ impl Editor {
         Ok(true)
     }
 
+    fn change_title(&mut self, id: Id, change: crate::page_edit::TitleChange) -> Result<bool, EditError> {
+        let node = self.library.nodes.get(&id).ok_or(EditError::NoPage)?;
+        let old_limit = crate::library::MAX_LIBRARY_ROW_BYTES;
+        if node.name != change.before_name || node.style.title_look() != change.before_look
+            || change.before_name.len() > crate::library::MAX_LIBRARY_NAME_BYTES
+            || change.after_name.len() > crate::library::MAX_LIBRARY_NAME_BYTES
+            || (change.after_name != change.before_name && change.after_name.chars().any(char::is_control))
+        { return Err(EditError::InvalidInk); }
+        let mut style = node.style.clone();
+        if node.style.encoded_text().len() > old_limit || !style.set_title_look(&change.after_look)
+            || style.encoded_text().len() > old_limit { return Err(EditError::InvalidInk); }
+        let edit = self.library.change(id, |n| { n.name = change.after_name; n.style = style; });
+        if edit.is_empty() { return Ok(false); }
+        let ops = ops_of(&edit);
+        check_atomic_ink(&ops, 1)?;
+        self.commit_ink(ops, vec![])?;
+        self.apply_changes(&edit);
+        self.history.push(edit);
+        self.wrote = true;
+        Ok(true)
+    }
+
     /// Run on the owner only. Check both directions before changing a byte or consuming IDs.
     pub fn page_edit(&mut self, action: crate::page_edit::PageEdit, now: i64, admit: impl FnOnce(&Page) -> bool)
         -> Result<(bool, Vec<Id>), EditError>
@@ -829,7 +870,11 @@ impl Editor {
             id
         };
         let mut scratch = None;
-        let (mut edit, copies, remembered) = if let PageEdit::PageCuts(change) = action {
+        let (mut edit, copies, remembered) = if let PageEdit::Title(change) = action {
+            let id = page.id;
+            if !admit(page, &[]) { return Err(EditError::InvalidInk); }
+            return self.change_title(id, change).map(|changed| (changed, vec![]));
+        } else if let PageEdit::PageCuts(change) = action {
             let mut style = self.paper().ok_or(EditError::NoPage)?.clone();
             if page.id != change.page || style.breaks() != change.old || !style.set_breaks(&change.next) {
                 return Err(EditError::InvalidInk);
@@ -988,15 +1033,18 @@ impl Editor {
     /// History never edits hierarchy, palette or selection. Existing ink stays bound to the
     /// original item/page IDs even when another page is displayed. Trash gates its replay
     /// without dropping the entry; restoration can make the original target usable again.
-    /// Paper edits are full Node images. Copy only their style onto the current
-    /// node, and only from the exact expected paper preimage; a rename or reorder survives.
+    /// Page metadata edits are full Node images. Copy only the edited fields
+    /// from the exact preimage; independent renames and reorders survive.
     fn history_targets_available(&self, edit: &[Change], undo: bool) -> bool {
         edit.iter().all(|change| match change {
             Change::Setting { key, before, after } if key == crate::library::PAPER_DEFAULT =>
                 self.library.settings.get(key).map_or("", String::as_str) == if undo { after } else { before },
             Change::Item { page, .. } => self.library.supports_page(*page),
             Change::Node { id, before: Some(before), after: Some(after) } => self.library.supports_page(*id)
-                && self.library.nodes.get(id).is_some_and(|current| &current.style == if undo { &after.style } else { &before.style }),
+                && self.library.nodes.get(id).is_some_and(|current| {
+                    let expected = if undo { after } else { before };
+                    current.style == expected.style && (before.name == after.name || current.name == expected.name)
+                }),
             _ => false,
         })
     }
@@ -1008,9 +1056,13 @@ impl Editor {
             Change::Item { page, .. } if self.library.supports_page(page) => Ok(change),
             Change::Node { id, before: Some(before), after: Some(after) } if self.library.supports_page(id) => {
                 let current = self.library.nodes.get(&id).ok_or(EditError::UnsupportedPage)?;
-                if current.style != before.style { return Err(EditError::SaveBlocked); }
+                let names_changed = before.name != after.name;
+                if current.style != before.style || (names_changed && current.name != before.name) {
+                    return Err(EditError::SaveBlocked);
+                }
                 let mut next = current.clone();
                 next.style = after.style;
+                if names_changed { next.name = after.name; }
                 Ok(Change::Node { id, before: Some(Box::new(current.clone())), after: Some(Box::new(next)) })
             }
             _ => Err(EditError::UnsupportedPage),
@@ -1417,7 +1469,9 @@ impl Editor {
         if images::touches_picture(edit) { return self.replay_picture(edit, ops); }
         let text = edit.iter().any(|change| matches!(change, Change::Item { before, after, .. }
             if before.iter().chain(after).any(|i| matches!(i.body, Body::Unknown {kind: crate::page_edit::text::KIND, ..}))));
-        if ops.len() > 1 || text {
+        let title = edit.iter().any(|change| matches!(change, Change::Node { before: Some(a), after: Some(b), .. }
+            if a.name != b.name || a.style.title_look() != b.style.title_look()));
+        if ops.len() > 1 || text || title {
             self.commit_ink(ops, vec![])?;
             self.apply_changes(edit);
         } else {
@@ -1673,6 +1727,27 @@ mod tests {
     }
 
     #[test]
+    fn typography398_normal_close_only_preserves_unrelated_preferences_and_history() {
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        assert_eq!(e.typography(), None);
+        e.flush(0); // As in the bridge: settle newly created notebook rows before preferences.
+        let look = "A;B=C,%\n16\nauto\nTahoma\n20\nfabb12\nA;B=C,%";
+        e.remember_typography(look.into());
+        e.remember_eraser(false);
+        assert!(!e.can_undo() && !e.can_redo());
+        assert!(closed(e).clean());
+        let mut e = Editor::open(&t.file(), 1).unwrap();
+        assert_eq!(e.typography(), Some(look));
+        e.remember_typography("x".repeat(1025));
+        assert!(!e.whole_eraser());
+        assert!(closed(e).clean());
+        let e = Editor::open(&t.file(), 2).unwrap();
+        assert_eq!(e.typography(), Some(look));
+        assert!(closed(e).clean());
+    }
+
+    #[test]
     fn laser_unknown_library_setting_survives_normal_open_edit_and_close() {
         use crate::demo_presets::{PenPalette, PEN_PALETTE_KEY};
         let t = Dir::new();
@@ -1728,6 +1803,85 @@ mod tests {
         assert_eq!(db.int("SELECT 1 FROM node WHERE id=? AND name=? AND created=0 AND style=?",
             &[page.into(),name.as_str().into(),raw.into()]).unwrap(), Some(1));
         assert_eq!(db.int("SELECT 1 FROM setting WHERE key=? AND value='true'", &[EXPORT_TITLE_DATE.into()]).unwrap(), Some(1));
+    }
+
+    fn edit_title(e: &mut Editor, name: &str, size: u8, now: i64) {
+        use crate::page_edit::{PageEdit, TitleChange};
+        let heading = e.page_heading().unwrap();
+        let mut after_look = heading.title_look.clone();
+        after_look.size = size;
+        let change = TitleChange { before_name: heading.name, after_name: name.into(),
+            before_look: heading.title_look, after_look };
+        assert!(e.page_edit(PageEdit::Title(change), now, |_| true).unwrap().0);
+    }
+
+    #[test]
+    fn heading398_row_rename_preserves_undo_redo_for_title_style_and_ink() {
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let id = e.page_id().unwrap();
+        let original_size = e.page_heading().unwrap().title_look.size;
+        edit_title(&mut e, "First title", 24, 1);
+        edit_title(&mut e, "Obsolete title", 24, 2);
+        let token = e.reserve_contact(1, 3).unwrap();
+        let stroke = test_ink(token.id()).stroke().unwrap().clone();
+        e.accept_stroke(token, stroke.clone(), 3).unwrap();
+        assert_eq!(e.flush(3).contact.unwrap().phase, ContactPhase::Durable);
+        assert!(e.apply_library_action(LibraryAction::Rename { id, name: "Row name".into() }, 4).unwrap().changed);
+        edit_title(&mut e, "Row name", 27, 5);
+        edit_title(&mut e, "Later title", 27, 6);
+        for (i, (undo, name, size, ink)) in [
+            (true, "Row name", 27, true), (true, "Row name", 24, true),
+            (true, "Row name", 24, false), (true, "Row name", original_size, false),
+            (false, "Row name", 24, false), (false, "Row name", 24, true),
+            (false, "Row name", 27, true), (false, "Later title", 27, true),
+        ].into_iter().enumerate() {
+            let now = 7 + i as i64;
+            if undo {
+                assert!(e.can_undo() && e.undo(now).unwrap());
+            } else {
+                assert!(e.can_redo() && e.redo(now).unwrap());
+            }
+            assert_eq!(e.flush(now).waiting_ops, 0);
+            let heading = e.page_heading().unwrap();
+            assert_eq!((heading.name.as_str(), heading.title_look.size), (name, size));
+            let actual = e.ink();
+            assert_eq!(actual.len(), usize::from(ink));
+            if ink { assert_eq!((actual[0].id, actual[0].stroke), (token.id(), &stroke)); }
+            if i == 3 { assert!(!e.can_undo()); }
+        }
+        assert!(!e.can_redo());
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn heading398_row_rename_rebases_pending_title_redo_without_accepting_stale_title() {
+        use crate::page_edit::{PageEdit, TitleChange};
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let id = e.page_id().unwrap();
+        let original_size = e.page_heading().unwrap().title_look.size;
+        edit_title(&mut e, "Applied title", 23, 1);
+        edit_title(&mut e, "Obsolete redo", 23, 2);
+        edit_title(&mut e, "Future title", 26, 3);
+        assert!(e.undo(4).unwrap() && e.undo(5).unwrap());
+        assert!(e.can_undo() && e.can_redo());
+        let heading = e.page_heading().unwrap();
+        let stale = TitleChange { before_name: heading.name, after_name: "Stale edit".into(),
+            before_look: heading.title_look.clone(), after_look: heading.title_look };
+        assert!(e.apply_library_action(LibraryAction::Rename { id, name: "Row name".into() }, 6).unwrap().changed);
+        assert_eq!(e.page_edit(PageEdit::Title(stale), 7, |_| true), Err(EditError::InvalidInk));
+        for (now, undo, size) in [(8, true, original_size), (9, false, 23), (10, false, 26)] {
+            if undo {
+                assert!(e.can_undo() && e.undo(now).unwrap());
+            } else {
+                assert!(e.can_redo() && e.redo(now).unwrap());
+            }
+            let heading = e.page_heading().unwrap();
+            assert_eq!((heading.name.as_str(), heading.title_look.size), ("Row name", size));
+        }
+        assert!(!e.can_redo());
+        assert!(closed(e).clean());
     }
 
     #[test]

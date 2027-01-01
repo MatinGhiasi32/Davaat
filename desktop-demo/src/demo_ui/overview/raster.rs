@@ -119,6 +119,8 @@ fn draw(map: &SheetMap, index: usize, w: usize, h: usize, stop: &AtomicBool, end
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(w * h * 4).ok()?;
+    // Overview tiles are intentionally unruled at every zoom. Keep that
+    // existing plain paper for the heading as well as the rest of the sheet.
     let [r, g, b] = map.paper_rgb();
     for _ in 0..w * h {
         bytes.extend_from_slice(&[b, g, r, 0]);
@@ -221,4 +223,32 @@ fn draw(map: &SheetMap, index: usize, w: usize, h: usize, stop: &AtomicBool, end
         }
     }
     active().then(|| Patch(Arc::new(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+    use nightink::ink::{Sample, Stroke};
+    use nightink::model::{Item, PageStyle};
+
+    #[test]
+    fn heading398_overview_remains_unruled_on_negative_and_positive_paper() {
+        let ink = [Item::ink(1, 1, Stroke { color: [231, 40, 19], width_pt: 16., highlighter: false,
+            samples: vec![Sample { x: 200., y: -50., p: 1. }, Sample { x: 230., y: 80., p: 1. }] })];
+        let stop = AtomicBool::new(false);
+        let mut baseline: Option<Patch> = None;
+        for kind in ["blank", "ruled", "horizontal", "vertical", "grid", "dotted", "keywords", "columns", "checklist"] {
+            let style = PageStyle::decode(&format!("canvas=infinite;lines={kind};rule_offset=13;paper=112A5D"));
+            let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 4, style: &style, items: &ink }]).unwrap();
+            let plan = Arc::new(plan(&doc, ExportMode::A4).unwrap());
+            let map = SheetMap::from_plan(&plan).unwrap();
+            assert!(map.top(0).unwrap() < 0.);
+            let tile = draw(&map, 0, 100, 145, &stop, Instant::now() + Duration::from_secs(1)).unwrap();
+            assert!(tile.bytes().chunks_exact(4).any(|p| p == [19, 40, 231, 0]));
+            assert!(tile.bytes().chunks_exact(4).any(|p| p == [93, 42, 17, 0]));
+            if let Some(first) = &baseline { assert_eq!(tile.bytes(), first.bytes(), "{kind}"); }
+            else { baseline = Some(tile); }
+        }
+    }
 }

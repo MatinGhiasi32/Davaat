@@ -200,6 +200,7 @@ impl Bounds {
 struct Page {
     id: Id,
     heading: Option<PrintHeading>,
+    screen_heading_top: Option<f32>,
     look: Look,
     size: Size,
     hints: Vec<f32>,
@@ -211,12 +212,48 @@ struct Page {
     images: Vec<PlannedImage>,
 }
 
+/// Height of the pattern-free heading strip, in written page coordinates.
+pub const HEADING_BAND_PT: f64 = 75.;
+
+/// Reconstruct the display pin for an unopened page, from its original items.
+/// Open-page exports use the live pin instead, which can survive subsequent edits.
+pub(crate) fn pin_heading_top<'a>(start: crate::model::WritingStart, items: impl Iterator<Item = &'a Item>) -> Option<f32> {
+    let x = start.edge() as f32 + if start.right() { -555. } else { 45. };
+    let max = crate::editor::MAX_COORD;
+    if x < -max || x + 510. > max { return None; }
+    let mut remaining = MAX_TOTAL_SAMPLES;
+    let mut conflicts = Vec::new();
+    let near = |b: crate::model::Rect| b.y0 < 0. && b.x1 > x - 4. && b.x0 < x + 514.;
+    for item in items.filter(|i| near(i.bounds)) {
+        let b = match &item.body {
+            Body::Image { rect, .. } => *rect,
+            Body::Ink(s) => {
+                remaining = remaining.checked_sub(s.samples.len())?;
+                crate::model::ink_bounds(s)
+            }
+            Body::Unknown { .. } => item.bounds,
+        };
+        if near(b) { conflicts.push(b); }
+    }
+    conflicts.sort_unstable_by(|a, b| b.y1.total_cmp(&a.y1));
+    let mut top = -(HEADING_BAND_PT as f32);
+    for b in conflicts {
+        if b.y1 <= top - 4. { break; }
+        if b.y0 < top + 79. {
+            top = b.y0 - 79.;
+            if f64::from(top) + 79. > f64::from(b.y0) { top = top.next_down(); }
+        }
+    }
+    (top >= -max).then_some(top)
+}
+
 /// A decoration, not a document item. It has no item, asset, or stacking
 /// identity and never participates in selection, room, or keep hints.
 #[derive(Debug)]
 pub(crate) struct PrintHeading {
     pub rect: crate::model::Rect,
     title: String,
+    title_look: crate::model::TitleLook,
     label: String,
     pub preview: Option<Arc<Picture>>,
 }
@@ -230,15 +267,17 @@ impl PrintHeading {
         0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05 > 0.4
     }
 
-    fn row(text: &str, title: bool, look: Look) -> Option<crate::page_edit::text::Editor> {
-        let light = Self::light(look);
+    fn row(text: &str, title: Option<&crate::model::TitleLook>, look: Look) -> Option<crate::page_edit::text::Editor> {
         let mut e = crate::page_edit::text::Editor::default();
         e.doc.right = look.start.right();
-        e.next.size = if title { 20 } else { 10 };
-        e.next.color = match (title, light) {
-            (true, false) => [244, 241, 237], (true, true) => [17, 16, 16],
-            (false, false) => [184, 178, 171], (false, true) => [106, 101, 96],
-        };
+        if let Some(t) = title {
+            e.next.size = t.size;
+            e.next.face = t.font.as_str().into();
+            e.next.color = t.ink(look.paper);
+        } else {
+            e.next.size = 10;
+            e.next.color = if Self::light(look) { [106, 101, 96] } else { [184, 178, 171] };
+        }
         e.paste_plain(text).then_some(e)
     }
 
@@ -246,26 +285,26 @@ impl PrintHeading {
         // Print always starts above *all* protected marks (also when the
         // screen strip is separate or pinned alongside an earlier mark).
         let first = page.protected.first().map_or(0., |b| b.y0.min(0.));
-        let top = (first - 75.).floor() as f32;
+        let top = (first - HEADING_BAND_PT).floor() as f32;
         if f64::from(top) + 75. > first || top + 75. - top != 75. { return None; }
         h.top_pt = Some(top);
         let mut title = h.name.replace(char::is_control, " ");
         if h.clipped { title.push('…'); }
-        let editor = Self::row(&title, true, page.look)?;
-        let width = crate::page_edit::text::heading_width(&editor, 600)?.clamp(360., 510.);
+        let editor = Self::row(&title, Some(&h.title_look), page.look)?;
+        let width = crate::page_edit::text::title_width(&editor)?.clamp(360., 510.);
         let rect = h.area(page.look.start, width)?;
         let label = h.date_label().unwrap_or_else(|| "Creation time unavailable".into());
-        Some(Self { rect, title, label, preview: None })
+        Some(Self { rect, title, title_look: h.title_look, label, preview: None })
     }
 
     pub(crate) fn picture(&self, look: Look) -> Option<Arc<Picture>> {
         if let Some(p) = &self.preview { return Some(p.clone()); }
-        let line = |text, title| crate::page_edit::text::heading_line(
-            &Self::row(text, title, look)?, self.rect.w(), if title { 600 } else { 400 }, look.paper, None).map(|p| p.1);
-        let title = line(&self.title, true)?;
-        let date = line(&self.label, false)?;
+        let title = crate::page_edit::text::title_line(&Self::row(&self.title, Some(&self.title_look), look)?,
+            self.rect.w(), look.paper, None)?.1;
+        let date = crate::page_edit::text::heading_line(&Self::row(&self.label, None, look)?,
+            self.rect.w(), 400, look.paper, None)?.1;
         let w = title.width();
-        let mut pixels = vec![look.paper; 18 * w];
+        let mut pixels = vec![look.paper; (84 - title.height()) * w];
         pixels.extend_from_slice(title.pixels());
         pixels.extend_from_slice(date.pixels());
         // The rule is 0.75 pt, centred at y = 42 pt on the 2 px/pt bitmap.
@@ -340,9 +379,16 @@ impl DocumentBuilder<'_> {
         self.extend(&[ExportPageInput { page_id, style, items }], pictures)
     }
 
+    pub(crate) fn with_paper_heading(mut self, top_pt: Option<f32>) -> Result<Self, ExportError> {
+        self.pages.last_mut().ok_or(ExportError::EmptyScope)?.screen_heading_top = top_pt;
+        Ok(self)
+    }
+
     pub(crate) fn with_heading(mut self, heading: Option<crate::model::PageHeading>, preview: bool) -> Result<Self, ExportError> {
-        if let Some(h) = heading.filter(|h| h.export && !h.name.trim().is_empty()) {
+        if let Some(h) = heading {
             let page = self.pages.last_mut().ok_or(ExportError::EmptyScope)?;
+            page.screen_heading_top = h.top_pt;
+            if !h.export || h.name.trim().is_empty() { return Ok(self); }
             let invalid = ExportError::InvalidPage { page_id: page.id };
             let mut head = PrintHeading::new(page, h).ok_or(invalid)?;
             // Keep the existing aggregate decoded text budget. Charge only
@@ -540,6 +586,7 @@ impl DocumentBuilder<'_> {
             self.pages.push(Page {
                 id: page_id,
                 heading: None,
+                screen_heading_top: None,
                 look: *input.style.look(),
                 size: input.style.size(),
                 hints, written_over,
@@ -660,6 +707,7 @@ pub struct PictureArea {
 pub struct PictureSheet<'a> {
     pub layout: &'a SheetLayout,
     pub paper: Look,
+    pub paper_heading_top_pt: Option<f32>,
     pub images: Vec<crate::image_asset::PlacedImage>,
     pub strokes: Vec<&'a Stroke>,
 }
@@ -671,6 +719,13 @@ impl ExportPlan {
         let sheet = &self.sheets[index];
         if sheet.omitted || self.pages[sheet.page_index].sheet_range.start != index { return None; }
         self.document.pages[sheet.page_index].heading.as_ref()
+    }
+    pub(crate) fn sheet_paper_heading_top(&self, index: usize) -> Option<f32> {
+        let page_index = self.sheets[index].page_index;
+        let page = &self.document.pages[page_index];
+        // Print may move the requested heading above all marks. If it is
+        // hidden or omitted, use the screen pin without altering pagination.
+        self.sheet_heading(self.pages[page_index].sheet_range.start).map(|h| h.rect.y0).or(page.screen_heading_top)
     }
     /// Even a navigation prefix owns the entire validated document, not just its sheet items.
     pub(crate) fn document(&self) -> &ExportDocument {
@@ -707,7 +762,8 @@ impl ExportPlan {
             images.insert(0, crate::image_asset::PlacedImage { id: page.id, z: i64::MIN,
                 asset: 0, rect: head.rect, picture: head.picture(paper)? });
         }
-        Some(PictureSheet { layout, paper, images, strokes: ink.collect() })
+        let paper_heading_top_pt = self.sheet_paper_heading_top(0).filter(|_| self.picture_area.is_some_and(|a| a.top < 0.));
+        Some(PictureSheet { layout, paper, paper_heading_top_pt, images, strokes: ink.collect() })
     }
 
     /// Reuse the complete validated snapshot, without changing the displayed A4 guides.
@@ -1496,7 +1552,7 @@ mod heading395 {
             samples: vec![Sample { x: 100., y, p: 0.8 }, Sample { x: 104., y: y + 9., p: 0.9 }] })
     }
     fn heading(enabled: bool, name: &str) -> PageHeading {
-        PageHeading { name: name.into(), clipped: false, created_ms: 0, created: None, created_utc: false, top_pt: None,
+        PageHeading { title_look: Default::default(), name: name.into(), clipped: false, created_ms: 0, created: None, created_utc: false, top_pt: None,
             date: PageStyle::decode("date=2026-12-31T15:48").page_date(), export: enabled }
     }
     fn document(style: &PageStyle, items: &[Item], h: PageHeading) -> ExportDocument {
@@ -1506,6 +1562,32 @@ mod heading395 {
     fn count_images(pdf: &[u8]) -> usize {
         let token = b"/Subtype /Image";
         pdf.windows(token.len()).filter(|p| *p == token).count()
+    }
+
+    #[test]
+    fn heading398_custom_print_title_matches_deferred_collection_and_keeps_date() {
+        let style = PageStyle::default();
+        let paper = *style.look();
+        let build = |h, preview| {
+            let doc = DocumentBuilder::default().push_page(9, &style, &[], Some(&HashMap::new())).unwrap()
+                .with_heading(Some(h), preview).unwrap().finish().unwrap();
+            let output = plan(&doc, ExportMode::A4).unwrap();
+            let head = output.sheet_heading(0).unwrap();
+            assert_eq!(head.preview.is_some(), preview);
+            (head.picture(paper).unwrap(), encode_pdf(&output).unwrap())
+        };
+        let mut h = heading(true, "Sunrise");
+        let (old, before) = build(h.clone(), true);
+        h.title_look = crate::model::TitleLook { font: "Arial".into(), size: 28, color: Some([222, 6, 95]) };
+        let (custom, after) = build(h.clone(), true);
+        let (deferred, collection) = build(h, false);
+        assert_eq!(custom.height(), 150);
+        assert_eq!(custom, deferred);
+        assert_eq!(after, collection);
+        assert_ne!(before, after);
+        let date = 83 * custom.width();
+        assert!(custom.pixels()[..date].contains(&[222, 6, 95]));
+        assert_eq!(&old.pixels()[date..], &custom.pixels()[date..]);
     }
 
     #[test]
@@ -1540,6 +1622,50 @@ mod heading395 {
                 assert!(picture.picture_area().unwrap().top <= f64::from(r.y0));
             }
         }
+    }
+
+    #[test]
+    fn heading398_hidden_title_uses_screen_pin_without_changing_cuts_or_zero_sheet_bytes() {
+        for direction in ["dir=ltr", "dir=rtl", "canvas=infinite"] {
+            for kind in ["blank", "ruled", "horizontal", "vertical", "grid", "dotted", "keywords", "columns", "checklist"] {
+                for offset in [0, 13] {
+                    let style = PageStyle::decode(&format!("{direction};lines={kind};rule_offset={offset};breaks=250"));
+                    for y in [65., -55., -150.] {
+                        let items = [mark(1, y), mark(2, 400.)];
+                        let pin = if y < -100. { -160. } else { -75. };
+                        let mut h = heading(false, "Named");
+                        h.top_pt = Some(pin);
+                        let baseline = ExportDocument::try_new(&[ExportPageInput { page_id: 9, style: &style, items: &items }]).unwrap();
+                        let with_pin = document(&style, &items, h);
+                        for mode in [ExportMode::A4, ExportMode::Continuous] {
+                            let before = plan(&baseline, mode).unwrap();
+                            let after = plan(&with_pin, mode).unwrap();
+                            assert!(before.sheets().eq(after.sheets()));
+                            assert!(after.sheet_heading(0).is_none());
+                            assert_eq!(after.sheet_paper_heading_top(0), Some(pin));
+                            let old = encode_pdf(&before).unwrap();
+                            let new = encode_pdf(&after).unwrap();
+                            assert_eq!(old == new, y >= 0. || kind == "blank", "{direction} {kind} {offset} {y} {mode:?}");
+                            assert_eq!(count_images(&new), 0);
+                            if mode == ExportMode::Continuous {
+                                assert_eq!(after.picture_sheet().unwrap().paper_heading_top_pt, (y < 0.).then_some(pin));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heading398_pdf_title_image_keeps_the_first_rule_across_the_page() {
+        let style = PageStyle::decode("lines=grid;spacing=24");
+        let output = plan(&document(&style, &[], heading(true, "Notes")), ExportMode::A4).unwrap();
+        let bytes = encode_pdf(&output).unwrap();
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("0.000000000 766.515000000 595.280000000 0.750000000 re f"));
+        assert!(pdf.contains("q 45.000000000 767.265000000 360.000000000 74.625000000 re W n"));
+        assert_eq!(count_images(&bytes), 1);
     }
 
     #[test]

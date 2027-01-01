@@ -5,7 +5,7 @@ use crate::ink::{radius, Sample, Stroke};
 use std::sync::Arc;
 
 mod heading;
-pub use heading::{PageHeading, PageMinute};
+pub use heading::{PageHeading, PageMinute, TitleLook};
 mod writing;
 pub use writing::WritingStart;
 
@@ -416,7 +416,8 @@ impl Size {
 }
 
 /// Keys about what is on a page, which no other page and no default may get.
-const FOR_ONE_PAGE: [&str; 5] = ["date", "breaks", "keep", "edge", "rule_offset"];
+const FOR_ONE_PAGE: [&str; 8] = ["date", "breaks", "keep", "edge", "rule_offset",
+    "title_font", "title_size", "title_color"];
 const MAX_BREAKS: usize = 1000;
 /// In all groups of a page together.
 const MAX_KEPT: usize = 10_000;

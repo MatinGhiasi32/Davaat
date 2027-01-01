@@ -49,8 +49,20 @@ impl Grid {
         let mut unused = GuideRows::default();
         let mut band = PageBand::<false> { layout: self.layout, paper: page.paper, rows,
             bytes: pixels, ink_rows: &mut unused };
-        band.guides(self.view, &GuideRows::default());
-        for image in &page.images { band.image(self.view, image, 0..self.layout.w as usize); }
+        band.guides(self.view, &GuideRows {
+            paper_heading: page.paper_heading_top_pt.map(f32::to_bits), ..GuideRows::default()
+        });
+        let cols = 0..self.layout.w as usize;
+        for image in &page.images {
+            // Asset zero is the derived title decoration, never stored ink or a photo.
+            if image.asset == 0 && image.z == i64::MIN {
+                let clear = heading_edge_clearance(page.paper.lines, self.view.scale());
+                let end = (self.view.guide_y(image.rect.y1.into()) - clear - 0.5).ceil() as usize;
+                band.image_before(self.view, image, cols.clone(), end);
+            } else {
+                band.image(self.view, image, cols.clone());
+            }
+        }
         band.ink(self.view, page.strokes.iter().copied(), mask, budget).map_err(|_| FAILED)
     }
 }
@@ -290,6 +302,58 @@ mod tests {
             assert_eq!(&rows[offset..offset + 3], &[17, 42, 93]);
             assert_eq!(encode(&plan).unwrap(), png(dims.width, dims.height, &rows).unwrap());
         }
+    }
+
+    #[test]
+    fn heading398_picture_stripes_match_screen_and_keep_negative_ink() {
+        let (width, height) = (380, 175);
+        for dir in ["ltr", "rtl"] {
+            for kind in ["blank", "ruled", "horizontal", "vertical", "grid", "dotted", "keywords", "columns", "checklist"] {
+                for offset in [0, 13] {
+                    let style = PageStyle::decode(&format!("dir={dir};lines={kind};spacing=24;rule_offset={offset}"));
+                    let edge = style.look().start.edge();
+                    let left = if dir == "rtl" { edge - width as f64 } else { edge };
+                    let item = dot(1, left as f32 + 140., -30., [201, 22, 111], false);
+                    let saved = snapshot(&[item], &style).replan(ExportMode::Continuous).unwrap();
+                    let mut page = saved.picture_sheet().unwrap();
+                    page.paper_heading_top_pt = Some(-75.);
+                    let area = PictureArea { left, right: left + width as f64, top: -100., bottom: 75. };
+                    let grid = Grid::new(area, Size { width, height, scale: 1. }).unwrap();
+                    let mut screen = Renderer { paper: *style.look(), ..Renderer::default() };
+                    screen.set_heading_top(Some(-75.));
+                    screen.render(width as u32, height as u32, grid.view, &page.strokes, None).unwrap();
+                    let front = screen.front().unwrap();
+                    assert_eq!(front.bytes.chunks_exact(4).nth(70 * width + 140).unwrap(), [111, 22, 201, 0]);
+                    let mut pixels = Vec::new();
+                    let mut mask = Vec::new();
+                    for rows in [0..45, 45..103, 103..height] {
+                        grid.draw(&page, rows.clone(), &mut pixels, &mut mask, MAX_NATIVE_INK_WORK).unwrap();
+                        let expected = &front.bytes[rows.start * front.stride()..rows.end * front.stride()];
+                        assert_eq!(pixels.as_slice(), expected, "{dir} {kind} {offset} {rows:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heading398_picture_title_image_does_not_cover_the_first_rule() {
+        let style = PageStyle::decode("lines=grid;spacing=24");
+        let plan = snapshot(&[dot(1, 200., 80., [1, 2, 3], false)], &style).replan(ExportMode::Continuous).unwrap();
+        let mut page = plan.picture_sheet().unwrap();
+        page.paper_heading_top_pt = Some(-75.);
+        let area = PictureArea { left: 0., right: 320., top: -80., bottom: 100. };
+        let grid = Grid::new(area, Size { width: 320, height: 180, scale: 1. }).unwrap();
+        let bg = [7, 150, 122];
+        let (_, image) = nightink::page_edit::text::heading_line(&Default::default(), 100., 400, bg, None).unwrap();
+        page.images.push(PlacedImage { id: 7, asset: 0, z: i64::MIN,
+            rect: Rect::new((60., -75.), (160., 0.)), picture: image });
+        let mut pixels = Vec::new();
+        grid.draw(&page, 0..180, &mut pixels, &mut Vec::new(), MAX_NATIVE_INK_WORK).unwrap();
+        let at = |y: usize| pixels.chunks_exact(4).nth(y * 320 + 80).unwrap();
+        assert_eq!(at(78), bgrx(bg));
+        assert_eq!(at(79), bgrx(page.paper.guide_color(SCREEN_RULE)));
+        assert_eq!(at(80), at(79));
     }
 
     #[test]

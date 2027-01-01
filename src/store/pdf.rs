@@ -85,7 +85,7 @@ impl Snapshot {
         Ok(ids)
     }
 
-    fn read_page(&self, id: Id, export: bool) -> Result<(PageStyle, Vec<Item>, Option<PageHeading>), ExportError> {
+    fn read_page(&self, id: Id, export: bool) -> Result<(PageStyle, Vec<Item>, Option<PageHeading>, Option<f32>), ExportError> {
         let invalid = ExportError::InvalidPage { page_id: id };
         let mut style = self.db.prepare(
             "SELECT style,substr(CAST(name AS BLOB),1,?),created FROM node WHERE id=? AND length(CAST(style AS BLOB))<=?",
@@ -95,13 +95,13 @@ impl Snapshot {
         // The id is known to exist in this same transaction.
         if !style.next().map_err(|_| invalid)? { return Err(ExportError::Limit(Limit::StyleBytes)); }
         let paper = PageStyle::decode(&style.text(0));
-        let heading = if export {
+        let mut heading = if export {
             // Prefix only, including enough bytes to finish the last scalar.
             let created_ms = style.int(2);
             let raw = String::from_utf8_lossy(style.blob(1));
             let name = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
             let (created, created_utc) = PageMinute::local_or_utc(created_ms, PageMinute::local(&self.db, created_ms));
-            Some(PageHeading { name: name.into(), clipped: name.len() != raw.len(), created_ms,
+            Some(PageHeading { title_look: paper.title_look(), name: name.into(), clipped: name.len() != raw.len(), created_ms,
                 created, created_utc, date: paper.page_date(), top_pt: None, export })
         } else { None };
         drop(style);
@@ -139,7 +139,13 @@ impl Snapshot {
             }
             items.push(item);
         }
-        Ok((paper, stacking_order(items), heading))
+        // No heading glyphs or timestamps are needed when the option is off.
+        // Reconstruct just the pin from the same snapshot if there is negative writing.
+        let top_pt = if items.iter().any(|i| i.bounds.y0 < 0.) {
+            crate::export_layout::pin_heading_top(paper.look().start, items.iter())
+        } else { None };
+        if let Some(h) = &mut heading { h.top_pt = top_pt; }
+        Ok((paper, stacking_order(items), heading, top_pt))
     }
 
     pub(crate) fn plan(self, mode: ExportMode) -> Result<(String, CollectionPlan), String> {
@@ -163,8 +169,10 @@ impl Snapshot {
                     ExportError::Limit(_) | ExportError::Allocation => message(self.kind, error),
                     _ => format!("Page {} could not be read or drawn", index + 1),
                 };
-                let (style, items, heading) = self.read_page(id, export).map_err(describe)?;
-                doc = doc.push_page(id, &style, &items, None).and_then(|b| b.with_heading(heading, false)).map_err(describe)?;
+                let (style, items, heading, top_pt) = self.read_page(id, export).map_err(describe)?;
+                doc = doc.push_page(id, &style, &items, None)
+                    .and_then(|b| b.with_heading(heading, false))
+                    .and_then(|b| b.with_paper_heading(top_pt)).map_err(describe)?;
             }
             doc.finish().map_err(ExportError::pdf_message)
         })?;
@@ -229,5 +237,44 @@ impl CollectionPlan {
             }
             message(self.kind, error)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ink::{Sample, Stroke};
+
+    #[test]
+    fn heading398_collection_without_title_reconstructs_fresh_screen_pin() {
+        let db = Db::open_memory().unwrap();
+        db.exec(super::super::SCHEMA).unwrap();
+        let raw = "canvas=infinite;lines=checklist;rule_offset=13";
+        db.run("INSERT INTO node VALUES(3,2,3,'Notes',0,0,'',0,0,NULL,?)", &[raw.into()]).unwrap();
+        let items: Vec<_> = [(100., -36.), (650., -150.)].into_iter().enumerate().map(|(i, (x, y))| {
+            let id = (i + 1) as Id;
+            let item = Item::ink(id, id, Stroke { samples: vec![Sample { x, y, p: 0.5 }],
+                width_pt: 2., color: [20, 40, 50], highlighter: false });
+            let b = item.bounds;
+            let data = crate::model::encode_ink(item.stroke().unwrap());
+            db.run("INSERT INTO item VALUES(?,3,1,?,?,?,?,?,0,NULL,0,?)", &[id.into(), id.into(),
+                f64::from(b.x0).into(), f64::from(b.y0).into(), f64::from(b.x1).into(), f64::from(b.y1).into(), data.as_slice().into()]).unwrap();
+            item
+        }).collect();
+        let mut opened = crate::page::Page::new(3);
+        opened.load(items.clone());
+        let style = PageStyle::decode(raw);
+        let mut head = PageHeading { title_look: Default::default(), name: "Notes".into(), clipped: false, created_ms: 0,
+            created: None, created_utc: false, date: None, top_pt: None, export: false };
+        head.pin(style.look().start, &opened);
+        assert!(head.top_pt.is_some_and(|t| t < -75.));
+        let direct = DocumentBuilder::default().push_page(3, &style, &items, None).unwrap()
+            .with_heading(Some(head.clone()), true).unwrap().finish().unwrap();
+        let (_, collection) = Snapshot { db, root: 3, kind: Kind::Page, title: "Notes".into() }
+            .plan(ExportMode::Continuous).unwrap();
+        assert_eq!(collection.layout.sheet_paper_heading_top(0), head.top_pt);
+        assert!(collection.layout.sheet_heading(0).is_none());
+        let expected = crate::export_pdf::encode_pdf(&plan(&direct, ExportMode::Continuous).unwrap()).unwrap();
+        assert_eq!(collection.encode_pdf().unwrap(), expected);
     }
 }

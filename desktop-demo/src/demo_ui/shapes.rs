@@ -386,7 +386,8 @@ impl Picture {
                 mix(bg, *color, r * s + 0.5)
             }
             Art::Mark(mark) => mark.pixel(x, y, self.w as f32 / s, self.h as f32 / s, s),
-            Art::PaperTile(..) | Art::PaperField | Art::PaperSpacing => self.paper_pixel(x, y, s),
+            Art::PaperTile(..) | Art::PaperField => self.paper_pixel(x, y, s),
+            Art::Format(_) => unreachable!("format controls are drawn in format::draw"),
             Art::CutDot(bg) => {
                 let radius = self.w as f32 * 0.5;
                 mix(*bg, TEXT, radius + 0.5 - (x * s).hypot(y * s - radius))

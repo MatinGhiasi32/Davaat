@@ -13,6 +13,7 @@ use nightink::model::{ Id, Lines, Look, PenKind};
 pub(crate) mod browser;
 pub(crate) mod transition;
 pub(crate) mod interaction;
+pub(crate) mod after_edit;
 pub(crate) mod paint;
 pub(crate) mod shelf;
 mod shelf_paint;
@@ -23,6 +24,7 @@ mod subpages;
 pub(crate) mod hold;
 pub(crate) mod text;
 pub(crate) mod heading;
+pub(crate) mod format;
 mod search;
 pub(crate) mod backups;
 pub(crate) use search::FindEnter;
@@ -85,7 +87,7 @@ const MIN_CLIENT_W: i32 = 320;
 const MIN_CLIENT_H: i32 = 232;
 const BUTTON_H: i32 = 40;
 const INFO_H: i32 = 28;
-const BUILD_LABEL: &str = "Davaat · Build 39.7";
+const BUILD_LABEL: &str = "Davaat · Build 39.8";
 const PAD: i32 = 8;
 const GAP: i32 = 4;
 
@@ -198,6 +200,7 @@ pub(crate) enum Act {
     Picture(crate::picture::Source),
     TextBox,
     Heading(heading::Command),
+    Format(format::Command),
     Text(text::Command),
     Overview, CloseOverview, TurnSheets(usize, u64), Sheet(usize, u64),
     OpenExport, CloseExport, DismissReceipt, ExportCurrent(export::Choice), SavePicture { chooser: bool, revision: u64 },
@@ -333,7 +336,13 @@ impl Act {
             | Self::Found(_) | Self::MoreResults(_) | Self::EarlierResults(_) | Self::AllStars) { current } else { Status::default() }
     }
 }
-pub(crate) enum FormKind { New(LibraryKind, Option<Id>), TabSection(Id), Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id) }
+pub(crate) enum FormKind {
+    New(LibraryKind, Option<Id>),
+    // Retain the section-form test seam; section creation no longer opens it in production.
+    #[cfg_attr(not(test), allow(dead_code))]
+    TabSection(Id),
+    Rename(Id), ReplaceClipped(Id), Pen(PenPalette), Delete(Id),
+}
 pub(crate) struct Form { pub kind: FormKind, pub text: Vec<u16>, pub marked: bool, color: painter::Rgb, preset_id: u64, column: preset::State }
 
 impl Form {
@@ -473,6 +482,9 @@ impl Chrome {
     pub(crate) fn hit(&self, x: f64, y: f64) -> Option<usize> {
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
         let hit = |c: &CellPaint| c.action.is_some() && !c.disabled(loss) && c.rect.contains(x, y);
+        if self.format_bounds().is_some_and(|r| r.contains(x, y)) {
+            return self.cells.iter().rposition(|c| matches!(c.action, Some(Act::Format(_))) && hit(c));
+        }
         if self.date_rect().is_some_and(|r| r.contains(x, y)) {
             return self.cells.iter().rposition(|c| matches!(c.action, Some(Act::Heading(_))) && hit(c)
                 && c.role != Role::HeadingBand);

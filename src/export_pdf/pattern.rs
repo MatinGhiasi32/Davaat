@@ -33,7 +33,7 @@ pub(super) fn tile(out: &mut Buffer, offsets: &mut Vec<usize>, s: &SheetLayout, 
     out.write_str("\nendstream\nendobj\n")
 }
 
-pub(super) fn paint(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
+pub(super) fn paint(out: &mut Buffer, s: &SheetLayout, look: Look, heading: Option<&std::ops::Range<f64>>) -> fmt::Result {
     let (mut left, mut right) = (s.source_left_pt, s.source_right_pt);
     if look.lines == Lines::Checklist {
         // Exactly one column; the same clipping also keeps the unfilled tail
@@ -41,13 +41,69 @@ pub(super) fn paint(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Resul
         left = left.max(look.check_center_x() - CHECK_SIZE_PT / 2.);
         right = right.min(look.check_center_x() + CHECK_SIZE_PT / 2.);
     }
-    if left < right {
-        let (x, y) = xy(s, left, s.end_y_pt);
+    if left >= right { return Ok(()); }
+    let paint = |out: &mut Buffer, top, bottom| {
+        if top >= bottom { return Ok(()); }
+        let (x, y) = xy(s, left, bottom);
         out.write_str("q /Pattern cs /Paper scn\n")?;
-        rect(out, x, y, (right - left) * s.scale, (s.end_y_pt - s.source_top_pt) * s.scale)?;
-        out.write_str("Q\n")?;
+        rect(out, x, y, (right - left) * s.scale, (bottom - top) * s.scale)?;
+        out.write_str("Q\n")
+    };
+    let Some(h) = heading else { return paint(out, s.source_top_pt, s.end_y_pt); };
+    let step = f64::from(look.rule_spacing_pt());
+    let offset = look.rule_offset_pt();
+    let (above, below) = if look.lines == Lines::Dotted {
+        // Skip a whole disk if its centre is in the band, including its
+        // outer rim. Neighbouring dots keep their original grid coordinates.
+        let last = offset + (((h.start - offset) / step).ceil() - 1.) * step;
+        let next = offset + ((h.end - offset) / step).ceil() * step;
+        (last + DOT_RADIUS_PT, next - DOT_RADIUS_PT)
+    } else {
+        // Never paint a checklist mark cut in two at the band edge.
+        let bottom = offset - CHECK_GAP_PT;
+        let top = bottom - CHECK_SIZE_PT;
+        (bottom + ((h.start - bottom) / step).floor() * step,
+            top + ((h.end - top) / step).ceil() * step)
+    };
+    if look.lines == Lines::Checklist && step < CHECK_SIZE_PT {
+        // At very narrow imported spacing, adjacent boxes overlap. Tiling is
+        // still exact far from the strip; only the two short edge ranges need
+        // individual complete boxes so that a rejected box cannot leak.
+        let upper_seam = (h.start - CHECK_SIZE_PT).clamp(s.source_top_pt, s.end_y_pt);
+        let lower_seam = (h.end + CHECK_SIZE_PT).clamp(s.source_top_pt, s.end_y_pt);
+        paint(out, s.source_top_pt, upper_seam)?;
+        checks(out, s, look, left, right, upper_seam, s.end_y_pt.min(h.start),
+            f64::NEG_INFINITY, above)?;
+        checks(out, s, look, left, right, s.source_top_pt.max(h.end), lower_seam,
+            below + CHECK_SIZE_PT, f64::INFINITY)?;
+        paint(out, lower_seam, s.end_y_pt)?;
+    } else {
+        paint(out, s.source_top_pt, s.end_y_pt.min(above))?;
+        paint(out, s.source_top_pt.max(below), s.end_y_pt)?;
     }
     Ok(())
+}
+
+// Only the overlap seam of a densely spaced imported checklist comes here.
+fn checks(out: &mut Buffer, s: &SheetLayout, look: Look, left: f64, right: f64,
+    top: f64, bottom: f64, first_edge: f64, last_edge: f64) -> fmt::Result {
+    if top >= bottom { return Ok(()); }
+    let (x, y) = xy(s, left, bottom);
+    let (w, h) = ((right - left) * s.scale, (bottom - top) * s.scale);
+    let [r, g, b] = look.guide_color(SCREEN_CHECK).map(|v| f64::from(v) / 255.);
+    let line = f64::from(RULE_WIDTH_PT) * s.scale;
+    writeln!(out, "q {x:.9} {y:.9} {w:.9} {h:.9} re W n")?;
+    writeln!(out, "{r:.9} {g:.9} {b:.9} RG {line:.9} w")?;
+    let origin = look.rule_offset_pt() - CHECK_GAP_PT;
+    let step = f64::from(look.rule_spacing_pt());
+    let mut edge = (origin + ((top - origin) / step).ceil() * step).max(first_edge);
+    let side = CHECK_SIZE_PT * s.scale - line;
+    while edge <= last_edge && edge - CHECK_SIZE_PT < bottom {
+        let (x, y) = xy(s, look.check_center_x(), edge);
+        writeln!(out, "{:.9} {:.9} {side:.9} {side:.9} re S", x - side / 2., y + line / 2.)?;
+        edge += step;
+    }
+    out.write_str("Q\n")
 }
 
 #[cfg(test)]
@@ -99,6 +155,51 @@ mod tests {
         }
         let (checks, _) = pdf("checklist;rule_offset=13", &[], ExportMode::Continuous);
         assert!(checks.contains("576.530000000 0.390000000]"));
+    }
+
+    #[test]
+    fn heading398_pdf_patterns_keep_phase_whole_marks_and_the_first_writing_line() {
+        let sheet = SheetLayout { page_id: 1, sheet_number: 1, width_pt: 320., height_pt: 240.,
+            start_y_pt: -100., end_y_pt: 140., source_left_pt: 0., source_right_pt: 320., source_top_pt: -100., scale: 1. };
+        let ops = |kind, offset| {
+            let style = PageStyle::decode(&format!("lines={kind};rule_offset={offset};spacing=24"));
+            let mut out = Buffer::default();
+            paper(&mut out, &sheet, *style.look(), Some(-75.)).unwrap();
+            String::from_utf8(out.bytes).unwrap()
+        };
+        let ruled = ops("ruled", 0);
+        assert!(ruled.contains("0.000000000 139.625000000 320.000000000 0.750000000 re f"));
+        assert!(ruled.contains("37.125000000 0.000000000 0.750000000 240.000000000 re f"));
+        assert!(!ruled.contains("0.000000000 163.625000000 320.000000000 0.750000000 re f"));
+        let grid = ops("grid", 13);
+        assert!(grid.contains("0.000000000 126.625000000 320.000000000 0.750000000 re f"));
+        assert!(grid.contains("23.625000000 215.000000000 0.750000000 25.000000000 re f"));
+        assert!(grid.contains("23.625000000 0.000000000 0.750000000 140.000000000 re f"));
+        let keywords = ops("keywords", 13);
+        assert!(keywords.contains("149.625000000 215.000000000 0.750000000 25.000000000 re f"));
+        assert!(keywords.contains("149.625000000 0.000000000 0.750000000 140.000000000 re f"));
+        let dotted = ops("dotted", 13);
+        assert_eq!(dotted.matches("/Paper scn").count(), 2);
+        assert!(dotted.contains("0.000000000 222.100000000 320.000000000 17.900000000 re f"));
+        assert!(dotted.contains("0.000000000 0.000000000 320.000000000 127.900000000 re f"));
+        let checks = ops("checklist", 13);
+        assert_eq!(checks.matches("/Paper scn").count(), 2);
+        assert!(checks.contains("12.250000000 228.000000000 13.000000000 12.000000000 re f"));
+        assert!(checks.contains("12.250000000 0.000000000 13.000000000 121.000000000 re f"));
+    }
+
+    #[test]
+    fn heading398_dense_pdf_checklist_draws_only_bounded_complete_marks_at_the_seams() {
+        let sheet = SheetLayout { page_id: 1, sheet_number: 1, width_pt: 320., height_pt: 240.,
+            start_y_pt: -100., end_y_pt: 140., source_left_pt: 0., source_right_pt: 320., source_top_pt: -100., scale: 1. };
+        let style = PageStyle::decode("lines=checklist;rule_offset=1;spacing=4");
+        let mut out = Buffer::default();
+        paper(&mut out, &sheet, *style.look(), Some(-75.)).unwrap();
+        let ops = String::from_utf8(out.bytes).unwrap();
+        assert_eq!(ops.matches("/Paper scn").count(), 2);
+        assert_eq!(ops.matches("re W n").count(), 2);
+        assert!(ops.contains("12.625000000 124.375000000 12.250000000 12.250000000 re S"));
+        assert!(!ops.contains("12.625000000 128.375000000 12.250000000 12.250000000 re S"));
     }
 
     #[test]

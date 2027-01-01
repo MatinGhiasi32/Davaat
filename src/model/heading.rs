@@ -175,7 +175,101 @@ impl PageMinute {
     }
 }
 
+/// The single style of a page title. This is not a paper or text-box default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TitleLook {
+    pub font: String,
+    pub size: u8,
+    /// None selects foreground from the paper instead of storing an RGB value.
+    pub color: Option<[u8; 3]>,
+}
+
+impl Default for TitleLook {
+    fn default() -> Self { Self { font: "Segoe UI".into(), size: 20, color: None } }
+}
+
+impl TitleLook {
+    pub fn valid(&self) -> bool {
+        (10..=28).contains(&self.size) && title_font_valid(&self.font)
+    }
+
+    // Retain the historical near-white/near-black automatic title ink for
+    // untouched pages. A custom face or size still follows paper contrast.
+    pub fn ink(&self, paper: [u8; 3]) -> [u8; 3] {
+        self.color.unwrap_or_else(|| {
+            let auto = Self::automatic_color(paper);
+            if self.size != 20 || self.font != "Segoe UI" { auto }
+            else if auto == [0; 3] { [17, 16, 16] } else { [244, 241, 237] }
+        })
+    }
+
+    pub fn automatic_color(paper: [u8; 3]) -> [u8; 3] {
+        let [r, g, b] = paper.map(|v| {
+            let x = f32::from(v) / 255.;
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        });
+        if 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05 > 0.4 { [0; 3] } else { [255; 3] }
+    }
+}
+
+fn title_font_valid(font: &str) -> bool {
+    !font.is_empty() && !font.starts_with('@') && font.encode_utf16().count() < 32
+        && !font.chars().any(char::is_control)
+}
+
+fn encode_title_font(font: &str) -> String {
+    font.replace('%', "%25").replace(';', "%3B").replace('=', "%3D").replace(',', "%2C")
+}
+
+fn decode_title_font(font: &str) -> Option<String> {
+    // Each stored character is at most 3 UTF-8 bytes or a 3-byte escape.
+    if font.len() > 31 * 3 || font.contains([',', '=']) { return None; }
+    let mut bytes = font.bytes();
+    let mut decoded = Vec::with_capacity(font.len());
+    while let Some(b) = bytes.next() {
+        decoded.push(if b != b'%' { b } else {
+            match (bytes.next()?.to_ascii_uppercase(), bytes.next()?.to_ascii_uppercase()) {
+                (b'2', b'5') => b'%', (b'3', b'B') => b';',
+                (b'3', b'D') => b'=', (b'2', b'C') => b',', _ => return None,
+            }
+        });
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    title_font_valid(&decoded).then_some(decoded)
+}
+
 impl PageStyle {
+    pub fn title_look(&self) -> TitleLook {
+        let mut look = TitleLook::default();
+        if let Some(font) = self.values("title_font").last().and_then(decode_title_font) {
+            look.font = font;
+        }
+        look.size = self.values("title_size").last().and_then(|v| v.parse().ok())
+            .filter(|s| (10..=28).contains(s)).unwrap_or(look.size);
+        look.color = self.values("title_color").last().and_then(super::unhex);
+        look
+    }
+
+    /// Leave other style parts, including unreadable values for untouched title fields, alone.
+    pub fn set_title_look(&mut self, look: &TitleLook) -> bool {
+        if !look.valid() { return false; }
+        let before = self.title_look();
+        let default = TitleLook::default();
+        if look.font != before.font {
+            let font = (look.font != default.font).then(|| encode_title_font(&look.font));
+            self.put("title_font", font.as_deref());
+        }
+        if look.size != before.size {
+            let size = (look.size != default.size).then(|| look.size.to_string());
+            self.put("title_size", size.as_deref());
+        }
+        if look.color != before.color {
+            let color = look.color.map(super::hex);
+            self.put("title_color", color.as_deref());
+        }
+        true
+    }
+
     pub fn page_date(&self) -> Option<PageMinute> {
         let mut parts = self.text.split(';').filter(|p| key_of(p) == "date");
         let raw = parts.next()?.strip_prefix("date=")?;
@@ -192,6 +286,7 @@ impl PageStyle {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageHeading {
     pub name: String,
+    pub title_look: TitleLook,
     pub clipped: bool,
     pub created_ms: i64,
     pub created: Option<PageMinute>,
@@ -230,32 +325,7 @@ impl PageHeading {
         self.top_pt = None;
         let cap = crate::export_layout::MAX_ITEMS;
         if page.items.len() > cap || page.items.capacity() > 4 * cap { return; }
-        let mut remaining = crate::export_layout::MAX_TOTAL_SAMPLES;
-        let mut conflicts = Vec::new();
-        let near = |b: Rect| b.y0 < 0. && b.x1 > span.x0 - 4. && b.x0 < span.x1 + 4.;
-        for item in page.items.values().filter(|i| near(i.bounds)) {
-            // A conservative index alone is not evidence that the corner is occupied.
-            let b = match &item.body {
-                super::Body::Image { rect, .. } => *rect,
-                super::Body::Ink(s) => {
-                    if s.samples.len() > remaining { return; }
-                    remaining -= s.samples.len();
-                    super::ink_bounds(s)
-                }
-                super::Body::Unknown { .. } => item.bounds,
-            };
-            if near(b) { conflicts.push(b); }
-        }
-        conflicts.sort_unstable_by(|a, b| b.y1.total_cmp(&a.y1));
-        let mut top = -75.;
-        for b in conflicts {
-            if b.y1 <= top - 4. { break; }
-            if b.y0 < top + 79. {
-                top = b.y0 - 79.;
-                if f64::from(top) + 79. > f64::from(b.y0) { top = top.next_down(); }
-            }
-        }
-        self.top_pt = (top >= -max).then_some(top);
+        self.top_pt = crate::export_layout::pin_heading_top(start, page.items.values().map(|item| item.as_ref()));
     }
 }
 
@@ -264,10 +334,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn heading398_title_style_roundtrips_defaults_delimiters_and_unknown_parts() {
+        let mut page = PageStyle::decode("future=one=two;title_next=preserve;date=2026-12-31T15:48;breaks=12");
+        let base = page.encode();
+        assert_eq!(page.title_look(), TitleLook::default());
+        let fancy = TitleLook { font: "فونت;=% ,".into(), size: 28, color: Some([11, 23, 45]) };
+        assert!(page.set_title_look(&fancy));
+        let encoded = page.encode();
+        assert!(encoded.contains("title_font=فونت%3B%3D%25 %2C"));
+        assert_eq!(PageStyle::decode(&encoded).title_look(), fancy);
+        assert_eq!(PageStyle::decode(&PageStyle::text_for_any_page(&encoded)).title_look(), TitleLook::default());
+        assert!(page.set_title_look(&TitleLook::default()));
+        assert_eq!(page.encode(), base);
+        let mut future = PageStyle::decode("title_color=future:auto;title_font=%ff;title_size=90");
+        assert_eq!(future.title_look(), TitleLook::default());
+        assert!(future.set_title_look(&TitleLook { size: 12, ..Default::default() }));
+        assert!(future.encoded_text().contains("title_color=future:auto;title_font=%ff;title_size=12"));
+        assert!(!future.set_title_look(&TitleLook { size: 29, ..Default::default() }));
+        assert_eq!(TitleLook::automatic_color([24; 3]), [255; 3]);
+        assert_eq!(TitleLook::automatic_color([243; 3]), [0; 3]);
+    }
+
+    #[test]
     fn heading395_activation_slot_checks_whole_width_both_sides_and_deep_fallback() {
         use crate::model::{Body, Item};
         use crate::page::Page;
-        let mut h = PageHeading { name: String::new(), clipped: false, created_ms: 0,
+        let mut h = PageHeading { name: String::new(), title_look: TitleLook::default(), clipped: false, created_ms: 0,
             created: None, created_utc: false, date: None, top_pt: None, export: false };
         for start in [WritingStart::LEFT, WritingStart::RIGHT, PageStyle::decode("canvas=infinite").look().start] {
             let mut page = Page::new(1);
@@ -320,7 +412,7 @@ mod tests {
         let utc = PageMinute::utc(0).unwrap();
         let plain = "Thursday 1 January 1970 · 00:00";
         let (created, created_utc) = PageMinute::local_or_utc(0, None);
-        let mut h = PageHeading { name: String::new(), clipped: false, created_ms: 0,
+        let mut h = PageHeading { name: String::new(), title_look: TitleLook::default(), clipped: false, created_ms: 0,
             created, created_utc, date: None, top_pt: None, export: false };
         assert_eq!(h.date_label().unwrap(), format!("UTC · {plain}"));
         h.date = Some(utc);

@@ -184,13 +184,28 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         }
         out.write_str(" >>\nendobj\n")?;
         let mut start = begin_stream(out, &mut offsets)?;
-        paper(out, sheet, look)?;
+        paper(out, sheet, look, plan.sheet_paper_heading_top(i))?;
         let heading = plan.sheet_heading(i);
         let rects = heading.map(|h| h.rect).into_iter().chain(plan.sheet_images(i).map(|p| p.rect));
         for (k, r) in rects.enumerate() {
             let (x, y) = xy(sheet, r.x0.into(), r.y1.into());
             let (right, top) = xy(sheet, r.x1.into(), r.y0.into());
-            writeln!(out, "q {:.9} 0 0 {:.9} {x:.9} {y:.9} cm /I{k} Do Q", right - x, top - y)?;
+            let clearance = if k == 0 && heading.is_some() {
+                let radius = match look.lines {
+                    Lines::Blank | Lines::Vertical => 0.,
+                    Lines::Dotted => crate::defaults::DOT_RADIUS_PT,
+                    _ => f64::from(RULE_WIDTH_PT) * 0.5,
+                };
+                radius * sheet.scale
+            } else { 0. };
+            if clearance > 0. {
+                // The rectangular title bitmap must not cover the upper edge
+                // of a rule (or dot) centered on the first writing baseline.
+                write!(out, "q {x:.9} {:.9} {:.9} {:.9} re W n ", y + clearance, right - x, top - y - clearance)?;
+            } else {
+                out.write_str("q ")?;
+            }
+            writeln!(out, "{:.9} 0 0 {:.9} {x:.9} {y:.9} cm /I{k} Do Q", right - x, top - y)?;
         }
         let mut group_count = 0;
         let mut samples = 0;
@@ -357,18 +372,32 @@ fn xy(sheet: &SheetLayout, x: f64, y: f64) -> (f64, f64) {
     (x, sheet.height_pt - y_down)
 }
 
+// Keep the original geometry on either side of the heading; never rephase it.
+fn outside_heading(top: f64, bottom: f64, heading: Option<&std::ops::Range<f64>>)
+    -> impl Iterator<Item = (f64, f64)> {
+    let spans = if let Some(h) = heading {
+        let (a, b) = (bottom.min(h.start), top.max(h.end));
+        [(top < a).then_some((top, a)), (b < bottom).then_some((b, bottom))]
+    } else {
+        [Some((top, bottom)), None]
+    };
+    spans.into_iter().flatten()
+}
+
 // Cover the entire sheet with its page's paper, without the dashed end-guide overlay.
 // Keep the ruling aligned with its written origin after an early cut.
-fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
+fn paper(out: &mut Buffer, s: &SheetLayout, look: Look, heading_top: Option<f32>) -> fmt::Result {
     color(out, look.paper)?;
     rect(out, 0.0, 0.0, s.width_pt, s.height_pt)?;
     if look.lines == Lines::Blank {
         return Ok(());
     }
-    if look.lines == Lines::Dotted {
-        return pattern::paint(out, s, look);
-    }
     let (left, top, bottom) = (s.source_left_pt, s.source_top_pt, s.end_y_pt);
+    let heading = heading_top.map(f64::from).map(|t| t..t + crate::export_layout::HEADING_BAND_PT)
+        .filter(|h| top < 0. && top < h.end && h.start < bottom);
+    if look.lines == Lines::Dotted {
+        return pattern::paint(out, s, look, heading.as_ref());
+    }
     let spacing = f64::from(look.rule_spacing_pt());
     let half = f64::from(RULE_WIDTH_PT) * 0.5;
     let width = (s.source_right_pt - left) * s.scale;
@@ -378,7 +407,10 @@ fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
     while look.lines != Lines::Vertical && y - half < bottom {
         let y0 = (y - half).max(top);
         let y1 = (y + half).min(bottom);
-        rect(out, 0.0, xy(s, left, y1).1, width, (y1 - y0) * s.scale)?;
+        // The rule centered on the lower boundary keeps its full stroke.
+        for (y0, y1) in outside_heading(y0, y1, heading.as_ref().filter(|h| y < h.end)) {
+            rect(out, 0.0, xy(s, left, y1).1, width, (y1 - y0) * s.scale)?;
+        }
         y += spacing;
     }
     if look.lines.vertical() {
@@ -386,20 +418,28 @@ fn paper(out: &mut Buffer, s: &SheetLayout, look: Look) -> fmt::Result {
         while x - half < s.source_right_pt {
             let x0 = (x - half).max(left);
             let x1 = (x + half).min(s.source_right_pt);
-            let (x_pt, y_pt) = xy(s, x0, bottom);
-            rect(out, x_pt, y_pt, (x1 - x0) * s.scale, (bottom - top) * s.scale)?;
+            for (top, bottom) in outside_heading(top, bottom, heading.as_ref()) {
+                let (x_pt, y_pt) = xy(s, x0, bottom);
+                rect(out, x_pt, y_pt, (x1 - x0) * s.scale, (bottom - top) * s.scale)?;
+            }
             x += spacing;
         }
         return Ok(());
     }
     if look.lines == Lines::Checklist {
-        pattern::paint(out, s, look)?;
+        pattern::paint(out, s, look, heading.as_ref())?;
     }
     let guides = look.paper_guides();
     color(out, look.guide_color(SCREEN_MARGIN))?;
-    for margin in [guides.margin_x_pt, guides.divider_x_pt].into_iter().flatten() {
+    if let Some(margin) = guides.margin_x_pt {
         let (x, y) = xy(s, margin - half, bottom);
         rect(out, x, y, 2.0 * half * s.scale, (bottom - top) * s.scale)?;
+    }
+    if let Some(divider) = guides.divider_x_pt {
+        for (top, bottom) in outside_heading(top, bottom, heading.as_ref()) {
+            let (x, y) = xy(s, divider - half, bottom);
+            rect(out, x, y, 2.0 * half * s.scale, (bottom - top) * s.scale)?;
+        }
     }
     Ok(())
 }
@@ -773,7 +813,7 @@ pub(crate) mod tests {
         let (sheet, style, _) = plan.sheet_parts(0);
         let mut page = Buffer::default();
         let mut form = Buffer::default();
-        paper(&mut page, sheet, style).unwrap();
+        paper(&mut page, sheet, style, None).unwrap();
         page.write_str(
             "q 64.000000000 0 0 64.000000000 30.000000000 737.890000000 cm /I0 Do Q\nq\n/HL gs\n",
         )

@@ -633,8 +633,8 @@ impl PdfCollection {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Preferences { laser: Option<crate::demo_presets::LaserStyle>, view: Option<(Scope, Viewport)>, whole_eraser: Option<bool> }
+#[derive(Clone, Default)]
+struct Preferences { typography: Option<String>, laser: Option<crate::demo_presets::LaserStyle>, view: Option<(Scope, Viewport)>, whole_eraser: Option<bool> }
 enum Payload { Preferences(Preferences), Pdf(mpsc::Sender<PdfReply>), Library(LibraryPayload), HistoryAdmission(fn(&Frame) -> bool), Paste(Arc<Picture>), PageEdit(PageEdit, fn(&Frame) -> bool) }
 struct Envelope { request: Request, payload: Option<Payload> }
 enum ResultBody {
@@ -642,7 +642,7 @@ enum ResultBody {
     Reserve(Result<Reservation, Reject>),
     Discard(Result<(), Reject>),
     Adopt(SavePhase),
-    History(Result<bool, Reject>, PageEditResult, WritingStart),
+    History(Result<bool, Reject>, PageEditResult, WritingStart, u64),
     Status(Status),
     Library(LibraryUpdate),
     Backup(BackupOutcome),
@@ -656,6 +656,7 @@ enum Reply {
 
 #[derive(Default)]
 struct Signals {
+    opening_typography: OnceLock<String>,
     opening_laser: OnceLock<crate::demo_presets::LaserStyle>,
     navigation_wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     now: AtomicI64,
@@ -1231,6 +1232,12 @@ impl Bridge {
     pub fn remember_on_close(&mut self, view: Viewport) {
         self.preferences.view = self.scope.map(|scope| (scope, view));
     }
+    pub fn opening_typography(&self) -> Option<&str> {
+        self.signals.opening_typography.get().map(String::as_str)
+    }
+    pub fn remember_typography_on_close(&mut self, value: String) {
+        if value.len() <= 1024 { self.preferences.typography = Some(value); }
+    }
     pub fn opening_laser(&self) -> crate::demo_presets::LaserStyle {
         self.signals.opening_laser.get().copied().unwrap_or_default()
     }
@@ -1248,7 +1255,7 @@ impl Bridge {
         {
             return Err(TryError::ContactActive);
         }
-        self.send_with(Kind::Close, Some(Payload::Preferences(self.preferences)), now)?;
+        self.send_with(Kind::Close, Some(Payload::Preferences(self.preferences.clone())), now)?;
         self.quitting = true;
         Ok(())
     }
@@ -1370,12 +1377,19 @@ impl Bridge {
                 };
                 Update::Ink(InkReceipt { key, phase })
             }
-            (Kind::History(key), ResultBody::History(result, edit, start)) if self.history == Some(key) => {
-                if let Some(version) = &mut self.library {
-                    if result == Ok(true) && version.start != start {
-                        version.start = start;
-                        version.resume = None;
-                    }
+            (Kind::History(key), ResultBody::History(result, edit, start, revision)) if self.history == Some(key) => {
+                let Some(version) = &mut self.library else { return self.protocol(); };
+                if revision != version.revision {
+                    if result != Ok(true) || version.revision.checked_add(1) != Some(revision)
+                        || !matches!(key.direction, Direction::PageEdit | Direction::Undo | Direction::Redo)
+                    { return self.protocol(); }
+                    version.revision = revision;
+                    self.recovery = None;
+                    self.recovery_presented = None;
+                }
+                if result == Ok(true) && version.start != start {
+                    version.start = start;
+                    version.resume = None;
                 }
                 self.page_edit_result = edit;
                 if result != Ok(true) {
@@ -1747,6 +1761,7 @@ fn run_owner(
             return OwnerExit::Live { cause: ExitCause::Protocol, editor: Box::new(editor), contact: None };
         }
     };
+    if let Some(value) = editor.typography() { let _ = signals.opening_typography.set(value.to_owned()); }
     let _ = signals.opening_laser.set(editor.laser_style());
     let opened = editor.opened();
     let created = opened.created;
@@ -1933,6 +1948,7 @@ fn owner_loop(
                             live.editor.remember_view(format!("{}:{}:{}:{}{marker}{signed}", scope.page,
                                 view.scale(), pos(view.scroll_x_pt()), pos(view.scroll_y_pt())));
                         }
+                        if let Some(value) = prefs.typography { live.editor.remember_typography(value); }
                         if let Some(style) = prefs.laser { live.editor.remember_laser(style); }
                         if let Some(whole) = prefs.whole_eraser { live.editor.remember_eraser(whole); }
                     }
@@ -1981,7 +1997,7 @@ fn owner_loop(
                     }),
                     _ => return Stop { cause: ExitCause::Protocol, request: None, now },
                 };
-                ResultBody::History(result, edit_result, live.writing_start())
+                ResultBody::History(result, edit_result, live.writing_start(), live.revision)
             }
             Kind::Library(key) => {
                 if key.id != request.serial { return Stop { cause: ExitCause::Protocol, request: None, now }; }
@@ -2332,6 +2348,14 @@ impl Live {
     {
         self.begin_history(key, now)?;
         let paper = *self.editor.paper().ok_or(Reject::Stale)?.look();
+        let renamed = if let PageEdit::Title(change) = &edit {
+            let node = self.editor.node_by_id(key.frame.scope.page).ok_or(Reject::Stale)?;
+            if node.name != change.before_name || node.style.title_look() != change.before_look {
+                return Err(Reject::Stale);
+            }
+            change.before_name != change.after_name
+        } else { false };
+        if renamed && self.revision == u64::MAX { return Err(Reject::Protocol); }
         let text = matches!(edit, PageEdit::Text(_));
         let duplicate = matches!(edit, PageEdit::Duplicate { .. });
         let select = duplicate || matches!(edit, PageEdit::SelectAll | PageEdit::DrawShape { .. });
@@ -2353,6 +2377,7 @@ impl Live {
         }).map_err(|e| if e == EditError::InvalidInk { Reject::HistoryNotDrawable } else { Reject::Editor(e) })?;
         self.lease = None;
         self.history = applied.then_some(HistoryReceipt { key, phase: SavePhase::Pending });
+        if applied && renamed { self.title_name_changed(); }
         let mut reply = PageEditResult { changed: applied, reveal, ..Default::default() };
         if text {
             let page = self.editor.loaded_current_page().ok_or(Reject::Stale)?;
@@ -2368,6 +2393,7 @@ impl Live {
     }
     fn history(&mut self, key: HistoryKey, now: i64, admit: Option<fn(&Frame) -> bool>) -> Result<bool, Reject> {
         self.begin_history(key, now)?;
+        let mut renamed = false;
         let applied = match key.direction {
             Direction::SetPageDate { before, after } => {
                 let check = admit.ok_or(Reject::Protocol)?;
@@ -2466,6 +2492,9 @@ impl Live {
                     other => Reject::Editor(other),
                 })?;
                 if let Some((_, edit, _)) = head {
+                    renamed = edit.iter().any(|change| matches!(change, Change::Node { before: Some(a), after: Some(b), .. }
+                        if a.name != b.name));
+                    if renamed && self.revision == u64::MAX { return Err(Reject::Protocol); }
                     if let Some(frame) = history_frame(&self.editor, key, edit).map_err(|_| Reject::HistoryNotDrawable)? {
                         if admit.is_some_and(|check| !check(&frame)) { return Err(Reject::HistoryNotDrawable); }
                     }
@@ -2480,8 +2509,17 @@ impl Live {
             key,
             phase: SavePhase::Pending,
         });
+        if applied && renamed { self.title_name_changed(); }
         Ok(applied)
     }
+
+    fn title_name_changed(&mut self) {
+        // Title name writes (including undo/redo) were synchronously verified
+        // before publication. Retire list/search authority but keep activation.
+        self.revision += 1;
+        self.recovery_grant = None;
+    }
+
     fn status(&mut self, now: i64) -> Status {
         let save = self.editor.tick(now);
         let ink = self.lease.as_ref().and_then(|lease| {
@@ -2507,7 +2545,7 @@ impl Live {
             } else if save.read_error.is_some() || !self.editor.writer_available() {
                 history.phase = SavePhase::Uncertain;
             } else if verified_save(&save) {
-                history.phase = SavePhase::Durable; // Editor history cannot change the active page or Library DTOs.
+                history.phase = SavePhase::Durable;
             }
         }
         let settled = verified_save(&save)
@@ -2832,7 +2870,7 @@ mod tests {
             // 31,991,640 modern pixels fit alone, but not with the heading.
             for i in &mut all { i.bounds.x1 = 485.5; }
             let style = crate::model::PageStyle::default();
-            let heading = crate::model::PageHeading { name: "Title".into(), clipped: false,
+            let heading = crate::model::PageHeading { name: "Title".into(), title_look: Default::default(), clipped: false,
                 created_ms: 0, created: None, created_utc: false, date: None, top_pt: None, export: true };
             for preview in [true, false] {
                 let mut passes = 0;
@@ -3209,6 +3247,61 @@ mod tests {
         assert_eq!(editor.ink().len(), points.len());
         assert_eq!(bytes(), before);
         assert!(matches!(editor.close(12000), CloseOutcome::Closed(r) if r.clean()));
+    }
+
+    #[test]
+    fn heading398_title_owner_refusal_history_list_revision_and_reopen() {
+        use crate::model::{PageStyle, TitleLook};
+        use crate::page_edit::TitleChange;
+        let t = Temp::new();
+        let path = t.file();
+        let mut editor = Editor::open(&path, 0).unwrap();
+        let id = editor.page_id().unwrap();
+        editor.apply_library_action(LibraryAction::Rename { id, name: "Before".into() }, 1).unwrap();
+        editor.change_paper(2, |p| *p = PageStyle::decode("future=unchanged;date=2026-12-31T15:48;breaks=12")).unwrap();
+        assert!(matches!(editor.close(1000), CloseOutcome::Closed(r) if r.clean()));
+        let (mut bridge, owner) = launch(path.clone(), 1200).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+        assert_eq!(present(&mut bridge).scope.page, id);
+        let revision = bridge.library_version().unwrap().revision;
+        let old = bridge.frame().unwrap().heading().unwrap().clone();
+        let look = TitleLook { font: "فونت;=% ,".into(), size: 28, color: Some([220, 10, 77]) };
+        let change = TitleChange { before_name: old.name.clone(), after_name: "After".into(),
+            before_look: old.title_look.clone(), after_look: look.clone() };
+        let stale = TitleChange { before_look: look.clone(), ..change.clone() };
+        let key = bridge.try_page_edit(PageEdit::Title(stale), 1201, |_| true).unwrap();
+        assert!(matches!(event(&mut bridge), Update::History(k, Err(Reject::Stale)) if k == key));
+        assert_eq!(bridge.library_version().unwrap().revision, revision);
+        present(&mut bridge);
+        let key = bridge.try_page_edit(PageEdit::Title(change), 1202, |_| true).unwrap();
+        let settle = |b: &mut Bridge, key, now, step, name: &str, title_look: &TitleLook| {
+            assert!(matches!(event(b), Update::History(k, Ok(true)) if k == key));
+            b.try_status(now).unwrap();
+            assert!(matches!(event(b), Update::Status(s) if s.history == Some(HistoryReceipt { key, phase: SavePhase::Durable })));
+            let tag = present(b);
+            assert_eq!(tag.scope.page, id);
+            assert_eq!(b.library_version().unwrap().revision, revision + step);
+            let h = b.frame().unwrap().heading().unwrap();
+            assert_eq!(h.name, name);
+            assert_eq!(&h.title_look, title_look);
+            assert_eq!(h.date, old.date);
+        };
+        settle(&mut bridge, key, 1203, 1, "After", &look);
+        let key = bridge.try_history_checked(Direction::Undo, 1204, |_| true).unwrap();
+        settle(&mut bridge, key, 1205, 2, "Before", &old.title_look);
+        let key = bridge.try_history_checked(Direction::Redo, 1206, |_| true).unwrap();
+        settle(&mut bridge, key, 1207, 3, "After", &look);
+        bridge.try_close(1208).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, contact: None, .. } if recovery.clean()));
+        let mut editor = Editor::open(&path, 1300).unwrap();
+        let saved = editor.page_heading().unwrap();
+        assert_eq!(saved.name, "After");
+        assert_eq!(saved.title_look, look);
+        assert_eq!(saved.date, old.date);
+        assert!(editor.paper().unwrap().encode().contains("future=unchanged"));
+        assert_eq!(editor.paper().unwrap().breaks(), [12.]);
+        assert!(matches!(editor.close(1400), CloseOutcome::Closed(r) if r.clean()));
     }
 
     #[test]

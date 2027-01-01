@@ -67,7 +67,7 @@ impl Targets {
             (_, Some(Intent::Recolour(..))) | (Some(Act::CopyInk | Act::CutInk | Act::DeleteInk | Act::DuplicateInk | Act::SelectAllInk), _) => {
                 Target::Page(self.scope, self.ink.clone())
             }
-            (Some(Act::Heading(_) | Act::TextBox), _) => Target::Page(self.scope, None),
+            (Some(Act::Heading(_) | Act::TextBox | Act::Format(_)), _) => Target::Page(self.scope, None),
             (Some(Act::History(_) | Act::Jump(_) | Act::PageCuts | Act::Overview | Act::CloseOverview | Act::Sheet(..) | Act::TurnSheets(..)
                 | Act::Picture(_)
                 | Act::PasteInk | Act::OpenExport | Act::Paper | Act::PageSetup | Act::Study(_)
@@ -149,7 +149,7 @@ impl PanelPaint {
         let mut old = self.commands.borrow_mut();
         // The two floating panels are mutually exclusive. Both must consume
         // queued taps on the paper they expose when moved or dismissed.
-        let menu = scene.date_rect().or_else(|| scene.menu_rect()).or_else(|| scene.tab_popup());
+        let menu = scene.format_bounds().or_else(|| scene.date_rect()).or_else(|| scene.menu_rect()).or_else(|| scene.tab_popup());
         let chooser = scene.targets.chooser;
         let editing = matches!(scene.targets.form, Some(Target::Palette(_)))
             .then(|| scene.cells.first().is_some_and(|c| c.role == super::Role::Loss));

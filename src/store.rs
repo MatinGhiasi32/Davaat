@@ -807,12 +807,12 @@ fn confirm_ink_intents(db: &Db, intents: &[Op]) -> Result<Vec<Option<&'static st
 }
 
 fn check_item_intent(db: &Db, op: &Op) -> Result<Option<&'static str>> {
-    // Insert space can move page cuts in the very same item transaction.
-    // Verify their exact style bytes before COMMIT and on durable readback.
+    // Insert space can move page cuts in the same item transaction; a title
+    // write commits its name and style together. Verify both on readback.
     if let Op::PutNode(n) = op {
-        let found = db.int("SELECT 1 FROM node WHERE id=? AND kind=? AND deleted IS NULL AND style=?",
-            &[n.id.into(), Kind::Page.code().into(), n.style.encode().as_str().into()])?.is_some();
-        return Ok((!found).then_some("the stored page cuts differ"));
+        let found = db.int("SELECT 1 FROM node WHERE id=? AND kind=? AND deleted IS NULL AND name=? AND style=?",
+            &[n.id.into(), Kind::Page.code().into(), n.name.as_str().into(), n.style.encode().as_str().into()])?.is_some();
+        return Ok((!found).then_some("the stored page metadata differs"));
     }
     let id = match op {
         Op::PutItem { item, .. } if matches!(item.body, Body::Ink(_) | Body::Image { .. })

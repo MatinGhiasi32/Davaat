@@ -16,6 +16,7 @@ pub enum PageEdit {
     // Empty `replace` creates a new drawing. Otherwise it must name one complete shape.
     DrawShape { replace: Vec<Id>, form: ShapeForm, strokes: Vec<crate::ink::Stroke> },
     Text(text::ChangeBox),
+    Title(TitleChange),
     Room(Room),
     PageCuts(crate::export_layout::CutChange),
     Erase { path: Vec<(f32, f32)>, radius_pt: f32, whole: bool },
@@ -27,6 +28,15 @@ pub enum PageEdit {
     Delete { ids: Vec<Id> },
     Transform { ids: Vec<Id>, by: Xform },
     Recolor { ids: Vec<Id>, color: [u8; 3] },
+}
+
+/// Exact title preimage and replacement, on the page authorized by the edit frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TitleChange {
+    pub before_name: String,
+    pub after_name: String,
+    pub before_look: crate::model::TitleLook,
+    pub after_look: crate::model::TitleLook,
 }
 
 // Every segment and its radius fit inside this box. Index nearby ink once so
@@ -99,7 +109,7 @@ impl PageEdit {
                 change.plan(page, new_id)
             }
             Self::SelectAll => Ok((vec![], select_all::ids(page)?, vec![])),
-            Self::PageCuts(_) => Err(EditError::InvalidInk), // requires the owner’s page style
+            Self::PageCuts(_) | Self::Title(_) => Err(EditError::InvalidInk), // require the owner’s page metadata
             Self::Room(room) => Ok((room.plan(page, limits.y0)?, vec![], vec![])),
             Self::DrawShape { mut replace, form, strokes } => {
                 if replace.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -163,7 +173,7 @@ impl PageEdit {
         let mut remembered = Vec::new();
         let mut selected = Vec::new();
         let ids: &[Id] = match &self {
-            Self::Erase { .. } | Self::PageCuts(_) | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) | Self::SelectAll => unreachable!("not a selection edit"),
+            Self::Erase { .. } | Self::PageCuts(_) | Self::Title(_) | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) | Self::SelectAll => unreachable!("not a selection edit"),
             Self::Paste { .. } => {
                 if clipboard.is_empty() { return Err(EditError::InvalidInk); }
                 if clipboard.len() > MAX_ATOMIC_ITEMS { return Err(EditError::QueueFull); }
@@ -225,7 +235,7 @@ impl PageEdit {
                     copies.push(out.id);
                     out
                 }
-                Self::SelectAll | Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::PageCuts(_) | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) => unreachable!(),
+                Self::SelectAll | Self::Remember { .. } | Self::Cut { .. } | Self::Erase { .. } | Self::PageCuts(_) | Self::Title(_) | Self::Room(_) | Self::Text(_) | Self::DrawShape { .. } | Self::Shape(_) => unreachable!(),
             };
             if after != **item { edit.push(page.change(after.id, Some(Arc::new(after)))); }
         }
@@ -1053,6 +1063,8 @@ pub mod text {
             let before = if start == 0 { r.join_before } else { joins(d, range.start) };
             let after = if end == selected.len() { r.join_after } else { joins(d, range.end) };
             let mut f = fragment(d, range, r.level, before, after);
+            f.weight = r.weight;
+            f.style = r.style.clone();
             f.measure_with(canvas, group[0], false)?;
             runs.push(f);
             start = end;
@@ -1279,16 +1291,83 @@ pub mod text {
         let (_, total) = heading_runs(&d, weight, (backend()?.canvas)(1, 1)?.as_mut())?;
         Some(total as f32 / SCALE)
     }
+    /// The 75-point heading reserves 33 for the date. Large titles can use
+    /// the spare nine points above their ordinary 33-point row, not the date.
+    pub fn title_row_pt(look: &crate::model::TitleLook) -> f32 { title_rows(look.size) as f32 / SCALE }
+
+    fn title_rows(size: u8) -> i32 { if size > 22 { 84 } else { 66 } }
+
+    fn title_runs(d: &Document, canvas: &mut dyn FontCanvas, chosen: &Style) -> Option<(Vec<Fragment>, i32)> {
+        let rtl = direction(d, 0..d.len());
+        let mut dirs = vec![0; d.len()];
+        levels(&d.chars, rtl, &mut dirs);
+        let source = wrapped_runs(d, 0..d.len(), &dirs, rtl);
+        let fonts = backend()?.faces();
+        let rows = title_rows(chosen.size);
+        let height = |r: &Fragment| r.glyph_height.max(3 * i32::from(r.style.size));
+        // Largest integral size which fits the real font metrics. This changes
+        // only the projection, not the selected size, style or caret indices.
+        for size in (1..=chosen.size).rev() {
+            let mut runs = Vec::new();
+            for run in &source {
+                let mut run = run.clone();
+                run.weight = 600;
+                run.style = chosen.clone();
+                run.style.size = size;
+                // `resolve` may build new fragments from the document. At a
+                // fitted size it must use the same style for those fragments.
+                runs.extend(resolve(d, run, canvas, &fonts)?);
+            }
+            let h = runs.iter().map(height).max().unwrap_or(0);
+            if h > rows { continue; }
+            visual_order(&mut runs);
+            let mut width = 0i32;
+            for run in &mut runs {
+                run.x = width;
+                run.y = if chosen.size > 22 { rows - h } else { (rows - h) / 2 };
+                width = width.checked_add(*run.edges.iter().max()?)?;
+            }
+            return Some((runs, width));
+        }
+        None
+    }
+
+    fn title_document(editor: &Editor) -> Option<Document> {
+        let mut d = heading_document(editor)?;
+        for (_, style) in &mut d.chars { *style = editor.next.clone(); }
+        Some(d)
+    }
+
+    pub fn title_width(editor: &Editor) -> Option<f32> {
+        let d = title_document(editor)?;
+        let (_, total) = title_runs(&d, (backend()?.canvas)(1, 1)?.as_mut(), &editor.next)?;
+        Some(total as f32 / SCALE)
+    }
+
+    /// Use the title's uniform `editor.next` style in both preview and edit.
+    pub fn title_line(editor: &Editor, width_pt: f32, paper: Color,
+        editing_pt_per_dip: Option<f32>) -> Option<(Layout, Arc<Picture>)> {
+        heading_line_with(editor, title_document(editor)?, width_pt, paper, editing_pt_per_dip, title_rows(editor.next.size),
+            |d, canvas| title_runs(d, canvas, &editor.next))
+    }
+
     /// `doc.right` anchors the row to the page. The first strong character
     /// independently determines visual ordering. The UI paints the live caret
     /// from this same layout (including the scroll offset) at its own DPI.
     pub fn heading_line(editor: &Editor, width_pt: f32, weight: u16, paper: Color,
         editing_pt_per_dip: Option<f32>) -> Option<(Layout, Arc<Picture>)> {
+        heading_line_with(editor, heading_document(editor)?, width_pt, paper, editing_pt_per_dip, 66,
+            |d, canvas| heading_runs(d, weight, canvas))
+    }
+
+    fn heading_line_with(editor: &Editor, d: Document, width_pt: f32, paper: Color,
+        editing_pt_per_dip: Option<f32>, rows: i32,
+        shape: impl Fn(&Document, &mut dyn FontCanvas) -> Option<(Vec<Fragment>, i32)>,
+    ) -> Option<(Layout, Arc<Picture>)> {
         if !(1.0..=MAX_WIDTH).contains(&width_pt) { return None; }
         let w = (width_pt * SCALE).round() as i32;
-        let d = heading_document(editor)?;
         let mut canvas = (backend()?.canvas)(1, 1)?;
-        let (mut runs, mut total) = heading_runs(&d, weight, canvas.as_mut())?;
+        let (mut runs, mut total) = shape(&d, canvas.as_mut())?;
         if total > w && editing_pt_per_dip.is_none() {
             // Re-shape at cluster boundaries, not at UTF-8 bytes. Arabic
             // joining at the new edge may change the measured advance.
@@ -1301,7 +1380,7 @@ pub mod text {
                 short.chars.clone_from(&d.chars);
                 short.chars.truncate(n);
                 short.chars.push(('…', d.chars[n].1.clone()));
-                let candidate = heading_runs(&short, weight, canvas.as_mut())?;
+                let candidate = shape(&short, canvas.as_mut())?;
                 if candidate.1 <= w {
                     best = Some(candidate);
                     stops.drain(..=m);
@@ -1322,7 +1401,7 @@ pub mod text {
         let right = direction(&d, 0..d.len());
         if stops.is_empty() { stops.push(Stop { x: 0, pos: 0, level: right as u8, before: false, after: false }); }
         stops.sort_by_key(|s| s.x);
-        let mut l = Layout { fragments: runs, lines: vec![Line { right, top: 0, height: 66, stops }], height: 66 };
+        let mut l = Layout { fragments: runs, lines: vec![Line { right, top: 0, height: rows, stops }], height: rows };
         let mut shift = if d.right { w - total } else { 0 };
         if let Some(pt) = editing_pt_per_dip {
             if !pt.is_finite() || pt <= 0. { return None; }
@@ -1336,7 +1415,7 @@ pub mod text {
         for r in &mut l.fragments { r.x += shift; }
         for stop in &mut l.lines[0].stops { stop.x += shift; }
         let selection = editing_pt_per_dip.map_or(0..0, |_| editor.range());
-        let pixels = raster(&l.fragments, w as usize, 66, paper, &selection)?;
+        let pixels = raster(&l.fragments, w as usize, rows as usize, paper, &selection)?;
         Some((l, rgb_picture(w as usize, pixels)?))
     }
 
@@ -1422,9 +1501,23 @@ pub mod text {
     fn render(l: &Layout, rect: Rect, paper: Color, editing: Option<(&Editor, f32)>,
               clip_y: Option<(f64, f64)>) -> Option<(Rect, Arc<Picture>)> {
         let (w, stored_h) = dimensions(rect)?;
-        let h = stored_h.max(l.height as usize);
-        let rect = if editing.is_none() { picture_bounds(rect, stored_h, h)? } else { rect };
-        if w * h > 4_000_000 { return None; }
+        let body_h = stored_h.max(l.height as usize);
+        if w * body_h > 4_000_000 { return None; }
+        // The insertion style is not part of the stored line's metrics.
+        // A taller caret can extend the preview, never the saved bounds.
+        let caret = editing.and_then(|(e, _)| {
+            if e.whole || !e.range().is_empty() { return None; }
+            let (i, j) = l.position(e)?;
+            let line = &l.lines[i];
+            let height = i32::from(e.next.size) * 2;
+            let y = (line.top + (line.height - height).max(0) / 2) as usize;
+            let x = line.stops[j].x.clamp(0, w as i32 - 3) as usize;
+            Some((x, y, (y + height as usize).min(4_000_000 / w)))
+        });
+        let h = body_h.max(caret.map_or(0, |(_, _, end)| end));
+        let mut rect = rect;
+        if editing.is_none() { rect = picture_bounds(rect, stored_h, h)?; }
+        else { rect.y1 += (h - body_h) as f32 / SCALE; }
         let strip = editing.map_or(0, |(_, pt)| (20. * pt * SCALE).round().clamp(2., 256.) as usize);
         let top = f64::from(rect.y0 - editing.map_or(0., |(_, pt)| 20. * pt));
         let step = (f64::from(rect.y1) - top) / (strip + h) as f64;
@@ -1472,10 +1565,10 @@ pub mod text {
             let accent = [138, 133, 128];
             let radius = (6. * pt * SCALE).round().max(3.) as i32;
             let line = ((pt * SCALE).round().max(1.) as usize).min(w);
-            for y in body {
+            for y in body.start..body.end.min(body_h) {
                 let offset = (strip + y - rows.start) * w;
-                let edge = if y < line || y + line >= h { w } else {
-                    let dy = y as i32 - h as i32 / 2;
+                let edge = if y < line || y + line >= body_h { w } else {
+                    let dy = y as i32 - body_h as i32 / 2;
                     let d = radius * radius - dy * dy;
                     if d < 0 { line } else { line.max((f64::from(d).sqrt() as usize + 1).min(w)) }
                 };
@@ -1484,17 +1577,11 @@ pub mod text {
                     opacity[offset + x.start..offset + x.end].fill(255);
                 }
             }
-            if !e.whole && range.is_empty() {
-                if let Some((i, j)) = l.position(e) {
-                    let line = &l.lines[i];
-                    let x = line.stops[j].x.clamp(0, w as i32 - 3) as usize;
-                    let lo = (strip + line.top as usize).max(rows.start);
-                    let hi = (strip + (line.top + line.height) as usize).min(rows.end);
-                    for y in lo..hi {
-                        let offset = (y - rows.start) * w + x;
-                        pixels[offset..offset+3].fill(e.next.color);
-                        opacity[offset..offset+3].fill(255);
-                    }
+            if let Some((x, start, end)) = caret {
+                for y in (strip + start).max(rows.start)..(strip + end).min(rows.end) {
+                    let offset = (y - rows.start) * w + x;
+                    pixels[offset..offset+3].fill(e.next.color);
+                    opacity[offset..offset+3].fill(255);
                 }
             }
             let r = (pt * SCALE * 1.65).round().max(1.) as i32;
@@ -1895,6 +1982,35 @@ pub mod text {
     mod tests {
         use super::*;
         #[test]
+        #[cfg(not(windows))]
+        fn heading398_title_uses_extra_nine_points_and_fits_tall_fallback_at_weight_600() {
+            let mut e = typed("A☃B");
+            // Old draft fragments deliberately keep the original style; the
+            // uniform title uses the current choice for every letter instead.
+            e.next.face = "Arial".into();
+            e.next.color = [13, 144, 203];
+            for (size, rows, y) in [(22, 66, 0), (24, 84, 12), (28, 84, 0)] {
+                e.next.size = size;
+                let (l, p) = title_line(&e, 80., [0; 3], None).unwrap();
+                assert_eq!(l.height(), rows as f32 / 2.);
+                assert_eq!(p.height(), rows);
+                assert_eq!(title_width(&e), Some(3. * f32::from(size) / 2.));
+                assert_eq!(l.fragments.iter().map(|r| r.style.face.as_ref()).collect::<Vec<_>>(),
+                    ["Arial", "Tahoma", "Arial"]);
+                assert!(l.fragments.iter().all(|r| r.weight == 600 && r.y == y && r.style.size == size));
+                assert_eq!(p.pixels()[y as usize * p.width()], e.next.color);
+            }
+            let mut tall = typed("A\u{e397}");
+            for size in [22, 28] {
+                tall.next.size = size;
+                let (l, _) = title_line(&tall, 80., [255; 3], Some(0.75)).unwrap();
+                assert!(l.fragments.iter().all(|r| r.style.size == size - 1));
+                assert_eq!(tall.next.size, size);
+                assert!(l.cursor(&tall).is_some());
+            }
+        }
+
+        #[test]
         fn heading395_single_line_bidi_clusters_ellipsis_and_revealed_caret() {
             for right in [true, false] {
                 for (text, rtl) in [("سَلام فارسی با کلمات زیاد", true), ("Long title in English", false)] {
@@ -2235,6 +2351,32 @@ pub mod text {
                 assert!(Document::read(&bad).is_none());
             }
         }
+        #[cfg(not(windows))]
+        #[test]
+        fn formatting398_insertion_caret_changes_size_and_colour_without_reflow() {
+            let mut e = Editor::default();
+            assert!(e.paste_plain("abc"));
+            let doc = e.doc.clone();
+            let layout = measure(&doc, 200.).unwrap();
+            let r = Rect::new((0., 0.), (200., layout.height()));
+            for size in [6, 14, 28, 96] {
+                e.format(|s| { s.size = size; s.color = [73, 182, 91]; });
+                let pic = layout.preview(&e, r, [0; 3], 1.).unwrap();
+                assert_eq!(pic.pixels().iter().filter(|&&c| c == e.next.color).count(), usize::from(size) * 6);
+                assert_eq!(e.doc, doc);
+            }
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn formatting398_sample_refuses_missing_letters_and_aligns_to_right() {
+            let patch = |sample| font_sample_patch("Arial", sample, 100, 44, 18, false, [1,2,3], [0;3]);
+            assert!(patch("abcک").is_none());
+            let bytes = patch("abc").unwrap();
+            assert_eq!(bytes.len(), 100*44*4);
+            assert_eq!(bytes.chunks_exact(4).position(|p| p[..3] == [3,2,1]).unwrap() % 100, 73);
+        }
+
         #[test]
         fn caret_line_bounds_follow_the_cursor_across_different_sizes() {
             let mut e = typed("small\nbig");
@@ -2589,6 +2731,38 @@ pub mod text {
             assert!(picture(&item(&d), [0; 3], &mut 2).is_none());
             assert!(measure(&d, f32::NAN).is_none());
         }
+    }
+
+    /// A menu sample tests the requested family, never a fallback. The
+    /// surface is already in device pixels; FontCanvas uses a 2 px/pt em.
+    pub fn font_sample_patch(face: &str, sample: &str, w: usize, h: usize, size: u8,
+        right: bool, foreground: Color, background: Color) -> Option<Vec<u8>> {
+        if !(1..=1024).contains(&w) || !(1..=512).contains(&h) || !valid_face(face)
+            || sample.is_empty() || sample.len() > 512 || size == 0 { return None; }
+        let mut canvas = (backend()?.canvas)(w, h)?;
+        canvas.select(face, size.div_ceil(2))?;
+        let units: Vec<_> = sample.encode_utf16().collect();
+        let visible: Vec<_> = units.iter().copied().filter(|&u| printable_unit(u)).collect();
+        if visible.is_empty() || !canvas.covers(&visible)? { return None; }
+        let (dx, mut height) = canvas.extent(&units)?;
+        let mut width = *dx.last()?;
+        let mut shown = units.as_slice();
+        if width > w as i32 {
+            let fitting = dx.iter().take_while(|&&n| n <= w as i32).count();
+            let mut end = units[..fitting].iter().rposition(|&u| u == 32).unwrap_or(fitting);
+            if end > 0 && (0xd800..=0xdbff).contains(&units[end-1]) { end -= 1; }
+            if end > 0 {
+                shown = &units[..end];
+                let (dx, h) = canvas.extent(shown)?;
+                width = *dx.last()?;
+                height = h;
+            }
+        }
+        let x = w as i32 - width;
+        let y = (h as i32 - height.max(i32::from(size))) / 2;
+        canvas.pixels()?.fill(word(background));
+        canvas.paint(shown, right, x, y, foreground)?;
+        Some(canvas.pixels()?.iter().flat_map(|p| p.to_le_bytes()).collect())
     }
 
     /// Menu labels are shaped offscreen too, not painted with a UI font over the box.

@@ -188,6 +188,10 @@ impl Chrome {
         for cell in &self.cells {
             if patch.is_some_and(|r| r != cell.rect) { continue; }
             if cell.role == Role::HeadingBand { continue; }
+            if let Some(Art::Format(art)) = &cell.art {
+                super::format::draw(out, cache, m, cell, art, cell.disabled(loss))?;
+                continue;
+            }
             if super::heading::draw_control(out, cache, m, cell, cell.disabled(loss))? { continue; }
             if cell.nav == Some(super::Nav::Message) && cell.rect.h >= m.px(36) {
                 let (bounds, align) = if cell.floating_message(g) {
@@ -268,11 +272,8 @@ impl Chrome {
                 } else if matches!(art, Art::PaperField) {
                     out.label(r, &cell.text, if disabled { OFF } else { TEXT }, 14,
                         if cell.selected { 600 } else { 400 }, Align::Center)?;
-                } else if matches!(art, Art::Write(..) | Art::PaperTile(..) | Art::PaperSpacing) {
+                } else if matches!(art, Art::Write(..) | Art::PaperTile(..)) {
                     let y = if r.h >= m.px(64) { m.px(40) } else { r.h - m.px(21) };
-                    if let (Art::PaperSpacing, Some(value)) = (art, &cell.subtitle) {
-                        out.label(Box2 { h: y, ..r }, value, if disabled { OFF } else { TEXT }, 12, 400, Align::Center)?;
-                    }
                     let label = Box2 { y: r.y + y, h: m.px(18), ..r };
                     out.label(label, &cell.text, if disabled { OFF } else { TEXT }, 12,
                         if cell.selected { 600 } else { 400 }, Align::Center)?;

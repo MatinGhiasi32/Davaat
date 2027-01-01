@@ -74,12 +74,14 @@ impl Study {
         target.ink_rows = GuideRows::default();
         let images = &renderer.images;
         let paper = renderer.paper;
+        let mut rows = rows.clone();
+        rows.paper_heading = renderer.paper_heading;
         let coverage = &mut renderer.coverage;
         match plan {
-            RasterPlan::Native { budget, .. } => self.draw(target, coverage, paper, view, ink, images, rows, budget),
+            RasterPlan::Native { budget, .. } => self.draw(target, coverage, paper, view, ink, images, &rows, budget),
             RasterPlan::Legacy(low, at) => {
                 let mut small = Bitmap::new(low)?;
-                let used = self.draw(&mut small, coverage, paper, at, ink, images, &GuideRows::default(), MAX_INK_WORK)?;
+                let used = self.draw(&mut small, coverage, paper, at, ink, images, &GuideRows { paper_heading: rows.paper_heading, ..GuideRows::default() }, MAX_INK_WORK)?;
                 target.expand_legacy(&small, view.scale() / BASE_PAGE_SCALE);
                 let mut clear = GuideRows::default();
                 for y in rows.iter() { if !target.ink_rows.contains(y) { clear.insert(y); } }

@@ -40,7 +40,7 @@ pub(super) enum Art {
     ShapeTile(Shape),
     PaperTile(Lines, bool),
     PaperField,
-    PaperSpacing,
+    Format(super::format::Paint),
     LaserSample(LaserStyle, painter::Rgb),
     LaserDot(painter::Rgb, u8),
     Write(Shape, Pen, painter::Rgb),

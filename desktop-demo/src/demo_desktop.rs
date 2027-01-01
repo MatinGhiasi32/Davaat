@@ -50,6 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod navigation;
 mod keyboard;
+use crate::demo_ui::format::Effect;
+use crate::demo_ui::after_edit::Pending as AfterEdit;
 use crate::demo_ui::heading::{self, Command as Heading};
 use crate::demo_lifecycle::{Scope, Packet};
 mod overview;
@@ -174,6 +176,9 @@ struct EditorHold { down: Packet, key: GuideKey, title: bool, drag: bool }
 #[derive(Default)]
 struct Editors {
     pane: keyboard::Keyboard,
+    // Never replay a hit or a pixel after an asynchronous editor handoff.
+    after_save: Option<AfterEdit>,
+    scroll_list: Option<(u32, f64)>,
     hold: Option<EditorHold>,
     finger: Option<(u32, GuideKey)>,
     empty: Option<crate::demo_ui::text::BoxIntent>,
@@ -248,11 +253,17 @@ pub(crate) fn run<P: DesktopPort + crate::bridge_port::NavigationReplies>(
         };
         Life::new_recovery(scope.opening, scope.activation, viewport, port)
     };
+    let mut text = crate::demo_ui::text::State::default();
+    let mut heading = heading::State::default();
+    let mut life = life;
+    if let Some(saved) = life.transport().opening_typography() {
+        let _ = text.restore_preferences(&mut heading.last_look, saved);
+    }
     let mut shell = Shell {
         laser_layer: Default::default(),
         loss_title: Default::default(),
         cut_pull: None, cut_tick: None, cut_veto: Default::default(),
-        text: Default::default(), heading: Default::default(), editors: Default::default(),
+        text, heading, editors: Default::default(),
         life, dirty: true, scroll: 0.0, last_frame: None,
         last_drive: None, title: String::new(), frame_message: "", geometry: None, client_size: (0, 0), page_dpi: Metrics::new(96), canvas_refusal: None, capture_fault: false, raster: 0, browser: Browser::default(), pdf: Default::default(), pdf_repair: false, modal_disabled: false,
         import: None, imported: None,
@@ -749,6 +760,9 @@ impl<P: DesktopPort> Shell<P> {
         if changed_scope {
             self.cancel_cut();
             self.pen_view = None;
+            self.text.end_insertion();
+            self.text.panel.close();
+            self.cancel_after_edit();
             if let Some((_, _, saved)) = self.study_place.take() { self.navigation.restore = Some(saved); }
             if !self.wait_for_scene(hwnd) { return false; }
             self.stop_navigation();
@@ -787,8 +801,7 @@ impl<P: DesktopPort> Shell<P> {
             if next.is_some() && !self.life.set_pen(version.palette.active_pen().clone()) { self.hide(hwnd); return false; }
             self.browser.follow(version, changed_scope);
             if changed_scope && self.browser.new_page_pending {
-                self.life.eraser.selected = false;
-                self.life.lasso.selected = false;
+                self.browser.reset_new_page_tools(&mut self.life);
             }
             self.redraw_chrome(hwnd);
         }
@@ -819,9 +832,9 @@ impl<P: DesktopPort> Shell<P> {
                 self.redraw_chrome(hwnd);
                 return true;
             }
-            if self.editors.export.is_some() || matches!(self.editors.saving, Some(heading::Save::Title(_))) {
+            if self.editors.export.is_some() {
                 // The normal list path still retires this ticket. Uncertainty
-                // stays frozen; never resubmit a possibly committed rename.
+                // stays frozen; never resubmit a possibly committed setting.
                 match &reply.result {
                     LibraryResult::Action(Ok(_)) => {},
                     LibraryResult::Uncertain => {},
@@ -1009,7 +1022,13 @@ impl<P: DesktopPort> Shell<P> {
                 if frame.controls_only || !self.browser.can_change(&mut self.life) { return None; }
                 held?
             } else {
-                self.browser.stage_command(scene, hit, &mut self.life)?
+                let wait = !frame.controls_only && (self.heading.active() || self.text.unsaved())
+                    && self.editors.export.is_none() && !self.text.panel.is_open();
+                let erasing = self.life.eraser.selected;
+                let accepted = self.browser.stage_tap(scene, hit, &mut self.life, &mut self.editors.after_save,
+                    wait.then(|| unsafe { GetTickCount64() }))?;
+                self.dirty |= erasing != self.life.eraser.selected;
+                accepted
             };
             Some((action, frame.controls_only))
         })?;
@@ -1018,7 +1037,26 @@ impl<P: DesktopPort> Shell<P> {
             self.editor_notice(if action == Act::TextBox { TEXT_FAILURE } else { "One moment…" });
             return None;
         }
+        if self.text.panel.is_open() && !matches!(action, Act::Format(_)) {
+            self.dirty |= self.text.panel.close();
+            return None;
+        }
+        let show_tools = action == Act::TogglePanel && self.browser.strip
+            && self.geometry.is_some_and(|g| g.band.w < g.metrics.px(496));
+        if show_tools || matches!(action, Act::Format(_) | Act::Toolbar(_) | Act::Utilities | Act::PanelPage(_)) {
+            return Some((hit, action, controls_only));
+        }
+        if let Act::History(h @ (History::Undo | History::Redo)) = action {
+            if self.heading.title_look().is_some() {
+                self.heading.key(if h == History::Undo { 90 } else { 89 }, true, false, 0);
+                self.dirty = true;
+                return None;
+            }
+            if self.insertion_history(h == History::Redo) { return None; }
+        }
+        self.text.end_insertion();
         if self.heading.active() && !matches!(action, Act::Heading(_) | Act::TextBox) {
+            self.defer_page_action(hit.index, &action);
             if self.editors.saving.is_some() { return None; }
             self.editors.finish = Some(false);
             self.dirty = true;
@@ -1028,7 +1066,8 @@ impl<P: DesktopPort> Shell<P> {
         if self.text.enabled() && !matches!(action, Act::Text(_) | Act::TogglePanel | Act::ToggleList) {
             self.text.finish();
             self.dirty = true;
-            if self.text.unsaved() || action == Act::TextBox { return None; }
+            if self.text.unsaved() { self.defer_page_action(hit.index, &action); return None; }
+            if action == Act::TextBox { return None; }
         }
         if matches!(action, Act::History(_) | Act::PasteInk)
             && !self.allow_pen_action(hwnd, &action, controls_only) { return None; }
@@ -1089,6 +1128,82 @@ impl<P: DesktopPort> Shell<P> {
         self.dirty = true;
     }
 
+    fn remember_typography(&mut self) {
+        let saved = self.text.preferences(&self.heading.last_look);
+        self.life.transport().remember_typography_on_close(saved);
+    }
+
+    fn insertion_history(&mut self, redo: bool) -> bool {
+        if self.heading.active() || self.browser.form.is_some() || self.life.selection.is_some() { return false; }
+        if !self.text.insertion_history(redo, self.life.transport().paper().paper) { return false; }
+        self.remember_typography();
+        self.dirty = true;
+        true
+    }
+
+    fn format_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::None => return,
+            Effect::Keyboard => self.editors.wake_pane = true,
+            Effect::Redraw => (),
+            Effect::Apply(choice) => {
+                let paper = self.life.transport().paper().paper;
+                if self.text.choose_style(&mut self.heading, choice, paper) { self.remember_typography(); }
+                else { self.editor_notice("Could not apply formatting."); }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn defer_page_action(&mut self, index: usize, action: &Act) {
+        if action.draw_tool() { return; } // Already handled at tap admission.
+        let now = unsafe { GetTickCount64() };
+        self.editors.after_save = CB.with(|cb| {
+            let scene = cb.chrome.try_borrow().ok()?;
+            AfterEdit::capture(&self.browser, &mut self.life, scene.as_ref()?, index, action, now)
+        });
+    }
+
+    fn cancel_after_edit(&mut self) {
+        if let Some(pending) = self.editors.after_save.take() {
+            self.dirty |= pending.interrupt(&mut self.browser, &self.life, unsafe { GetTickCount64() }, true);
+        }
+    }
+
+    // Re-resolve the exact same command on the freshly presented activation.
+    // Never carry a chooser row, a file target or an export request through a save.
+    fn resume_page_action(&mut self, hwnd: HWND, now: u64) {
+        let Some(pending) = &self.editors.after_save else { return };
+        if !pending.same_page(self.life.scope()) || self.text.warning() || self.editors.close
+            || self.life.close() != Close::Open || self.life.lost_strokes() != 0 || self.life.loss_save_failed()
+            || matches!(self.browser.status, Status::Uncertain) {
+            self.cancel_after_edit();
+            return;
+        }
+        if pending.expired(now) {
+            if let Some(pending) = self.editors.after_save.take() {
+                self.dirty |= pending.interrupt(&mut self.browser, &self.life, now, false);
+            }
+            return;
+        }
+        if self.heading.active() || self.text.enabled() || self.browser.reading_lists() || self.browser.action_pending
+            || self.navigation.active() || self.navigation.holding_control() || self.life.bound().is_some() { return; }
+        let probe = self.probe_presentation(hwnd);
+        let Some(key) = self.editor_key(probe) else { return };
+        let Some(pending) = self.editors.after_save.take() else { return };
+        let now = unsafe { GetTickCount64() };
+        let hit = CB.with(|cb| {
+            let scene = cb.chrome.try_borrow().ok()?;
+            pending.resolve(&self.browser, &mut self.life, scene.as_ref()?, key.tag, now)
+        });
+        if let Some(hit) = hit {
+            if let Some((hit, current, false)) = self.stage_choice(hwnd, hit, now as u32) {
+                if pending.matches(&current) { self.choose(hwnd, hit, pending.action, false); return; }
+            } else if matches!(pending.action, Act::History(_)) { self.life.drive(); }
+        }
+        self.dirty |= pending.interrupt(&mut self.browser, &self.life, now, false);
+    }
+
     fn choose(&mut self, hwnd: HWND, hit: PaintHit, action: Act, controls_only: bool) {
         if let Act::ResetCuts(all) = action {
             if !controls_only { self.reset_cut(all); }
@@ -1142,6 +1257,19 @@ impl<P: DesktopPort> Shell<P> {
             return;
         }
         if !self.browser.can_change(&mut self.life) || !self.allow_pen_action(hwnd, &action, controls_only) { return; }
+        if let Act::Format(command) = action {
+            if !controls_only && !self.editors.close && self.editors.saving.is_none() && self.life.lost_strokes() == 0
+                && !self.text.warning() && self.browser.can_open_text() {
+                let anchor = CB.with(|cb| cb.chrome.borrow().as_ref().and_then(|s| s.format_anchor(&command)));
+                if !self.text.panel.is_open() {
+                    self.browser.prepare_text();
+                    self.text.begin_formatting();
+                }
+                let effect = self.text.panel.activate(command, anchor);
+                self.format_effect(effect);
+            }
+            return;
+        }
         if let Act::Heading(command) = action {
             if !controls_only {
                 let repeated = self.editors.step.take().is_some_and(|(old, _, _, done)| old == hit && done);
@@ -1178,6 +1306,11 @@ impl<P: DesktopPort> Shell<P> {
                     if let Some(g)=self.geometry { self.browser.toggle_list(g); }
                 } else {
                     self.browser.toggle_strip();
+                    if !self.browser.strip && (self.text.enabled() || self.heading.active()) {
+                        if let Some(g) = self.geometry.filter(|g| g.band.w < g.metrics.px(496)) {
+                            self.browser.route_at(g, Act::Utilities, false, None);
+                        }
+                    }
                 }
                 // Withdraw the old receipt now. Refresh compares the new geometry
                 // with the last one and runs the normal resize path before paint.
@@ -1312,13 +1445,7 @@ impl<P: DesktopPort> Shell<P> {
                     self.life.selection_action(SelectionAction::Recolor(pen.color));
                 }
             }
-            Act::Pen(slot) => {
-                self.life.selection = None;
-                self.browser.leave_shapes(&mut self.life);
-                self.life.lasso.selected = false;
-                self.life.eraser.selected = false;
-                if slot != palette.selected() { mutation = Some(LibraryAction::SelectPen { slot }); }
-            }
+            Act::Pen(slot) => mutation = self.browser.return_to_pen(&mut self.life, palette, slot),
             Act::EditPen => {
                 self.browser.leave_shapes(&mut self.life);
                 self.browser.form(FormKind::Pen(version.palette), "");
@@ -1389,6 +1516,11 @@ impl<P: DesktopPort> Shell<P> {
 
     fn text_signals(&mut self) -> Signals {
         let mut signal = take_signals();
+        if signal.lost() || signal.focus_lost || signal.close {
+            self.dirty |= self.text.panel.close();
+            self.cancel_after_edit();
+            self.editors.scroll_list = None;
+        }
         if signal.close && self.heading.active() {
             signal.close = false;
             self.editors.close = true;
@@ -1468,8 +1600,15 @@ impl<P: DesktopPort> Shell<P> {
         let Some(p) = point else { return if study || controls_only || self.browser.pen_open() || self.life.bound_to_control() { Surface::Controls(None) } else { Surface::Canvas } };
         if study && !self.life.study_tap(p) { return Surface::Controls(None); }
         let Some(geometry) = self.geometry else { return Surface::Controls(None) };
+        if matches!(msg.message, WM_POINTERDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+            if self.editors.after_save.is_some() && !AfterEdit::allow_down(&mut self.editors.after_save,
+                geometry.canvas.contains(p.x, p.y), &mut self.browser, &self.life, unsafe { GetTickCount64() }) {
+                return Surface::Controls(None);
+            }
+        }
         if matches!(msg.message, WM_POINTERDOWN | WM_LBUTTONDOWN) && geometry.canvas.contains(p.x, p.y) {
             CB.with(|cb| cb.pictures.borrow_mut().tray().finish());
+            if !self.text.panel.is_open() && !self.text.enabled() { self.text.end_insertion(); }
         }
         if self.life.editing_overlay() && !geometry.canvas.contains(p.x, p.y) { return Surface::Controls(None); }
         let captured = self.life.bound().is_some() && !self.life.bound_to_control();
@@ -1477,7 +1616,17 @@ impl<P: DesktopPort> Shell<P> {
             .then(|| demo_input::pointer_id(msg.wParam));
         let crossing = matches!(msg.message, WM_POINTERUPDATE | WM_POINTERUP | WM_MOUSEMOVE | WM_LBUTTONUP)
             && self.row_hold.crossing(pointer);
-        let on_canvas_side = !crossing && geometry.canvas_input(p.x, p.y, captured)
+        if self.text.panel.is_open() && !captured {
+            let inside = CB.with(|cb| cb.chrome.borrow().as_ref().and_then(Chrome::format_bounds)
+                .is_some_and(|b| b.contains(p.x,p.y)));
+            if !inside {
+                if matches!(msg.message, WM_POINTERDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+                    self.dirty |= self.text.panel.close();
+                }
+                return Surface::Controls(None);
+            }
+        }
+        let on_canvas_side = !self.text.panel.is_open() && !crossing && geometry.canvas_input(p.x, p.y, captured)
             && !CB.with(|cb| cb.chrome_painted.menu_input(p.x, p.y, captured, msg.time));
         let shelf = !controls_only && !captured && self.browser.page_closes_shelf(geometry);
         let tab = self.browser.editing_tab() && !controls_only && !captured;
@@ -1924,6 +2073,14 @@ impl<P: DesktopPort> Shell<P> {
                 true
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if self.text.panel.is_open() {
+                    if !promoted && msg.message == WM_MOUSEWHEEL {
+                        if let Some(Wheel::Vertical(d)) = Wheel::decode(false, msg.wParam.0) {
+                            self.dirty |= self.text.panel.scroll(-i32::from(d).signum() * 3);
+                        }
+                    }
+                    return true;
+                }
                 if self.heading.active() && !promoted { self.editors.finish = Some(false); }
                 if promoted || !self.text.can_navigate() || !self.life.can_scroll_page() || self.browser.action_pending || self.browser.form.is_some() || self.browser.editing_tab() {
                     return true;
@@ -2014,6 +2171,12 @@ impl<P: DesktopPort> Shell<P> {
                 }
                 true
             }
+            WM_CHAR if self.text.panel.is_open() => {
+                if unsafe { GetFocus() } == hwnd && self.life.close() == Close::Open && !self.life.loss_save_failed() {
+                    self.dirty |= self.text.panel.unit(msg.wParam.0 as u16);
+                }
+                true
+            }
             WM_CHAR if self.heading.active() => {
                 if unsafe { GetFocus() } == hwnd && self.life.close() == Close::Open && !self.life.loss_save_failed()
                     && self.editors.saving.is_none() && self.editors.finish.is_none() {
@@ -2057,7 +2220,18 @@ impl<P: DesktopPort> Shell<P> {
         let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
         let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
         self.fold_sent_signals(hwnd);
+        self.cancel_after_edit();
         let handoff = ctrl && shift && key == usize::from(VK_Q.0);
+        if self.text.panel.is_open() && !self.life.loss_needs_ack() {
+            if unsafe { GetFocus() } != hwnd || self.life.close() != Close::Open { return true; }
+            if let Some(effect) = self.text.panel.key(key, ctrl) {
+                self.format_effect(effect);
+                return true;
+            }
+            return ctrl; // printable keys go only to the panel's WM_CHAR branch
+        }
+        if ctrl && matches!(key, 89 | 90) && !self.life.loss_needs_ack() && self.life.close() == Close::Open
+            && unsafe { GetFocus() } == hwnd && self.insertion_history(key == 89 || shift) { return true; }
         if self.heading.active() && !self.life.loss_needs_ack() {
             if unsafe { GetFocus() } != hwnd || self.life.close() != Close::Open { return true; }
             if self.life.loss_save_failed() && (handoff || key == usize::from(VK_ESCAPE.0)) {
@@ -2725,12 +2899,14 @@ impl<P: DesktopPort> Shell<P> {
                     self.browser.bind_loss(&mut scene, &self.life);
                     if authoritative { scene.selection_menu(&self.life, &palette, outline); }
                     if (authoritative || text_preview) && self.life.lost_strokes() == 0 {
-                        self.text.controls(&mut scene, query.viewport, &palette);
+                        self.text.page_controls(&mut scene, query.viewport, &palette);
                         self.heading.controls(&mut scene,self.editors.pane.bounds,self.editors.pane.expected);
                     }
                     if let Some(pull) = self.cut_pull.as_ref().filter(|p| authoritative && cuts && p.scope == scope && !busy) {
                         scene.cut_menu(pull, query.viewport, paper.start.right());
                     }
+                    if self.life.lost_strokes() == 0 { self.text.decorate(&mut scene, &self.heading, paper); }
+                    else { self.text.panel.close(); }
                     // Floating controls are painted on top of the bitmap.
                     if scene.cells_over(canvas).any(|c| !c.floating_message(geometry)) { tail = None; }
                     *cb.chrome.borrow_mut() = Some(scene);
@@ -3703,6 +3879,7 @@ impl<P: DesktopPort> Shell<P> {
             }
             self.editors.origin = Some((key.view.scope, self.browser.revision, page.clone()));
         }
+        self.text.end_insertion();
         self.heading.activate(cmd,frame,x,y,time);
         self.life.selection = None;
         self.editors.wake_pane |= matches!(cmd, Heading::Title | Heading::Value(_));
@@ -3738,6 +3915,7 @@ impl<P: DesktopPort> Shell<P> {
         true
     }
     fn editor_refused(&mut self) {
+        self.cancel_after_edit();
         self.editors.close = false;
         self.editors.export = None;
         self.editors.saving = None;
@@ -3749,16 +3927,15 @@ impl<P: DesktopPort> Shell<P> {
         let save = match self.heading.finish(next) {
             Ok(Some(save)) => save,
             Ok(None) => return,
-            Err(msg) => { self.editors.close = false; self.editor_notice(msg); return; }
+            Err(msg) => { self.cancel_after_edit(); self.editors.close = false; self.editor_notice(msg); return; }
         };
         let Some((scope, revision, before)) = &self.editors.origin else { self.editor_refused(); return; };
         let Some(frame) = self.life.transport().visible_frame(key.view) else { self.editor_refused(); return; };
         if *scope != key.view.scope || *revision != self.browser.revision || frame.heading() != Some(before) {
             self.editor_refused(); return;
         }
-        let id = frame.tag.scope.page;
         let queued = match &save {
-            heading::Save::Title(name) => self.send_heading_library(key, LibraryAction::Rename { id, name:name.clone() }),
+            heading::Save::Title(change) => self.life.submit_title(change.clone()),
             heading::Save::Date { before, after } => self.browser.submit_date(&mut self.life, *before, *after),
         };
         if queued { self.editors.saving = Some(save); } else { self.editor_refused(); }
@@ -3806,10 +3983,13 @@ impl<P: DesktopPort> Shell<P> {
                 } else if let Some(page) = self.life.transport().visible_frame(key.view).and_then(|f| f.heading()).cloned() {
                     if let Some(save) = self.editors.saving.take() {
                         let ok = self.editors.origin.as_ref().is_some_and(|o| o.0 == key.view.scope) && match save {
-                            heading::Save::Title(name) => page.name == name && !page.clipped,
+                            heading::Save::Title(change) => page.name == change.after_name && !page.clipped && page.title_look == change.after_look,
                             heading::Save::Date { after, .. } => page.date == after,
                         };
+                        let last = self.heading.last_look.clone();
                         self.heading.settled(ok);
+                        if ok && last != self.heading.last_look { self.remember_typography(); }
+                        if !ok { self.cancel_after_edit(); }
                         if ok { self.editors.origin = Some((key.view.scope,self.browser.revision,page)); }
                         else { self.editors.close = false; }
                         self.dirty = true;
@@ -3820,6 +4000,7 @@ impl<P: DesktopPort> Shell<P> {
             }
         }
         self.try_empty(hwnd);
+        self.resume_page_action(hwnd, now);
         if !self.heading.active() && self.editors.close {
             self.editors.close = false;
             CB.with(|cb| cb.close.set(true));
@@ -3828,9 +4009,9 @@ impl<P: DesktopPort> Shell<P> {
         let pane = &mut self.editors.pane;
         let old = (pane.bounds,pane.expected);
         let mut hint = false;
-        if self.text.editing() || self.heading.typing() {
+        if self.text.editing() || self.heading.typing() || self.text.panel.is_open() {
             if let Some(g) = self.geometry {
-                if std::mem::take(&mut self.editors.wake_pane) || changed && pane.posture_changed() { pane.activate(hwnd,g,now); }
+                if std::mem::take(&mut self.editors.wake_pane) || changed && (self.text.editing() || self.heading.typing()) && pane.posture_changed() { pane.activate(hwnd,g,now); }
                 hint = pane.tick(g,now);
             }
         } else { self.editors.wake_pane = false; pane.finish(); }

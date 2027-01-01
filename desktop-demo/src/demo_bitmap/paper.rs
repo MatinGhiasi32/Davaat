@@ -27,14 +27,20 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
                 if dx <= radius { columns.push((x, dx * dx)); }
             }
         }
+        let heading = rows.heading_band(view);
         let mut candidates = 0;
         let dot = bgrx(self.paper.guide_color(SCREEN_DOT));
         for (i, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + i;
             let pixels = row.as_chunks_mut::<4>().0;
             pixels.fill(bgrx(self.paper.paper));
-            let dy = distance(phase + (origin.row + y) as f64 + 0.5, step);
-            if dy <= radius {
+            let centre = y as f64 + 0.5;
+            let py = phase + (origin.row + y) as f64 + 0.5;
+            let dy = distance(py, step);
+            if dy <= radius && heading.as_ref().is_none_or(|band| {
+                let dot_y = centre + ((py / step).round() * step - py);
+                !band.contains(&dot_y)
+            }) {
                 candidates += columns.len();
                 let limit = radius * radius - dy * dy;
                 for &(x, d2) in &columns {
@@ -73,9 +79,11 @@ impl Check {
         }
     }
 
-    pub(super) fn paint(&self, row: &mut [[u8; 4]], y: f64) {
+    pub(super) fn paint(&self, row: &mut [[u8; 4]], y: f64, centre: f64, heading: Option<&Range<f64>>) {
         let above = (-(y + self.gap)).rem_euclid(self.step);
         if above > self.size { return; }
+        let bottom = centre + above;
+        if heading.is_some_and(|band| bottom > band.start && bottom - self.size < band.end) { return; }
         let color = self.color;
         if above <= self.stroke || (self.size - above).rem_euclid(self.step) <= self.stroke {
             row[self.outer.clone()].fill(color);
@@ -121,6 +129,76 @@ mod tests {
                 if kind == Lines::Checklist { assert_eq!(at(18, 18), bgrx(look.guide_color(SCREEN_CHECK))); }
             }
         }
+    }
+
+    #[test]
+    fn heading398_screen_clips_all_patterns_without_moving_the_grid_or_margin() {
+        let (w, h) = (400u32, 215u32);
+        for start in [WritingStart::LEFT, WritingStart::RIGHT] {
+            for lines in [Lines::Blank, Lines::Ruled, Lines::Horizontal, Lines::Vertical, Lines::Grid,
+                Lines::Dotted, Lines::Keywords, Lines::Columns, Lines::Checklist] {
+                for (spacing, rule_offset) in [(24., 0.), (33.12, 0.), (42., 0.), (33.12, 13.)] {
+                    for top in [-75., -151.25] {
+                        let left = if start.right() { start.edge() - 300. } else { -15. };
+                        let view = Viewport::with_offset(1., left, f64::from(top) - 48.).unwrap();
+                        let mut r = Renderer { paper: Look { start, lines, spacing, rule_offset, ..Look::default() }, ..Default::default() };
+                        r.render(w, h, view, &[], None).unwrap();
+                        let before = r.front().unwrap().bytes.clone();
+                        r.set_heading_top(Some(top));
+                        r.render(w, h, view, &[], None).unwrap();
+                        let bitmap = r.front().unwrap();
+                        let same = |y: usize| {
+                            let range = y * bitmap.stride()..(y + 1) * bitmap.stride();
+                            assert_eq!(&bitmap.bytes[range.clone()], &before[range], "{start:?} {lines:?} {spacing} {rule_offset} {top} row {y}");
+                        };
+                        let plain = bgrx(r.paper.paper);
+                        let margin = bgrx(r.paper.guide_color(SCREEN_MARGIN));
+                        let mx = r.paper.paper_guides().margin_x_pt;
+                        for y in 50..121 {
+                            for x in 0..w as usize {
+                                let is_margin = mx.is_some_and(|mx| (left + x as f64 + 0.5 - mx).abs() <= 0.5);
+                                assert_eq!(color_at(bitmap, x, y), if is_margin { margin } else { plain },
+                                    "{start:?} {lines:?} {spacing} {rule_offset} {top} ({x},{y})");
+                            }
+                        }
+                        // The checklist can lose one whole mark at either edge.
+                        let guard = if lines == Lines::Checklist { CHECK_SIZE_PT as usize } else { 0 };
+                        for y in (0..48 - guard).chain(123 + guard..h as usize) { same(y); }
+                        if top == -75. && rule_offset == 0. && lines == Lines::Ruled {
+                            same(123); // the rule at zero still spans the whole viewport
+                        }
+                        if top == -75. && rule_offset == 13. && lines == Lines::Checklist {
+                            let x = (r.paper.check_center_x() - left) as usize;
+                            assert!(before.chunks_exact(4).any(|p| p == bgrx(r.paper.guide_color(SCREEN_CHECK))));
+                            assert_eq!(color_at(bitmap, x, 130), plain); // old box crossed y=0
+                            assert_eq!(color_at(bitmap, x, 163), bgrx(r.paper.guide_color(SCREEN_CHECK)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heading398_changed_pin_never_reuses_scrolled_rows() {
+        let (w, h) = (90, 150);
+        let old = Viewport::new(1., 0.).unwrap();
+        let next = Viewport::new(1., 1.).unwrap();
+        let mut r = Renderer::default();
+        r.paper.lines = Lines::Grid;
+        r.set_heading_top(Some(-54.));
+        r.render(w, h, old, &[], None).unwrap();
+        r.set_heading_top(Some(-34.));
+        let rows = GuideRows::default();
+        let key = GuideRows { paper_heading: Some((-34.0f32).to_bits()), ..GuideRows::default() };
+        let front = r.front().unwrap();
+        assert!(front.scroll_strip(front.layout, old, next, r.paper, &key).is_none());
+        r.raster_navigation(w, h, old, next, &[], &rows).unwrap();
+        r.publish_prepared();
+        let mut sharp = Renderer { paper: r.paper, ..Renderer::default() };
+        sharp.set_heading_top(Some(-34.));
+        sharp.render(w, h, next, &[], None).unwrap();
+        assert_eq!(r.front().unwrap().bytes(), sharp.front().unwrap().bytes());
     }
 
     #[test]

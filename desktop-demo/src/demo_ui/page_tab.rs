@@ -47,7 +47,11 @@ impl Panel<'_> {
             else { cell.art = Some(Art::Command(icon)); }
             x += width;
         }
-        let enabled = self.position.is_some() && !self.ink_selected;
+        let enabled = self.position.is_some();
+        if g.band.w >= m.px(496) {
+            super::format::controls(out, x, export.x, captions, enabled);
+        }
+        let enabled = enabled && !self.ink_selected;
         out.nav(export, "Export", Nav::Export, enabled.then_some(Act::OpenExport), false);
     }
 
@@ -57,6 +61,11 @@ impl Panel<'_> {
             if g.band.w >= g.metrics.px(minimum) { continue; }
             let mut row = Row::new(44);
             row.put(8, 232, label, (action != Act::TextBox || self.position.is_some()).then_some(action));
+            rows.push(row);
+        }
+        if tools && g.band.w < g.metrics.px(496) {
+            let mut row = Row::new(44);
+            row.put(8, 232, "Font", self.position.is_some().then_some(Act::Format(format::Command::Open(format::Kind::Combined))));
             rows.push(row);
         }
         if g.band.w < g.metrics.px(480) {

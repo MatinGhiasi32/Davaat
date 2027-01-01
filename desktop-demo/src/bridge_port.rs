@@ -538,6 +538,8 @@ impl Port for BridgePort {
         if port_scope(tag.scope) != Some(scope) { return None; }
         Some(InkBasis { scope, view: tag.spec, revision: self.bridge.library_version()?.revision })
     }
+    fn opening_typography(&self) -> Option<&str> { self.bridge.opening_typography() }
+    fn remember_typography_on_close(&mut self, style: String) { self.bridge.remember_typography_on_close(style); }
     fn laser_style(&self) -> nightink::demo_presets::LaserStyle { self.bridge.opening_laser() }
     fn remember_laser_on_close(&mut self, style: nightink::demo_presets::LaserStyle) {
         self.bridge.remember_laser_on_close(style);
@@ -1406,8 +1408,12 @@ mod admission_tests {
     }
 
     fn present_heading(life: &mut crate::demo_lifecycle::Life<BridgePort>) -> Visible {
-        use crate::demo_lifecycle::{After, Before, PaintProbe, ReceiptAction};
         let g = crate::demo_ui::Geometry::new(crate::demo_ui::Metrics::new(96), 1136, 800).unwrap();
+        present_at(life, g)
+    }
+
+    fn present_at(life: &mut crate::demo_lifecycle::Life<BridgePort>, g: crate::demo_ui::Geometry) -> Visible {
+        use crate::demo_lifecycle::{After, Before, PaintProbe, ReceiptAction};
         let view = Visible { scope: life.scope().unwrap(), generation: life.desired().unwrap(), viewport: life.viewport(),
             width: g.canvas.w as u32, height: g.canvas.h as u32 };
         wait(|| {
@@ -1423,6 +1429,67 @@ mod admission_tests {
         assert_eq!(life.presentation_after(probe), ReceiptAction::Retire(tag));
         life.pump_after(After::default());
         view
+    }
+
+    #[test]
+    fn heading398_page_edit_after_pump_proves_name_look_and_preferences_on_reopen() {
+        use crate::demo_lifecycle::{After, Before, Life};
+        use crate::demo_ui::{format::Choice, heading::{Command, Save, State}, text, Geometry, Metrics};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::with_offset(1.,0.,-75.).unwrap(), p);
+        let view = present_heading(&mut life);
+        let g = Geometry::new(Metrics::new(96), 1136, 800).unwrap();
+        let mut h = State::default();
+        let mut text = text::State::default();
+        let frame = life.transport().visible_frame(view).unwrap();
+        let paper = frame.paper;
+        let before = frame.heading().unwrap().clone();
+        h.prepare(view, g, frame, false, &mut Renderer::default());
+        h.activate(Command::Title, frame, 60., 134., 1000);
+        h.key(65, true, false, 1);
+        h.paste(2, Some("One change"));
+        assert!(text.choose_style(&mut h, Choice::Font("Tahoma".into()), paper.paper));
+        assert!(text.choose_style(&mut h, Choice::Size(26), paper.paper));
+        assert!(text.choose_style(&mut h, Choice::Color(Some([18,30,51])), paper.paper));
+        let new = h.title_look().unwrap();
+        let Some(Save::Title(change)) = h.finish(false).unwrap() else { panic!("expected a title") };
+        life.pump_before(Before::default());
+        life.pump_after(After::default());
+        assert!(life.submit_title(change));
+        for step in [None, Some(History::Undo), Some(History::Redo)] {
+            if let Some(step) = step {
+                life.pump_before(Before::default());
+                assert!(life.history(step));
+                life.pump_after(After::default());
+            }
+            wait(|| {
+                life.pump_before(Before::default());
+                life.pump_after(After { maintenance:true, ..Default::default() });
+                life.finish_lasso(1.);
+                (life.pending().is_none() && !life.transport().owner_needs_settlement()).then_some(())
+            });
+            let view = present_heading(&mut life);
+            let page = life.transport().visible_frame(view).unwrap().heading().unwrap();
+            if step == Some(History::Undo) {
+                assert_eq!(page, &before);
+            } else {
+                assert_eq!(page.name, "One change");
+                assert_eq!(page.title_look, new);
+            }
+            if step.is_none() { h.settled(true); }
+        }
+        assert_eq!(h.last_look, new);
+        assert!(text.choose_style(&mut h, Choice::Size(15), paper.paper));
+        let setting = text.preferences(&h.last_look);
+        assert!(!setting.contains("One change"));
+        life.transport().remember_typography_on_close(setting.clone());
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+        let (p, owner) = open(&tmp.path());
+        assert_eq!(p.opening_typography(), Some(setting.as_str()));
+        close(p, owner);
     }
 
     #[test]
@@ -1489,6 +1556,455 @@ mod admission_tests {
     }
 
     #[test]
+    fn heading398_terminal_submit_title_keeps_adopted_edit_until_explicit_handoff() {
+        use crate::demo_lifecycle::{Close, ExitReason, Life};
+        use crate::demo_ui::{heading::{Command, Save, State}, Geometry, Metrics};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::with_offset(1.,0.,-75.).unwrap(), p);
+        let view = present_heading(&mut life);
+        let g = Geometry::new(Metrics::new(96), 1136, 800).unwrap();
+        let mut heading = State::default();
+        let frame = life.transport().visible_frame(view).unwrap();
+        heading.prepare(view, g, frame, false, &mut Renderer::default());
+        heading.activate_prepared(Command::Title, 60., 134., 1000);
+        heading.unit(65);
+        let Some(Save::Title(change)) = heading.finish(false).unwrap() else { panic!("title") };
+        assert!(life.submit_title(change.clone()));
+        let key = wait(|| match life.transport().bridge.poll() {
+            Update::History(key, Ok(true)) => Some(key), Update::Idle => None, _ => panic!("title reply")
+        });
+        let port = life.transport();
+        assert!(port.settle_reply(Update::History(key, Ok(true))).is_none());
+        port.try_drain();
+        let mut status = wait(|| match port.bridge.poll() {
+            Update::Status(s) => Some(s), Update::Idle => None, _ => panic!("status reply")
+        });
+        assert_eq!(status.history.take().unwrap().key, key); // Lose the proof, not the adoption.
+        assert!(port.settle_reply(Update::Status(status)).is_none());
+        assert!(life.loss_save_failed() && !life.idle_for_library() && !life.submit_title(change));
+        assert!(life.transport().take_page_edit_reply().is_none());
+        let mut exit = true;
+        assert!(!heading.confirm_unavailable(life.loss_save_failed(), &mut exit, || false));
+        assert!(!exit && heading.active() && heading.finish(false).is_err());
+        assert_eq!(life.close(), Close::Open);
+        exit = true;
+        assert!(heading.confirm_unavailable(life.loss_save_failed(), &mut exit, || true));
+        assert!(!heading.active() && life.request_handoff());
+        assert_eq!(life.close(), Close::OwnerHandoff);
+        let (port, _, _, _) = life.into_owner(ExitReason::RequestedHandoff).hand_to_owner();
+        assert!(port.failed() && matches!(port.work, Work::PageEdit { key: k, adopted: true, .. } if k == key));
+        close(port, owner);
+    }
+
+    #[test]
+    fn draw398_eraser_to_pen_after_clean_title_saved_title_and_dirty_text() {
+        for slot in 0..3 { pen_after_editor(1136, slot, slot); }
+    }
+
+    #[test]
+    fn draw398_hidden_tools_pens_survive_all_three_editor_exits_and_early_strokes() {
+        for (width, slot) in [(320, 1), (480, 2), (720, 5)] {
+            for edit in 0..3 { pen_after_editor(width, slot, edit); }
+        }
+    }
+
+    fn pen_after_editor(width: i32, slot: usize, edit: usize) {
+        use crate::demo_lifecycle::{After, Before, Life};
+        use crate::demo_ui::{after_edit::Pending, browser::Browser, heading::{Command, Save, State},
+            text, Act, Geometry, Metrics, Role, Tab};
+        let compact = width < 1000;
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::with_offset(1.,0.,-75.).unwrap(), p);
+        let m = Metrics::new(96);
+        let g = Geometry::layout(m, width, 800, compact).unwrap();
+        let view = present_at(&mut life, g);
+        let mut b = Browser::default();
+        let v = life.transport().library_version().unwrap().clone();
+        b.follow(v.clone(), true);
+        b.take_tool(&mut life, Act::Eraser);
+        b.toolbar = Tab::Page;
+        let mut heading = State::default();
+        let mut text = text::State::default();
+        let frame = life.transport().visible_frame(view).unwrap();
+        let paper = frame.paper;
+        if edit == 2 {
+            text.open_empty(view, frame, g, None).unwrap();
+            text.tap(view.scope, frame, (60.,85.), 40, 0.75).unwrap();
+            text.unit(65);
+            assert!(text.unsaved());
+        } else {
+            heading.prepare(view, g, frame, false, &mut Renderer::default());
+            heading.activate_prepared(Command::Title, 60., 134., 1000);
+            if edit == 1 { heading.unit(65); }
+            assert!(heading.active());
+        }
+        b.toolbar = Tab::Draw;
+        let (g, view) = if compact {
+            b.route_at(g, Act::Utilities, false, None);
+            let g = b.geometry(m, width, 800, false).unwrap();
+            life.retire_frame();
+            (g, present_at(&mut life, g))
+        } else { (g, view) };
+        let (scene, index) = (0..20).find_map(|page| {
+            b.panel_page = page;
+            let scene = b.scene(g, Default::default(), Some(&v.palette), paper, life.eraser, life.lasso, None, 0, None);
+            let index = scene.cells.iter().position(|c| c.action == Some(Act::Pen(slot)) && (!compact || c.role == Role::Tile))?;
+            Some((scene, index))
+        }).unwrap_or_else(|| panic!("missing slot {slot} at {width}"));
+        if compact {
+            assert!(!scene.cells.iter().any(|c| c.rect.y == 0 && c.action == Some(Act::Pen(slot))), "slot {slot} at {width} must be hidden");
+        }
+        let tag = |v: Visible| PaintTag { generation:v.generation, raster:v.generation+5 };
+        let hit = b.control_hit(&scene, index, tag(view)).unwrap();
+        let mut request = None;
+        assert!(life.eraser.selected && (heading.active() || text.unsaved()));
+        assert!(b.stage_tap(&scene, hit, &mut life, &mut request, Some(10)) == Some(Act::Pen(slot)));
+        assert!(!life.eraser.selected && request.is_some());
+        // Same admission function as the shell, including both mouse probes.
+        for _ in 0..2 {
+            assert!(!Pending::allow_down(&mut request, true, &mut b, &life, 20));
+            assert!(request.is_some() && life.bound().is_none());
+        }
+        let fresh = if edit == 2 {
+            text.finish();
+            wait(|| {
+                life.drive();
+                life.finish_lasso(0.75);
+                text.drive(&mut life, Some(g));
+                (!text.enabled()).then_some(())
+            });
+            let fresh = present_at(&mut life, g);
+            assert_eq!(life.transport().visible_frame(fresh).unwrap().text_boxes.len(), 1);
+            fresh
+        } else if edit == 1 {
+            let Some(Save::Title(change)) = heading.finish(false).unwrap() else { panic!("rename") };
+            assert!(life.submit_title(change.clone()));
+            wait(|| {
+                life.drive();
+                life.finish_lasso(0.75);
+                (!life.transport().owner_needs_settlement()).then_some(())
+            });
+            let fresh = present_at(&mut life, g);
+            assert_eq!(life.transport().visible_frame(fresh).unwrap().heading().unwrap().name, change.after_name);
+            heading.settled(true);
+            assert_ne!(life.transport().library_version().unwrap().revision, v.revision);
+            fresh
+        } else {
+            assert!(heading.finish(false).unwrap().is_none());
+            view
+        };
+        assert!(!text.enabled() && !heading.active() && !life.eraser.selected);
+        let next = life.transport().library_version().unwrap().clone();
+        b.follow(next.clone(), false);
+        let scene = b.scene(g, Default::default(), Some(&next.palette), paper, life.eraser, life.lasso, None, 0, None);
+        let pending = request.take().unwrap();
+        let hit = pending.resolve(&b, &mut life, &scene, tag(fresh), 50).unwrap();
+        let current = b.stage_tap(&scene, hit, &mut life, &mut request, None).unwrap();
+        assert!(pending.matches(&current) && pending.action == Act::Pen(slot));
+        b.laser_action(&mut life, &pending.action);
+        let command = b.return_to_pen(&mut life, &next.palette, slot);
+        assert!(!life.eraser.selected && !life.lasso.selected && life.selection.is_none());
+        if let Some(command) = command {
+            assert!(matches!(command, LibraryAction::SelectPen { slot: s } if s == slot));
+            life.transport().try_library_action(next.revision, fresh.generation, command).unwrap();
+            life.retire_frame();
+            let reply = wait(|| { life.drive(); life.transport().take_library_reply() });
+            assert!(matches!(reply.result, LibraryResult::Action(Ok(_))));
+        }
+        let active = life.transport().library_version().unwrap().palette.clone();
+        assert_eq!(active.selected(), slot);
+        assert_eq!(active.active_pen(), &v.palette.presets()[slot]);
+        assert!(life.set_pen(active.active_pen().clone()));
+        assert!(Pending::allow_down(&mut request, true, &mut b, &life, 60));
+        assert!(!life.erases_at_down(Default::default()));
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
+    fn draw398_all_tool_taps_disarm_even_on_failed_capture_but_the_eraser_end_still_erases() {
+        use crate::demo_lifecycle::{After, Before, Life};
+        use crate::demo_ui::{browser::Browser, heading::{Command, State}, Act, Geometry, Metrics, Role, Swatch};
+        use crate::shape_tool::Shape;
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::with_offset(1.,0.,-75.).unwrap(), p);
+        let view = present_heading(&mut life);
+        let tag = PaintTag { generation:view.generation, raster:view.generation+5 };
+        let g = Geometry::new(Metrics::new(96), 1136, 800).unwrap();
+        let mut b = Browser::default();
+        let v = life.transport().library_version().unwrap().clone();
+        b.follow(v.clone(), true);
+        let mut heading = State::default();
+        heading.prepare(view, g, life.transport().visible_frame(view).unwrap(), false, &mut Renderer::default());
+        heading.activate_prepared(Command::Title, 60., 134., 1000);
+        let mut request = None;
+        for action in [Act::Pen(1), Act::EditPen, Act::Lasso, Act::SelectRectangle, Act::InsertSpace,
+                       Act::Shapes, Act::OpenShapes, Act::PickShape(Shape::Line), Act::Laser,
+                       Act::EditLaser, Act::Ruler, Act::PageCuts] {
+            life.eraser.selected = true;
+            let mut scene = b.scene(g, Default::default(), Some(&v.palette), Default::default(), life.eraser, life.lasso, None, 0, None);
+            // Supply a proved command even for a chooser-only row. Make the
+            // saved bank proof unavailable, so no capture can mask the result.
+            let i = scene.cells.iter().position(|c| c.action == Some(Act::Pen(1))).unwrap();
+            scene.cells[i].action = Some(action.clone());
+            let hit = b.control_hit(&scene, i, tag).unwrap();
+            b.revision += 1;
+            assert!(b.stage_tap(&scene, hit, &mut life, &mut request, Some(10)) == Some(action));
+            b.revision = v.revision;
+            assert!(heading.active() && request.is_none() && !life.eraser.selected);
+            assert!(!life.erases_at_down(Default::default()));
+            assert!(life.erases_at_down(crate::tool::PenButtons { eraser:true, barrel:false }));
+        }
+        // Unlike the bank tiles, Edit preset identifies the active slot
+        // without artwork or colour. Resolve on the plain Tools row again.
+        life.eraser.selected = true;
+        let g = Geometry::new(Metrics::new(96), 320, 800).unwrap();
+        b.route_at(g, Act::Utilities, false, None);
+        let tools = b.scene(g, Default::default(), Some(&v.palette), Default::default(), life.eraser, life.lasso, None, 0, None);
+        let i = tools.cells.iter().position(|c| c.text == "Edit preset").unwrap();
+        let hit = b.control_hit(&tools, i, tag).unwrap();
+        assert!(b.stage_tap(&tools, hit, &mut life, &mut request, Some(20)) == Some(Act::EditPen));
+        assert!(!life.eraser.selected);
+        assert_eq!(request.take().unwrap().resolve(&b, &mut life, &tools, tag, 21), Some(hit));
+        let (mut tools, i) = (0..20).find_map(|page| {
+            b.panel_page = page;
+            let s = b.scene(g, Default::default(), Some(&v.palette), Default::default(), life.eraser, life.lasso, None, 0, None);
+            let i = s.cells.iter().position(|c| c.role == Role::Tile && c.action == Some(Act::Pen(1)))?;
+            Some((s, i))
+        }).unwrap();
+        for swatch in [None, Some(Swatch::Tile([7,9,21]))] {
+            life.eraser.selected = true;
+            tools.cells[i].swatch = swatch;
+            let hit = b.control_hit(&tools, i, tag).unwrap();
+            assert!(b.stage_tap(&tools, hit, &mut life, &mut request, Some(30)) == Some(Act::Pen(1)));
+            assert!(!life.eraser.selected && request.is_none());
+        }
+        heading.cancel();
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
+    fn draw398_last_tap_wins_and_failed_save_expiry_or_page_change_never_rearms() {
+        use crate::demo_lifecycle::{After, Before, Life};
+        use crate::demo_ui::{after_edit::Pending, browser::Browser, Act, Geometry, Metrics};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::with_offset(1.,0.,-75.).unwrap(), p);
+        let view = present_heading(&mut life);
+        let tag = PaintTag { generation:view.generation, raster:view.generation+5 };
+        let g = Geometry::new(Metrics::new(96), 1136, 800).unwrap();
+        let mut b = Browser::default();
+        let v = life.transport().library_version().unwrap().clone();
+        b.follow(v.clone(), true);
+        let scene = b.scene(g, Default::default(), Some(&v.palette), Default::default(), life.eraser, life.lasso, None, 0, None);
+        let tap = |b: &mut Browser, life: &mut Life<BridgePort>, request: &mut Option<Pending>, action: Act| {
+            let i = scene.cells.iter().position(|c| c.action.as_ref() == Some(&action)).unwrap();
+            let hit = b.control_hit(&scene, i, tag).unwrap();
+            assert!(b.stage_tap(&scene, hit, life, request, Some(10)) == Some(action.clone()));
+            assert!(request.as_ref().unwrap().action == action);
+        };
+        let mut request = None;
+        for (first, last) in [(Act::Eraser, Act::Pen(1)), (Act::Pen(1), Act::Eraser)] {
+            tap(&mut b, &mut life, &mut request, first);
+            tap(&mut b, &mut life, &mut request, last.clone());
+            assert!(!life.eraser.selected);
+            let p = request.take().unwrap();
+            let hit = p.resolve(&b, &mut life, &scene, tag, 11).unwrap();
+            assert!(b.stage_tap(&scene, hit, &mut life, &mut request, None) == Some(last.clone()));
+            if last == Act::Eraser { b.take_tool(&mut life, last); }
+            else { assert!(matches!(b.return_to_pen(&mut life, &v.palette, 1), Some(LibraryAction::SelectPen { slot:1 }))); }
+            assert_eq!(life.erases_at_down(Default::default()), p.action == Act::Eraser);
+            assert!(request.is_none());
+        }
+        for reason in 0..3 {
+            life.eraser.selected = true;
+            tap(&mut b, &mut life, &mut request, Act::Pen(1));
+            assert!(!life.eraser.selected);
+            let p = request.take().unwrap();
+            match reason {
+                0 => {
+                    assert!(p.resolve(&b, &mut life, &scene, tag, 2010).is_none());
+                    assert!(p.interrupt(&mut b, &life, 2010, false));
+                }
+                1 => {
+                    let stale = nightink::page_edit::TitleChange { before_name: "stale".into(), after_name: "new".into(),
+                        before_look: Default::default(), after_look: Default::default() };
+                    assert!(life.submit_title(stale));
+                    let refused = wait(|| { life.drive(); life.transport().take_page_edit_reply() });
+                    assert!(refused.is_err());
+                    assert!(p.interrupt(&mut b, &life, 11, true));
+                    present_heading(&mut life);
+                }
+                _ => {
+                    let next = Scope { activation:view.scope.activation+1, page:view.scope.page+1, ..view.scope };
+                    assert!(life.change_scope(next, view.viewport));
+                    assert!(!p.same_page(life.scope()) && p.resolve(&b, &mut life, &scene, tag, 11).is_none());
+                    assert!(p.interrupt(&mut b, &life, 11, true));
+                }
+            }
+            assert!(Pending::allow_down(&mut request, true, &mut b, &life, 2011));
+            assert!(!life.erases_at_down(Default::default()));
+        }
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
+    fn draw398_canvas_down_before_tick_blocks_only_live_same_page_requests() {
+        use crate::demo_lifecycle::{After, Before, Life};
+        use crate::demo_ui::{after_edit::Pending, browser::Browser, Act, Geometry, Metrics};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::new(1.,0.).unwrap(), p);
+        let view = present_heading(&mut life);
+        let tag = PaintTag { generation:view.generation, raster:view.generation+5 };
+        let g = Geometry::new(Metrics::new(96), 1136, 800).unwrap();
+        let mut b = Browser::default();
+        let v = life.transport().library_version().unwrap().clone();
+        b.follow(v.clone(), true);
+        for (start, age, switched) in [(10, 2000, false), (3000, 3000, false), (7000, 1, true)] {
+            b.take_tool(&mut life, Act::Eraser);
+            let scene = b.scene(g, Default::default(), Some(&v.palette), Default::default(), life.eraser, life.lasso, None, 0, None);
+            let i = scene.cells.iter().position(|c| c.action == Some(Act::Pen(1))).unwrap();
+            let hit = b.control_hit(&scene, i, tag).unwrap();
+            let mut request = None;
+            assert!(b.stage_tap(&scene, hit, &mut life, &mut request, Some(start)) == Some(Act::Pen(1)));
+            assert!(request.is_some() && !life.eraser.selected);
+            if switched {
+                let next = Scope { activation:view.scope.activation+1, page:view.scope.page+1, ..view.scope };
+                assert!(life.change_scope(next, view.viewport));
+            } else {
+                for _ in 0..2 {
+                    assert!(!Pending::allow_down(&mut request, true, &mut b, &life, start+1999));
+                    assert!(request.is_some());
+                }
+            }
+            // No timer, completion, or manual cancellation before either probe.
+            for _ in 0..2 {
+                assert!(Pending::allow_down(&mut request, true, &mut b, &life, start+age));
+                assert!(request.is_none() && !life.erases_at_down(Default::default()));
+            }
+        }
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
+    fn draw398_new_page_clears_eraser_notice_before_timeout() {
+        use crate::demo_lifecycle::{After, Before, Life};
+        use crate::demo_ui::{browser::Browser, Act};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::new(1.,0.).unwrap(), p);
+        let mut b = Browser::default();
+        b.take_tool(&mut life, Act::Eraser);
+        b.interrupted_action(10, true, life.eraser.selected);
+        b.update_messages(10, false, Default::default(), None, "");
+        assert!(b.message_line().0.contains("Eraser still on"));
+        b.reset_new_page_tools(&mut life);
+        b.update_messages(11, false, Default::default(), None, "");
+        assert!(!life.eraser.selected && !b.message_line().0.contains("Eraser"));
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
+    fn draw398_stale_or_expired_tool_is_not_a_recolour_and_warns_even_on_save_failure() {
+        use crate::demo_lifecycle::{After, Before, Life};
+        use crate::demo_ui::{after_edit::Pending, browser::Browser, Act, Geometry, Metrics, Tab};
+        let tmp = Temp::new();
+        let (p, owner) = open(&tmp.path());
+        let mut life = Life::new(p.scope().unwrap(), Viewport::with_offset(1.,0.,-75.).unwrap(), p);
+        let view = present_heading(&mut life);
+        let tag = PaintTag { generation:view.generation, raster:view.generation+5 };
+        let g = Geometry::new(Metrics::new(96), 1136, 800).unwrap();
+        let mut b = Browser::default();
+        let v = life.transport().library_version().unwrap().clone();
+        b.follow(v.clone(), true);
+        b.take_tool(&mut life, Act::Eraser);
+        let scene = |b: &Browser, pens, ink| b.scene(g, Default::default(), Some(pens), Default::default(),
+            crate::demo_lifecycle::Eraser { selected:true, whole:false }, Default::default(), ink, 0, None);
+        let draw = scene(&b, &v.palette, None);
+        let capture = |life: &mut Life<BridgePort>, b: &Browser, s: &crate::demo_ui::Chrome, a: Act| {
+            let i = s.cells.iter().position(|c| c.action.as_ref() == Some(&a)).unwrap();
+            Pending::capture(b, life, s, i, &a, 10).unwrap()
+        };
+        for a in [Act::Eraser, Act::Lasso, Act::SelectRectangle, Act::InsertSpace, Act::Shapes,
+                  Act::Laser, Act::Ruler, Act::PageCuts] {
+            let p = capture(&mut life, &b, &draw, a);
+            assert!(p.resolve(&b, &mut life, &draw, tag, 11).is_some());
+        }
+        let writing = b.scene(g, Default::default(), Some(&v.palette), Default::default(),
+            Default::default(), Default::default(), None, 0, None);
+        let edit = capture(&mut life, &b, &writing, Act::EditPen);
+        assert!(edit.resolve(&b, &mut life, &writing, tag, 11).is_some());
+        assert!(edit.resolve(&b, &mut life, &draw, tag, 11).is_none());
+        let eraser = capture(&mut life, &b, &draw, Act::Eraser);
+        assert!(eraser.interrupt(&mut b, &life, 10, true));
+        b.update_messages(10, false, Default::default(), None, "");
+        assert!(b.message_line().0.contains("Eraser still on"));
+        let i = draw.cells.iter().position(|c| c.action == Some(Act::Pen(1))).unwrap();
+        let hit = b.control_hit(&draw, i, tag).unwrap();
+        let mut pending = None;
+        assert!(b.stage_tap(&draw, hit, &mut life, &mut pending, Some(10)) == Some(Act::Pen(1)));
+        let pending = pending.unwrap();
+        assert!(pending.resolve(&b, &mut life, &draw, tag, 2009).is_some());
+        assert!(pending.resolve(&b, &mut life, &draw, tag, 2010).is_none());
+        let selected = scene(&b, &v.palette, Some(&[1]));
+        assert!(pending.resolve(&b, &mut life, &selected, tag, 20).is_none());
+        let mut pens = v.palette.presets().to_vec();
+        pens[1].color = [7, 9, 21];
+        let changed = nightink::demo_presets::PenPalette::new(pens, v.palette.selected()).unwrap();
+        let stale = scene(&b, &changed, None);
+        assert!(pending.resolve(&b, &mut life, &stale, tag, 20).is_none());
+        b.toolbar = Tab::Page;
+        let page = scene(&b, &v.palette, None);
+        assert!(pending.resolve(&b, &mut life, &page, tag, 20).is_none());
+        let paper = capture(&mut life, &b, &page, Act::Paper);
+        assert!(paper.expired(2010));
+        assert!(paper.interrupt(&mut b, &life, 2010, false));
+        b.update_messages(2010, false, Default::default(), None, "");
+        assert!(b.message_line().0.contains("Action expired"));
+        b.clear_action_notice();
+        let superseded = capture(&mut life, &b, &page, Act::Paper);
+        assert!(!superseded.interrupt(&mut b, &life, 2010, true));
+        assert!(pending.interrupt(&mut b, &life, 2020, true));
+        b.update_messages(2020, false, Default::default(), Some("Text not saved."), "");
+        assert!(b.message_line().0.contains("Choose the tool again.") && b.message_line().0.contains("Text not saved."));
+        assert!(!life.eraser.selected && !b.message_line().0.contains("Eraser"));
+        b.update_messages(8020, false, Default::default(), None, "");
+        assert!(!b.message_line().0.contains("Choose the tool again."));
+
+        // The same shown preset in the same slot is not enough if the
+        // bank changed elsewhere between the accepted command and resume.
+        b.toolbar = Tab::Draw;
+        let other = capture(&mut life, &b, &draw, Act::Pen(0));
+        life.transport().try_library_action(v.revision, view.generation, LibraryAction::SetPens { pens: changed.clone() }).unwrap();
+        life.retire_frame();
+        let reply = wait(|| { life.drive(); life.transport().take_library_reply() });
+        assert!(matches!(reply.result, LibraryResult::Action(Ok(_))));
+        let fresh = present_heading(&mut life);
+        let v2 = life.transport().library_version().unwrap().clone();
+        b.follow(v2.clone(), false);
+        let fresh_tag = PaintTag { generation:fresh.generation, raster:fresh.generation+5 };
+        let draw = scene(&b, &v2.palette, None);
+        assert!(other.resolve(&b, &mut life, &draw, fresh_tag, 25).is_none());
+        assert!(!life.eraser.selected);
+        life.pump_before(Before { close:true, ..Default::default() });
+        life.pump_after(After::default());
+        close(life.take_clean().ok().unwrap(), owner);
+    }
+
+    #[test]
     fn heading395_terminal_rename_and_date_preserve_custody_until_explicit_handoff() {
         use crate::demo_lifecycle::{After, Before, Close, ExitReason, Life};
         use crate::demo_ui::{browser::Browser, heading::{Command, Save, State}, Geometry, Metrics};
@@ -1505,7 +2021,9 @@ mod admission_tests {
             if title {
                 heading.activate_prepared(Command::Title, 60., 134., 1000);
                 heading.unit(65);
-                let Some(Save::Title(name)) = heading.finish(false).unwrap() else { panic!("rename") };
+                let Some(Save::Title(change)) = heading.finish(false).unwrap() else { panic!("rename") };
+                assert_eq!(change.before_look, change.after_look);
+                let name = change.after_name;
                 let rev = life.transport().library_version().unwrap().revision;
                 life.transport().try_library_action(rev, view.generation, LibraryAction::Rename { id, name }).unwrap();
                 life.retire_frame();

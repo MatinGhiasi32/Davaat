@@ -121,6 +121,8 @@ pub trait Port {
     fn try_begin_contact(&mut self, _token: Token, _generation: u64) -> bool { true }
     /// Only a live, same-view ink frame can anchor a volatile follow-up. No lease implied.
     fn ink_basis(&self) -> Option<InkBasis> { None }
+    fn opening_typography(&self) -> Option<&str> { None }
+    fn remember_typography_on_close(&mut self, _style: String) {}
     fn laser_style(&self) -> nightink::demo_presets::LaserStyle { Default::default() }
     fn remember_laser_on_close(&mut self, _style: nightink::demo_presets::LaserStyle) {}
     fn whole_eraser(&self) -> bool { true }
@@ -607,6 +609,9 @@ impl<P: Port> Life<P> {
     pub fn viewport(&self) -> Viewport { self.view.viewport() }
     pub fn bound(&self) -> Option<Device> { self.contact.map(|b| b.start.device) }
     pub(crate) fn control_needs_recheck(&self) -> bool { self.control_in_dispatch.is_some() }
+    pub(crate) fn erases_at_down(&self, buttons: PenButtons) -> bool {
+        buttons.eraser || (self.eraser.selected && self.selection.is_none() && !buttons.barrel)
+    }
     pub(crate) fn set_pen(&mut self, pen: nightink::model::Pen) -> bool {
         if self.scope.is_none() || self.dispatching || self.contact.is_some() || !self.waiting.is_empty() { return false; }
         self.ink_run = None;
@@ -1995,7 +2000,7 @@ impl<P: Port> Life<P> {
             }
         }
         // A destructive tool is fixed at Down. Do not reserve an ink ID or send its preview as ink.
-        if p.buttons.eraser || (self.eraser.selected && self.selection.is_none() && !p.buttons.barrel) {
+        if self.erases_at_down(p.buttons) {
             if !self.idle_for_library() { self.miss(Missed::EditorBusy, Notice::Busy); return; }
             self.eraser_trail = Some(EraserTrail::default());
             if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
@@ -2720,6 +2725,12 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
 
     pub(crate) fn submit_cut(&mut self, edit: PageEdit) {
         if matches!(edit, PageEdit::PageCuts(_)) { self.submit_page_edit(edit, AfterEdit::Clear); }
+    }
+
+    pub(crate) fn submit_title(&mut self, change: nightink::page_edit::TitleChange) -> bool {
+        let cut = self.edit_cut;
+        self.submit_page_edit(PageEdit::Title(change), AfterEdit::Clear);
+        self.edit_cut != cut
     }
 
     pub(crate) fn submit_text(&mut self, change: nightink::page_edit::text::ChangeBox) -> bool {

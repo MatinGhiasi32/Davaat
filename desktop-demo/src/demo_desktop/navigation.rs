@@ -99,6 +99,7 @@ impl<P: DesktopPort> Shell<P> {
         if !self.text.can_navigate() { return; }
         let mut event = demo_input::touch(hwnd, msg, self.normal_scale * 72.0 / 25.4 * 30.0);
         let point = ViewSample { x: event.point.x, y: event.point.y, pressure: 0.5 };
+        let formatting = self.text.panel.is_open();
         let surface = self.input_surface(hwnd, Some(point), probe, msg, false, crossed);
         let hit = match surface {
             Surface::Controls(hit) => hit,
@@ -118,7 +119,25 @@ impl<P: DesktopPort> Shell<P> {
         let mut limits = geometry.map(|(_, l)| l).unwrap_or_else(|| Limits::new(1, 1, self.normal_scale));
         if self.browser.studying() { limits.slop = 8. * self.px_per_dip(); }
         limits.slop = self.row_hold.touch_slop(event.id, (point.x, point.y), limits.slop);
-        let page = focused && self.life.can_scroll_page() && !self.browser.action_pending
+        if self.text.panel.is_open() && focused && event.finger && self.life.bound().is_none() {
+            let step = 44. * self.px_per_dip();
+            match event.phase {
+                TouchPhase::Down => self.editors.scroll_list = hit.and_then(|_| CB.with(|cb| {
+                    cb.chrome.borrow().as_ref()?.format_scroll_bounds()?.contains(point.x, point.y)
+                        .then_some((event.id, point.y))
+                })),
+                TouchPhase::Move => if let Some((id, y)) = &mut self.editors.scroll_list {
+                    let rows = ((*y - point.y) / step) as i32;
+                    if *id == event.id && rows != 0 {
+                        *y -= f64::from(rows) * step;
+                        self.navigation.cancel();
+                        self.dirty |= self.text.panel.scroll(rows);
+                    }
+                },
+                _ => self.editors.scroll_list = None,
+            }
+        } else { self.editors.scroll_list = None; }
+        let page = !formatting && focused && self.life.can_scroll_page() && !self.browser.action_pending
             && !self.browser.editing_tab() && !self.row_hold.crossing(Some(event.id))
             && !CB.with(|cb| cb.chrome_painted.menu_input(point.x, point.y, false, msg.time))
             && (!matches!(event.phase, TouchPhase::Down) || CB.with(|cb| cb.chrome_painted.editor_ready(msg.time, unsafe { GetTickCount64() })))
@@ -321,7 +340,11 @@ impl<P: DesktopPort> Shell<P> {
             if self.text.enabled() && self.life.lost_strokes() == 0 {
                 let palette = self.life.transport().library_version().map(|v| v.palette.clone());
                 if let (Some(scene), Some(pens)) = (cb.chrome.borrow_mut().as_mut(), palette) {
-                    self.text.sharp_menu(scene, self.life.viewport(), &pens);
+                    if self.text.warning() { self.text.sharp_menu(scene, self.life.viewport(), &pens); }
+                    else {
+                        scene.hide_selection_menu();
+                        self.text.page_controls(scene, self.life.viewport(), &pens);
+                    }
                 }
             }
             cb.painted.set(None);

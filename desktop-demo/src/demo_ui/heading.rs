@@ -8,8 +8,9 @@ use crate::demo_bitmap::{HeadingPatch, Renderer};
 use crate::demo_lifecycle::Scope;
 use nightink::demo_bridge::Frame;
 use nightink::image_asset::Picture;
-use nightink::model::{Look, PageHeading, PageMinute};
-use nightink::page_edit::text::{heading_line, heading_width, Editor, Layout};
+use nightink::model::{Look, PageHeading, PageMinute, TitleLook};
+use nightink::page_edit::TitleChange;
+use nightink::page_edit::text::{heading_line, heading_width, title_line, title_row_pt, title_width, Editor, Layout};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,9 +24,9 @@ pub(crate) enum Command {
     Export(bool),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Save {
-    Title(String),
+    Title(TitleChange),
     Date { before: Option<PageMinute>, after: Option<PageMinute> },
 }
 
@@ -40,13 +41,22 @@ struct Title {
     // Legacy names can contain control characters that the single-line editor
     // cannot represent. Navigation, selection and undo must never rename them.
     initial: String,
+    initial_look: TitleLook,
+    look: TitleLook,
     editor: Editor,
-    undo: Vec<Editor>,
+    undo: Vec<(Editor, TitleLook)>,
+    redo: Vec<(Editor, TitleLook)>,
     tap: Option<(u32, f64, f64)>,
     down: Option<(f64, f64)>,
 }
 
 impl Title {
+    fn checkpoint(&mut self) {
+        self.redo.clear();
+        if self.undo.len() == 256 { self.undo.remove(0); }
+        self.undo.push((self.editor.clone(), self.look.clone()));
+    }
+
     fn edit(&mut self, warning: &mut Option<&'static str>, change: impl FnOnce(&mut Editor) -> bool) {
         let mut next = self.editor.clone();
         if !change(&mut next) || next.doc.plain().len() > 256 {
@@ -54,8 +64,7 @@ impl Title {
             return;
         }
         if self.editor.doc != next.doc {
-            if self.undo.len() == 256 { self.undo.remove(0); }
-            self.undo.push(self.editor.clone());
+            self.checkpoint();
             *warning = None;
         }
         self.editor = next;
@@ -167,6 +176,7 @@ struct Visit {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) last_look: TitleLook,
     visit: Option<Visit>,
     prepared: Option<Prepared>,
     revision: u64,
@@ -176,6 +186,26 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn active(&self) -> bool { self.visit.is_some() }
+
+    pub(crate) fn title_look(&self) -> Option<TitleLook> {
+        let Draft::Title(t) = &self.visit.as_ref()?.draft else { return None };
+        Some(t.look.clone())
+    }
+
+    pub(crate) fn title_text(&self) -> Option<String> {
+        let Draft::Title(t) = &self.visit.as_ref()?.draft else { return None };
+        Some(t.editor.doc.plain())
+    }
+
+    pub(crate) fn set_title_look(&mut self, look: TitleLook) {
+        let Some(Visit { draft: Draft::Title(t), pending: None, .. }) = &mut self.visit else { return };
+        if look != t.look && look.valid() {
+            t.checkpoint();
+            t.look = look;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn typing(&self) -> bool {
         self.visit.as_ref().is_some_and(|v| v.pending.is_none() && match &v.draft {
             Draft::Title(_) => true,
@@ -214,6 +244,7 @@ impl State {
         }
         let patch = self.prepared.as_ref().and_then(|p| p.rows.as_ref()).filter(|r| !r.separate)
             .map(|r| (view.viewport, r.patch.clone()));
+        bitmap.set_heading_top(page.top_pt);
         bitmap.set_heading(patch);
     }
 
@@ -240,9 +271,12 @@ impl State {
         if self.visit.is_none() {
             let draft = match cmd {
                 Command::Title if !p.key.page.clipped => {
-                    let editor = editor(&p.key.page.name, p.key.paper.start.right(), 20, p.colors().0);
+                    let look = if p.key.page.name.trim().is_empty() { &self.last_look } else { &p.key.page.title_look };
+                    let color = look.ink(p.key.paper.paper);
+                    let editor = title_editor(&p.key.page.name, p.key.paper.start.right(), look, color);
                     Draft::Title(Title {
-                        initial: editor.doc.plain(), editor, undo: vec![], tap: None, down: None,
+                        initial: editor.doc.plain(), initial_look: look.clone(), look: look.clone(),
+                        editor, undo: vec![], redo: vec![], tap: None, down: None,
                     })
                 }
                 Command::Date => Draft::Date(Date::open(&p.key.page, PageMinute::now_with_utc_fallback)),
@@ -313,7 +347,14 @@ impl State {
                     if vk == 88 { t.edit(&mut self.warning, |e| { e.delete(false); true }); }
                 },
                 (true, 86) => self.paste(sequence, None),
-                (true, 90) => if let Some(old) = t.undo.pop() { t.editor = old; self.warning = None; },
+                (true, 89 | 90) => {
+                    let (from, to) = if vk == 89 || shift { (&mut t.redo, &mut t.undo) }
+                        else { (&mut t.undo, &mut t.redo) };
+                    if let Some((editor, look)) = from.pop() {
+                        to.push((std::mem::replace(&mut t.editor, editor), std::mem::replace(&mut t.look, look)));
+                        self.warning = None;
+                    }
+                }
                 (_, 8 | 46) => t.edit(&mut self.warning, |e| { e.delete(vk == 8); true }),
                 (_, 36 | 35) => t.editor.mark(if vk == 36 { 0 } else { t.editor.doc.len() }, shift),
                 (_, 37 | 39) => if let Some(r) = self.prepared.as_ref().and_then(|p| p.rows.as_ref()) {
@@ -357,10 +398,12 @@ impl State {
         let save = match &mut v.draft {
             Draft::Title(t) => {
                 let mut name = t.editor.doc.plain();
-                if name == t.initial { None } else {
-                    if name.trim().is_empty() { name.clear(); }
-                    (name != v.page.name).then_some(Save::Title(name))
-                }
+                if name == t.initial { name.clone_from(&v.page.name); }
+                else if name.trim().is_empty() { name.clear(); }
+                (name != v.page.name || t.look != t.initial_look).then(|| Save::Title(TitleChange {
+                    before_name: v.page.name.clone(), after_name: name,
+                    before_look: v.page.title_look.clone(), after_look: t.look.clone(),
+                }))
             }
             Draft::Date(d) => match d.save() {
                 Ok(save) => save,
@@ -378,10 +421,15 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
         if !saved {
             self.warning = Some(if matches!(v.draft, Draft::Title(_)) { TITLE_FAILED } else { DATE_FAILED });
-        } else if next {
-            self.warning = None;
-            v.draft = Draft::Date(Date::open(&v.page, PageMinute::now_with_utc_fallback));
-        } else { self.cancel(); }
+        } else {
+            if let Draft::Title(t) = &v.draft {
+                if t.look != t.initial_look { self.last_look = t.look.clone(); }
+            }
+            if next {
+                self.warning = None;
+                v.draft = Draft::Date(Date::open(&v.page, PageMinute::now_with_utc_fallback));
+            } else { self.cancel(); }
+        }
     }
 }
 
@@ -439,6 +487,16 @@ fn editor(label: &str, right: bool, size: u8, color: Rgb) -> Editor {
     e
 }
 
+fn title_editor(label: &str, right: bool, look: &TitleLook, color: Rgb) -> Editor {
+    let mut e = Editor::default();
+    e.next.size = look.size;
+    e.next.color = color;
+    e.next.face = look.font.as_str().into();
+    e.doc.right = right;
+    e.paste_plain(label);
+    e
+}
+
 impl Prepared {
     fn colors(&self) -> (Rgb, Rgb, Rgb) {
         if super::shapes::luminance(self.key.paper.paper) > 0.4 { (CHROME, OFF, RIM) }
@@ -487,23 +545,31 @@ impl Prepared {
         let max_width = ((limit - margin).min(canvas.w - 2 * margin) as f64 / scale).min(510.) as f32;
         if max_width < 1. { return Ok(None); }
         let (ink, soft, line) = self.colors();
-        let edit = visit.and_then(|v| match &v.draft { Draft::Title(t) => Some(&t.editor), _ => None });
+        let draft = visit.and_then(|v| match &v.draft { Draft::Title(t) => Some(t), _ => None });
+        let edit = draft.map(|t| &t.editor);
+        let look = draft.map_or(&page.title_look, |t| &t.look);
+        let color = look.ink(paper.paper);
         let empty = edit.map_or_else(|| page.name.trim().is_empty(), |e| e.doc.is_empty());
         let mut title = if let Some(e) = edit { e.clone() } else {
             let label = if empty && zoom >= 0.5 { "Untitled page".to_owned() }
                 else if empty { String::new() }
                 else if page.clipped { format!("{}…", page.name) }
                 else { page.name.clone() };
-            editor(&label, right, 20, if empty { soft } else { ink })
+            title_editor(&label, right, look, if empty { soft } else { color })
         };
         title.doc.right = right;
-        let width_pt = heading_width(&title, 600).ok_or(())?.ceil().max(360.).min(max_width);
+        title.next.face = look.font.as_str().into();
+        title.next.size = look.size;
+        title.next.color = if empty { soft } else { color };
+        let width_pt = title_width(&title).ok_or(())?.ceil().max(360.).min(max_width);
         let w = (f64::from(width_pt) * scale).round().max(1.) as i32;
         let x = if right { start - w } else { start };
         if x + w <= left || x >= end { return Ok(None); }
         let row = if separate { height.min(g.metrics.px(88)) / 2 } else { (33. * scale).round() as i32 };
         let split = top + height - row;
-        let title_rect = Box2 { x, y: split - row, w, h: row };
+        let extra = ((f64::from(title_row_pt(look)) - 33.) * scale).round() as i32;
+        let title_height = (row + extra).min(split - top);
+        let title_rect = Box2 { x, y: split - title_height, w, h: title_height };
         let date = editor(&page.date_label().unwrap_or_else(|| DATE_UNKNOWN.into()), right, 10, soft);
         let show_clock = zoom >= 0.5 && width_pt >= 44.;
         let clock_pt = if show_clock { 18. } else { 0. };
@@ -511,10 +577,10 @@ impl Prepared {
         let date_w = ((date_width + clock_pt) as f64 * scale).round().clamp(1., f64::from(w)) as i32;
         let date_rect = Box2 { x: if right { x + w - date_w } else { x }, y: split, w: date_w, h: row };
         let pt_dip = (dip / scale) as f32;
-        let (layout, name) = heading_line(&title, width_pt, 600, paper.paper, edit.map(|_| pt_dip)).ok_or(())?;
+        let (layout, name) = title_line(&title, width_pt, paper.paper, edit.map(|_| pt_dip)).ok_or(())?;
         // The prompt is not part of the editor document or its caret map.
         let name = if edit.is_some() && empty && zoom >= 0.5 {
-            heading_line(&editor("Untitled page",right,20,soft),width_pt,600,paper.paper,None).ok_or(())?.1
+            title_line(&title_editor("Untitled page",right,look,soft),width_pt,paper.paper,None).ok_or(())?.1
         } else { name };
         let (_, stamp) = heading_line(&date, date_width, 400, paper.paper, None).ok_or(())?;
         // Keep extreme page zoom bounded. The bitmap maps this patch back onto
@@ -537,7 +603,7 @@ impl Prepared {
         if let Some((caret, _)) = edit.and_then(|e| layout.cursor(e)) {
             let x = ((f64::from(caret) * px).round() as i32 - thick / 2).clamp(0, (pw - thick).max(0));
             let pad = (middle - y0) / 8;
-            patch.fill(Box2 { x, y: y0 + pad, w: thick, h: middle-y0-2*pad }, ink);
+            patch.fill(Box2 { x, y: y0 + pad, w: thick, h: middle-y0-2*pad }, color);
         }
         let rect = if separate { Box2 { x, y: top, w, h: height } }
             else { Box2 { x: x - canvas.x, y: top - canvas.y, w, h: height } };
@@ -760,8 +826,8 @@ mod tests {
 
     const WHEN: PageMinute = PageMinute { year: 2026, month: 12, day: 31, hour: 15, minute: 48 };
     fn page(name: &str) -> PageHeading {
-        PageHeading { name: name.into(), clipped: false, created_ms: 0, created: Some(WHEN), created_utc: false,
-            date: None, top_pt: Some(-75.), export: false }
+        PageHeading { name: name.into(), title_look: TitleLook::default(), clipped: false, created_ms: 0,
+            created: Some(WHEN), created_utc: false, date: None, top_pt: Some(-75.), export: false }
     }
     fn view(g: Geometry, right: bool, zoom: f64) -> Visible {
         let scale = g.metrics.page_scale() * zoom;
@@ -781,6 +847,10 @@ mod tests {
         Chrome { targets: Default::default(), geometry: g, section_line: None, cells: vec![], has_bitmap: true }
     }
     fn press(s: &mut State,c: Command) { s.activate_prepared(c,60.,134.,1000); }
+    fn rename(before: &str, after: &str) -> Save {
+        Save::Title(TitleChange { before_name: before.into(), after_name: after.into(),
+            before_look: TitleLook::default(), after_look: TitleLook::default() })
+    }
     fn title(s: &State) -> &Editor {
         let Draft::Title(t) = &s.visit.as_ref().unwrap().draft else { panic!() };
         &t.editor
@@ -860,7 +930,7 @@ mod tests {
         assert_eq!(title(&s).doc.plain(),value);
         s.prepare_page(v,g,r.paper,Some(&h),None,&mut r);
         let save = s.finish(true).unwrap();
-        assert_eq!(save,Some(Save::Title(value.into())));
+        assert_eq!(save,Some(rename("one two", value)));
         assert!(s.finish(true).is_err());
         s.unit(65);
         s.cancel();
@@ -877,6 +947,53 @@ mod tests {
         assert!(!s.active());
     }
     #[test]
+    fn heading398_style_preview_undo_escape_and_inheritance_wait_for_save() {
+        let h = page("");
+        let (mut s, g, v, mut r) = setup(&h);
+        let large = TitleLook { font: "Arial".into(), size: 28, color: Some([112, 63, 24]) };
+        s.last_look = large.clone();
+        assert!(s.title_look().is_none());
+        press(&mut s, Command::Title);
+        assert_eq!(s.title_look(), Some(large.clone()));
+        assert!(s.finish(false).unwrap().is_none()); // visiting alone never changes a page
+        press(&mut s, Command::Title);
+        s.paste(0, Some("Title"));
+        s.key(65, true, false, 1);
+        let range = title(&s).range();
+        let small = TitleLook { size: 12, ..TitleLook::default() };
+        s.set_title_look(small.clone());
+        assert_eq!(s.title_look(), Some(small.clone()));
+        assert_eq!(title(&s).range(), range);
+        s.key(90, true, false, 1);
+        assert_eq!(s.title_look(), Some(large.clone()));
+        s.key(89, true, false, 1);
+        assert_eq!(s.title_look(), Some(small.clone()));
+        s.key(90, true, false, 1);
+        assert_eq!(s.title_look(), Some(large.clone()));
+        let default_rows = s.prepared.as_ref().unwrap().rows.as_ref().unwrap();
+        let (base_title, base_date) = (default_rows.title, default_rows.date);
+        s.prepare_page(v, g, r.paper, Some(&h), None, &mut r);
+        let large_rows = s.prepared.as_ref().unwrap().rows.as_ref().unwrap();
+        assert!(large_rows.title.y < base_title.y);
+        assert_eq!(large_rows.date, base_date);
+        s.set_title_look(small.clone());
+        s.cancel();
+        assert_eq!(s.last_look, large);
+        press(&mut s, Command::Title);
+        s.paste(0, Some("Save both"));
+        s.set_title_look(small.clone());
+        let expected = Save::Title(TitleChange { before_name: String::new(), after_name: "Save both".into(),
+            before_look: TitleLook::default(), after_look: small.clone() });
+        assert_eq!(s.finish(false), Ok(Some(expected.clone())));
+        assert_eq!(s.last_look, large);
+        s.settled(false);
+        assert_eq!(s.last_look, large);
+        assert_eq!(s.finish(false), Ok(Some(expected)));
+        s.settled(true);
+        assert_eq!(s.last_look, small);
+    }
+
+    #[test]
     fn heading_legacy_controls_are_not_renamed_on_focus_tab_or_undo() {
         for original in ["A\tB", "پ\u{1}ر", "A\r\nB", "\t", "  "] {
             let (mut s,_,_,_) = setup(&page(original));
@@ -892,7 +1009,7 @@ mod tests {
             press(&mut s,Command::Title);
             s.key(65,true,false,1);
             s.paste(2,Some("New title"));
-            assert_eq!(s.finish(false),Ok(Some(Save::Title("New title".into()))));
+            assert_eq!(s.finish(false),Ok(Some(rename(original, "New title"))));
         }
     }
 
@@ -910,7 +1027,7 @@ mod tests {
         press(&mut s,Command::Title);
         s.key(65,true,false,1);
         s.paste(1,Some("   "));
-        assert_eq!(s.finish(false),Ok(Some(Save::Title(String::new()))));
+        assert_eq!(s.finish(false),Ok(Some(rename("old", ""))));
         let h = PageHeading { clipped:true, ..page(&"a".repeat(256)) };
         let (mut s,_,_,_) = setup(&h);
         press(&mut s,Command::Title);
@@ -1104,6 +1221,7 @@ mod tests {
         let h = page("Alpha");
         let (mut s,g,v,mut r) = setup(&h);
         r.paper.lines = Lines::Grid;
+        r.paper.margin = false;
         r.clear_heading();
         r.render(v.width,v.height,v.viewport,&[],None).unwrap();
         let plain = r.front().unwrap().bytes().to_vec();
@@ -1111,12 +1229,21 @@ mod tests {
         r.render(v.width,v.height,v.viewport,&[],None).unwrap();
         let decorated = r.front().unwrap().bytes().to_vec();
         let stride = r.front().unwrap().stride();
-        for y in 0..100 {
-            let at = y*stride;
-            assert_eq!(&plain[at..at+60*4],&decorated[at..at+60*4]);
-            assert_eq!(&plain[at+540*4..at+stride],&decorated[at+540*4..at+stride]);
+        let band_end = v.viewport.guide_y(0.).round() as usize;
+        let [red, green, blue] = r.paper.paper;
+        let bg = [blue, green, red, 0];
+        // At this DPI the upper half-pixel of the first writing line is
+        // row 99. Check that stripe, including beneath the patch, against
+        // the original paper together with the complete body below it.
+        for y in 0..band_end - 1 {
+            let row = &decorated[y*stride..y*stride+v.width as usize*4];
+            // The title patch is 60..540 here. Both exterior lanes lose
+            // their grid, not just the rectangle behind the title letters.
+            assert!(row[..60*4].chunks_exact(4).all(|p| p == bg));
+            assert!(row[540*4..].chunks_exact(4).all(|p| p == bg));
         }
-        assert!(plain != decorated);
+        assert_ne!(&plain[..band_end*stride], &decorated[..band_end*stride]);
+        assert_eq!(&plain[(band_end-1)*stride..], &decorated[(band_end-1)*stride..]);
         let mut desired = GuideRows::default();
         desired.insert(56);
         assert!(r.front().unwrap().late_guide_patch(&desired).unwrap().rows().next().is_none());

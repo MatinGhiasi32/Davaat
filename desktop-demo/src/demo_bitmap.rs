@@ -106,13 +106,18 @@ impl Eq for HeadingPatch {}
 
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 impl HeadingPatch {
-    fn paint(&self, target: &mut Band<'_>) {
+    fn paint(&self, target: &mut Band<'_>, paper_band: Option<Range<f64>>) {
         let r = self.rect;
         let start = r.x.max(0) as usize;
         let end = (r.x + r.w).max(0).min(target.layout.w as i32) as usize;
         if start >= end { return; }
-        let top = target.rows.start.max(r.y.max(0) as usize);
-        let bottom = target.rows.end.min((r.y + r.h).max(0) as usize);
+        let (mut top, mut bottom) = (target.rows.start.max(r.y.max(0) as usize),
+            target.rows.end.min((r.y + r.h).max(0) as usize));
+        if let Some(band) = paper_band {
+            // Rounded title-image dimensions must never eat the first rule below.
+            top = top.max((band.start - 0.5).ceil() as usize);
+            bottom = bottom.min((band.end - 0.5).ceil() as usize);
+        }
         for y in top..bottom {
             // Late dashes cannot overwrite lettering, even on an empty page.
             target.ink_rows.insert(y);
@@ -138,6 +143,7 @@ impl HeadingPatch {
 pub(crate) struct GuideRows {
     bits: [u64; ROW_WORDS],
     room: Option<room::Ground>,
+    paper_heading: Option<u32>, // exact finite f32 bits; part of the background identity
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     cuts: Option<Arc<cuts::Layer>>,
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
@@ -146,7 +152,7 @@ pub(crate) struct GuideRows {
 
 impl Default for GuideRows {
     fn default() -> Self { Self {
-        bits: [0; ROW_WORDS], room: None,
+        bits: [0; ROW_WORDS], room: None, paper_heading: None,
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
         cuts: None,
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
@@ -155,6 +161,11 @@ impl Default for GuideRows {
 }
 
 impl GuideRows {
+    fn heading_band(&self, view: Viewport) -> Option<Range<f64>> {
+        let top = f64::from(f32::from_bits(self.paper_heading?));
+        Some(view.guide_y(top)..view.guide_y(top + nightink::export_layout::HEADING_BAND_PT))
+    }
+
     pub(crate) fn from_plan(plan: &PageGuides, view: Viewport, height: u32) -> Self {
         let mut rows = Self::default();
         for guide in plan.visible(view, height.min(MAX_DIMENSION)) {
@@ -236,6 +247,7 @@ impl Bitmap {
         let (base, look, ends) = self.scroll.as_ref()?;
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
         if ends.heading.is_some() || rows.heading.is_some() || !cuts::same_source(ends, rows) { return None; }
+        if ends.paper_heading != rows.paper_heading { return None; }
         if self.layout != layout || *base != old || *look != paper || old.scale() != view.scale()
             || old.scroll_x_pt() != view.scroll_x_pt() { return None; }
         let (a, b) = (RowOrigin::new(old), RowOrigin::new(view));
@@ -367,9 +379,19 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
         } else { Vec::new() };
         let origin = RowOrigin::new(view);
         let offset = self.paper.rule_offset_pt();
+        let heading = rows.heading_band(view);
         for (y, row) in self.bytes.chunks_exact_mut(self.layout.stride).enumerate() {
             let y = self.rows.start + y;
-            let ruled = !matches!(self.paper.lines, Lines::Blank | Lines::Vertical) && if SCREEN {
+            let centre = y as f64 + 0.5;
+            let patterned = !heading.as_ref().is_some_and(|band| band.contains(&centre));
+            // A rule centered at the writing boundary belongs to the writing
+            // even if its near edge would project just inside the heading.
+            let first_rule_edge = heading.as_ref().is_some_and(|band| {
+                if centre >= band.end || centre < band.end - half_line { return false; }
+                let py = origin.phase - offset * scale + (origin.row + y) as f64 + 0.5;
+                centre + ((py / step).round() * step - py) >= band.end
+            });
+            let ruled = (patterned || first_rule_edge) && !matches!(self.paper.lines, Lines::Blank | Lines::Vertical) && if SCREEN {
                 on_rule(origin.phase / scale - offset, origin.row + y)
             } else {
                 on_rule(view.scroll_y_pt() - offset, y)
@@ -377,17 +399,25 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
             let line_color = if ruled { rule } else { paper };
             let pixels = row.as_chunks_mut::<4>().0;
             pixels.fill(line_color);
-            for margin in &margins { pixels[margin.clone()].fill(margin_color); }
-            if let Some(check) = &check {
-                check.paint(pixels, origin.phase - offset * scale + (origin.row + y) as f64 + 0.5);
+            pixels[margins[0].clone()].fill(margin_color);
+            if patterned {
+                pixels[margins[1].clone()].fill(margin_color);
+                if let Some(check) = &check {
+                    check.paint(pixels, origin.phase - offset * scale + (origin.row + y) as f64 + 0.5,
+                        centre, heading.as_ref());
+                }
+                for &x in &columns { pixels[x] = rule; }
             }
-            for &x in &columns { pixels[x] = rule; }
             if SCREEN && rows.contains(y) { dash_row(row); }
         }
     }
 
     // Sample at pixel centers in absolute view coordinates; index bytes relative to this band.
     fn image(&mut self, view: Viewport, image: &PlacedImage, clip: Range<usize>) {
+        self.image_before(view, image, clip, self.layout.h as usize);
+    }
+
+    fn image_before(&mut self, view: Viewport, image: &PlacedImage, clip: Range<usize>, bottom: usize) {
         let r = image.rect;
         let scale = view.scale();
         let left = (f64::from(r.x0) - view.scroll_x_pt()) * scale;
@@ -401,7 +431,7 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
         let p = &image.picture;
         let sx = p.width() as f64 / width;
         let sy = p.height() as f64 / height;
-        for y in rows.start.max(self.rows.start)..rows.end.min(self.rows.end) {
+        for y in rows.start.max(self.rows.start)..rows.end.min(self.rows.end).min(bottom) {
             let src = (((y as f64 + 0.5 - top) * sy) as usize).min(p.height() - 1) * p.width();
             let start = (y - self.rows.start) * self.layout.stride;
             let row = self.bytes[start..start + self.layout.stride].as_chunks_mut::<4>().0;
@@ -438,7 +468,15 @@ impl PageBand<'_, true> {
     fn background(&mut self, view: Viewport, rows: &GuideRows, images: &[PlacedImage]) {
         self.guides(view, rows);
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-        if let Some(heading) = &rows.heading { heading.paint(self); }
+        if let Some(heading) = &rows.heading {
+            let mut band = rows.heading_band(view);
+            if let Some(band) = &mut band {
+                // Leave the entire first writing line (or dot) uncovered.
+                // The date row already has padding at this edge.
+                band.end -= heading_edge_clearance(self.paper.lines, view.scale());
+            }
+            heading.paint(self, band);
+        }
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
         if let Some(cuts) = &rows.cuts { cuts.paint(self); }
         if let Some(room) = &rows.room { room.paint(self); }
@@ -663,6 +701,15 @@ fn dash_row(row: &mut [u8]) {
 }
 
 fn bgrx([r, g, b]: [u8; 3]) -> [u8; 4] { [b, g, r, 0] }
+
+#[cfg(any(test, all(windows, feature = "nightink_demo")))]
+fn heading_edge_clearance(lines: Lines, scale: f64) -> f64 {
+    match lines {
+        Lines::Blank | Lines::Vertical => 0.,
+        Lines::Dotted => (crate::defaults::DOT_RADIUS_PT * scale).max(MIN_PIXEL_RADIUS),
+        _ => (f64::from(RULE_WIDTH_PT) * scale).max(1.) / 2.,
+    }
+}
 
 fn pixels(lo: f64, hi: f64, size: u32) -> Range<usize> {
     let bound = f64::from(size);
@@ -952,6 +999,7 @@ pub struct Renderer {
     pub(crate) images: Vec<PlacedImage>,
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
     heading: Option<(Viewport, HeadingPatch)>,
+    paper_heading: Option<u32>,
     background: Option<PictureLayer>,
     front: Option<Bitmap>,
     scratch: Option<Bitmap>,
@@ -974,7 +1022,22 @@ impl Renderer {
     }
 
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-    pub(crate) fn clear_heading(&mut self) { self.set_heading(None); }
+    pub(crate) fn clear_heading(&mut self) {
+        self.set_heading(None);
+        self.set_heading_top(None);
+    }
+
+    // Independent of the painted title: the strip still exists if the title
+    // is horizontally off screen, cannot fit, or has not been rasterized.
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn set_heading_top(&mut self, top: Option<f32>) {
+        let next = top.filter(|v| v.is_finite()).map(f32::to_bits);
+        if self.paper_heading != next {
+            self.live = None;
+            self.background = None;
+            self.paper_heading = next;
+        }
+    }
 
     pub fn front(&self) -> Option<&Bitmap> { self.front.as_ref() }
 
@@ -1135,12 +1198,18 @@ impl Renderer {
         &mut self, width: u32, height: u32, view: Viewport, committed: &[&Stroke], overlay: Option<&Stroke>,
         rows: &GuideRows, previous: Option<Viewport>, mark_ink: bool, live_marker: bool,
     ) -> Result<usize, Error> {
-        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
         let mut decorated;
         #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-        let rows = if let Some((_, patch)) = self.heading.as_ref().filter(|(v, _)| *v == view) {
+        let patch = self.heading.as_ref().filter(|(v, _)| *v == view).map(|(_, p)| p);
+        #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+        let has_patch = patch.is_some();
+        #[cfg(not(any(test, all(windows, feature = "nightink_demo"))))]
+        let has_patch = false;
+        let rows = if self.paper_heading != rows.paper_heading || has_patch {
             decorated = rows.clone();
-            decorated.heading = Some(patch.clone());
+            decorated.paper_heading = self.paper_heading;
+            #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+            if let Some(patch) = patch { decorated.heading = Some(patch.clone()); }
             &decorated
         } else { rows };
         // Even a failed prepare can reuse the coverage buffer.
@@ -1198,6 +1267,7 @@ impl Renderer {
                 let mut low = Bitmap::new(legacy)?;
                 let ratio = view.scale() / BASE_PAGE_SCALE;
                 let mut low_rows = GuideRows::default();
+                low_rows.paper_heading = rows.paper_heading;
                 low_rows.room = rows.room.as_ref().map(|room| room.scaled(ratio, legacy.h));
                 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
                 if let Some(cuts) = &rows.cuts { low_rows = cuts.scaled(legacy_view, legacy, ratio, low_rows); }

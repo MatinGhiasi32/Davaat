@@ -47,6 +47,35 @@ impl PageHistory {
         }
     }
 
+    /// A committed row rename supersedes the name component, not the rest of the edit.
+    pub(super) fn rebase_page_name(&mut self, page: Id, name: &str) {
+        for stack in [&mut self.done, &mut self.undone] {
+            stack.retain_mut(|entry| {
+                if !entry.pages.contains(&page) { return true; }
+                let mut still_touches_page = false;
+                entry.edit.retain_mut(|change| {
+                    match change {
+                        Change::Node { id, before: Some(before), after: Some(after) } if *id == page => {
+                            if before.name != after.name {
+                                if before.style == after.style { return false; }
+                                name.clone_into(&mut before.name);
+                                name.clone_into(&mut after.name);
+                            }
+                            still_touches_page = true;
+                        }
+                        Change::Node { id, .. } | Change::Item { page: id, .. } if *id == page => {
+                            still_touches_page = true;
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+                if !still_touches_page { entry.pages.remove(&page); }
+                !entry.edit.is_empty()
+            });
+        }
+    }
+
     pub(super) fn finish(&mut self, index: usize, undo: bool) {
         if undo { self.undone.push(self.done.remove(index)); }
         else { self.done.push(self.undone.remove(index)); }

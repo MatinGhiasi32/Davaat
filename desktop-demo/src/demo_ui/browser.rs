@@ -34,6 +34,7 @@ impl Brief {
 struct MessageLine {
     saves: [Option<(crate::demo_lifecycle::SaveId, u64)>; crate::demo_lifecycle::SAVE_SLOTS],
     notice: Brief,
+    after_edit: Option<(u64, &'static str)>,
     hint: Brief,
     library: Brief,
     export: Brief,
@@ -70,6 +71,11 @@ impl MessageLine {
             line.push_str(text);
             warning |= alert;
         };
+        // This is a tool-state warning, not a save retry. Keep it visible
+        // alongside an unconfirmed save without replacing that warning.
+        if let Some((until, text)) = self.after_edit {
+            if now < until { add(text, true); } else { self.after_edit = None; }
+        }
         if let Some(text) = messages.warning { add(text, true); }
         else if let Some((text, alert)) = delayed { add(text, alert); }
         // An older edit or list hint must not suggest a retry under an
@@ -159,6 +165,14 @@ pub(crate) struct Browser {
     pub(crate) query_status: Status,
 }
 impl Browser {
+    pub(crate) fn interrupted_action(&mut self, now: u64, tool: bool, erasing: bool) {
+        let text = if !tool { "Action expired. Try again." }
+            else if erasing { "Eraser still on. Choose tool again." }
+            else { "Choose the tool again." };
+        self.messages.after_edit = Some((now.saturating_add(6000), text));
+    }
+    pub(crate) fn clear_action_notice(&mut self) { self.messages.after_edit = None; }
+
     #[cfg(test)]
     pub(crate) fn message_line(&self) -> (&str, bool) {
         self.messages.shown.as_ref().map_or(("", false), |(s, a)| (s.as_str(), *a))

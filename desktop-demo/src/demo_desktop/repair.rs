@@ -70,6 +70,8 @@ impl<P: DesktopPort> Shell<P> {
             None,
         );
         next.mark_ruler(self.life.ruler.is_some());
+        if self.text.editing() || self.heading.active() || self.text.panel.is_open() { return false; }
+        self.text.decorate(&mut next, &self.heading, self.life.transport().paper());
         // Equal bounds do not prove equal selected IDs (or a resting vs. moving box).
         if frame.outline.is_some() || self.life.selection.is_some() { return false; }
         CB.with(|cb| {

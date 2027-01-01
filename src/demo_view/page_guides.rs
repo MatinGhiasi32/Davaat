@@ -346,7 +346,7 @@ mod tests {
         let mailbox: Mailbox = Arc::default();
         planner.mailbox = Some(mailbox.clone());
         let style = PageStyle::default();
-        let mut h = PageHeading { name: "One".into(), clipped: false, created_ms: 0, created: None, created_utc: false,
+        let mut h = PageHeading { title_look: Default::default(), name: "One".into(), clipped: false, created_ms: 0, created: None, created_utc: false,
             date: None, top_pt: Some(-75.), export: false };
         let mut pending = Vec::new();
         for step in 0..6 {

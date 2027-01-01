@@ -11,6 +11,8 @@ use nightink::model::{Item, Look, Rect};
 use nightink::page_edit::text::{self, ChangeBox, Document, Editor, Layout, Style};
 use std::{cell::RefCell, ops::Range, sync::Arc};
 
+mod formatting;
+
 type Point = (f32, f32);
 type Color = [u8; 3];
 const STEPS: [u8; 16] = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 60, 72];
@@ -69,6 +71,7 @@ struct PreviewKey {
     selection: Range<usize>,
     whole: bool,
     color: Color,
+    size: u8,
     paper: Color,
     pt: f32,
     clip: Option<(f64, f64)>,
@@ -149,6 +152,12 @@ impl Active {
             doc: self.e.doc.clone(),
         }
     }
+    fn invalidate_preview(&mut self) {
+        self.preview.get_mut().take();
+        // A shorter successor may be wholly above the viewport. It won't
+        // produce another raster to clear the old front's proof for us.
+        self.drawn_checkpoint.set(None);
+    }
     fn edit(&mut self, mut e: Editor, changed: bool) -> bool {
         if changed {
             let mut r = self.rect;
@@ -166,7 +175,7 @@ impl Active {
             r.y1 = r.y0 + layout.height();
             let Some(r) = fit_box(r, self.limits, self.before.as_deref()) else { return false };
             self.layout = layout;
-            self.preview.get_mut().take();
+            self.invalidate_preview();
             self.rect = r;
             self.dirty = true;
         }
@@ -188,7 +197,7 @@ impl Active {
         }
         self.rect = original;
         self.anchor = original;
-        self.preview.get_mut().take();
+        self.invalidate_preview();
     }
     fn adjust(&mut self, d: &Drag, p: Point, pt: f32) {
         let (dx, dy) = (p.0 - d.start.0, p.1 - d.start.1);
@@ -230,7 +239,7 @@ impl Active {
             None
         };
         if let Some(r) = fit_box(r, self.limits, self.before.as_deref()) {
-            if let Some(l) = next { self.layout = l; self.preview.get_mut().take(); }
+            if let Some(l) = next { self.layout = l; self.invalidate_preview(); }
             self.rect = r;
             self.anchor = r;
         }
@@ -271,6 +280,10 @@ pub(crate) struct State {
     scope: Option<Scope>,
     active: Option<Active>,
     drag: Option<Drag>,
+    pub(crate) panel: super::format::State,
+    preferred: Option<formatting::Defaults>,
+    insertion_undo: Vec<(Option<formatting::Defaults>, Style)>,
+    insertion_redo: Vec<(Option<formatting::Defaults>, Style)>,
     last: Option<Style>,
     recent: Vec<String>,
     fonts: Vec<String>,
@@ -385,7 +398,7 @@ impl State {
         self.enabled() && width - m.px(super::PANEL_W) < m.px(288)
     }
     pub(crate) fn reserve_canvas(&self, browser: &mut Browser, m: super::Metrics, width: i32) {
-        if self.needs_strip(m, width) {
+        if self.needs_strip(m, width) && !browser.shelf.tools {
             browser.strip = true; // temporary, do not overwrite prefer_strip
         }
     }
@@ -452,6 +465,7 @@ impl State {
         self.active.is_some()
     }
     pub(crate) fn start(&mut self, scope: Scope) {
+        self.end_insertion();
         self.scope = Some(scope);
         self.burst = None;
         self.immediate = false;
@@ -471,6 +485,7 @@ impl State {
             .is_some_and(|a| a.pending || a.dirty || a.failed)
     }
     pub(crate) fn finish(&mut self) {
+        self.end_insertion();
         self.cancel_drag();
         self.exit = true;
     }
@@ -699,6 +714,7 @@ impl State {
         if self.drag.is_some() {
             return;
         }
+        self.end_insertion();
         self.set_menu(Menu::Main);
         let mut new = false;
         if self.active.is_none() {
@@ -715,12 +731,7 @@ impl State {
             } else {
                 let mut e = Editor::default();
                 e.doc.right = paper.start.right();
-                e.next = self.last.clone().unwrap_or_default();
-                let bg = super::shapes::luminance(paper.paper);
-                let ink = super::shapes::luminance(e.next.color);
-                if self.last.is_none() || ink.max(bg) < 1.5 * ink.min(bg) {
-                    e.next.color = if bg > 0.4 { [0; 3] } else { [255; 3] };
-                }
+                e.next = self.initial_style(paper.paper);
                 let x = if e.doc.right { p.0 - 240. } else { p.0 };
                 self.active = Active::open(e, Rect::new((x, p.1), (x + 240., p.1 + 32.)), None, limits);
                 new = true;
@@ -793,7 +804,7 @@ impl State {
             self.last = Some(a.e.next.clone());
             self.reveal = !a.e.whole;
         }
-        if document_changed { self.burst = None; }
+        if document_changed { self.burst = None; self.end_insertion(); }
         (document_changed, was_limited != self.limit || !self.limit && (changed || selection_changed))
     }
     fn format(&mut self, f: impl Fn(&mut Style)) {
@@ -941,7 +952,7 @@ impl State {
                 a.rect = r;
                 a.anchor = r;
                 a.layout = layout;
-                a.preview.get_mut().take();
+                a.invalidate_preview();
                 self.reveal = true;
                 return;
             }
@@ -952,7 +963,7 @@ impl State {
         let Some(r) = fit_box(r, a.limits, a.before.as_deref()) else { return };
         a.layout = next;
         a.rect = r;
-        a.preview.get_mut().take();
+        a.invalidate_preview();
         self.reveal = true;
     }
     pub(crate) fn wheel(&mut self, delta: i16) -> bool {
@@ -1029,6 +1040,7 @@ impl State {
         if self.active.is_none() {
             return false;
         }
+        if matches!(key, 35..=40) || ctrl && key == 65 { self.end_insertion(); }
         if ctrl {
             match key {
                 65 => {
@@ -1076,7 +1088,7 @@ impl State {
             return;
         }
         let key = PreviewKey { rect: a.rect, caret: a.layout.cursor(&a.e), selection: a.e.range(),
-            whole: a.e.whole, color: a.e.next.color, paper, pt, clip, prompt };
+            whole: a.e.whole, color: a.e.next.color, size: a.e.next.size, paper, pt, clip, prompt };
         if cache.as_ref().is_none_or(|(old, _)| old != &key) {
             // Prompt and draft are derived projections, not owner items.
             let prompt = prompt.then(|| {
@@ -1085,6 +1097,7 @@ impl State {
                 e.next.color = if super::shapes::luminance(paper) > 0.4 { [108, 104, 100] } else { [184, 178, 171] };
                 e.paste_plain("Type here");
                 e.mark(0, false);
+                e.next = a.e.next.clone();
                 text::measure(&e.doc, a.rect.w())?.visible_preview(&e, a.rect, paper, pt, clip)
             }).flatten();
             let picture = prompt.or_else(|| a.layout.visible_preview(&a.e, a.rect, paper, pt, clip));
@@ -1302,6 +1315,7 @@ impl State {
         frame_role: Role,
         button_role: Role,
         custom: &[Color],
+        floating_format: bool,
     ) {
         if !self.enabled() {
             return;
@@ -1329,6 +1343,7 @@ impl State {
             return;
         }
         if self.prompt() { return; }
+        if !floating_format && self.menu == Menu::Main && a.e.range().is_empty() && !self.limit { return; }
         let mut g = out.geometry;
         g.canvas.h = available_height(g, self.pane, self.expected);
         let (m, c) = (g.metrics, g.canvas);
@@ -1373,7 +1388,11 @@ impl State {
                 rows.extend(self.fonts.iter().skip(self.page * take).take(take).map(|name| vec![font(name)]));
             }
         } else {
-            for mut row in self.rows(a, pens, cols, custom) {
+            // The Page controls own formatting. Reuse the same compact
+            // selection layout and recovery paths, without an empty frame.
+            let rows_for_target = self.rows(a, pens, cols, custom);
+            let skip = usize::from(!floating_format && self.menu == Menu::Main);
+            for mut row in rows_for_target.into_iter().skip(skip) {
                 while row.len() > cols { rows.push(row.drain(..cols).collect()); }
                 rows.push(row);
             }
@@ -1386,6 +1405,7 @@ impl State {
             }
         }
         rows.truncate(limit);
+        if rows.is_empty() { return; }
         let h = step * rows.len() as i32 + 2 * pad;
         // Keep the menu still until the growing box reaches its original position.
         let anchored = position(g, v, a.anchor, w, h, a).filter(|frame| {
@@ -1434,6 +1454,11 @@ impl State {
 
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 impl State {
+    pub(crate) fn page_controls(&mut self, out: &mut Chrome, v: Viewport, pens: &PenPalette) {
+        if self.warning() { return self.controls(out, v, pens); }
+        self.scene(out, v, pens, Role::SelectionFrame, Role::SelectionButton,
+            &super::preset::PEN_COLORS.map(super::preset::rgb), false);
+    }
     pub(crate) fn controls(&mut self, out: &mut Chrome, v: Viewport, pens: &PenPalette) {
         // The Build 37 recolour stream owns these roles, hit receipts and paint.
         self.scene(
@@ -1442,7 +1467,7 @@ impl State {
             pens,
             Role::SelectionFrame,
             Role::SelectionButton,
-            &super::preset::PEN_COLORS.map(super::preset::rgb),
+            &super::preset::PEN_COLORS.map(super::preset::rgb), true,
         );
     }
 }
@@ -1476,6 +1501,29 @@ mod tests {
         s
     }
     #[test]
+    fn checkpoint398_replacement_fully_above_view_invalidates_composited_front() {
+        let mut s = draft();
+        type_in(&mut s, &"Visible line\n".repeat(32));
+        let q = Visible { scope: SCOPE, generation: 1, width: 700, height: 300,
+            viewport: Viewport::with_offset(1., 0., 410.).unwrap() };
+        let mut b = crate::demo_bitmap::Renderer::default();
+        b.px_per_dip = 1.;
+        s.visible_overlay(&mut b, q.viewport, q.height);
+        assert_eq!(b.images.len(), 1);
+        let a = s.active.as_mut().unwrap();
+        a.drawn_checkpoint.set(Some(q));
+        a.pending = true;
+        a.dirty = false;
+        assert!(s.key(65, true, false, 0));
+        type_in(&mut s, "x");
+        b.images.clear();
+        s.visible_overlay(&mut b, q.viewport, q.height);
+        let a = s.active.as_ref().unwrap();
+        assert!(a.pending && a.dirty && a.rect.y1 < 410. && b.images.is_empty());
+        assert!(a.preview.borrow().is_none() && a.drawn_checkpoint.get().is_none());
+    }
+
+    #[test]
     fn text397_keyboard_updates_private_draft_in_order_and_bounds_checkpoint_delay() {
         let mut s = draft();
         assert!(s.unit_at('a' as u16, 1000));
@@ -1505,7 +1553,7 @@ mod tests {
         let g = Geometry::new(crate::demo_ui::Metrics::new(96), 1136, 800).unwrap();
         let v = Visible { scope:SCOPE, generation:1, viewport:Viewport::with_offset(1.,0.,-75.).unwrap(),
             width:g.canvas.w as u32, height:g.canvas.h as u32 };
-        let page = nightink::model::PageHeading { name:"Existing title".into(), clipped:false, created_ms:0,
+        let page = nightink::model::PageHeading { title_look: Default::default(), name:"Existing title".into(), clipped:false, created_ms:0,
             created:None, created_utc:false, date:None, top_pt:Some(-75.), export:false };
         heading.prepare_page(v,g,Look::default(),Some(&page),None,&mut crate::demo_bitmap::Renderer::default());
         heading.activate_prepared(command,60.,134.,1000);
@@ -3287,12 +3335,7 @@ impl State {
     fn blank(&self, r: Rect, paper: Look, limits: Rect, pt: f32) -> Result<Active, &'static str> {
         let mut e = Editor::default();
         e.doc.right = paper.start.right();
-        e.next = self.last.clone().unwrap_or_default();
-        let bg = super::shapes::luminance(paper.paper);
-        let ink = super::shapes::luminance(e.next.color);
-        if self.last.is_none() || ink.max(bg) < 1.5 * ink.min(bg) {
-            e.next.color = if bg > 0.4 { [0; 3] } else { [255; 3] };
-        }
+        e.next = self.initial_style(paper.paper);
         let mut a = Active::checked(e, r, None, limits)?;
         a.rect = fit_box(r, limits, None).ok_or(OUTSIDE)?;
         a.anchor = a.rect;
@@ -3307,6 +3350,7 @@ impl State {
     pub(crate) fn tap(&mut self, scope: Scope, frame: &nightink::demo_bridge::Frame,
         p: Point, time: u32, pt: f32) -> Result<(), &'static str> {
         if self.exit || self.drag.is_some() || self.warning() { return Err(OPEN_FAILED); }
+        self.end_insertion();
         let limits = frame.paper.start.item_bounds(frame.edit_min());
         if self.active.is_none() || self.prompt() {
             if let Some(item) = frame.text_boxes.iter().filter(|i| projected_rect(i, &frame.images).has(p.0,p.1)).max_by_key(|i| (i.z,i.id)) {
