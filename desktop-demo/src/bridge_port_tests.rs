@@ -4921,3 +4921,125 @@ fn laser_fingers_only_navigate_resize_page_change_and_close_retire_the_display()
     assert!(life.pointing());
     quit(life, owner);
 }
+
+#[test]
+fn picture397_select_tap_move_resize_copy_delete_replay_and_write() {
+    use crate::demo_lifecycle::SelectionAction;
+    fn display(life: &mut Life<BridgePort>) -> Vec<Stroke> {
+        settle(life);
+        life.finish_lasso(1.);
+        let (tag, ink, _) = frame(life);
+        paint(life, tag, false);
+        ink
+    }
+    fn gesture(life: &mut Life<BridgePort>, t: u32, a: (f32, f32), b: (f32, f32)) {
+        for (dt, kind, (x, y)) in [(0, Kind::Down, a), (1, Kind::Move, b), (2, Kind::Up, b)] {
+            life.pump_before(Before::default());
+            let mut p = mouse(kind, t + dt, x.into());
+            p.point.as_mut().unwrap().y = y.into();
+            life.packet(p);
+            life.pump_after(After::default());
+            life.finish_lasso(1.);
+        }
+        display(life);
+    }
+    let t = Temp::new();
+    let (mut life, owner, _) = open(&t.path());
+    display(&mut life);
+    let mut dib = vec![0u8; 40 + 48 * 40 * 4];
+    dib[0] = 40; dib[4] = 48; dib[8] = 40; dib[12] = 1; dib[14] = 32;
+    dib[40..].fill(87);
+    assert!(life.paste(nightink::image_asset::parse_dib(&dib).unwrap()));
+    display(&mut life);
+    let original = life.transport().images(false)[0].rect;
+    let c = original.center();
+    let middle = [(c.0 - 8., c.1 - 7.), (c.0 + 8., c.1 - 7.),
+        (c.0 + 8., c.1 + 7.), (c.0 - 8., c.1 + 7.)];
+    let loop_hit = |life: &mut Life<BridgePort>| {
+        let generation = life.shown().unwrap();
+        life.transport().lasso(generation, &middle).unwrap().unwrap()
+    };
+    assert!(loop_hit(&mut life).has_picture);
+    // With no selection tool, the same spot is ordinary writing.
+    for (tick, kind, dx) in [(10, Kind::Down, 0.), (11, Kind::Move, 5.), (12, Kind::Up, 5.)] {
+        use crate::demo_lifecycle::{PenMessage, PenRead};
+        let p = Packet { device: Device::Pen { id: 8, native_device: 90 }, frame: tick, counter: tick.into(),
+            point: (kind != Kind::Up).then_some(ViewSample { x: f64::from(c.0) + dx, y: c.1.into(), pressure: 0.5 }),
+            captured_mouse: false, ..mouse(kind, tick, 0.) };
+        life.begin_dispatch(false, false);
+        life.pen_retrieved(PenMessage { id: 8, kind, queued_ms: tick }, PenRead::Decoded(p));
+        life.pump_after(After::default());
+    }
+    let ink = display(&mut life);
+    assert_eq!(ink.len(), 1);
+    assert!(!loop_hit(&mut life).has_picture); // Do not move a background with its annotations.
+    crate::demo_ui::Act::SelectRectangle.select_tool(&mut life);
+    gesture(&mut life, 20, c, (c.0 + 1., c.1 + 1.));
+    let selected = life.selection.as_ref().unwrap();
+    assert!(selected.has_picture && selected.ids.len() == 1 && selected.bounds == original);
+    gesture(&mut life, 30, c, (c.0 + 5., c.1 + 3.));
+    let moved = life.transport().images(false)[0].rect;
+    assert_eq!(moved.center(), (c.0 + 5., c.1 + 3.));
+    let r = life.selection_box(1.).unwrap().0;
+    gesture(&mut life, 40, (r.x1, r.y1), (r.x1 + 6., r.y1 + 5.));
+    let sized = life.transport().images(false)[0].rect;
+    assert!(sized.w() > moved.w() && sized.h() > moved.h());
+    assert_eq!(life.selection.as_ref().unwrap().bounds, sized);
+    life.selection_action(SelectionAction::Remember(12));
+    display(&mut life);
+    assert!(life.paste_internal(12));
+    life.paste_selection();
+    assert_eq!(display(&mut life), ink);
+    let images = life.transport().images(false);
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].picture.pixels(), images[1].picture.pixels());
+    let front = images[1].id;
+    life.selection = None;
+    life.lasso.rectangle = false;
+    gesture(&mut life, 50, c, c);
+    assert_eq!(life.selection.as_ref().unwrap().ids, [front]);
+    life.selection_action(SelectionAction::Delete);
+    assert_eq!(display(&mut life), ink);
+    assert_eq!(life.transport().images(false).len(), 1);
+    for (direction, count) in [(History::Undo, 2), (History::Redo, 1)] {
+        assert!(life.history(direction));
+        assert_eq!(display(&mut life), ink);
+        assert_eq!(life.transport().images(false).len(), count);
+    }
+    quit(life, owner);
+    let (mut life, owner, _) = open(&t.path());
+    assert_eq!(display(&mut life), ink);
+    assert_eq!(life.transport().images(false)[0].rect, sized);
+    life.select_lasso();
+    gesture(&mut life, 60, c, c);
+    assert_eq!(life.selection.as_ref().unwrap().bounds, sized);
+    quit(life, owner);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn whole_pixel_ink397_matches_build396_raster_and_pdf() {
+    use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+    use nightink::model::{decode_ink, encode_ink, Item, PageStyle};
+    // Legacy pen packets at 200% DPI. No fitted curve or neighbour averaging.
+    let xy = [(12, 21), (13, 20), (14, 20), (15, 20), (17, 19), (18, 19),
+        (20, 18), (21, 17), (22, 16), (22, 15), (22, 14), (21, 14), (20, 15)];
+    let stroke = Stroke { color: [238, 236, 234], width_pt: 0.875, highlighter: false,
+        samples: xy.into_iter().map(|(x, y)| crate::ink::Sample {
+            x: x as f32 * 0.375, y: y as f32 * 0.375, p: 0.5,
+        }).collect() };
+    let stored = encode_ink(&stroke);
+    let saved = decode_ink(&stored).unwrap();
+    assert_eq!(saved, stroke);
+    let mut r = Renderer::default();
+    r.render(384, 288, Viewport::with_offset(48., 2.5, 3.5).unwrap(), &[&saved], None).unwrap();
+    let style = PageStyle::decode("");
+    let items = [Item::ink(1, 1, saved)];
+    let doc = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &style, items: &items }]).unwrap();
+    let pdf = nightink::export_pdf::encode_pdf(&plan(&doc, ExportMode::A4).unwrap()).unwrap();
+    let fingerprint = |data: &[u8]| data.iter().fold(0xcbf29ce484222325u64,
+        |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    // Full bytes, captured in a test-only overlay on the unmodified Build 39.6 tree.
+    let actual = [fingerprint(&stored), fingerprint(r.front().unwrap().bytes()), fingerprint(&pdf)];
+    assert_eq!(actual, [6651252429684236319, 17029194637652191717, 6326078943689893005]);
+}

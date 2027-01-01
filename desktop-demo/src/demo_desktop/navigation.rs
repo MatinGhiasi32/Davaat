@@ -234,7 +234,7 @@ impl<P: DesktopPort> Shell<P> {
             self.life.transport().try_navigation(visible, |strokes, guides| {
                 let wait = self.navigation.request_age();
                 let raster = Instant::now();
-                self.text.sharp_overlay(&mut bitmap, target);
+                self.text.visible_overlay(&mut bitmap, target, visible.height);
                 let cuts = self.browser.page_cuts && !self.browser.studying();
                 let a4 = self.pdf.mode == nightink::export_layout::ExportMode::A4;
                 let rows = if a4 && cuts && guides.is_none() {

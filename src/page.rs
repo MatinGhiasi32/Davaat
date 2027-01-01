@@ -35,6 +35,9 @@ pub struct Page {
     pub(crate) pictures: HashMap<Id, Arc<crate::image_asset::Picture>>,
     /// A disposable, in-memory identity of this page instance and its current items.
     pub(crate) guide_stamp: Arc<()>,
+    // Only text can grow a display/print projection without an edit. Keep a
+    // small separate candidate set so panning never scans off-screen ink.
+    text: Arc<BTreeSet<Id>>,
     // Full-page admission previews share untouched bands, never a partial index.
     bands: BTreeMap<i32, Arc<BTreeSet<(i64, Id)>>>,
     // One entry per nonempty band; unlike max_z this shrinks on deletion and replay.
@@ -145,11 +148,13 @@ impl Page {
         self.log.push((b, i.z, i.id, true));
         self.max_z = self.max_z.max(i.z);
         self.extent = Some(self.extent.map_or(i.bounds, |e| e.union(&i.bounds)));
+        if crate::page_edit::text::is_box(&i) { Arc::make_mut(&mut self.text).insert(i.id); }
         self.items.insert(i.id, i);
     }
 
     fn remove(&mut self, id: Id) {
         if let Some(i) = self.items.remove(&id) {
+            if crate::page_edit::text::is_box(&i) { Arc::make_mut(&mut self.text).remove(&id); }
             if !locatable(i.bounds) { self.unlocatable -= 1; }
             let b = band_of(&i.bounds);
             self.update_band(b, |band| { band.remove(&(i.z, id)); });
@@ -186,6 +191,10 @@ impl Page {
     /// (z, id) of everything in a band, in stacking order.
     pub fn band(&self, b: i32) -> impl Iterator<Item = &Arc<Item>> {
         self.bands.get(&b).into_iter().flat_map(|band| band.iter()).map(|(_, id)| &self.items[id])
+    }
+
+    pub(crate) fn text_candidates(&self) -> impl Iterator<Item = &Arc<Item>> {
+        self.text.iter().map(|id| &self.items[id])
     }
 
     /// Index candidates without the intersection filter so a caller can bound work even

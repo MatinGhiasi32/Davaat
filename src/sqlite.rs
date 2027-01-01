@@ -255,6 +255,12 @@ fn too_long(e: Error, path: &Path) -> Error {
 }
 
 impl Db {
+    /// Private, filesystem-free connection for scalar SQLite functions.
+    pub(crate) fn open_memory() -> Result<Db> {
+        // READWRITE | CREATE. Do not send this special name through file_name.
+        Db::open_with(Path::new(":memory:"), c":memory:", 0x2 | 0x4)
+    }
+
     /// Opens the database in the file `path`, making it if needed. It is always a file, whatever its name.
     pub fn open(path: &Path) -> Result<Db> {
         // READWRITE | CREATE

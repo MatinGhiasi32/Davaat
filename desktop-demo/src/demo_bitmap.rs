@@ -402,14 +402,33 @@ impl<const SCREEN: bool> PageBand<'_, SCREEN> {
         let sx = p.width() as f64 / width;
         let sy = p.height() as f64 / height;
         for y in rows.start.max(self.rows.start)..rows.end.min(self.rows.end) {
-            if SCREEN { self.ink_rows.insert(y); } // A late guide must not overwrite this picture.
             let src = (((y as f64 + 0.5 - top) * sy) as usize).min(p.height() - 1) * p.width();
             let start = (y - self.rows.start) * self.layout.stride;
             let row = self.bytes[start..start + self.layout.stride].as_chunks_mut::<4>().0;
-            for x in cols.clone() {
-                let col = (((x as f64 + 0.5 - left) * sx) as usize).min(p.width() - 1);
-                row[x] = bgrx(p.pixels()[src + col]);
+            let sample = |x: usize| src + (((x as f64 + 0.5 - left) * sx) as usize).min(p.width() - 1);
+            let mut painted = false;
+            if let Some(alpha) = p.alpha() {
+                for x in cols.clone() {
+                    let i = sample(x);
+                    match alpha[i] {
+                        0 => continue,
+                        255 => row[x] = bgrx(p.pixels()[i]),
+                        opacity => {
+                            let source = bgrx(p.pixels()[i]);
+                            let a = u32::from(opacity);
+                            for c in 0..3 {
+                                row[x][c] = ((u32::from(source[c]) * a + u32::from(row[x][c]) * (255 - a) + 127) / 255) as u8;
+                            }
+                        }
+                    }
+                    painted = true;
+                }
+            } else {
+                for x in cols.clone() { row[x] = bgrx(p.pixels()[sample(x)]); }
+                painted = true;
             }
+            // Late guides may run through transparent rows, not through letters.
+            if SCREEN && painted { self.ink_rows.insert(y); }
         }
     }
 
@@ -432,6 +451,9 @@ impl PageBand<'_, true> {
         if let Some(base) = cached {
             let start = self.rows.start * self.layout.stride;
             self.bytes.copy_from_slice(&base.bytes[start..self.rows.end * self.layout.stride]);
+            if let Some(draft) = images.last().filter(|i| text_draft(i)) {
+                self.image(view, draft, 0..self.layout.w as usize);
+            }
         } else {
             self.background(view, rows, images);
         }
@@ -787,6 +809,10 @@ struct PictureLayer {
     bitmap: Bitmap,
 }
 
+// The private text draft is the only picture with this sentinel and is
+// always last. Don't turn each caret or keystroke into a new paper cache key.
+fn text_draft(i: &PlacedImage) -> bool { i.id == 0 && i.asset == 0 && i.z == i64::MAX }
+
 impl PictureLayer {
     fn matches(&self, layout: Layout, view: Viewport, paper: Look, rows: &GuideRows, images: &[PlacedImage]) -> bool {
         self.bitmap.layout == layout && self.view == view && self.paper == paper && &self.rows == rows
@@ -803,6 +829,7 @@ impl PictureLayer {
             *cache = None;
             return None;
         }
+        let images = if images.last().is_some_and(text_draft) { &images[..images.len() - 1] } else { images };
         if !cache.as_ref().is_some_and(|b| b.matches(layout, view, paper, rows, images)) {
             // Reuse a single allocation on pan/zoom. Take the old key out first:
             // allocation failure falls back to painting directly, never an old layer.
@@ -2076,6 +2103,44 @@ mod tests {
         let last = renderer.front().unwrap().bytes().to_vec();
         assert_eq!(renderer.render(800, 400, viewport, &[&pass, &pass, &pass, &pass, &pass, &pass, &pass, &tap], None), Err(Error::WorkLimit));
         assert_eq!(renderer.front().unwrap().bytes(), last);
+    }
+
+    #[test]
+    fn text397_saved_box_leaves_rules_and_paints_the_letters() {
+        use nightink::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        use nightink::model::{Body, Item, PageStyle};
+        let mut paper = PageStyle::default();
+        paper.set_lines(Lines::Ruled);
+        let bounds = Rect::new((30., 15.), (155., 95.));
+        let saved = Item { id: 12, z: 12, bounds, shape: None, body: Body::Unknown {
+            kind: nightink::page_edit::text::KIND, asset: None,
+            data: b"\x01\0\x01\0\x0e\xff\0\0\x05Arial\x01\0X".to_vec(),
+        }};
+        let input = ExportDocument::try_new(&[ExportPageInput { page_id: 1, style: &paper, items: &[saved] }]).unwrap();
+        let planned = plan(&input, ExportMode::Continuous).unwrap();
+        let page = planned.picture_sheet().unwrap();
+        let mut r = Renderer { paper: *paper.look(), ..Renderer::default() };
+        let v = Viewport::new(2., 0.).unwrap();
+        r.render(340, 220, v, &[], None).unwrap();
+        let without = r.front().unwrap().bytes().to_vec();
+        r.images = page.images;
+        let picture = r.images[0].picture.clone();
+        r.render(340, 220, v, &[], None).unwrap();
+        let out = r.front().unwrap().bytes();
+        let (mut rules, mut glyphs) = (0, 0);
+        for (i, &alpha) in picture.alpha().unwrap().iter().enumerate() {
+            let x = 60 + i % picture.width();
+            let y = 30 + i / picture.width();
+            let offset = (y * 340 + x) * 4;
+            if alpha == 0 {
+                assert_eq!(&out[offset..offset+4], &without[offset..offset+4]);
+                if without[offset..offset+4] != bgrx(paper.look().paper) { rules += 1; }
+            } else if alpha == 255 {
+                assert_eq!(&out[offset..offset+4], &bgrx([255, 0, 0]));
+                glyphs += 1;
+            }
+        }
+        assert!(rules > 0 && glyphs > 0, "rule pixels {rules}, glyph pixels {glyphs}");
     }
 
     #[test]

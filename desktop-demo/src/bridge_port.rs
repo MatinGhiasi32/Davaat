@@ -1140,7 +1140,7 @@ fn admit_history_frame(frame: &nightink::demo_bridge::Frame) -> bool {
         .is_some_and(|result| result.is_ok())
 }
 
-fn with_strokes<R>(
+pub(crate) fn with_strokes<R>(
     f: &nightink::demo_bridge::Frame,
     consume: impl FnOnce(&[&Stroke]) -> R,
 ) -> Option<R> {

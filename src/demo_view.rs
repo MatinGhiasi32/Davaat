@@ -275,6 +275,14 @@ impl DemoView {
     /// Extras have no tool/time transitions of their own and never consume the last space
     /// needed for a normal update. Their indices live only for this draft.
     pub fn update_with_history(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64, earlier: &[Sample]) -> Result<Progress, Error> {
+        self.update_with_pixel_history(point, buttons, now_ms, earlier, None, std::iter::empty())
+    }
+
+    /// While drawing with refined geometry, mirror only the samples actually
+    /// admitted to the draft in the caller's pre-reserved ordinary pixel buffer.
+    pub fn update_with_pixel_history(&mut self, point: ViewSample, buttons: PenButtons, now_ms: f64, earlier: &[Sample],
+        mut pixels: Option<(&mut Vec<(f64, f64)>, ViewSample)>, earlier_pixels: impl Iterator<Item = (f64, f64)>,
+    ) -> Result<Progress, Error> {
         let viewport = self.viewport;
         match self.advance(buttons, now_ms)? {
             Phase::Ink { stroke, error, history, hold } => {
@@ -282,7 +290,7 @@ impl DemoView {
                     let samples = &mut stroke.samples;
                     if samples.len() == MAX_DRAFT_SAMPLES {
                         *hold = None; // Never classify from an incomplete path or use a stale anchor.
-                        remove_history(samples, history);
+                        remove_history(samples, history, pixels.as_mut().map(|(positions, _)| &mut **positions));
                     }
                     let first = samples.len();
                     if !earlier.is_empty() && buttons == PenButtons::default()
@@ -293,10 +301,15 @@ impl DemoView {
                     {
                         history.extend(first..first + earlier.len());
                         samples.extend_from_slice(earlier);
+                        if let Some((positions, _)) = &mut pixels { positions.extend(earlier_pixels); }
                     } else if !earlier.is_empty() {
                         *hold = None;
                     }
                     push_sample(samples, sample)?;
+                    if let Some((positions, raw)) = pixels {
+                        positions.push((raw.x, raw.y));
+                        debug_assert_eq!(positions.len(), samples.len());
+                    }
                     if let Some(h) = hold { h.update(samples, first, now_ms); }
                     Ok(())
                 });
@@ -316,6 +329,20 @@ impl DemoView {
             }
             Phase::Unsupported(kind) => Ok(Progress::Unsupported(*kind)),
         }
+    }
+
+    /// Revert an active contact whose digitizer mapping could not be verified.
+    /// Keep all accepted samples (including bends from coalesced packets) in
+    /// order with their original pressures and optional-history indices.
+    pub fn restore_pixel_draft(&mut self, positions: &[(f64, f64)]) -> Result<(), Error> {
+        let Phase::Ink { stroke, hold, .. } = &mut self.active.as_mut().ok_or(Error::NoContact)?.phase
+            else { return Err(Error::NoContact) };
+        *hold = None;
+        if stroke.samples.len() != positions.len() { return Err(Error::NoContact); }
+        for (sample, &(x, y)) in stroke.samples.iter_mut().zip(positions) {
+            (sample.x, sample.y) = self.viewport.to_page(x, y)?;
+        }
+        Ok(())
     }
 
     /// Suppress recognition for this contact only (e.g. mouse or untrusted history).
@@ -366,7 +393,7 @@ impl DemoView {
             Phase::Ink { .. } if buttons.eraser => active.phase = Phase::Unsupported(Unsupported::Eraser),
             Phase::Ink { stroke, history, .. } if step == Step::TurnIntoLasso => {
                 // Preserve only the ordinary short prefix for the selection tool.
-                remove_history(&mut stroke.samples, history);
+                remove_history(&mut stroke.samples, history, None);
                 active.phase = lasso_phase(std::mem::take(&mut stroke.samples), self.viewport);
             }
             // A late barrel press can leave ink active, but never authorizes straightening.
@@ -385,15 +412,20 @@ fn lasso_phase(samples: Vec<Sample>, viewport: Viewport) -> Phase {
 
 // At the hard limit, recover the original one-per-message draft in one pass. Even
 // after the densest start, the longest stroke still fits all 4,096 ordinary points.
-fn remove_history(samples: &mut Vec<Sample>, history: &mut Vec<usize>) {
+fn remove_history(samples: &mut Vec<Sample>, history: &mut Vec<usize>, pixels: Option<&mut Vec<(f64, f64)>>) {
     if history.is_empty() { return; }
-    let mut extra = history.drain(..).peekable();
-    let mut index = 0;
-    samples.retain(|_| {
-        let keep = extra.next_if_eq(&index).is_none();
-        index += 1;
-        keep
-    });
+    fn retain_ordinary<T>(samples: &mut Vec<T>, history: &[usize]) {
+        let mut extra = history.iter().copied().peekable();
+        let mut index = 0;
+        samples.retain(|_| {
+            let keep = extra.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+    }
+    retain_ordinary(samples, history);
+    if let Some(pixels) = pixels { retain_ordinary(pixels, history); }
+    history.clear();
 }
 
 fn push_sample(samples: &mut Vec<Sample>, point: Sample) -> Result<(), Error> {
@@ -695,6 +727,33 @@ mod tests {
         let prefix = d.draft().unwrap().stroke;
         assert_eq!(prefix.samples.len(), half - 1);
         assert!(!prefix.samples.contains(&extra));
+    }
+
+    #[test]
+    fn pixel_draft_replay_stays_aligned_after_history_reclamation() {
+        let mut d = demo();
+        let raw = point(2., 4., 0.5);
+        let refined = point(2.5, 4.5, raw.pressure);
+        let mut pixels = Vec::with_capacity(MAX_DRAFT_SAMPLES);
+        pixels.push((raw.x, raw.y));
+        d.begin(refined, TIP, 0.).unwrap();
+        let extra = Sample { x: 8., y: 109., p: 0.7 };
+        d.update_with_pixel_history(refined, TIP, 1., &[extra], Some((&mut pixels, raw)),
+            std::iter::once((16., 18.))).unwrap();
+        for i in 2..MAX_DRAFT_SAMPLES - 1 {
+            d.update_with_pixel_history(refined, TIP, i as f64, &[], Some((&mut pixels, raw)), std::iter::empty()).unwrap();
+        }
+        assert_eq!(pixels.len(), MAX_DRAFT_SAMPLES);
+        assert_eq!(pixels[1], (16., 18.));
+        let tail = point(20., 24., 0.6);
+        d.update_with_pixel_history(tail, TIP, MAX_DRAFT_SAMPLES as f64, &[],
+            Some((&mut pixels, tail)), std::iter::empty()).unwrap();
+        d.restore_pixel_draft(&pixels).unwrap();
+        let samples = &d.draft().unwrap().stroke.samples;
+        let (last, prefix) = samples.split_last().unwrap();
+        assert_eq!(samples.len(), MAX_DRAFT_SAMPLES);
+        assert!(prefix.iter().all(|p| *p == Sample { x: 1., y: 102., p: 0.5 }));
+        assert_eq!(*last, Sample { x: 10., y: 112., p: tail.pressure });
     }
 
     #[test]

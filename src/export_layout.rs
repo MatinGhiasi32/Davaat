@@ -254,7 +254,7 @@ impl PrintHeading {
         let editor = Self::row(&title, true, page.look)?;
         let width = crate::page_edit::text::heading_width(&editor, 600)?.clamp(360., 510.);
         let rect = h.area(page.look.start, width)?;
-        let label = h.effective().map_or_else(|| "Creation time unavailable".into(), |d| d.label());
+        let label = h.date_label().unwrap_or_else(|| "Creation time unavailable".into());
         Some(Self { rect, title, label, preview: None })
     }
 
@@ -305,18 +305,18 @@ fn budget(used: &mut usize, add: usize, cap: usize, limit: Limit) -> Result<(), 
 
 impl ExportDocument {
     pub fn try_new(inputs: &[ExportPageInput<'_>]) -> Result<Self, ExportError> {
-        DocumentBuilder::default().extend(inputs, Some(&HashMap::new()))?.finish()
+        DocumentBuilder::build(|doc| doc.extend(inputs, Some(&HashMap::new()))?.finish())
     }
 }
 
 /// One aggregate budget even when loading one page at a time. A failed addition consumes
 /// the builder, so no caller can accidentally export a valid prefix of a failed read.
 #[derive(Default)]
-pub(crate) struct DocumentBuilder {
+pub(crate) struct DocumentBuilder<'a> {
     pages: Vec<Page>,
     page_ids: BTreeSet<Id>,
     item_ids: BTreeSet<Id>,
-    text_pixels: usize,
+    text: crate::page_edit::text::TextBudget<'a>,
     deferred_header_pixels: usize,
     style_bytes: usize,
     items: usize,
@@ -325,7 +325,13 @@ pub(crate) struct DocumentBuilder {
     keeps: usize,
 }
 
-impl DocumentBuilder {
+impl DocumentBuilder<'_> {
+    // Retry from page one, not just the item where the shared budget ran out.
+    pub(crate) fn build<E>(mut pages: impl FnMut(DocumentBuilder<'_>) -> Result<ExportDocument, E>)
+        -> Result<ExportDocument, E> {
+        crate::page_edit::text::with_text_budget(|text| pages(DocumentBuilder { text, ..Default::default() }))
+    }
+
     /// Both the open-page guide plan and a stored collection supply complete pages here.
     /// None defers pixel reads to the collection's pinned SQLite snapshot during encoding.
     pub(crate) fn push_page(
@@ -343,8 +349,7 @@ impl DocumentBuilder {
             // the largest deferred collection header: they never coexist.
             let pixels = (head.rect.w() * 2.).round() as usize * 150;
             let added = if preview { pixels } else { pixels.saturating_sub(self.deferred_header_pixels) };
-            if added > crate::image_asset::PAGE_PIXELS - self.text_pixels { return Err(invalid); }
-            self.text_pixels += added;
+            self.text.charge(added).ok_or(invalid)?;
             if preview { head.preview = Some(head.picture(page.look).ok_or(invalid)?); }
             else { self.deferred_header_pixels += added; }
             page.heading = Some(head);
@@ -440,10 +445,7 @@ impl DocumentBuilder {
                         continue;
                     }
                     Body::Unknown { kind: crate::page_edit::text::KIND, asset: None, .. } => {
-                        let rect = item.bounds;
-                        let mut remaining = crate::image_asset::PAGE_PIXELS - self.text_pixels;
-                        let picture = crate::page_edit::text::picture(item, input.style.look().paper, &mut remaining).ok_or(invalid)?;
-                        self.text_pixels = crate::image_asset::PAGE_PIXELS - remaining;
+                        let (rect, picture) = self.text.projected_picture(item, None).flatten().ok_or(invalid)?;
                         by_id.insert(item_id, Bounds { x0: rect.x0.into(), y0: rect.y0.into(), x1: rect.x1.into(), y1: rect.y1.into() });
                         images.push(PlannedImage { id: item.id, z: item.z, asset: -item.id, rect, picture: Some(picture) });
                         continue;
@@ -1494,7 +1496,7 @@ mod heading395 {
             samples: vec![Sample { x: 100., y, p: 0.8 }, Sample { x: 104., y: y + 9., p: 0.9 }] })
     }
     fn heading(enabled: bool, name: &str) -> PageHeading {
-        PageHeading { name: name.into(), clipped: false, created_ms: 0, created: None, top_pt: None,
+        PageHeading { name: name.into(), clipped: false, created_ms: 0, created: None, created_utc: false, top_pt: None,
             date: PageStyle::decode("date=2026-12-31T15:48").page_date(), export: enabled }
     }
     fn document(style: &PageStyle, items: &[Item], h: PageHeading) -> ExportDocument {
@@ -1557,6 +1559,29 @@ mod heading395 {
             let long = output.replan(ExportMode::Continuous).unwrap();
             assert_eq!(count_images(&encode_pdf(&long).unwrap()), 1);
             assert!(!long.title_left_out());
+        }
+    }
+
+    #[test]
+    fn heading397_export_labels_utc_only_on_creation_fallback() {
+        let style = PageStyle::default();
+        let mut h = heading(true, "Title");
+        h.created = crate::model::PageMinute::utc(h.created_ms);
+        h.date = None;
+        for (created_utc, date, expected) in [
+            (true, None, "UTC · Thursday 1 January 1970 · 00:00"),
+            (false, None, "Thursday 1 January 1970 · 00:00"),
+            (true, h.created, "Thursday 1 January 1970 · 00:00"),
+        ] {
+            h.created_utc = created_utc;
+            h.date = date;
+            // Both the open-page and saved collection plans use this heading row.
+            for preview in [true, false] {
+                let doc = DocumentBuilder::default().push_page(9, &style, &[], None).unwrap()
+                    .with_heading(Some(h.clone()), preview).unwrap().finish().unwrap();
+                let export = plan(&doc, ExportMode::Continuous).unwrap();
+                assert_eq!(export.sheet_heading(0).unwrap().label, expected);
+            }
         }
     }
 

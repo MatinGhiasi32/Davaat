@@ -9,7 +9,7 @@ use nightink::demo_presets::PenPalette;
 use nightink::image_asset::PlacedImage;
 use nightink::model::{Item, Look, Rect};
 use nightink::page_edit::text::{self, ChangeBox, Document, Editor, Layout, Style};
-use std::sync::Arc;
+use std::{cell::RefCell, ops::Range, sync::Arc};
 
 type Point = (f32, f32);
 type Color = [u8; 3];
@@ -62,20 +62,42 @@ struct Drag {
     selection: (usize, usize, bool),
     mode: Mode,
 }
+#[derive(PartialEq)]
+struct PreviewKey {
+    rect: Rect,
+    caret: Option<Point>,
+    selection: Range<usize>,
+    whole: bool,
+    color: Color,
+    paper: Color,
+    pt: f32,
+    clip: Option<(f64, f64)>,
+    prompt: bool,
+}
 struct Active {
     limits: Rect,
     e: Editor,
     rect: Rect,
     layout: Layout,
+    preview: RefCell<Option<(PreviewKey, PlacedImage)>>,
+    drawn_checkpoint: std::cell::Cell<Option<crate::demo_adapter::Visible>>,
+    legacy_text: bool,
     before: Option<Arc<Item>>,
     anchor: Rect,
     dirty: bool,
     pending: bool,
+    // Last submitted frame and box. This is display evidence only; a.before
+    // is still replaced exclusively by a checked owner receipt.
+    checkpoint: Option<(nightink::demo_bridge::FrameTag, Option<nightink::model::Id>)>,
     failed: bool,
 }
 // Move a whole box inward at an edge, never scale the text to make it fit.
 // A side switch alone may leave a box outside the ordinary limits. Reopening
 // or formatting that box must not move it to the other side of the page.
+fn projected_rect(item: &Item, images: &[PlacedImage]) -> Rect {
+    images.iter().find(|p| p.id == item.id && p.asset < 0).map_or(item.bounds, |p| p.rect)
+}
+
 fn fit_box(mut r: Rect, limits: Rect, before: Option<&Item>) -> Option<Rect> {
     let area = before.map_or(limits, |i| limits.union(&i.bounds));
     let (w, h) = (r.w(), r.h());
@@ -88,25 +110,35 @@ fn fit_box(mut r: Rect, limits: Rect, before: Option<&Item>) -> Option<Rect> {
 }
 
 impl Active {
-    fn open(e: Editor, rect: Rect, before: Option<Arc<Item>>, limits: Rect) -> Option<Self> {
+    fn open(e: Editor, rect: Rect, before: Option<(Arc<Item>, bool)>, limits: Rect) -> Option<Self> {
         Self::checked(e, rect, before, limits).ok()
     }
-    fn checked(e: Editor, mut rect: Rect, before: Option<Arc<Item>>, limits: Rect) -> Result<Self, &'static str> {
-        let layout = text::measure(&e.doc, rect.w()).ok_or(OPEN_FAILED)?;
-        rect.y1 = rect.y0 + layout.height();
-        // Check the measured box, not the tap. RTL boxes can reach back
-        // onto the page. A stored box can still be edited in the overhang.
-        if before.is_none() && !limits.intersects(&rect) { return Err(OUTSIDE); }
-        let rect = fit_box(rect, limits, before.as_deref()).ok_or(OUTSIDE)?;
+    fn checked(e: Editor, mut rect: Rect, before: Option<(Arc<Item>, bool)>, limits: Rect) -> Result<Self, &'static str> {
+        let legacy_text = before.as_ref().is_some_and(|(_, legacy)| *legacy);
+        let before = before.map(|(item, _)| item);
+        let (rect, layout) = if let Some(item) = before.as_deref() {
+            // Exactly the page/print projection, including any saved overhang.
+            text::measure_saved_for(item, legacy_text).ok_or(OPEN_FAILED)?
+        } else {
+            let layout = text::measure(&e.doc, rect.w()).ok_or(OPEN_FAILED)?;
+            rect.y1 = rect.y0 + layout.height();
+            // Check the measured box, not the tap. RTL boxes can reach back onto the page.
+            if !limits.intersects(&rect) { return Err(OUTSIDE); }
+            (fit_box(rect, limits, None).ok_or(OUTSIDE)?, layout)
+        };
         Ok(Self {
             limits,
             e,
             rect,
             layout,
+            preview: RefCell::default(),
+            drawn_checkpoint: Default::default(),
+            legacy_text,
             before,
             anchor: rect,
             dirty: false,
             pending: false,
+            checkpoint: None,
             failed: false,
         })
     }
@@ -117,8 +149,8 @@ impl Active {
             doc: self.e.doc.clone(),
         }
     }
-    fn edit(&mut self, mut e: Editor) -> bool {
-        if e.doc != self.e.doc {
+    fn edit(&mut self, mut e: Editor, changed: bool) -> bool {
+        if changed {
             let mut r = self.rect;
             let mut layout = text::measure(&e.doc, r.w());
             // A large new face may need more than the chosen width for one glyph.
@@ -134,6 +166,7 @@ impl Active {
             r.y1 = r.y0 + layout.height();
             let Some(r) = fit_box(r, self.limits, self.before.as_deref()) else { return false };
             self.layout = layout;
+            self.preview.get_mut().take();
             self.rect = r;
             self.dirty = true;
         }
@@ -145,6 +178,17 @@ impl Active {
     }
     fn at(&self, p: Point) -> usize {
         self.layout.hit(p.0 - self.rect.x0, p.1 - self.rect.y0)
+    }
+    fn restore_drag(&mut self, original: Rect) {
+        if original.w() != self.rect.w() {
+            let saved = self.before.as_deref().filter(|item| Document::read(item).as_ref() == Some(&self.e.doc))
+                .and_then(|item| text::measure_saved_for(item, self.legacy_text)).filter(|(r, _)| *r == original);
+            let Some(layout) = saved.map(|(_, l)| l).or_else(|| text::measure(&self.e.doc, original.w())) else { return };
+            self.layout = layout;
+        }
+        self.rect = original;
+        self.anchor = original;
+        self.preview.get_mut().take();
     }
     fn adjust(&mut self, d: &Drag, p: Point, pt: f32) {
         let (dx, dy) = (p.0 - d.start.0, p.1 - d.start.1);
@@ -174,12 +218,19 @@ impl Active {
                 r.y1 += dy;
             }
         }
-        let Some(l) = text::measure(&self.e.doc, r.w()) else {
-            return;
+        if r == d.original { self.restore_drag(d.original); return; }
+        let next = if matches!(d.mode, Mode::Move) {
+            None // preserve the full projected height, not just the current glyph extent
+        } else if r.w() != self.rect.w() {
+            let Some(l) = text::measure(&self.e.doc, r.w()) else { return };
+            r.y1 = r.y0 + l.height();
+            Some(l)
+        } else {
+            r.y1 = r.y0 + self.layout.height();
+            None
         };
-        r.y1 = r.y0 + l.height();
         if let Some(r) = fit_box(r, self.limits, self.before.as_deref()) {
-            self.layout = l;
+            if let Some(l) = next { self.layout = l; self.preview.get_mut().take(); }
             self.rect = r;
             self.anchor = r;
         }
@@ -223,6 +274,7 @@ pub(crate) struct State {
     last: Option<Style>,
     recent: Vec<String>,
     fonts: Vec<String>,
+    fonts_epoch: u64,
     menu: Menu,
     page: usize,
     pages: usize,
@@ -233,6 +285,7 @@ pub(crate) struct State {
     blocked_exit: bool,
     history: Option<History>,
     reveal: bool,
+    burst: Option<TypingBurst>,
     limit: bool,
     placement_refused: Option<bool>,
     immediate: bool,
@@ -291,7 +344,23 @@ impl Browser {
         self.status = super::Status::default();
     }
 }
+// A quick run of keys is one private draft update stream. Don't invalidate
+// the exact painted basis for every WM_CHAR before painting the letter.
+// Force a checkpoint even during continuous typing; clean handoffs flush now.
+#[derive(Clone, Copy)]
+struct TypingBurst { first: u64, last: u64 }
+impl TypingBurst {
+    fn add(prior: Option<Self>, now: u64) -> Self {
+        Self { first: prior.map_or(now, |b| b.first), last: now }
+    }
+    fn ready(self, now: u64) -> bool {
+        now.saturating_sub(self.last) >= 160 || now.saturating_sub(self.first) >= 600
+    }
+}
+
 impl State {
+    #[cfg(all(windows, feature = "nightink_demo"))]
+    pub(crate) fn has_drag(&self) -> bool { self.drag.is_some() }
     pub(crate) fn can_navigate(&self) -> bool {
         self.drag.is_none()
     }
@@ -328,9 +397,46 @@ impl State {
     pub(crate) fn close_needs_frame(&self, refused: bool, failed: bool) -> bool {
         self.blocked_exit && self.close && self.unsaved() && refused && !failed
     }
+    #[cfg(test)]
     pub(crate) fn sharp_overlay(&self, bitmap: &mut crate::demo_bitmap::Renderer, view: Viewport) {
         let pt = (bitmap.px_per_dip / view.scale()) as f32;
         self.overlay(&mut bitmap.images, bitmap.paper.paper, pt);
+    }
+    pub(crate) fn visible_overlay(&self, bitmap: &mut crate::demo_bitmap::Renderer, view: Viewport, height: u32) {
+        let pt = (bitmap.px_per_dip / view.scale()) as f32;
+        let lo = view.scroll_y_pt();
+        let hi = lo + f64::from(height) / view.scale();
+        self.overlay_in(&mut bitmap.images, bitmap.paper.paper, pt, Some((lo, hi)));
+    }
+    pub(crate) fn saving(&self) -> bool { self.active.as_ref().is_some_and(|a| a.pending) }
+    pub(crate) fn has_checkpoint(&self) -> bool { self.active.as_ref().is_some_and(|a| a.checkpoint.is_some()) }
+
+    // Sending an edit revokes authority but leaves the immutable frame itself
+    // in the bridge. Only that very frame, on the same activation and view,
+    // can back typing while the write or its replacement snapshot is pending.
+    pub(crate) fn checkpoint_preview<R>(&self, port: &impl DesktopPort, q: crate::demo_adapter::Visible,
+        bitmap: &mut crate::demo_bitmap::Renderer,
+        draw: impl FnOnce(&mut crate::demo_bitmap::Renderer, &[&crate::ink::Stroke]) -> R) -> Option<R> {
+        let a = self.active.as_ref()?;
+        let (tag, old_box) = a.checkpoint?;
+        let frame = port.scroll_frame()?;
+        if port.failed() || self.scope != Some(q.scope) || port.scope() != self.scope || frame.tag != tag
+            || tag.spec.viewport != q.viewport || tag.spec.width != q.width || tag.spec.height != q.height {
+            return None;
+        }
+        bitmap.paper = frame.paper;
+        frame.images.clone_into(&mut bitmap.images);
+        // A successful deletion can already have cleared a.before while
+        // the old box remains in the previous frame until the next view.
+        if let Some(id) = old_box { bitmap.images.retain(|i| i.id != id); }
+        self.visible_overlay(bitmap, q.viewport, q.height);
+        // A poll still requests an exact snapshot, but should not composite
+        // the same private pixels again. A new overlay clears this marker.
+        if a.drawn_checkpoint.get() == Some(q) { return None; }
+        crate::bridge_port::with_strokes(frame, |ink| {
+            a.drawn_checkpoint.set(Some(q));
+            draw(bitmap, ink)
+        })
     }
     pub(crate) fn sharp_menu(&mut self, out: &mut Chrome, v: Viewport, pens: &PenPalette) {
         out.hide_selection_menu();
@@ -347,6 +453,7 @@ impl State {
     }
     pub(crate) fn start(&mut self, scope: Scope) {
         self.scope = Some(scope);
+        self.burst = None;
         self.immediate = false;
         self.exit = false;
         self.last_tap = None;
@@ -432,14 +539,14 @@ impl State {
             a.e.mark(anchor, false);
             a.e.mark(caret, true);
             a.e.whole = whole;
-            if let Some(l) = text::measure(&a.e.doc, d.original.w()) {
-                a.rect = d.original;
-                a.anchor = d.original;
-                a.layout = l;
-            }
+            a.restore_drag(d.original);
         }
     }
+    #[cfg(test)]
     pub(crate) fn drive(&mut self, life: &mut Life<impl DesktopPort>, g: Option<Geometry>) -> bool {
+        self.drive_at(life, g, u64::MAX)
+    }
+    pub(crate) fn drive_at(&mut self, life: &mut Life<impl DesktopPort>, g: Option<Geometry>, now: u64) -> bool {
         if let Some(refused) = self.placement_refused.take() { life.placement_notice(refused); }
         if !self.enabled() {
             return false;
@@ -469,6 +576,8 @@ impl State {
                         }
                     }
                     Err(_) => {
+                        a.checkpoint = None;
+                        a.drawn_checkpoint.set(None);
                         self.pause_save();
                         return true;
                     }
@@ -477,12 +586,16 @@ impl State {
             if self.drag.is_some() {
                 return redraw;
             }
-            if !a.failed && a.dirty && !a.pending && life.idle_for_library() && life.submit_text(a.change()) {
+            let due = self.exit || self.burst.is_none_or(|b| b.ready(now));
+            if due && !a.failed && a.dirty && !a.pending && life.idle_for_library() && life.submit_text(a.change()) {
+                self.burst = None;
                 a.pending = true;
+                a.checkpoint = life.transport().scroll_frame().map(|f| (f.tag, a.before.as_ref().map(|i| i.id)));
+                a.drawn_checkpoint.set(None);
                 a.dirty = false;
                 redraw = true;
             }
-            if a.pending || a.dirty && !a.failed {
+            if a.pending || a.dirty && !a.failed && due {
                 return redraw;
             }
             if self.reveal && !self.exit && life.idle_for_library() {
@@ -532,6 +645,7 @@ impl State {
         }
         redraw
     }
+    #[cfg(test)]
     pub(crate) fn pointer(
         &mut self,
         device: Device,
@@ -542,6 +656,21 @@ impl State {
         paper: Look,
         overhang: (f64, f64),
         items: &[Arc<Item>],
+    ) {
+        self.pointer_in(device, kind, p, time, pt, paper, overhang, items, &[], false);
+    }
+    pub(crate) fn pointer_in(
+        &mut self,
+        device: Device,
+        kind: Kind,
+        p: Option<Point>,
+        time: u32,
+        pt: f32,
+        paper: Look,
+        overhang: (f64, f64),
+        items: &[Arc<Item>],
+        images: &[PlacedImage],
+        legacy_text: bool,
     ) {
         if self.exit || !self.enabled() {
             return;
@@ -576,13 +705,13 @@ impl State {
             let limits = paper.start.item_bounds(overhang);
             if let Some(item) = items
                 .iter()
-                .filter(|i| i.bounds.has(p.0, p.1))
+                .filter(|i| projected_rect(i, images).has(p.0, p.1))
                 .max_by_key(|i| (i.z, i.id))
             {
                 let Some(doc) = Document::read(item) else {
                     return;
                 };
-                self.active = Active::open(Editor::open(doc), item.bounds, Some(item.clone()), limits);
+                self.active = Active::open(Editor::open(doc), item.bounds, Some((item.clone(), legacy_text)), limits);
             } else {
                 let mut e = Editor::default();
                 e.doc.right = paper.start.right();
@@ -648,19 +777,24 @@ impl State {
             mode,
         });
     }
-    fn edit(&mut self, action: impl FnOnce(&mut Editor) -> bool) {
-        if self.drag.is_some() || self.exit {
-            return;
-        }
-        let Some(a) = &mut self.active else { return };
+    fn edit(&mut self, action: impl FnOnce(&mut Editor) -> bool) -> (bool, bool) {
+        if self.drag.is_some() || self.exit { return (false, false); }
+        let Some(a) = &mut self.active else { return (false, false) };
         // Printable input after a refusal still belongs to this private draft.
         // drive() cannot submit it until the person explicitly chooses Retry.
         let mut e = a.e.clone();
-        self.limit = !action(&mut e) || !a.edit(e);
-        if !self.limit {
+        let acted = action(&mut e);
+        let changed = acted && e.doc != a.e.doc;
+        let selection_changed = (e.caret, e.range(), e.whole, &e.next) != (a.e.caret, a.e.range(), a.e.whole, &a.e.next);
+        let was_limited = self.limit;
+        self.limit = !acted || !a.edit(e, changed);
+        let document_changed = changed && !self.limit;
+        if !self.limit && (changed || selection_changed) {
             self.last = Some(a.e.next.clone());
             self.reveal = !a.e.whole;
         }
+        if document_changed { self.burst = None; }
+        (document_changed, was_limited != self.limit || !self.limit && (changed || selection_changed))
     }
     fn format(&mut self, f: impl Fn(&mut Style)) {
         self.edit(|e| {
@@ -739,24 +873,12 @@ impl State {
         match c {
             Command::Copy => self.copy(seq, false),
             Command::Cut => self.copy(seq, true),
-            Command::Delete => self.edit(|e| {
-                e.delete(false);
-                true
-            }),
+            Command::Delete => {
+                self.edit(|e| { e.delete(false); true });
+            }
             Command::Paste => self.paste(seq, None),
             Command::Fonts => {
-                let all = text::installed_fonts();
-                self.fonts.clear();
-                for name in std::iter::once(style.face.to_string()).chain(self.recent.iter().cloned()) {
-                    if !self.fonts.contains(&name) {
-                        self.fonts.push(name);
-                    }
-                }
-                for face in all {
-                    if !self.fonts[..self.fonts.len().min(4)].contains(&face) {
-                        self.fonts.push(face);
-                    }
-                }
+                self.read_fonts(&style.face);
                 self.set_menu(Menu::Fonts);
             }
             Command::Font(face) => {
@@ -777,7 +899,7 @@ impl State {
             }
             Command::Size => {
                 if matches!(self.menu, Menu::Size(_)) {
-                    self.unit(13);
+                    self.input_unit(13, None);
                 } else {
                     self.set_menu(Menu::Size(String::new()));
                 }
@@ -802,6 +924,37 @@ impl State {
             }
         }
     }
+    fn read_fonts(&mut self, selected: &str) {
+        self.fonts_epoch = text::font_epoch();
+        self.fonts.clear();
+        let mut seen = std::collections::HashSet::new();
+        for face in std::iter::once(selected.to_owned()).chain(self.recent.iter().cloned()).chain(text::installed_fonts()) {
+            if seen.insert(face.to_lowercase()) { self.fonts.push(face); }
+        }
+    }
+    #[cfg(all(windows, feature = "nightink_demo"))]
+    pub(crate) fn font_environment_changed(&mut self) {
+        let Some(a) = &mut self.active else { return };
+        if !a.pending && !a.dirty && self.drag.is_none() {
+            if let Some(item) = a.before.as_deref() {
+                let Some((r, layout)) = text::measure_saved_for(item, a.legacy_text) else { return };
+                a.rect = r;
+                a.anchor = r;
+                a.layout = layout;
+                a.preview.get_mut().take();
+                self.reveal = true;
+                return;
+            }
+        }
+        let Some(next) = text::measure(&a.e.doc, a.rect.w()) else { return };
+        let mut r = a.rect;
+        if !a.e.doc.is_empty() { r.y1 = r.y0 + next.height(); }
+        let Some(r) = fit_box(r, a.limits, a.before.as_deref()) else { return };
+        a.layout = next;
+        a.rect = r;
+        a.preview.get_mut().take();
+        self.reveal = true;
+    }
     pub(crate) fn wheel(&mut self, delta: i16) -> bool {
         if self.menu != Menu::Fonts {
             return false;
@@ -813,20 +966,30 @@ impl State {
         };
         true
     }
-    pub(crate) fn unit(&mut self, unit: u16) {
+    #[cfg(test)]
+    pub(crate) fn unit(&mut self, unit: u16) { self.input_unit(unit, None); }
+
+    pub(crate) fn unit_at(&mut self, unit: u16, now: u64) -> bool { self.input_unit(unit, Some(now)) }
+
+    fn input_unit(&mut self, unit: u16, now: Option<u64>) -> bool {
         if let Menu::Size(s) = &mut self.menu {
             match unit {
-                48..=57 if s.len() < 2 => s.push(unit as u8 as char),
+                48..=57 if s.len() < 2 => { s.push(unit as u8 as char); return true; }
                 13 => {
                     if let Ok(n @ 6..=96) = s.parse::<u8>() {
                         self.format(|x| x.size = n);
+                        return true;
                     }
                 }
                 _ => {}
             }
         } else if self.menu == Menu::Main {
-            self.edit(|e| e.type_unit(unit));
+            let prior = self.burst;
+            let (changed, redraw) = self.edit(|e| e.type_unit(unit));
+            if changed { self.burst = now.map(|time| TypingBurst::add(prior, time)); }
+            return redraw;
         }
+        false
     }
     pub(crate) fn key(&mut self, key: usize, ctrl: bool, shift: bool, seq: u32) -> bool {
         if key == 27 {
@@ -899,33 +1062,40 @@ impl State {
         }
         true
     }
+    #[cfg(test)]
     pub(crate) fn overlay(&self, images: &mut Vec<PlacedImage>, paper: Color, pt: f32) {
-        let Some(a) = &self.active else { return };
-        // The prompt is a temporary projection, never part of the editor document.
-        let prompt = self.prompt().then(|| {
-            let mut e = a.e.clone();
-            e.next.size = 12;
-            e.next.color = if super::shapes::luminance(paper) > 0.4 { [108, 104, 100] } else { [184, 178, 171] };
-            e.paste_plain("Type here");
-            e.mark(0, false);
-            text::measure(&e.doc, a.rect.w())?.preview(&e, a.rect, paper, pt)
-        }).flatten();
-        let Some(picture) = prompt.or_else(|| a.layout.preview(&a.e, a.rect, paper, pt)) else {
-            return;
-        };
-        if let Some(before) = &a.before {
-            images.retain(|x| x.id != before.id);
-        }
-        let mut rect = a.rect;
-        rect.y0 -= MOVE_STRIP_DIP * pt;
-        images.push(PlacedImage {
-            id: 0,
-            asset: 0,
-            z: i64::MAX,
-            rect,
-            picture,
-        });
+        self.overlay_in(images, paper, pt, None);
     }
+    fn overlay_in(&self, images: &mut Vec<PlacedImage>, paper: Color, pt: f32, clip: Option<(f64, f64)>) {
+        let Some(a) = &self.active else { return };
+        let mut cache = a.preview.borrow_mut();
+        let prompt = self.prompt();
+        // An off-screen local move must not paint the old saved box in its place.
+        if clip.is_some_and(|(lo, hi)| f64::from(a.rect.y1) <= lo || f64::from(a.rect.y0 - MOVE_STRIP_DIP * pt) >= hi) {
+            if let Some(before) = &a.before { images.retain(|x| x.id != before.id); }
+            return;
+        }
+        let key = PreviewKey { rect: a.rect, caret: a.layout.cursor(&a.e), selection: a.e.range(),
+            whole: a.e.whole, color: a.e.next.color, paper, pt, clip, prompt };
+        if cache.as_ref().is_none_or(|(old, _)| old != &key) {
+            // Prompt and draft are derived projections, not owner items.
+            let prompt = prompt.then(|| {
+                let mut e = a.e.clone();
+                e.next.size = 12;
+                e.next.color = if super::shapes::luminance(paper) > 0.4 { [108, 104, 100] } else { [184, 178, 171] };
+                e.paste_plain("Type here");
+                e.mark(0, false);
+                text::measure(&e.doc, a.rect.w())?.visible_preview(&e, a.rect, paper, pt, clip)
+            }).flatten();
+            let picture = prompt.or_else(|| a.layout.visible_preview(&a.e, a.rect, paper, pt, clip));
+            let Some((rect, picture)) = picture else { return };
+            a.drawn_checkpoint.set(None);
+            *cache = Some((key, PlacedImage { id: 0, asset: 0, z: i64::MAX, rect, picture }));
+        }
+        if let Some(before) = &a.before { images.retain(|x| x.id != before.id); }
+        if let Some((_, picture)) = cache.as_ref() { images.push(picture.clone()); }
+    }
+
 }
 
 struct Button {
@@ -1044,12 +1214,7 @@ impl State {
                     rows.push(vec![Button::label("Text does not fit")]);
                 }
             }
-            Menu::Fonts => {
-                rows.push(vec![back()]);
-                for name in &self.fonts {
-                    rows.push(vec![Button::new(name, Command::Font(name.clone()))]);
-                }
-            }
+            Menu::Fonts => {} // paginated directly in scene()
             Menu::Size(s) => {
                 let mut row = vec![back(), Button::label(if s.is_empty() { "6–96 pt" } else { s })];
                 if let Ok(6..=96) = s.parse::<u8>() {
@@ -1146,6 +1311,9 @@ impl State {
                 c.selected = true;
             }
         }
+        if self.menu == Menu::Fonts && self.fonts_epoch != text::font_epoch() {
+            if let Some(face) = self.active.as_ref().map(|a| a.e.next.face.clone()) { self.read_fonts(&face); }
+        }
         let Some(a) = &self.active else { return };
         if a.failed {
             self.page = 0;
@@ -1174,40 +1342,48 @@ impl State {
         let cols = (inner / step) as usize;
         let limit = (((c.h - 2 * pad - m.px(16)) / step).max(1) as usize).min(7);
         let mut rows = Vec::new();
-        for mut row in self.rows(a, pens, cols, custom) {
-            while row.len() > cols {
-                rows.push(row.drain(..cols).collect());
+        if self.menu == Menu::Fonts {
+            let font = |s: &String| Button::new(s, Command::Font(s.clone()));
+            let back = || Button::new("Back", Command::Back);
+            let next = |page, pages| {
+                let next = (page + 1) % pages;
+                Button::new(if next == 0 { "First" } else { "Next" }, Command::Turn(next))
+            };
+            if limit == 1 {
+                let separate_back = usize::from(cols < 3);
+                self.pages = (self.fonts.len() + separate_back).max(1);
+                self.page = self.page.min(self.pages - 1);
+                let mut row = vec![];
+                if cols >= 3 || self.page < separate_back { row.push(back()); }
+                if let Some(face) = self.page.checked_sub(separate_back).and_then(|i| self.fonts.get(i)) {
+                    row.push(font(face));
+                }
+                if self.pages > 1 { row.push(next(self.page, self.pages)); }
+                rows.push(row);
+            } else {
+                let take = limit - 1;
+                self.pages = self.fonts.len().div_ceil(take).max(1);
+                self.page = self.page.min(self.pages - 1);
+                let mut head = vec![back()];
+                if cols >= 3 && self.page > 0 {
+                    head.push(Button::new("Prev", Command::Turn(self.page - 1)));
+                }
+                if self.pages > 1 { head.push(next(self.page, self.pages)); }
+                rows.push(head);
+                rows.extend(self.fonts.iter().skip(self.page * take).take(take).map(|name| vec![font(name)]));
             }
-            rows.push(row);
-        }
-        if self.menu == Menu::Fonts && limit >= 2 {
-            rows.remove(0);
-            let take = limit - 1;
-            self.pages = rows.len().div_ceil(take).max(1);
-            self.page = self.page.min(self.pages - 1);
-            let mut shown: Vec<_> = rows.into_iter().skip(self.page * take).take(take).collect();
-            let mut head = vec![Button::new("Back", Command::Back)];
-            if cols >= 3 && self.page > 0 {
-                head.push(Button::new("Prev", Command::Turn(self.page - 1)));
+        } else {
+            for mut row in self.rows(a, pens, cols, custom) {
+                while row.len() > cols { rows.push(row.drain(..cols).collect()); }
+                rows.push(row);
             }
-            if self.pages > 1 {
-                let next = (self.page + 1) % self.pages;
-                head.push(Button::new(
-                    if next == 0 { "First" } else { "Next" },
-                    Command::Turn(next),
-                ));
+            if rows.len() > limit && limit >= 2 {
+                let take = limit - 1;
+                self.pages = rows.len().div_ceil(take);
+                self.page = self.page.min(self.pages - 1);
+                rows = rows.into_iter().skip(self.page * take).take(take).collect();
+                rows.push(vec![Button::new("More", Command::Turn((self.page + 1) % self.pages))]);
             }
-            shown.insert(0, head);
-            rows = shown;
-        } else if rows.len() > limit && limit >= 2 {
-            let take = limit - 1;
-            self.pages = rows.len().div_ceil(take);
-            self.page = self.page.min(self.pages - 1);
-            rows = rows.into_iter().skip(self.page * take).take(take).collect();
-            rows.push(vec![Button::new(
-                "More",
-                Command::Turn((self.page + 1) % self.pages),
-            )]);
         }
         rows.truncate(limit);
         let h = step * rows.len() as i32 + 2 * pad;
@@ -1299,6 +1475,26 @@ mod tests {
         gesture(&mut s, PEN, (30., 180.), (30., 180.), 1);
         s
     }
+    #[test]
+    fn text397_keyboard_updates_private_draft_in_order_and_bounds_checkpoint_delay() {
+        let mut s = draft();
+        assert!(s.unit_at('a' as u16, 1000));
+        assert!(s.unsaved());
+        assert!(!s.burst.unwrap().ready(1159));
+        assert!(s.burst.unwrap().ready(1160));
+        for (i, ch) in ['ب', 'ت', '9', 'م'].into_iter().enumerate() {
+            assert!(s.unit_at(ch as u16, 1100 + i as u64 * 100));
+        }
+        assert!(!s.burst.unwrap().ready(1500));
+        assert!(s.unit_at('ن' as u16, 1501));
+        assert!(s.burst.unwrap().ready(1600)); // hard deadline, even with fresh keys
+        assert!(!s.unit_at(0xd83d, 1510)); // complete an emoji without a blank repaint
+        assert!(s.unit_at(0xde00, 1511));
+        assert_eq!(s.active.as_ref().unwrap().e.doc.plain(), "aبت9من😀");
+        s.finish();
+        assert!(s.exit && s.unsaved()); // finish forces the real owner path, not discard
+    }
+
     fn type_in(s: &mut State, value: &str) {
         for u in value.encode_utf16() {
             s.unit(u);
@@ -1310,7 +1506,7 @@ mod tests {
         let v = Visible { scope:SCOPE, generation:1, viewport:Viewport::with_offset(1.,0.,-75.).unwrap(),
             width:g.canvas.w as u32, height:g.canvas.h as u32 };
         let page = nightink::model::PageHeading { name:"Existing title".into(), clipped:false, created_ms:0,
-            created:None, date:None, top_pt:Some(-75.), export:false };
+            created:None, created_utc:false, date:None, top_pt:Some(-75.), export:false };
         heading.prepare_page(v,g,Look::default(),Some(&page),None,&mut crate::demo_bitmap::Renderer::default());
         heading.activate_prepared(command,60.,134.,1000);
         assert!(heading.active());
@@ -2000,6 +2196,37 @@ mod tests {
         check_new_color([190; 3], CREAM, [190; 3]); // between 1.5:1 and 2:1
     }
     #[test]
+    fn text397_open_and_cancel_resize_keep_the_saved_projection() {
+        use nightink::editor::{CloseOutcome, Editor as Owner};
+        let dir = std::env::temp_dir().join(format!("davaat-saved-extent-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut owner = Owner::open(&dir.join("notes.db"), 0).unwrap();
+        let mut s = draft();
+        type_in(&mut s, "saved");
+        s.active.as_mut().unwrap().rect.y1 += 50.; // a taller metric on the original system
+        save_target(&mut owner, &mut s);
+        let item = s.active.take().unwrap().before.unwrap();
+        let r = item.bounds;
+        let edge = (r.x1, r.center().1);
+        let move_to = (edge.0 + 26., edge.1);
+        let send = |s: &mut State, kind, at, t| s.pointer(PEN, kind, Some(at), t, 1., Look::default(),
+            (0., 0.), std::slice::from_ref(&item));
+        send(&mut s, Kind::Down, edge, 20);
+        assert_eq!(s.active.as_ref().unwrap().rect, r);
+        send(&mut s, Kind::Move, move_to, 21);
+        assert_eq!(s.active.as_ref().unwrap().rect.w(), r.w() + 26.);
+        send(&mut s, Kind::Move, edge, 22);
+        assert_eq!(s.active.as_ref().unwrap().rect, r);
+        send(&mut s, Kind::Move, move_to, 23);
+        s.cancel_drag();
+        assert_eq!(s.active.as_ref().unwrap().rect, r);
+        assert_eq!(s.active.as_ref().unwrap().before.as_ref(), Some(&item));
+        assert!(!s.unsaved());
+        assert!(matches!(owner.close(10), CloseOutcome::Closed(r) if r.clean()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn text38_opening_saved_low_contrast_text_keeps_its_color() {
         use nightink::editor::{CloseOutcome, Editor as Owner};
         let dir = std::env::temp_dir().join(format!("davaat-contrast-{}", std::process::id()));
@@ -2333,12 +2560,92 @@ mod tests {
         life.presentation_after(p);
         life.pump_after(After::default());
     }
+    #[test]
+    fn typing397_preview_precedes_save_without_starving_receipts_or_close() {
+        let dir = std::env::temp_dir().join(format!("davaat-typing397-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (mut bridge, owner) = launch(dir.join("notes.db"), 0).unwrap();
+        assert!(matches!(wait(|| match bridge.poll() { Update::Idle => None, r => Some(r) }), Update::Open(Ok(_))));
+        let port = BridgePort::opened(bridge).unwrap();
+        let mut life = Life::new(port.scope().unwrap(), Viewport::new(1., 0.).unwrap(), port);
+        paint(&mut life);
+        let mut s = draft();
+        s.scope = life.scope();
+        let start = 1000;
+        for (i, unit) in "first دو".encode_utf16().enumerate() {
+            s.unit_at(unit, start + i as u64);
+            assert!(!s.drive_at(&mut life, None, start + i as u64));
+            assert!(s.unsaved() && life.is_current() && !life.transport().owner_needs_settlement());
+        }
+        // Hold polling off through the due key and its successor: neither
+        // letter may depend on the save reply or grant another edit receipt.
+        let mut bitmap = crate::demo_bitmap::Renderer::default();
+        let mut q = Visible { scope: life.scope().unwrap(), generation: life.desired().unwrap(),
+            width: 700, height: 600, viewport: life.viewport() };
+        let draw = |r: &mut crate::demo_bitmap::Renderer, ink: &[&crate::ink::Stroke]| {
+            r.render(700, 600, Viewport::new(1., 0.).unwrap(), ink, None).unwrap();
+            r.front().unwrap().bytes().to_vec()
+        };
+        s.visible_overlay(&mut bitmap, q.viewport, q.height);
+        let Snapshot::Ready(first) = life.transport().try_snapshot(q, |_, ink| draw(&mut bitmap, ink)) else { panic!() };
+        assert!(s.unit_at('م' as u16, start + 600));
+        // A still-dirty window must not postpone saving indefinitely.
+        assert!(s.drive_at(&mut life, None, start + 600));
+        assert!(!life.is_current());
+        q.generation = life.desired().unwrap();
+        assert!(matches!(life.transport().try_snapshot(q, |_, _| ()), Snapshot::Pending));
+        let due = s.checkpoint_preview(life.transport(), q, &mut bitmap, draw).unwrap();
+        assert_ne!(first, due);
+        // Requesting a replacement is not a request to redraw the displayed draft.
+        for _ in 0..3 {
+            assert!(s.checkpoint_preview(life.transport(), q, &mut bitmap, |_, _| ()).is_none());
+            assert_eq!(bitmap.front().unwrap().bytes(), due.as_slice());
+        }
+        for unit in " third".encode_utf16() { s.unit_at(unit, start + 601); }
+        assert!(!s.drive_at(&mut life, None, start + 601));
+        let next = s.checkpoint_preview(life.transport(), q, &mut bitmap, draw).unwrap();
+        assert_ne!(due, next);
+        assert!(s.saving() && s.has_checkpoint() && !life.is_current() && life.transport().visible_frame(q).is_none());
+        let moved = Visible { viewport: Viewport::new(1., 1.).unwrap(), ..q };
+        let other = Visible { scope: Scope { activation: q.scope.activation + 1, ..q.scope }, ..q };
+        for mismatch in [other, moved, Visible { width: 699, ..q }] {
+            assert!(s.checkpoint_preview(life.transport(), mismatch, &mut bitmap, draw).is_none());
+        }
+        wait(|| {
+            life.drive();
+            life.finish_lasso(1.);
+            s.drive_at(&mut life, None, start + 601);
+            (!life.transport().owner_needs_settlement()).then_some(())
+        });
+        paint(&mut life);
+        assert!(!s.guard_close(true));
+        assert!(s.drive_at(&mut life, None, start + 601));
+        wait(|| {
+            life.drive();
+            life.finish_lasso(1.);
+            s.drive_at(&mut life, None, start + 601);
+            s.take_close().then_some(())
+        });
+        paint(&mut life);
+        let frame = life.transport().scroll_frame().unwrap();
+        assert_eq!(frame.text_boxes.len(), 1);
+        assert_eq!(Document::read(&frame.text_boxes[0]).unwrap().plain(), "first دوم third");
+        life.pump_before(Before { close: true, ..Default::default() });
+        life.pump_after(After::default());
+        let mut bridge = life.take_clean().ok().unwrap().into_bridge();
+        bridge.try_close(5000).unwrap();
+        assert!(matches!(wait(|| match bridge.poll() { Update::Idle => None, r => Some(r) }), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), nightink::demo_bridge::OwnerExit::Closed { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn refused_first_burst(life: &mut Life<impl DesktopPort>) -> State {
         let mut s = draft();
         s.scope = life.scope();
         type_in(&mut s, "first");
         // Inject the first writer's refusal at the production receipt boundary.
         let a = s.active.as_mut().unwrap();
+        a.checkpoint = life.transport().scroll_frame().map(|frame| (frame.tag, None));
         a.pending = true;
         a.dirty = false;
         life.text_reply = Some(Err(nightink::demo_bridge::Reject::Busy));
@@ -2413,7 +2720,21 @@ mod tests {
         let mut life = Life::new(port.scope().unwrap(), Viewport::new(1., 0.).unwrap(), port);
         paint(&mut life);
         let mut s = refused_first_burst(&mut life);
+        assert!(!s.has_checkpoint() && s.warning() && s.unsaved());
+        let q = Visible { scope: life.scope().unwrap(), generation: life.desired().unwrap(),
+            width: 700, height: 600, viewport: life.viewport() };
+        let mut bitmap = crate::demo_bitmap::Renderer::default();
+        // The rejected tag cannot back another preview. On the exact frame
+        // the complete private draft is still painted and can be retried.
+        assert!(s.checkpoint_preview(life.transport(), q, &mut bitmap, |_, _| ()).is_none());
+        s.visible_overlay(&mut bitmap, q.viewport, q.height);
+        assert_eq!(bitmap.images.len(), 1);
+        let shown = bitmap.images[0].picture.clone();
+        assert_eq!(s.active.as_ref().unwrap().e.doc.plain(), "first دوم");
         type_in(&mut s, " last");
+        bitmap.images.clear();
+        s.visible_overlay(&mut bitmap, q.viewport, q.height);
+        assert_ne!(shown, bitmap.images[0].picture);
         assert_eq!(s.active.as_ref().unwrap().e.doc.plain(), "first دوم last");
         assert!(!s.request_handoff(&mut life));
         assert_eq!(life.close(), Close::Open);
@@ -2635,8 +2956,8 @@ pub(crate) mod gdi {
     use windows::Win32::Foundation::{COLORREF, LPARAM, SIZE};
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DeleteDC, DeleteObject, EnumFontFamiliesExW,
-        ExtTextOutW, GdiFlush, GetGlyphIndicesW, GetTextExtentExPointW, SelectObject, SetBkMode, SetTextColor,
-        ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLR_INVALID, DEFAULT_CHARSET, DIB_RGB_COLORS,
+        ExtTextOutW, GdiFlush, GetGlyphIndicesW, GetTextExtentExPointW, GetTextFaceW, SelectObject, SetBkMode, SetTextColor,
+        ANTIALIASED_QUALITY, ARABIC_CHARSET, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLR_INVALID, DEFAULT_CHARSET, DIB_RGB_COLORS,
         ETO_OPTIONS, ETO_RTLREADING, FW_NORMAL, GDI_ERROR, GGI_MARK_NONEXISTING_GLYPHS, HBITMAP, HDC, HFONT,
         HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
     };
@@ -2661,24 +2982,21 @@ pub(crate) mod gdi {
         1
     }
     fn families() -> Vec<String> {
-        let mut names = Vec::new();
-        let query = LOGFONTW {
-            lfCharSet: DEFAULT_CHARSET,
-            ..Default::default()
-        };
+        let mut names: Vec<String> = Vec::new();
         unsafe {
             let dc = CreateCompatibleDC(None);
             if !dc.is_invalid() {
-                EnumFontFamiliesExW(
-                    dc,
-                    &query,
-                    Some(collect),
-                    LPARAM(std::ptr::from_mut(&mut names) as isize),
-                    0,
-                );
+                for charset in [DEFAULT_CHARSET, ARABIC_CHARSET] {
+                    let query = LOGFONTW { lfCharSet: charset, ..Default::default() };
+                    EnumFontFamiliesExW(dc, &query, Some(collect),
+                        LPARAM(std::ptr::from_mut(&mut names) as isize), 0);
+                }
                 let _ = DeleteDC(dc);
             }
         }
+        let unstoreable = names.iter().filter(|s| s.encode_utf16().count() >= 32)
+            .collect::<std::collections::HashSet<_>>().len();
+        if unstoreable != 0 { eprintln!("Text fonts: {unstoreable} family names exceed the face-name limit."); }
         names
     }
     struct Dib {
@@ -2777,30 +3095,45 @@ pub(crate) mod gdi {
             for (dst, src) in query.lfFaceName.iter_mut().zip(face.encode_utf16()) {
                 *dst = src;
             }
-            unsafe {
-                let font = CreateFontIndirectW(&query);
-                if font.is_invalid() {
-                    return None;
+            // The font mapper may silently supply an unrelated face. Query the
+            // selected name while the handle is in the DC, rather than confusing
+            // the substitute's coverage with that of the requested family.
+            for charset in [DEFAULT_CHARSET, ARABIC_CHARSET] {
+                query.lfCharSet = charset;
+                unsafe {
+                    let font = CreateFontIndirectW(&query);
+                    if font.is_invalid() { continue; }
+                    let old = SelectObject(self.dc, HGDIOBJ(font.0));
+                    if old.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(font.0));
+                        continue;
+                    }
+                    let mut name = [0; 32];
+                    let got = GetTextFaceW(self.dc, Some(&mut name));
+                    let n = name.iter().position(|&x| x == 0).unwrap_or(name.len());
+                    let matches = got > 0 && String::from_utf16(&name[..n]).is_ok_and(|actual|
+                        actual.eq_ignore_ascii_case(face) || actual.to_lowercase() == face.to_lowercase());
+                    if !matches {
+                        let _ = SelectObject(self.dc, old);
+                        let _ = DeleteObject(HGDIOBJ(font.0));
+                        continue;
+                    }
+                    if self.font.is_invalid() { self.old_font = old; }
+                    else { let _ = DeleteObject(HGDIOBJ(self.font.0)); }
+                    self.font = font;
                 }
-                let old = SelectObject(self.dc, HGDIOBJ(font.0));
-                if old.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(font.0));
-                    return None;
-                }
-                if self.font.is_invalid() {
-                    self.old_font = old;
-                } else {
-                    let _ = DeleteObject(HGDIOBJ(self.font.0));
-                }
-                self.font = font;
+                self.face.clear();
+                self.face.push_str(face);
+                self.size = size;
+                self.weight = weight;
+                return Some(());
             }
-            self.face.clear();
-            self.face.push_str(face);
-            self.size = size;
-            self.weight = weight;
-            Some(())
+            None
         }
         fn covers(&self, units: &[u16]) -> Option<bool> {
+            Some(self.glyph_coverage(units)?.iter().all(|&ok| ok))
+        }
+        fn glyph_coverage(&self, units: &[u16]) -> Option<Vec<bool>> {
             let mut glyphs = vec![u16::MAX; units.len()];
             let n = unsafe {
                 GetGlyphIndicesW(
@@ -2811,9 +3144,10 @@ pub(crate) mod gdi {
                     GGI_MARK_NONEXISTING_GLYPHS,
                 )
             };
-            (n != GDI_ERROR as u32).then_some(!glyphs.contains(&u16::MAX))
+            (n != GDI_ERROR as u32).then(|| glyphs.into_iter().map(|g| g != u16::MAX).collect())
         }
-        fn cumulative(&self, units: &[u16]) -> Option<Vec<i32>> {
+        fn cumulative(&self, units: &[u16]) -> Option<Vec<i32>> { Some(self.extent(units)?.0) }
+        fn extent(&self, units: &[u16]) -> Option<(Vec<i32>, i32)> {
             // Ask for all cumulative distances together. Separately measuring
             // prefixes would reshape the last Persian letter at every caret.
             let mut dx = vec![0; units.len()];
@@ -2830,7 +3164,7 @@ pub(crate) mod gdi {
                     &mut size,
                 )
             };
-            (ok.as_bool() && fitted == units.len() as i32).then_some(dx)
+            (ok.as_bool() && fitted == units.len() as i32).then_some((dx, size.cy))
         }
         fn paint(&mut self, units: &[u16], right: bool, x: i32, y: i32, [r, g, b]: [u8; 3]) -> Option<()> {
             let flags = if right { ETO_RTLREADING } else { ETO_OPTIONS(0) };
@@ -2966,7 +3300,7 @@ impl State {
         Ok(a)
     }
     pub(crate) fn hits(frame: &nightink::demo_bridge::Frame, p: Point) -> bool {
-        frame.text_boxes.iter().any(|i| i.bounds.has(p.0,p.1))
+        frame.text_boxes.iter().any(|i| projected_rect(i, &frame.images).has(p.0,p.1))
     }
     // Taps do not manufacture a mouse/pen Down or borrow its capture. A fresh
     // draft can relocate; a saved item uses the exact owner preimage instead.
@@ -2975,9 +3309,9 @@ impl State {
         if self.exit || self.drag.is_some() || self.warning() { return Err(OPEN_FAILED); }
         let limits = frame.paper.start.item_bounds(frame.edit_min());
         if self.active.is_none() || self.prompt() {
-            if let Some(item) = frame.text_boxes.iter().filter(|i| i.bounds.has(p.0,p.1)).max_by_key(|i| (i.z,i.id)) {
+            if let Some(item) = frame.text_boxes.iter().filter(|i| projected_rect(i, &frame.images).has(p.0,p.1)).max_by_key(|i| (i.z,i.id)) {
                 let doc = Document::read(item).ok_or(OPEN_FAILED)?;
-                let a = Active::checked(Editor::open(doc), item.bounds, Some(item.clone()), limits)?;
+                let a = Active::checked(Editor::open(doc), item.bounds, Some((item.clone(), frame.legacy_text)), limits)?;
                 a.layout.preview(&a.e, a.rect, frame.paper.paper, pt).ok_or(OPEN_FAILED)?;
                 self.start(scope);
                 self.active = Some(a);

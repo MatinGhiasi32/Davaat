@@ -66,42 +66,53 @@ impl Title {
 struct Date {
     original: Option<PageMinute>,
     created: Option<PageMinute>,
-    value: Option<PageMinute>,
+    created_utc: bool,
+    initial: PageMinute,
+    initial_utc: bool,
+    value: PageMinute,
     field: usize,
     digits: Option<String>,
     reset: bool,
 }
 
 impl Date {
-    fn open(page: &PageHeading) -> Self {
-        Self { original: page.date, created: page.created, value: page.effective(),
-            field: 0, digits: None, reset: false }
+    fn open(page: &PageHeading, now: impl FnOnce() -> (PageMinute, bool)) -> Self {
+        let (initial, initial_utc) = match page.effective() {
+            Some(t) => (t, page.date_uses_utc_fallback()),
+            None => now(),
+        };
+        Self { original: page.date, created: page.created, created_utc: page.created_utc,
+            initial, initial_utc, value: initial, field: 0, digits: None, reset: false }
+    }
+
+    fn uses_utc_fallback(&self, shown: PageMinute) -> bool {
+        // Edits are wall-clock overrides; only the unchanged source minute has a zone.
+        if self.reset && Some(shown) == self.created { self.created_utc }
+        else { shown == self.initial && self.initial_utc }
     }
 
     fn preview(&self) -> Option<PageMinute> {
-        let value = self.value?;
         match self.digits.as_deref() {
-            None | Some("") => Some(value),
-            Some(s) => value.replace(self.field, s.parse().ok()?),
+            None | Some("") => Some(self.value),
+            Some(s) => self.value.replace(self.field, s.parse().ok()?),
         }
     }
 
     fn accept(&mut self) -> bool {
         if self.digits.is_none() { return true; }
         let Some(value) = self.preview() else { return false };
-        self.value = Some(value);
+        self.value = value;
         self.digits = None;
         true
     }
 
     fn change(&mut self, cmd: Command) -> bool {
-        if cmd == Command::Reset && self.created.is_some() {
+        if let Some(created) = self.created.filter(|_| cmd == Command::Reset) {
             self.digits = None;
-            self.value = self.created;
+            self.value = created;
             self.reset = true;
             return true;
         }
-        if self.value.is_none() { return true; }
         if matches!(cmd, Command::Value(i) if i == self.field) && self.digits.is_some() {
             self.digits = Some(String::new());
             return true;
@@ -114,7 +125,7 @@ impl Date {
             }
             Command::Step(i, d @ (-1 | 1)) if i < 5 => {
                 self.field = i;
-                self.value = self.value.map(|v| v.step(i, i32::from(d)));
+                self.value = self.value.step(i, i32::from(d));
             }
             _ => {}
         }
@@ -135,11 +146,11 @@ impl Date {
 
     fn save(&mut self) -> Result<Option<Save>, &'static str> {
         if !self.accept() { return Err(DATE_INVALID); }
-        let after = if self.reset && self.value == self.created {
+        let after = if self.reset && Some(self.value) == self.created {
             None
-        } else if self.value == self.original.or(self.created) {
+        } else if self.value == self.initial {
             self.original
-        } else { self.value };
+        } else { Some(self.value) };
         Ok((after != self.original).then_some(Save::Date { before: self.original, after }))
     }
 }
@@ -234,7 +245,7 @@ impl State {
                         initial: editor.doc.plain(), editor, undo: vec![], tap: None, down: None,
                     })
                 }
-                Command::Date => Draft::Date(Date::open(&p.key.page)),
+                Command::Date => Draft::Date(Date::open(&p.key.page, PageMinute::now_with_utc_fallback)),
                 _ => return,
             };
             self.visit = Some(Visit { scope: p.view.scope, page: p.key.page.clone(), draft, pending: None });
@@ -369,7 +380,7 @@ impl State {
             self.warning = Some(if matches!(v.draft, Draft::Title(_)) { TITLE_FAILED } else { DATE_FAILED });
         } else if next {
             self.warning = None;
-            v.draft = Draft::Date(Date::open(&v.page));
+            v.draft = Draft::Date(Date::open(&v.page, PageMinute::now_with_utc_fallback));
         } else { self.cancel(); }
     }
 }
@@ -493,7 +504,7 @@ impl Prepared {
         let row = if separate { height.min(g.metrics.px(88)) / 2 } else { (33. * scale).round() as i32 };
         let split = top + height - row;
         let title_rect = Box2 { x, y: split - row, w, h: row };
-        let date = editor(&page.effective().map_or_else(|| DATE_UNKNOWN.into(), PageMinute::label), right, 10, soft);
+        let date = editor(&page.date_label().unwrap_or_else(|| DATE_UNKNOWN.into()), right, 10, soft);
         let show_clock = zoom >= 0.5 && width_pt >= 44.;
         let clock_pt = if show_clock { 18. } else { 0. };
         let date_width = (heading_width(&date, 400).ok_or(())? + 1.).min(width_pt - clock_pt);
@@ -632,35 +643,37 @@ impl State {
         out.add(frame, "", Role::DateFrame, None);
         let rect = |left,top,right,bottom| Box2 { x: x + m.px(left), y: y + m.px(top),
             w: m.px(right) - m.px(left), h: m.px(bottom) - m.px(top) };
-        let shown = d.preview().or(d.value);
+        let shown = d.preview().unwrap_or(d.value);
+        let utc_fallback = d.uses_utc_fallback(shown);
         if !bare {
-            let summary = warning.map(str::to_owned).or_else(|| shown.map(PageMinute::label))
-                .unwrap_or_else(|| DATE_UNKNOWN.into());
+            let summary = warning.map_or_else(|| shown.label_with_utc(utc_fallback), str::to_owned);
             out.add(rect(4,4,304,32), summary, Role::DateLabel, None).selected = warning.is_some();
         }
         let mut button = |r: Box2, text: &str, cmd: Command, enabled: bool, selected: bool| {
             let on = enabled && !frozen;
             out.add(r, text, if on { Role::Button } else { Role::Disabled }, on.then_some(Act::Heading(cmd))).selected = selected;
         };
-        let labels = shown.map(|t| [format!("{:02}",t.day),
-            ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][t.month as usize - 1].to_owned(),
-            t.year.to_string(), format!("{:02}",t.hour), format!("{:02}",t.minute)]);
+        let labels = [format!("{:02}",shown.day),
+            ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][shown.month as usize - 1].to_owned(),
+            shown.year.to_string(), format!("{:02}",shown.hour), format!("{:02}",shown.minute)];
         let row = if bare { 0 } else if compact { 32 } else { 80 };
         for (i,(a,b)) in [(8,60),(60,120),(120,188),(196,248),(248,300)].into_iter().enumerate() {
-            let text = labels.as_ref().map_or("–", |s| s[i].as_str());
+            let text = labels[i].as_str();
             let digits = d.digits.as_deref().filter(|_| i == d.field);
             let text = digits.filter(|s| !s.is_empty()).unwrap_or(text);
-            button(rect(a,row,b,row+44), text, Command::Value(i), shown.is_some(), i == d.field);
+            // The shortest panel has no summary row; keep the zone beside the time.
+            let utc_minute = (i == 4 && utc_fallback && (bare || warning.is_some())).then(|| format!("{text} UTC"));
+            button(rect(a,row,b,row+44), utc_minute.as_deref().unwrap_or(text), Command::Value(i), true, i == d.field);
             if !compact {
-                button(rect(a,36,b,80), "↑", Command::Step(i,1), shown.is_some(), false);
-                button(rect(a,124,b,168), "↓", Command::Step(i,-1), shown.is_some(), false);
+                button(rect(a,36,b,80), "↑", Command::Step(i,1), true, false);
+                button(rect(a,124,b,168), "↓", Command::Step(i,-1), true, false);
             }
         }
         let reset = d.created.is_some() && d.preview() != d.created;
         if compact {
             let a = row+44;
-            button(rect(8,a,52,a+44), "↑", Command::Step(d.field,1), shown.is_some(), false);
-            button(rect(52,a,96,a+44), "↓", Command::Step(d.field,-1), shown.is_some(), false);
+            button(rect(8,a,52,a+44), "↑", Command::Step(d.field,1), true, false);
+            button(rect(52,a,96,a+44), "↓", Command::Step(d.field,-1), true, false);
             button(rect(96,a,224,a+44), "Use creation time", Command::Reset, reset, false);
             button(rect(224,a,300,a+44), "Done", Command::Done, true, true);
         } else {
@@ -725,6 +738,7 @@ pub(super) fn draw_control(out: &mut impl Surface, cache: &mut painter::Cache, m
                         .rounded(r.inset(m.px(1),m.px(1)), 6, PRESS, RAISED, false)?;
                 }
                 let (size,weight) = match cmd {
+                    Command::Value(4) if cell.text.ends_with(" UTC") => (14,600),
                     Command::Value(_) => (16,600),
                     Command::Step(..) => (19,400),
                     _ => (14,400),
@@ -746,7 +760,7 @@ mod tests {
 
     const WHEN: PageMinute = PageMinute { year: 2026, month: 12, day: 31, hour: 15, minute: 48 };
     fn page(name: &str) -> PageHeading {
-        PageHeading { name: name.into(), clipped: false, created_ms: 0, created: Some(WHEN),
+        PageHeading { name: name.into(), clipped: false, created_ms: 0, created: Some(WHEN), created_utc: false,
             date: None, top_pt: Some(-75.), export: false }
     }
     fn view(g: Geometry, right: bool, zoom: f64) -> Visible {
@@ -963,6 +977,72 @@ mod tests {
         s.cancel();
         assert!(!s.active());
     }
+    #[test]
+    fn heading397_clock_with_no_creation_time_opens_adjustable_without_an_implicit_save() {
+        let h = PageHeading { created_ms: i64::MAX, created: None, ..page("") };
+        let (mut s,g,v,_) = setup(&h);
+        let date_target = s.prepared.as_ref().unwrap().rows.as_ref().unwrap().date;
+        assert_eq!(s.hit(v, f64::from(date_target.x + 1), f64::from(date_target.y + 1)), Some(Command::Date));
+        press(&mut s,Command::Date);
+        assert!(s.date_open() && !s.typing());
+        let mut popup = chrome(g);
+        s.controls(&mut popup,None,false);
+        for i in 0..5 {
+            for cmd in [Command::Value(i), Command::Step(i,1), Command::Step(i,-1)] {
+                assert!(popup.cells.iter().any(|c| c.action == Some(Act::Heading(cmd))));
+            }
+        }
+        assert!(!popup.cells.iter().any(|c| c.action == Some(Act::Heading(Command::Reset))));
+        assert_eq!(s.finish(false),Ok(None));
+        assert!(!s.date_open());
+
+        let mut d = Date::open(&h, || (WHEN, true));
+        assert_eq!(d.preview(), Some(WHEN));
+        assert!(d.uses_utc_fallback(WHEN));
+        assert!(d.change(Command::Step(4,1)));
+        assert_eq!(d.preview(), Some(WHEN.step(4,1)));
+        assert!(!d.uses_utc_fallback(d.preview().unwrap()));
+        assert!(d.change(Command::Step(4,-1)));
+        assert!(d.uses_utc_fallback(d.preview().unwrap()));
+        assert_eq!(d.save(), Ok(None));
+        assert!(d.change(Command::Value(4)));
+        d.digit('۳' as u16);
+        assert_eq!(d.save(), Ok(Some(Save::Date { before:None, after:WHEN.replace(4,3) })));
+        assert!(h.effective().is_none());
+    }
+
+    #[test]
+    fn heading397_screen_marks_utc_in_the_heading_and_date_controls() {
+        let mut h = page("Title");
+        let (mut s, g, v, mut r) = setup(&h);
+        let date_width = |s: &State| s.prepared.as_ref().unwrap().rows.as_ref().unwrap().date.w;
+        let plain_width = date_width(&s);
+        h.created_utc = true;
+        s.prepare_page(v,g,r.paper,Some(&h),None,&mut r);
+        assert!(date_width(&s) > plain_width);
+
+        let summary = "UTC · Thursday 31 December 2026 · 15:48";
+        press(&mut s,Command::Date);
+        let mut popup = chrome(g);
+        s.controls(&mut popup,None,false);
+        assert!(popup.cells.iter().any(|c| c.text == summary));
+        let pane = Box2 {x:0,y:112,w:g.client().w,h:100};
+        let mut short = chrome(g);
+        s.controls(&mut short,Some(pane),true);
+        assert!(short.cells.iter().any(|c| c.action == Some(Act::Heading(Command::Value(4))) && c.text == "48 UTC"));
+        assert_eq!(s.finish(false),Ok(None));
+
+        h.date = Some(WHEN);
+        s.prepare_page(v,g,r.paper,Some(&h),None,&mut r);
+        assert_eq!(date_width(&s), plain_width);
+        h.date = Some(WHEN.step(4,1));
+        let mut d = Date::open(&h, || panic!("a saved override already exists"));
+        assert!(!d.uses_utc_fallback(d.preview().unwrap()));
+        assert!(d.change(Command::Reset));
+        assert!(d.uses_utc_fallback(d.preview().unwrap()));
+        assert_eq!(d.save(), Ok(Some(Save::Date { before: h.date, after: None })));
+    }
+
     #[test]
     fn heading_date_panel_guard_retirement_clamping_and_band_on_short_windows() {
         for (dpi,width,height) in [(96,320,180),(192,320,232),(192,1440,840)] {

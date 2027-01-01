@@ -244,10 +244,28 @@ struct HeadingPin {
     start: crate::model::WritingStart,
     top: Option<f32>,
     created: Option<crate::model::PageMinute>,
+    retry_created_at: Option<i64>,
 }
 impl HeadingPin {
     fn matches(self, page: Id, start: crate::model::WritingStart) -> bool {
         self.page == page && self.start.right() == start.right() && self.start.edge() == start.edge()
+    }
+
+    fn creation(&mut self, ms: i64, now: i64,
+        local: impl FnOnce(i64) -> Option<crate::model::PageMinute>) -> (Option<crate::model::PageMinute>, bool)
+    {
+        if self.retry_created_at.is_some_and(|at| now >= at) {
+            self.retry_created_at = if let Some(value) = local(ms) {
+                self.created = Some(value);
+                None
+            } else {
+                // The exact UTC minute is already available. Retry only on an
+                // ordinary frame request, at most once per second, never on a timer.
+                Some(now.saturating_add(1000))
+            };
+        }
+        // A pending local retry means the cached minute is still the UTC fallback.
+        (self.created, self.retry_created_at.is_some())
     }
 }
 
@@ -440,17 +458,21 @@ impl Editor {
         let name = crate::library::display_name(node);
         let mut h = crate::model::PageHeading {
             name: name.into(), clipped: name.len() != node.name.len(), created_ms: node.created,
-            created: None, date: node.style.page_date(), top_pt: None,
+            created: None, created_utc: false, date: node.style.page_date(), top_pt: None,
             export: self.library.settings.get(crate::library::EXPORT_TITLE_DATE).is_some_and(|v| v == "1"),
         };
-        if let Some(pin) = self.heading_pin.filter(|p| p.matches(page.id, start)) {
-            h.top_pt = pin.top;
-            h.created = pin.created;
-        } else {
-            h.pin(start, page);
-            h.created = crate::sqlite::Db::open_reader(self.path()).ok().and_then(|db| crate::model::PageMinute::local(&db, node.created));
-            self.heading_pin = Some(HeadingPin { page: page.id, start, top: h.top_pt, created: h.created });
-        }
+        let mut pin = match self.heading_pin.filter(|p| p.matches(page.id, start)) {
+            Some(pin) => pin,
+            None => {
+                h.pin(start, page);
+                let utc = crate::model::PageMinute::utc(node.created);
+                HeadingPin { page: page.id, start, top: h.top_pt, created: utc,
+                    retry_created_at: utc.map(|_| self.now) }
+            }
+        };
+        h.top_pt = pin.top;
+        (h.created, h.created_utc) = pin.creation(node.created, self.now, crate::model::PageMinute::local_timestamp);
+        self.heading_pin = Some(pin);
         Some(h)
     }
 
@@ -1706,6 +1728,45 @@ mod tests {
         assert_eq!(db.int("SELECT 1 FROM node WHERE id=? AND name=? AND created=0 AND style=?",
             &[page.into(),name.as_str().into(),raw.into()]).unwrap(), Some(1));
         assert_eq!(db.int("SELECT 1 FROM setting WHERE key=? AND value='true'", &[EXPORT_TITLE_DATE.into()]).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn heading397_new_pages_show_creation_without_a_library_reader() {
+        use crate::model::PageMinute;
+        let t = Dir::new();
+        let mut e = Editor::open(&t.file(), 0).unwrap();
+        let check = |e: &mut Editor| {
+            let id = e.page_id().unwrap();
+            let ms = e.node_by_id(id).unwrap().created;
+            // Make the old second-reader path fail without touching the actual library.
+            let path = std::mem::replace(&mut e.store.path, t.file().with_extension("absent"));
+            let h = e.page_heading();
+            e.store.path = path;
+            let h = h.unwrap();
+            assert_eq!(h.created_ms, ms);
+            let local = PageMinute::local_timestamp(ms);
+            assert_eq!(h.created, local.or_else(|| PageMinute::utc(ms)));
+            assert_eq!(h.created_utc, local.is_none());
+            assert!(h.effective().is_some() && h.date.is_none());
+        };
+        check(&mut e);
+        e.apply_library_action(LibraryAction::NewPage, 1).unwrap();
+        check(&mut e);
+        assert!(closed(e).clean());
+    }
+
+    #[test]
+    fn heading397_transient_local_failure_retries_without_moving_the_heading() {
+        use crate::model::{PageMinute, WritingStart};
+        let utc = PageMinute::utc(0);
+        let local = utc.map(|t| t.step(3, 1));
+        let mut pin = HeadingPin { page: 1, start: WritingStart::LEFT, top: Some(-144.),
+            created: utc, retry_created_at: Some(0) };
+        assert_eq!(pin.creation(0, 0, |_| None), (utc, true));
+        assert_eq!(pin.creation(0, 999, |_| panic!("retried during the same second")), (utc, true));
+        assert_eq!(pin.creation(0, 1000, |ms| { assert_eq!(ms, 0); local }), (local, false));
+        assert_eq!(pin.creation(0, 2000, |_| panic!("successful conversion was not cached")), (local, false));
+        assert_eq!(pin.top, Some(-144.));
     }
 
     #[test]

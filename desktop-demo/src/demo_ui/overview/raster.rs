@@ -150,9 +150,19 @@ fn draw(map: &SheetMap, index: usize, w: usize, h: usize, stop: &AtomicBool, end
             let row = (y - y0) as usize * p.height() / dy as usize;
             for x in x0.max(0)..(x0 + dx).min(w as i32) {
                 let col = (x - x0) as usize * p.width() / dx as usize;
-                let [r, g, b] = *p.pixels().get(row * p.width() + col)?;
+                let index = row * p.width() + col;
+                let [r, g, b] = *p.pixels().get(index)?;
                 let offset = (y as usize * w + x as usize) * 4;
-                bytes[offset..offset + 3].copy_from_slice(&[b, g, r]);
+                let dst = &mut bytes[offset..offset + 3];
+                let src = [b, g, r];
+                let a = p.alpha().map_or(255, |mask| u32::from(mask[index]));
+                match a {
+                    0 => {},
+                    255 => dst.copy_from_slice(&src),
+                    _ => for (d, s) in dst.iter_mut().zip(src) {
+                        *d = ((u32::from(s) * a + u32::from(*d) * (255 - a) + 127) / 255) as u8;
+                    },
+                }
             }
         }
     }

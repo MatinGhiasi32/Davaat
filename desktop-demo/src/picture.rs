@@ -245,6 +245,8 @@ impl Follow {
             life.shape = None;
             life.eraser.selected = false;
             life.lasso.room = false;
+            life.selected_ink = nightink::demo_bridge::SelectedInk::Pictures;
+            life.selection_menu = Default::default();
             life.selection = selected;
         }
     }

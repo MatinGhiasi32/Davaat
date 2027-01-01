@@ -24,6 +24,12 @@ fn month_end(year: u16, month: u8) -> u8 {
     }
 }
 
+// The number of days before January 1 of a Gregorian year, starting at year 1.
+const fn days_before(year: u16) -> i64 {
+    let y = year as i64 - 1;
+    y * 365 + y / 4 - y / 100 + y / 400
+}
+
 impl PageMinute {
     const FIRST: Self = Self { year: 1900, month: 1, day: 1, hour: 0, minute: 0 };
     const LAST: Self = Self { year: 2100, month: 12, day: 31, hour: 23, minute: 59 };
@@ -49,12 +55,67 @@ impl PageMinute {
         if !q.next().ok()? { return None; }
         Self::parse(&q.text(0))
     }
+    /// Interpret a stored time without opening the library or its sidecars.
+    pub(crate) fn local_timestamp(ms: i64) -> Option<Self> {
+        Self::local(&crate::sqlite::Db::open_memory().ok()?, ms)
+    }
+
+    /// Exact UTC fallback when the platform cannot supply a local conversion.
+    pub(crate) fn utc(ms: i64) -> Option<Self> {
+        let mut day = ms.div_euclid(86_400_000) + days_before(1970);
+        if !(0..days_before(10000)).contains(&day) { return None; }
+        let (mut year, mut end) = (1, 10000);
+        while end - year > 1 {
+            let mid = (year + end) / 2;
+            if days_before(mid) <= day { year = mid; } else { end = mid; }
+        }
+        day -= days_before(year);
+        let mut month = 1;
+        while day >= i64::from(month_end(year, month)) {
+            day -= i64::from(month_end(year, month));
+            month += 1;
+        }
+        let minute = ms.div_euclid(60_000).rem_euclid(1440);
+        Some(Self { year, month, day: day as u8 + 1, hour: (minute / 60) as u8, minute: (minute % 60) as u8 })
+    }
+
+    pub(crate) fn local_or_utc(ms: i64, local: Option<Self>) -> (Option<Self>, bool) {
+        if local.is_some() { return (local, false); }
+        let utc = Self::utc(ms);
+        (utc, utc.is_some())
+    }
+
+    /// Current wall-clock minute for a fresh date draft, not a stored creation time.
+    /// A one-shot scalar conversion uses no user files and falls back to UTC.
+    pub fn now() -> Self { Self::now_with_utc_fallback().0 }
+
+    /// The flag identifies a UTC starting value, not a timezone to save.
+    pub fn now_with_utc_fallback() -> (Self, bool) {
+        let ms = crate::store::unix_ms();
+        Self::clock_minute(ms, Self::local_timestamp(ms))
+    }
+
+    fn clock_minute(ms: i64, local: Option<Self>) -> (Self, bool) {
+        let (minute, utc_fallback) = Self::local_or_utc(ms, local);
+        let minute = match minute {
+            Some(t) if t.editable() => t,
+            Some(t) if t.year < Self::FIRST.year => Self::FIRST,
+            None if ms < 0 => Self::FIRST,
+            _ => Self::LAST,
+        };
+        (minute, utc_fallback)
+    }
+
     pub fn label(self) -> String {
         if !self.valid() { return String::new(); }
-        let y = usize::from(self.year - 1);
-        let mut d = y * 365 + y / 4 - y / 100 + y / 400 + usize::from(self.day - 1);
-        for m in 1..self.month { d += usize::from(month_end(self.year, m)); }
-        format!("{} {} {} {} · {:02}:{:02}", DAYS[d % 7], self.day, MONTHS[self.month as usize - 1], self.year, self.hour, self.minute)
+        let mut d = days_before(self.year) + i64::from(self.day - 1);
+        for m in 1..self.month { d += i64::from(month_end(self.year, m)); }
+        format!("{} {} {} {} · {:02}:{:02}", DAYS[(d % 7) as usize], self.day, MONTHS[self.month as usize - 1], self.year, self.hour, self.minute)
+    }
+    pub fn label_with_utc(self, utc_fallback: bool) -> String {
+        let label = self.label();
+        // Put the zone first so a narrow heading does not truncate it away.
+        if utc_fallback && !label.is_empty() { format!("UTC · {label}") } else { label }
     }
     pub fn replace(mut self, field: usize, value: u16) -> Option<Self> {
         match field {
@@ -134,6 +195,8 @@ pub struct PageHeading {
     pub clipped: bool,
     pub created_ms: i64,
     pub created: Option<PageMinute>,
+    /// Display metadata only: `created` came from the UTC fallback.
+    pub created_utc: bool,
     pub date: Option<PageMinute>,
     pub top_pt: Option<f32>,
     pub export: bool,
@@ -141,6 +204,12 @@ pub struct PageHeading {
 
 impl PageHeading {
     pub fn effective(&self) -> Option<PageMinute> { self.date.or(self.created) }
+    pub fn date_uses_utc_fallback(&self) -> bool {
+        self.date.is_none() && self.created.is_some() && self.created_utc
+    }
+    pub fn date_label(&self) -> Option<String> {
+        self.effective().map(|t| t.label_with_utc(self.date_uses_utc_fallback()))
+    }
     pub fn area(&self, start: WritingStart, width_pt: f32) -> Option<Rect> {
         if !width_pt.is_finite() || width_pt <= 0. { return None; }
         let x0 = start.edge() as f32 + if start.right() { -45. - width_pt } else { 45. };
@@ -199,7 +268,7 @@ mod tests {
         use crate::model::{Body, Item};
         use crate::page::Page;
         let mut h = PageHeading { name: String::new(), clipped: false, created_ms: 0,
-            created: None, date: None, top_pt: None, export: false };
+            created: None, created_utc: false, date: None, top_pt: None, export: false };
         for start in [WritingStart::LEFT, WritingStart::RIGHT, PageStyle::decode("canvas=infinite").look().start] {
             let mut page = Page::new(1);
             h.pin(start, &page);
@@ -229,6 +298,41 @@ mod tests {
             assert!(h.area(start, 510.).is_none());
             assert_eq!(page.items.len(), 5);
         }
+    }
+
+    #[test]
+    fn heading397_utc_fallback_uses_the_stored_minute() {
+        for (ms, expected) in [(0, "1970-01-01T00:00"), (-1, "1969-12-31T23:59"),
+            (-2_208_988_800_000, "1900-01-01T00:00"), (951_782_400_000, "2000-02-29T00:00"),
+            (4_107_542_400_000, "2100-03-01T00:00"), (-62_135_596_800_000, "0001-01-01T00:00"),
+            (253_402_300_799_999, "9999-12-31T23:59")]
+        {
+            assert_eq!(PageMinute::utc(ms), PageMinute::parse(expected));
+        }
+        for ms in [i64::MIN, -62_135_596_800_001, 253_402_300_800_000, i64::MAX] {
+            assert_eq!(PageMinute::utc(ms), None);
+        }
+        assert!(PageMinute::now().editable());
+    }
+
+    #[test]
+    fn heading397_utc_label_depends_on_conversion_not_the_minute() {
+        let utc = PageMinute::utc(0).unwrap();
+        let plain = "Thursday 1 January 1970 · 00:00";
+        let (created, created_utc) = PageMinute::local_or_utc(0, None);
+        let mut h = PageHeading { name: String::new(), clipped: false, created_ms: 0,
+            created, created_utc, date: None, top_pt: None, export: false };
+        assert_eq!(h.date_label().unwrap(), format!("UTC · {plain}"));
+        h.date = Some(utc);
+        assert_eq!(h.date_label().as_deref(), Some(plain));
+        h.date = None;
+        (h.created, h.created_utc) = PageMinute::local_or_utc(0, Some(utc));
+        assert_eq!(h.date_label().as_deref(), Some(plain));
+        (h.created, h.created_utc) = PageMinute::local_or_utc(i64::MAX, None);
+        assert_eq!(h.date_label(), None);
+        assert_eq!(PageMinute::clock_minute(0, None), (utc, true));
+        assert_eq!(PageMinute::clock_minute(0, Some(utc)), (utc, false));
+        assert_eq!(PageMinute::clock_minute(i64::MAX, None), (PageMinute::LAST, false));
     }
 
     #[test]

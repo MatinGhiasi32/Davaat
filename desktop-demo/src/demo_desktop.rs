@@ -133,6 +133,8 @@ struct Callbacks {
     loss: Cell<bool>,
     capture_lost: Cell<bool>,
     rebuild: Cell<bool>,
+    font_changed: Cell<bool>,
+    pen_display_epoch: Cell<u64>,
     destroyed: Cell<bool>,
     mouse_capture: Cell<bool>,
     pen: Cell<Option<u32>>,
@@ -490,7 +492,15 @@ impl<P: DesktopPort> Shell<P> {
             self.life.finish_eraser();
             let prior = self.life.viewport();
             self.life.finish_lasso(self.pt_per_dip());
-            self.dirty |= self.text.drive(&mut self.life, self.geometry);
+            if CB.with(|cb| cb.font_changed.get()) && self.life.idle_for_library()
+                && !self.heading.active() && !self.life.has_local_overlay() && !self.text.has_drag() {
+                CB.with(|cb| cb.font_changed.set(false));
+                self.text.font_environment_changed();
+                self.life.resize_or_presentation_lost();
+                self.dirty = true;
+            }
+            let text_now = if self.text.enabled() { unsafe { GetTickCount64() } } else { 0 };
+            self.dirty |= self.text.drive_at(&mut self.life, self.geometry, text_now);
             if self.text.take_close() { CB.with(|cb| cb.close.set(true)); }
             if self.browser.finish_room(&mut self.life) { self.dirty = true; }
             if self.life.viewport() != prior {
@@ -1296,12 +1306,14 @@ impl<P: DesktopPort> Shell<P> {
             Act::SelectionMenu(command) => command.apply(&mut self.life, crate::clipboard_image::sequence),
             Act::SelectAllInk | Act::DuplicateInk
             | Act::CopyInk | Act::CutInk | Act::DeleteInk => action.edit_ink(&mut self.life, crate::clipboard_image::sequence),
-            Act::Pen(slot) if self.life.selection.is_some() => {
+            Act::Pen(slot) if self.life.selection.as_ref().is_some_and(|s|
+                !s.has_picture || self.life.selected_ink != nightink::demo_bridge::SelectedInk::Pictures) => {
                 if let Some(pen) = palette.presets().get(slot) {
                     self.life.selection_action(SelectionAction::Recolor(pen.color));
                 }
             }
             Act::Pen(slot) => {
+                self.life.selection = None;
                 self.browser.leave_shapes(&mut self.life);
                 self.life.lasso.selected = false;
                 self.life.eraser.selected = false;
@@ -1650,7 +1662,8 @@ impl<P: DesktopPort> Shell<P> {
         }
         let at = point.and_then(|q| view.to_page(q.x, q.y).ok());
         let Some(frame) = self.life.transport().scroll_frame() else { self.text.cancel_drag(); return true; };
-        self.text.pointer(p.device, p.kind, at, p.queued_ms, pt, frame.paper, frame.edit_min(), &frame.text_boxes);
+        self.text.pointer_in(p.device, p.kind, at, p.queued_ms, pt, frame.paper, frame.edit_min(),
+            &frame.text_boxes, &frame.images, frame.legacy_text);
         if p.kind == Kind::Down && self.text.owns(p.device) {
             self.stop_navigation();
             self.scroll = 0.;
@@ -1802,7 +1815,11 @@ impl<P: DesktopPort> Shell<P> {
                 let envelope = demo_input::pen_message(msg);
                 let bound = matches!(self.life.bound(), Some(Device::Pen { id, .. }) if id == envelope.id);
                 let can_start = envelope.kind == Kind::Down && unsafe { GetFocus() } == hwnd && self.capture_available(hwnd);
-                let (mut outcome, count, mut history) = demo_input::pen(hwnd, msg, can_start, source, |p| self.life.wants_pen_history(p));
+                let pen_epoch = CB.with(|cb| cb.pen_display_epoch.get());
+                let basis = self.life.pen_precision(envelope.id);
+                let mut history_offsets = None;
+                let (mut outcome, count, mut history, pen_geometry) = demo_input::pen(hwnd, msg, can_start, source,
+                    basis, pen_epoch, &mut history_offsets, |p| self.life.wants_pen_history(p));
                 let optical = self.life.pointing();
                 // A hover is a cursor position only, never a page input packet.
                 if self.life.laser.selected && self.life.bound().is_none() && !self.dragging_cut() {
@@ -1842,6 +1859,11 @@ impl<P: DesktopPort> Shell<P> {
                         if let Some(g) = self.geometry { edges = self.life.map_canvas(g, p, &mut history); }
                     }
                     surface = edges.surface(|| self.input_surface(hwnd, point, probe, msg, true, crossed));
+                    if canvas_route && self.geometry.is_some() && matches!(surface, Surface::Canvas) && !crossed
+                        && self.life.wants_pen_precision(*p)
+                    {
+                        edges.precise_start = pen_geometry.as_ref().and_then(|q| demo_input::precise_start(*p, pen_epoch, q.raw));
+                    }
                     if canvas_route && self.life.bound() == Some(p.device) && matches!(surface, Surface::Controls(_)) {
                         self.life.during_dispatch(false, true);
                     }
@@ -1881,6 +1903,18 @@ impl<P: DesktopPort> Shell<P> {
                         }
                         _ => {}
                     }
+                }
+                // Raw client/canvas pixels are the only hit and exit evidence.
+                // The correction survives their integer translation without a
+                // second client transform or a new geometry/hit-test route.
+                if CB.with(|cb| cb.pen_display_epoch.get()) == pen_epoch {
+                    if self.geometry.is_some() && matches!(surface, Surface::Canvas) {
+                        edges.precise_tail = pen_geometry.and_then(|q| q.tail);
+                        edges.precise_history = history_offsets.as_ref();
+                    }
+                } else {
+                    edges.precise_start = None;
+                    // Keep the entire ordinary batch, including any raw exit.
                 }
                 self.life.pen_batch_on(envelope, outcome, candidate, surface, count, &history, edges);
                 if !optical && !self.life.pointing() {
@@ -1990,8 +2024,7 @@ impl<P: DesktopPort> Shell<P> {
             }
             WM_CHAR if self.text.enabled() => {
                 if unsafe { GetFocus() } == hwnd && self.life.close() == Close::Open && !self.life.loss_save_failed() {
-                    self.text.unit(msg.wParam.0 as u16);
-                    self.dirty = true;
+                    self.dirty |= self.text.unit_at(msg.wParam.0 as u16, unsafe { GetTickCount64() });
                 }
                 true
             }
@@ -2427,7 +2460,7 @@ impl<P: DesktopPort> Shell<P> {
         let overlay = self.life.has_local_overlay() || self.life.transport().has_unverified_ink();
         // The exact base has authorized a queued lift. Refresh when it enters transport.
         self.dirty |= !front.preview && overlay && self.life.transport().owner_needs_settlement();
-        if Some(front.tag.generation) != self.life.desired() || (front.preview && !overlay) {
+        if Some(front.tag.generation) != self.life.desired() || (front.preview && !overlay && !self.text.has_checkpoint()) {
             if Some(front.tag.generation) == self.life.desired() { self.life.retire_frame(); }
             self.stop_navigation();
             self.withdraw_content(hwnd);
@@ -2548,6 +2581,7 @@ impl<P: DesktopPort> Shell<P> {
         let busy = self.life.bound().is_some() || self.life.pending().is_some() || self.life.close() != Close::Open;
         let pen = self.life.live_pen();
         let mut tail = None;
+        let mut text_preview = false;
         let result = CB.with(|cb| {
             let Ok(mut bitmap) = cb.bitmap.try_borrow_mut() else { return Snapshot::Rejected };
             bitmap.ruler = self.life.ruler.filter(|_| self.text.ruler_usable(study.is_some()));
@@ -2579,8 +2613,8 @@ impl<P: DesktopPort> Shell<P> {
                 let awaiting = a4 && (ready.is_none() && (cuts || rows.is_empty()) || self.browser.finding_cuts());
                 let exact = port.try_snapshot(query, |actual, strokes| {
                     query.exact(actual, strokes, |current| {
-                        // Never rasterize a text preview for a pending or mismatched snapshot.
-                        self.text.sharp_overlay(&mut bitmap, query.viewport);
+                        // Only the exact path may produce an authoritative text frame.
+                        self.text.visible_overlay(&mut bitmap, query.viewport, height);
                         if let Some(study) = study {
                             study.prepare(&mut bitmap, width, height, query.viewport, current, &rows)?;
                             bitmap.publish_prepared();
@@ -2617,6 +2651,14 @@ impl<P: DesktopPort> Shell<P> {
                     })
                 });
                 if study.is_some() || !matches!(exact, Snapshot::Pending) { return exact; }
+                if preview.is_none() && !editing && following.is_empty() {
+                    if let Some(result) = self.text.checkpoint_preview(port, query, &mut bitmap, |bitmap, ink| {
+                        bitmap.render_with_preview(width, height, query.viewport, ink, None, &[], &shown)
+                    }) {
+                        text_preview = true;
+                        return Snapshot::Ready(Some(result.map(|_| (false, true, true, shown, false))));
+                    }
+                }
                 match port.try_unverified(query, preview, |base, overlay| {
                     if pen.is_some() && outline.is_none() && !editing {
                         tail = bitmap.render_pen(query, pen, true, base, Some(overlay), following, &shown)?;
@@ -2652,7 +2694,8 @@ impl<P: DesktopPort> Shell<P> {
                 // A non-ink overlay keeps the exact underlying Down proof for this bound gesture.
                 // The overlay itself never creates a paint receipt.
                 if !self.life.editing_overlay() { self.life.transport().revoke_presentation(); }
-                self.dirty |= waiting_fresh; // ask for an exact committed frame as saving finishes
+                // A held text write wakes on the next key or receipt, not every raster slot.
+                self.dirty |= waiting_fresh && !(text_preview && self.text.saving());
                 // Display hint only. The PDF gate rechecks the exact settled frame.
                 let unsaved = self.life.pending().is_some() || self.life.accepted().next().is_some();
                 self.browser.paper_hints = self.life.transport().visible_frame(query)
@@ -2681,7 +2724,7 @@ impl<P: DesktopPort> Shell<P> {
                     self.browser.stabilize(&mut scene, previous.as_ref().or_else(|| waiting.as_ref().map(|w| &w.0)));
                     self.browser.bind_loss(&mut scene, &self.life);
                     if authoritative { scene.selection_menu(&self.life, &palette, outline); }
-                    if authoritative && self.life.lost_strokes() == 0 {
+                    if (authoritative || text_preview) && self.life.lost_strokes() == 0 {
                         self.text.controls(&mut scene, query.viewport, &palette);
                         self.heading.controls(&mut scene,self.editors.pane.bounds,self.editors.pane.expected);
                     }
@@ -3125,7 +3168,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let _ = CB.try_with(|cb| cb.destroyed.set(true));
             unsafe { PostQuitMessage(0) };
         }
-        WM_KILLFOCUS | WM_CANCELMODE | WM_MOVE => { let _ = CB.try_with(|cb| { cb.loss.set(true); cb.focus_lost.set(true); }); },
+        WM_KILLFOCUS | WM_CANCELMODE | WM_MOVE => { let _ = CB.try_with(|cb| {
+            if msg == WM_MOVE { cb.pen_display_epoch.set(cb.pen_display_epoch.get().wrapping_add(1)); }
+            cb.loss.set(true); cb.focus_lost.set(true);
+        }); },
         WM_ACTIVATEAPP if wparam.0 == 0 => { let _ = CB.try_with(|cb| { cb.loss.set(true); cb.focus_lost.set(true); }); },
         WM_CAPTURECHANGED => {
             let _ = CB.try_with(|cb| { if cb.mouse_capture.get() { cb.capture_lost.set(true); } });
@@ -3140,10 +3186,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             sizes.ptMinTrackSize.x = sizes.ptMinTrackSize.x.max(bounds.right - bounds.left);
             sizes.ptMinTrackSize.y = sizes.ptMinTrackSize.y.max(bounds.bottom - bounds.top);
         },
+        WM_FONTCHANGE => {
+            nightink::page_edit::text::fonts_changed();
+            let _ = CB.try_with(|cb| cb.font_changed.set(true));
+        },
         WM_SIZE => { let _ = CB.try_with(|cb| cb.rebuild.set(true)); },
+        WM_DISPLAYCHANGE => {
+            let _ = CB.try_with(|cb| cb.pen_display_epoch.set(cb.pen_display_epoch.get().wrapping_add(1)));
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        },
         WM_DPICHANGED => {
             // Signal loss before SetWindowPos, which can synchronously dispatch size/paint.
-            let _ = CB.try_with(|cb| cb.rebuild.set(true));
+            let _ = CB.try_with(|cb| {
+                cb.pen_display_epoch.set(cb.pen_display_epoch.get().wrapping_add(1));
+                cb.rebuild.set(true);
+            });
             if lparam.0 != 0 {
                 let proposed = unsafe { *(lparam.0 as *const RECT) };
                 let _ = unsafe { SetWindowPos(hwnd, None, proposed.left, proposed.top,

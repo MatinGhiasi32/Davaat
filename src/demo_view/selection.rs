@@ -28,12 +28,22 @@ impl Selection {
         let mut polygon: Vec<_> = path.iter().copied().step_by(step).collect();
         if polygon.last() != path.last() { polygon.push(path[path.len() - 1]); }
         let mut ids = page.lasso(&polygon);
-        // A loop around handwriting, even across a picture's centre, must leave
-        // its background alone. To move the picture, include all four corners.
+        // A loop around writing must leave its background alone unless it
+        // reaches all four corners. On a picture alone a loop around the
+        // middle is enough, even when the picture is larger than the screen.
+        let mut middle = None;
         ids.retain(|id| match page.items[id].body {
-            Body::Image { asset, rect, .. } => page.pictures.contains_key(&asset) && circled(&polygon, rect),
+            Body::Image { asset, rect, .. } if page.pictures.contains_key(&asset) => {
+                // Page::lasso has already checked that the centre is inside.
+                middle = middle.max(Some((page.items[id].z, *id)));
+                circled(&polygon, rect)
+            }
+            Body::Image { .. } => false,
             _ => true, // Page::lasso already excludes unknown items.
         });
+        if ids.is_empty() {
+            if let Some((_, id)) = middle { ids.push(id); }
+        }
         Self::from_ids(page, ids)
     }
 

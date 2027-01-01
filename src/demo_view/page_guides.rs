@@ -150,11 +150,10 @@ impl Input {
             .try_reserve_exact(self.items.len())
             .map_err(|_| TOO_LARGE)?;
         items.extend(self.items.iter().map(|item| item.as_ref().clone()));
-        let doc = DocumentBuilder::default()
-            .push_page(self.id, &self.style, &items, Some(&self.pictures))
-            .and_then(|b| b.with_heading(self.heading, true))
-            .and_then(DocumentBuilder::finish)
-            .map_err(describe)?;
+        let doc = DocumentBuilder::build(|doc| {
+            doc.push_page(self.id, &self.style, &items, Some(&self.pictures))?
+                .with_heading(self.heading.clone(), true)?.finish()
+        }).map_err(describe)?;
         let (output, truncated) = crate::export_layout::plan_checked(&doc, ExportMode::A4, true).map_err(describe)?;
         Ok(Planned {
             truncated,
@@ -184,7 +183,7 @@ type Mailbox = Arc<(Mutex<Slot>, Condvar)>;
 pub(crate) struct GuidePlanner {
     // Same page incarnation/content and encoded style share work across scroll/resize. The Arc
     // marker survives while in this cache, so reload or an undo cannot reuse a stale identity.
-    last: Option<(Arc<()>, Arc<PageStyle>, Option<PageHeading>, GuideTicket)>,
+    last: Option<(Arc<()>, Arc<PageStyle>, Option<PageHeading>, u64, GuideTicket)>,
     mailbox: Option<Mailbox>,
     spawn_refused: bool,
 }
@@ -210,8 +209,9 @@ impl GuidePlanner {
         style: &PageStyle,
         heading: Option<&PageHeading>,
     ) -> (GuideTicket, Option<GuideRequest>) {
-        if let Some((stamp, old_style, old_heading, ticket)) = &self.last {
-            if Arc::ptr_eq(stamp, &page.guide_stamp) && old_style.as_ref() == style && old_heading.as_ref() == heading {
+        let font_epoch = crate::page_edit::text::font_epoch();
+        if let Some((stamp, old_style, old_heading, old_fonts, ticket)) = &self.last {
+            if Arc::ptr_eq(stamp, &page.guide_stamp) && old_style.as_ref() == style && old_heading.as_ref() == heading && *old_fonts == font_epoch {
                 return (ticket.clone(), None);
             }
         }
@@ -227,7 +227,7 @@ impl GuidePlanner {
         }
         let stamp = page.guide_stamp.clone();
         let style = Arc::new(style.clone());
-        self.last = Some((stamp.clone(), style.clone(), heading.cloned(), ticket.clone()));
+        self.last = Some((stamp.clone(), style.clone(), heading.cloned(), font_epoch, ticket.clone()));
         (
             ticket.clone(),
             Some(GuideRequest {
@@ -346,7 +346,7 @@ mod tests {
         let mailbox: Mailbox = Arc::default();
         planner.mailbox = Some(mailbox.clone());
         let style = PageStyle::default();
-        let mut h = PageHeading { name: "One".into(), clipped: false, created_ms: 0, created: None,
+        let mut h = PageHeading { name: "One".into(), clipped: false, created_ms: 0, created: None, created_utc: false,
             date: None, top_pt: Some(-75.), export: false };
         let mut pending = Vec::new();
         for step in 0..6 {

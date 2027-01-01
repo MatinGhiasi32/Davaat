@@ -238,12 +238,15 @@ pub mod text {
     //! Text boxes use an opaque, versioned item (not an image asset). Only derived
     //! pixels are shared with the existing picture layer and PDF image encoder.
     use crate::editor::{EditError, MAX_COORD};
-    use crate::image_asset::{parse_dib, Picture};
+    use crate::image_asset::Picture;
     use crate::model::{Body, Edit, Id, Item, Rect};
     use crate::page::Page;
     use std::{ops::Range, sync::Arc};
 
     pub const KIND: i64 = 0x545854;
+    pub(crate) fn is_box(item: &Item) -> bool {
+        matches!(item.body, Body::Unknown {kind: KIND, asset: None, ..})
+    }
     const MAX_CHARS: usize = 8192;
     const MAX_BYTES: usize = 128 * 1024;
     pub const MAX_WIDTH: f32 = 1200.;
@@ -267,6 +270,9 @@ pub mod text {
                 color: [255; 3],
             }
         }
+    }
+    fn same_family(a: &str, b: &str) -> bool {
+        a.eq_ignore_ascii_case(b) || (!a.is_ascii() && !b.is_ascii() && a.to_lowercase() == b.to_lowercase())
     }
     fn valid_face(s: &str) -> bool {
         !s.is_empty() && s.encode_utf16().count() < 32 && !s.chars().any(char::is_control) && !s.starts_with('@')
@@ -293,6 +299,16 @@ pub mod text {
         }
         pub fn style(&self, index: usize) -> Option<&Style> {
             self.chars.get(index).map(|p| &p.1)
+        }
+        fn valid_encoding(&self) -> bool {
+            if self.len() > MAX_CHARS { return false; }
+            let mut size = 4 + self.tail.len();
+            for run in self.chars.chunk_by(|a, b| a.1 == b.1) {
+                let style = &run[0].1;
+                if !(6..=96).contains(&style.size) || !valid_face(&style.face) { return false; }
+                size += 7 + style.face.len() + run.iter().map(|(c, _)| c.len_utf8()).sum::<usize>();
+            }
+            size <= MAX_BYTES
         }
         // v1: direction, run count; each run is a point size, RGB, length-prefixed
         // UTF-8 family and text. Keep a future extension verbatim, even on edits.
@@ -414,17 +430,7 @@ pub mod text {
                 // Avoid admitting an offscreen move that makes a later pan undrawable.
                 let mut pixels = w * h;
                 let mut count = 1;
-                for i in page.items.values().filter(|i| {
-                    i.id != id
-                        && matches!(
-                            i.body,
-                            Body::Unknown {
-                                kind: KIND,
-                                asset: None,
-                                ..
-                            }
-                        )
-                }) {
+                for i in page.text_candidates().filter(|i| i.id != id) {
                     count += 1;
                     if let Some((w, h)) = dimensions(i.bounds) {
                         pixels += w * h;
@@ -652,6 +658,7 @@ pub mod text {
         x: i32,
         y: i32,
         edges: Vec<i32>,
+        glyph_height: i32,
     }
     #[derive(Clone, Copy, Debug)]
     struct Stop {
@@ -930,34 +937,129 @@ pub mod text {
                 }
                 end += 1;
             }
-            let join_before = start > r.start && joins(d, start);
-            let join_after = end < r.end && joins(d, end);
-            let mut units = Vec::with_capacity(count + 2);
-            if join_before {
-                units.push(0x200d);
-            }
-            for (ch, _) in &d.chars[start..end] {
-                units.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-            }
-            if join_after {
-                units.push(0x200d);
-            }
-            runs.push(Fragment {
-                range: start..end,
-                level: levels[start],
-                join_before,
-                join_after,
-                style: d.chars[start].1.clone(),
-                weight: 400,
-                units,
-                x: 0,
-                y: 0,
-                edges: vec![],
-            });
+            runs.push(fragment(d, start..end, levels[start], start > r.start && joins(d, start),
+                end < r.end && joins(d, end)));
             start = end;
         }
         runs
     }
+    fn fragment(d: &Document, range: Range<usize>, level: u8, join_before: bool, join_after: bool) -> Fragment {
+        let mut units = Vec::with_capacity(range.len() + 2);
+        if join_before { units.push(0x200d); }
+        for (ch, _) in &d.chars[range.clone()] { units.extend_from_slice(ch.encode_utf16(&mut [0; 2])); }
+        if join_after { units.push(0x200d); }
+        Fragment { style: d.chars[range.start].1.clone(), range, level, join_before, join_after,
+            weight: 400, units, x: 0, y: 0, edges: vec![], glyph_height: 0 }
+    }
+
+    // Reuse completed lines (and paragraphs) during typing, without assuming
+    // that a new scalar cannot change the bidi order, wrapping or joining.
+    #[derive(PartialEq, Eq, Hash)]
+    struct ShapeKey {
+        face: Arc<str>, size: u8, level: u8, join_before: bool, join_after: bool, units: Vec<u16>,
+    }
+    #[derive(Default)]
+    struct Shapes {
+        runs: std::collections::HashMap<ShapeKey, Vec<Fragment>>,
+        units: usize,
+    }
+    #[derive(Default)]
+    struct Measurer { epoch: u64, canvas: Option<Box<dyn FontCanvas>>, shapes: Shapes }
+    thread_local! { static MEASURER: std::cell::RefCell<Measurer> = Default::default(); }
+
+    fn shaped(d: &Document, runs: Vec<Fragment>, canvas: &mut dyn FontCanvas, memo: &mut Shapes, fonts: &[String]) -> Option<Vec<Fragment>> {
+        let mut result = Vec::new();
+        for r in runs {
+            let start = r.range.start;
+            let color = r.style.color;
+            let key = ShapeKey { face: r.style.face.clone(), size: r.style.size, level: r.level,
+                join_before: r.join_before, join_after: r.join_after, units: r.units.clone() };
+            if let Some(hits) = memo.runs.get(&key) {
+                result.extend(hits.iter().cloned().map(|mut f| {
+                    f.range = start + f.range.start..start + f.range.end;
+                    f.style.color = color;
+                    f
+                }));
+                continue;
+            }
+            let runs = resolve(d, r, canvas, fonts)?;
+            // Long growing paragraphs are unlikely hits. Don't evict the
+            // unchanged wrapped lines just to remember an entire paragraph.
+            if key.units.len() <= 512 {
+                if memo.runs.len() >= 512 || memo.units + key.units.len() > 32768 { *memo = Shapes::default(); }
+                memo.units += key.units.len();
+                memo.runs.insert(key, runs.iter().cloned().map(|mut f| {
+                    f.range = f.range.start - start..f.range.end - start;
+                    f
+                }).collect());
+            }
+            result.extend(runs);
+        }
+        Some(result)
+    }
+
+    fn printable_unit(u: u16) -> bool { !matches!(u, 0x200c..=0x200f | 0xfe00..=0xfe0f) }
+
+    fn resolve(d: &Document, mut r: Fragment, canvas: &mut dyn FontCanvas, fonts: &[String]) -> Option<Vec<Fragment>> {
+        let mut choices = Vec::with_capacity(3);
+        for requested in [r.style.face.as_ref(), FALLBACK, "Tahoma"] {
+            if let Some(face) = fonts.iter().find(|f| same_family(f, requested)) {
+                if !choices.contains(&face.as_str()) { choices.push(face.as_str()); }
+            }
+        }
+        let first = choices.iter().copied().find(|f| canvas.select_weight(f, r.style.size, r.weight).is_some())?;
+        let probe: Vec<_> = r.units.iter().copied().filter(|&u| printable_unit(u)).collect();
+        // Usually the selected font covers the entire logical run. Keep that
+        // shaping intact and use one batch coverage query, even for long lines.
+        if probe.is_empty() || canvas.covers(&probe) == Some(true) {
+            r.measure_with(canvas, first, false)?;
+            return Some(vec![r]);
+        }
+        // If a glyph is missing, find the first covering face for its entire
+        // cluster or connected Persian word. Neighbours outside the connected
+        // sequence that the chosen family covers stay in that family.
+        let clusters: Vec<_> = r.range.clone().filter(|&i| i == r.range.start || d.stop(i) && !joins(d, i))
+            .chain(std::iter::once(r.range.end)).collect();
+        let mut spans = Vec::with_capacity(clusters.len() - 1);
+        let mut utf16 = 0;
+        for c in clusters.windows(2) {
+            let n = d.chars[c[0]..c[1]].iter().map(|p| {
+                let b = &mut [0; 2];
+                p.0.encode_utf16(b).iter().filter(|&&u| printable_unit(u)).count()
+            }).sum::<usize>();
+            spans.push(utf16..utf16 + n);
+            utf16 += n;
+        }
+        let mut selected = vec![None; spans.len()];
+        for face in choices {
+            let Some(()) = canvas.select_weight(face, r.style.size, r.weight) else { continue };
+            let coverage = canvas.glyph_coverage(&probe);
+            for (chosen, span) in selected.iter_mut().zip(&spans) {
+                if chosen.is_none() && (span.is_empty() || coverage.as_ref().and_then(|c| c.get(span.clone()))
+                    .map_or_else(|| canvas.covers(&probe[span.clone()]) == Some(true), |c| c.iter().all(|&ok| ok))) {
+                    *chosen = Some(face);
+                }
+            }
+            if selected.iter().all(Option::is_some) { break; }
+        }
+        // If no tested face has the glyph, keep GDI's linking on the first
+        // installed face. Never remove the character or rewrite the stored style.
+        let selected: Vec<_> = selected.into_iter().map(|f| f.unwrap_or(first)).collect();
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for group in selected.chunk_by(|a, b| a == b) {
+            let end = start + group.len();
+            let range = clusters[start]..clusters[end];
+            let before = if start == 0 { r.join_before } else { joins(d, range.start) };
+            let after = if end == selected.len() { r.join_after } else { joins(d, range.end) };
+            let mut f = fragment(d, range, r.level, before, after);
+            f.measure_with(canvas, group[0], false)?;
+            runs.push(f);
+            start = end;
+        }
+        Some(runs)
+    }
+
     // A soft line ending can bisect an embedded phrase. Its trailing spaces
     // belong to the paragraph edge, not to the embedded RTL/LTR island (L1).
     fn wrapped_runs(d: &Document, r: Range<usize>, directions: &[u8], right: bool) -> Vec<Fragment> {
@@ -989,15 +1091,26 @@ pub mod text {
     thread_local! {
         static CALLS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     }
-    fn layout(d: &Document, width: f32, canvas: &mut dyn FontCanvas) -> Option<Layout> {
+    fn layout(d: &Document, width: f32, canvas: &mut dyn FontCanvas, memo: &mut Shapes, legacy: bool) -> Option<Layout> {
         #[cfg(test)]
         {
             let (l, r) = CALLS.get();
             CALLS.set((l + 1, r));
         }
-        if !(24.0..=MAX_WIDTH).contains(&width) || d.encode().is_none() {
+        if !(24.0..=MAX_WIDTH).contains(&width) || !d.valid_encoding() {
             return None;
         }
+        let fonts = backend()?.faces();
+        let mut shape_runs = |mut runs: Vec<Fragment>| {
+            if legacy {
+                // 39.6 measures each whole run in a single face. Recompute
+                // wrapping with those advances, not the new per-cluster ones.
+                for r in &mut runs { r.measure(canvas, true)?; }
+                Some(runs)
+            } else {
+                shaped(d, runs, canvas, memo, &fonts)
+            }
+        };
         let room = (width * SCALE).round() as i32 - 2 * PAD;
         let mut result = Layout {
             height: PAD,
@@ -1010,8 +1123,7 @@ pub mod text {
             let end = (para..d.len()).find(|&i| d.chars[i].0 == '\n').unwrap_or(d.len());
             let rtl = direction(d, para..end);
             levels(&d.chars[para..end], rtl, &mut directions[para..end]);
-            for mut run in make_runs(d, para..end, &directions) {
-                run.measure(canvas)?;
+            for run in shape_runs(make_runs(d, para..end, &directions))? {
                 for (i, p) in run.range.zip(run.edges.windows(2)) {
                     advances[i] = (p[0] - p[1]).abs();
                 }
@@ -1036,10 +1148,9 @@ pub mod text {
                     }
                 }
                 let (mut runs, total) = loop {
-                    let mut runs = wrapped_runs(d, start..stop, &directions, rtl);
+                    let runs = shape_runs(wrapped_runs(d, start..stop, &directions, rtl))?;
                     let mut total = 0i32;
-                    for r in &mut runs {
-                        r.measure(canvas)?;
+                    for r in &runs {
                         total = total.checked_add(*r.edges.iter().max()?)?;
                     }
                     if total <= room {
@@ -1056,7 +1167,12 @@ pub mod text {
                     .max()
                     .or_else(|| d.style(start.saturating_sub(1)).map(|s| s.size))
                     .unwrap_or(14);
-                let height = 3 * i32::from(size);
+                let height = if legacy {
+                    3 * i32::from(size)
+                } else {
+                    runs.iter().map(|r| r.glyph_height + 2 * (i32::from(size) - i32::from(r.style.size)))
+                        .fold(3 * i32::from(size), i32::max)
+                };
                 let mut stops = Vec::new();
                 let origin = x;
                 for r in &mut runs {
@@ -1104,8 +1220,33 @@ pub mod text {
         result.height += PAD;
         Some(result)
     }
+    fn measure_layout(d: &Document, width: f32, legacy: bool) -> Option<Layout> {
+        MEASURER.with_borrow_mut(|m| {
+            let epoch = font_epoch();
+            if m.epoch != epoch { *m = Measurer { epoch, ..Default::default() }; }
+            if m.canvas.is_none() { m.canvas = Some((backend()?.canvas)(1, 1)?); }
+            layout(d, width, m.canvas.as_mut()?.as_mut(), &mut m.shapes, legacy)
+        })
+    }
     pub fn measure(d: &Document, width: f32) -> Option<Layout> {
-        layout(d, width, (backend()?.canvas)(1, 1)?.as_mut())
+        measure_layout(d, width, false)
+    }
+
+    /// Use one projection for an unchanged saved item in the editor, on the
+    /// page and in export. New or changed drafts still use `measure`.
+    pub fn measure_saved(item: &Item) -> Option<(Rect, Layout)> {
+        measure_saved_for(item, false)
+    }
+    pub fn measure_saved_for(item: &Item, legacy: bool) -> Option<(Rect, Layout)> {
+        let d = Document::read(item)?;
+        let (w, h) = dimensions(item.bounds)?;
+        let attempt = |legacy| {
+            let l = measure_layout(&d, item.bounds.w(), legacy)?;
+            let rendered_h = h.max(l.height as usize);
+            let bounds = picture_bounds(item.bounds, h, rendered_h)?;
+            (w * rendered_h <= 4_000_000).then_some((bounds, l))
+        };
+        if legacy { attempt(true) } else { attempt(false).or_else(|| attempt(true)) }
     }
     // Headings reuse the box shaper and real caret stops, but never wrap,
     // persist a weight/ellipsis, or include the box frame and drag handles.
@@ -1118,7 +1259,7 @@ pub mod text {
         let mut total = 0i32;
         for r in &mut runs {
             r.weight = weight;
-            r.measure(canvas)?;
+            r.measure(canvas, false)?;
             r.x = total;
             r.y = (66 - 3 * i32::from(r.style.size)) / 2;
             total = total.checked_add(*r.edges.iter().max()?)?;
@@ -1215,82 +1356,176 @@ pub mod text {
     pub fn fits(rect: Rect) -> bool {
         dimensions(rect).is_some()
     }
-    fn render(l: &Layout, rect: Rect, paper: Color, editing: Option<(&Editor, f32)>) -> Option<Arc<Picture>> {
-        let (w, h) = dimensions(rect)?;
-        // Another computer can have a wider fallback face. Preserve the last line too:
-        // the picture layer fits this derived bitmap to the original stored bounds.
-        let h = h.max(l.height as usize);
-        if w * h > 4_000_000 {
-            return None;
+    // BGRX is only the native drawing surface. Build a straight-alpha picture:
+    // ordinary text needs one white-on-black mask, not a paper-colour bitmap.
+    fn transparent_glyphs(runs: &[Fragment], w: usize, rows: Range<usize>) -> Option<(Vec<Color>, Vec<u8>)> {
+        #[cfg(test)]
+        {
+            let (l, r) = CALLS.get();
+            CALLS.set((l, r + 1));
         }
-        let selection = editing
-            .map(|x| x.0)
-            .filter(|e| !e.whole)
-            .map_or(0..0, Editor::range);
-        let mut pixels = raster(&l.fragments, w, h, paper, &selection)?;
+        let count = w * rows.len();
+        let mut visible = runs.iter().filter(|r| {
+            // Include the line box and an em on either side for font overhang.
+            let em = 2 * i32::from(r.style.size);
+            r.y - em < rows.end as i32 && r.y + (3 * em).max(r.glyph_height + em) > rows.start as i32
+        }).peekable();
+        let Some(first) = visible.peek() else { return Some((vec![[0; 3]; count], vec![0; count])); };
+        let color = first.style.color;
+        let uniform = visible.clone().all(|r| r.style.color == color);
+        let mut canvas = (backend()?.canvas)(w, rows.len())?;
+        let mut paint = |bg, mask| -> Option<()> {
+            let buf = canvas.pixels()?;
+            if buf.len() != count { return None; }
+            buf.fill(word(bg));
+            for r in visible.clone() {
+                canvas.select_weight(&r.style.face, r.style.size, r.weight)?;
+                canvas.paint(&r.units, r.level % 2 == 1, r.x, r.y - rows.start as i32,
+                    if mask { [255; 3] } else { r.style.color })?;
+            }
+            Some(())
+        };
+        if uniform {
+            paint([0; 3], true)?;
+            let alpha = canvas.pixels()?.iter().map(|&p| p as u8).collect();
+            return Some((vec![color; count], alpha));
+        }
+        // Black contains premultiplied glyph RGB. White minus black measures
+        // remaining background, including overlapping differently coloured runs.
+        paint([0; 3], false)?;
+        let mut rgb: Vec<_> = canvas.pixels()?.iter().map(|p| {
+            let [b, g, r, _] = p.to_le_bytes();
+            [r, g, b]
+        }).collect();
+        canvas.pixels()?.fill(word([255; 3]));
+        for r in visible {
+            canvas.select_weight(&r.style.face, r.style.size, r.weight)?;
+            canvas.paint(&r.units, r.level % 2 == 1, r.x, r.y - rows.start as i32, r.style.color)?;
+        }
+        let alpha = rgb.iter_mut().zip(canvas.pixels()?).map(|(low, high)| {
+            let [b, g, r, _] = high.to_le_bytes();
+            let gap = [r, g, b].into_iter().zip(*low)
+                .map(|(hi, lo)| u32::from(hi.saturating_sub(lo))).sum::<u32>();
+            let a = 255 - (gap + 1) / 3;
+            if a != 0 {
+                for c in low { *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8; }
+            }
+            a as u8
+        }).collect();
+        Some((rgb, alpha))
+    }
+
+    fn picture_bounds(mut rect: Rect, stored_h: usize, rendered_h: usize) -> Option<Rect> {
+        if rendered_h > stored_h { rect.y1 = rect.y0 + rendered_h as f32 / SCALE; }
+        valid_bounds(rect).then_some(rect)
+    }
+    fn render(l: &Layout, rect: Rect, paper: Color, editing: Option<(&Editor, f32)>,
+              clip_y: Option<(f64, f64)>) -> Option<(Rect, Arc<Picture>)> {
+        let (w, stored_h) = dimensions(rect)?;
+        let h = stored_h.max(l.height as usize);
+        let rect = if editing.is_none() { picture_bounds(rect, stored_h, h)? } else { rect };
+        if w * h > 4_000_000 { return None; }
+        let strip = editing.map_or(0, |(_, pt)| (20. * pt * SCALE).round().clamp(2., 256.) as usize);
+        let top = f64::from(rect.y0 - editing.map_or(0., |(_, pt)| 20. * pt));
+        let step = (f64::from(rect.y1) - top) / (strip + h) as f64;
+        let rows = if let Some((lo, hi)) = clip_y {
+            let start = ((lo - top) / step).floor().clamp(0., (strip + h) as f64) as usize;
+            let end = ((hi - top) / step).ceil().clamp(0., (strip + h) as f64) as usize;
+            if start >= end { return None; }
+            start..end
+        } else { 0..(strip + h) };
+        let body = rows.start.saturating_sub(strip)..rows.end.saturating_sub(strip);
+        let (rgb, alpha) = if body.is_empty() { (vec![], vec![]) }
+            else { transparent_glyphs(&l.fragments, w, body.clone())? };
+        let grip = (strip.min(rows.end) - strip.min(rows.start)) * w;
+        let (mut pixels, mut opacity) = if grip == 0 { (rgb, alpha) } else {
+            let mut pixels = Vec::with_capacity(rows.len() * w);
+            let mut opacity = Vec::with_capacity(rows.len() * w);
+            pixels.resize(grip, [41, 39, 38]);
+            opacity.resize(grip, 255);
+            pixels.extend(rgb);
+            opacity.extend(alpha);
+            (pixels, opacity)
+        };
         if let Some((e, pt)) = editing {
-            let accent = [138, 133, 128];
-            let radius = (6. * pt * SCALE).round().max(3.) as i32;
-            let line = (pt * SCALE).round().max(1.) as usize;
-            for y in 0..h {
-                for x in 0..w {
-                    if x < line
-                        || x + line >= w
-                        || y < line
-                        || y + line >= h
-                        || (x.min(w - 1 - x) as i32).pow(2) + (y as i32 - h as i32 / 2).pow(2) <= radius.pow(2)
-                    {
-                        pixels[y * w + x] = accent;
+            let range = if e.whole { 0..0 } else { e.range() };
+            let mark: Color = if paper.iter().map(|&v| u16::from(v)).sum::<u16>() < 384 { [46, 79, 115] } else { [187, 214, 245] };
+            // Put selection tint under the letters; elsewhere leave the page rules visible.
+            if !range.is_empty() {
+                for r in &l.fragments {
+                    let a = range.start.clamp(r.range.start, r.range.end) - r.range.start;
+                    let b = range.end.clamp(r.range.start, r.range.end) - r.range.start;
+                    if a >= b { continue; }
+                    let cols = clip(r.x, r.edges[a], r.edges[b], w);
+                    let lines = clip(r.y, 0, (i32::from(r.style.size) * 3).max(r.glyph_height), h);
+                    for y in lines.start.max(body.start)..lines.end.min(body.end) {
+                        for x in cols.clone() {
+                            let i = (strip + y - rows.start) * w + x;
+                            let a = u32::from(opacity[i]);
+                            pixels[i] = std::array::from_fn(|c| ((u32::from(pixels[i][c]) * a
+                                + u32::from(mark[c]) * (255 - a) + 127) / 255) as u8);
+                            opacity[i] = 255;
+                        }
                     }
                 }
             }
-            if !e.whole && selection.is_empty() {
+            let accent = [138, 133, 128];
+            let radius = (6. * pt * SCALE).round().max(3.) as i32;
+            let line = ((pt * SCALE).round().max(1.) as usize).min(w);
+            for y in body {
+                let offset = (strip + y - rows.start) * w;
+                let edge = if y < line || y + line >= h { w } else {
+                    let dy = y as i32 - h as i32 / 2;
+                    let d = radius * radius - dy * dy;
+                    if d < 0 { line } else { line.max((f64::from(d).sqrt() as usize + 1).min(w)) }
+                };
+                for x in [0..edge, w-edge..w] {
+                    pixels[offset + x.start..offset + x.end].fill(accent);
+                    opacity[offset + x.start..offset + x.end].fill(255);
+                }
+            }
+            if !e.whole && range.is_empty() {
                 if let Some((i, j)) = l.position(e) {
                     let line = &l.lines[i];
                     let x = line.stops[j].x.clamp(0, w as i32 - 3) as usize;
-                    for y in line.top as usize..((line.top + line.height) as usize).min(h) {
-                        pixels[y * w + x..y * w + x + 3].fill(e.next.color);
+                    let lo = (strip + line.top as usize).max(rows.start);
+                    let hi = (strip + (line.top + line.height) as usize).min(rows.end);
+                    for y in lo..hi {
+                        let offset = (y - rows.start) * w + x;
+                        pixels[offset..offset+3].fill(e.next.color);
+                        opacity[offset..offset+3].fill(255);
                     }
                 }
             }
-            let strip = (20. * pt * SCALE).round().clamp(2., 256.) as usize;
-            let mut buf = vec![[41, 39, 38]; strip * w];
             let r = (pt * SCALE * 1.65).round().max(1.) as i32;
             for k in -1..=1 {
                 for y in -r..=r {
                     for x in -r..=r {
                         let xx = w as i32 / 2 + x + k * 5 * r;
                         let yy = strip as i32 / 2 + y;
-                        if x * x + y * y <= r * r
-                            && (0..w as i32).contains(&xx)
-                            && (0..strip as i32).contains(&yy)
-                        {
-                            buf[yy as usize * w + xx as usize] = [184, 178, 171];
+                        if x * x + y * y <= r * r && (0..w as i32).contains(&xx)
+                            && (0..strip as i32).contains(&yy) && rows.contains(&(yy as usize)) {
+                            pixels[(yy as usize - rows.start) * w + xx as usize] = [184, 178, 171];
                         }
                     }
                 }
             }
-            buf.extend(pixels);
-            pixels = buf;
         }
-        rgb_picture(w, pixels)
+        let output = Rect::new((rect.x0, (top + rows.start as f64 * step) as f32),
+            (rect.x1, (top + rows.end as f64 * step) as f32));
+        Some((output, Arc::new(Picture::from_pixels(w, pixels, Some(opacity))?)))
     }
     pub(crate) fn rgb_picture(w: usize, pixels: Vec<Color>) -> Option<Arc<Picture>> {
-        let h = pixels.len() / w;
-        // The verified DIB reader is also the boundary for generated, top-down CPU bitmaps.
-        let mut dib = Vec::with_capacity(40 + w * h * 4);
-        for v in [40, w as i32, -(h as i32), 0x200001, 0, 0, 0, 0, 0, 0] {
-            dib.extend(v.to_le_bytes());
-        }
-        for [r, g, b] in pixels {
-            dib.extend([b, g, r, 0]);
-        }
-        parse_dib(&dib).ok().map(Arc::new)
+        Picture::from_pixels(w, pixels, None).map(Arc::new)
     }
     impl Layout {
         /// Use the same positions and resolved faces as interactive hit-testing.
         pub fn preview(&self, e: &Editor, rect: Rect, paper: Color, pt: f32) -> Option<Arc<Picture>> {
-            render(self, rect, paper, Some((e, pt)))
+            self.visible_preview(e, rect, paper, pt, None).map(|(_, p)| p)
+        }
+        pub fn visible_preview(&self, e: &Editor, rect: Rect, paper: Color, pt: f32,
+                               clip_y: Option<(f64, f64)>) -> Option<(Rect, Arc<Picture>)> {
+            render(self, rect, paper, Some((e, pt)), clip_y)
         }
     }
     #[cfg(test)]
@@ -1298,28 +1533,98 @@ pub mod text {
         measure(&e.doc, rect.w())?.preview(e, rect, paper, pt)
     }
     // Do not put expensive shaping on every scroll or pen lift. Identity includes
-    // content, dimensions and paper, not just an ID that can be reused by Undo.
-    pub(crate) fn picture(item: &Item, paper: Color, remaining: &mut usize) -> Option<Arc<Picture>> {
-        let (w, h) = dimensions(item.bounds)?;
-        *remaining = remaining.checked_sub(w * h)?;
-        type Cached = (Body, Color, Arc<Picture>);
-        thread_local! { static CACHE: std::cell::RefCell<std::collections::VecDeque<Cached>> = Default::default(); }
-        CACHE.with_borrow_mut(|cache| {
-            if let Some((_, _, p)) = cache
-                .iter()
-                .find(|(body, bg, p)| p.width() == w && p.height() == h && *bg == paper && body == &item.body)
-            {
-                return Some(p.clone());
+    // content and bounds, not just an ID that can be reused by Undo.
+    #[cfg(test)]
+    pub(crate) fn picture(item: &Item, _paper: Color, remaining: &mut usize) -> Option<Arc<Picture>> {
+        projected_picture(item, remaining, None)?.map(|(_, p)| p)
+    }
+
+    // A failed builder is consumed. Signal *only* a shared-pixel overflow
+    // to its caller, so it can discard the partial output and replay the
+    // same input once. Invalid data, raster errors and other limits stay fatal.
+    #[derive(Default)]
+    pub(crate) struct TextBudget<'a> {
+        used: usize,
+        pub(crate) legacy: bool,
+        exhausted: Option<&'a mut bool>,
+    }
+    pub(crate) fn with_text_budget<T, E>(mut build: impl FnMut(TextBudget<'_>) -> Result<T, E>) -> Result<T, E> {
+        let mut exhausted = false;
+        let result = build(TextBudget { exhausted: Some(&mut exhausted), ..Default::default() });
+        if result.is_err() && exhausted {
+            build(TextBudget { legacy: true, ..Default::default() })
+        } else { result }
+    }
+
+    impl TextBudget<'_> {
+        pub(crate) fn charge(&mut self, pixels: usize) -> Option<()> {
+            if pixels > crate::image_asset::PAGE_PIXELS - self.used {
+                if let Some(flag) = &mut self.exhausted { **flag = true; }
+                return None;
             }
-            let l = measure(&Document::read(item)?, item.bounds.w())?;
-            let p = render(&l, item.bounds, paper, None)?;
-            *remaining = remaining.checked_sub(p.pixels().len().saturating_sub(w * h))?;
-            cache.push_back((item.body.clone(), paper, p.clone()));
-            while cache.len() > 32 || cache.iter().map(|x| x.2.pixels().len()).sum::<usize>() > 6_000_000 {
-                cache.pop_front();
-            }
-            Some(p)
-        })
+            self.used += pixels;
+            Some(())
+        }
+
+        // Looking for the tail of an older box must not allocate a bitmap or keep
+        // reshaping unrelated off-screen text on every pen refresh.
+        pub(crate) fn projection_crosses(&self, item: &Arc<Item>, view: Rect) -> Option<bool> {
+            type Entry = (u64, std::sync::Weak<Item>, Rect);
+            thread_local! { static EXTENTS: std::cell::RefCell<std::collections::HashMap<(Id, bool), Entry>> = Default::default(); }
+            EXTENTS.with_borrow_mut(|cache| {
+                let epoch = font_epoch();
+                let key = (item.id, self.legacy);
+                if let Some((_, _, bounds)) = cache.get(&key)
+                    .filter(|(e, owner, _)| *e == epoch && owner.as_ptr() == Arc::as_ptr(item)) {
+                    return Some(bounds.intersects(&view));
+                }
+                let (bounds, _) = measure_saved_for(item, self.legacy)?;
+                if cache.len() >= 512 { cache.clear(); }
+                cache.insert(key, (epoch, Arc::downgrade(item), bounds));
+                Some(bounds.intersects(&view))
+            })
+        }
+
+        /// Display/print projection only. The stored bounds and item preimage are
+        /// never changed just because the renderer found a different font.
+        /// `Some(None)` means a valid rectangle outside the optional viewport.
+        pub(crate) fn projected_picture(&mut self, item: &Item, view: Option<Rect>)
+            -> Option<Option<(Rect, Arc<Picture>)>> {
+            let (w, h) = dimensions(item.bounds)?;
+            // A box near the coordinate limit can need legacy geometry even if
+            // the same content and dimensions fit at another origin. A retry
+            // must not reuse newer pixels, even for an equal-size footprint.
+            type Cached = (u64, bool, Body, Rect, Arc<Picture>);
+            thread_local! { static CACHE: std::cell::RefCell<std::collections::VecDeque<Cached>> = Default::default(); }
+            CACHE.with_borrow_mut(|cache| {
+                let epoch = font_epoch();
+                if let Some((_, _, _, _, p)) = cache.iter().find(|(e, legacy, body, bounds, _)|
+                    *e == epoch && *legacy == self.legacy && *bounds == item.bounds && body == &item.body) {
+                    let rect = picture_bounds(item.bounds, h, p.height())?;
+                    if view.is_some_and(|v| !rect.intersects(&v)) { return Some(None); }
+                    self.charge(p.pixels().len())?;
+                    return Some(Some((rect, p.clone())));
+                }
+                let (rect, l) = measure_saved_for(item, self.legacy)?;
+                if view.is_some_and(|v| !rect.intersects(&v)) { return Some(None); }
+                self.charge(w * h.max(l.height as usize))?;
+                let (rect, p) = render(&l, item.bounds, [0; 3], None, None)?;
+                cache.push_back((epoch, self.legacy, item.body.clone(), item.bounds, p.clone()));
+                while cache.len() > 32 || cache.iter().map(|x| x.4.pixels().len()).sum::<usize>() > 6_000_000 {
+                    cache.pop_front();
+                }
+                Some(Some((rect, p)))
+            })
+        }
+    }
+
+    #[cfg(test)]
+    fn projected_picture(item: &Item, remaining: &mut usize, view: Option<Rect>)
+        -> Option<Option<(Rect, Arc<Picture>)>> {
+        let mut budget = TextBudget { used: crate::image_asset::PAGE_PIXELS.checked_sub(*remaining)?, ..Default::default() };
+        let result = budget.projected_picture(item, view)?;
+        *remaining = crate::image_asset::PAGE_PIXELS - budget.used;
+        Some(result)
     }
 
     // The desktop graph does NOT activate the root crate's optional Windows
@@ -1331,7 +1636,10 @@ pub mod text {
             self.select(face, size)
         }
         fn covers(&self, units: &[u16]) -> Option<bool>;
+        /// Optional one-query mask indexed in UTF-16 units (not scalar positions).
+        fn glyph_coverage(&self, _units: &[u16]) -> Option<Vec<bool>> { None }
         fn cumulative(&self, units: &[u16]) -> Option<Vec<i32>>;
+        fn extent(&self, units: &[u16]) -> Option<(Vec<i32>, i32)> { Some((self.cumulative(units)?, 0)) }
         fn paint(&mut self, units: &[u16], right: bool, x: i32, y: i32, color: Color) -> Option<()>;
         /// Width * height top-down BGRX pixels. Resolve pending output first.
         fn pixels(&mut self) -> Option<&mut [u32]>;
@@ -1342,16 +1650,28 @@ pub mod text {
         canvas: Factory,
     }
     impl Backend {
-        fn faces(&self) -> &'static [String] {
-            static FACES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-            FACES.get_or_init(|| {
-                let mut faces = (self.enumerate)();
-                faces.retain(|f| valid_face(f));
-                faces.sort_by_cached_key(|s| s.to_lowercase());
-                faces.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-                faces
-            })
+        fn faces(&self) -> Arc<[String]> {
+            type Catalogue = Option<(u64, Arc<[String]>)>;
+            static FACES: std::sync::Mutex<Catalogue> = std::sync::Mutex::new(None);
+            let mut cached = FACES.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = font_epoch();
+            if let Some((_, faces)) = cached.as_ref().filter(|(n, _)| *n == epoch) { return faces.clone(); }
+            let faces: Arc<[String]> = family_catalog((self.enumerate)()).into();
+            *cached = Some((epoch, faces.clone()));
+            faces
         }
+    }
+    static FONT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[doc(hidden)]
+    pub fn font_epoch() -> u64 { FONT_EPOCH.load(std::sync::atomic::Ordering::Acquire) }
+    #[cfg(windows)]
+    pub fn fonts_changed() { FONT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+
+    fn family_catalog(faces: Vec<String>) -> Vec<String> {
+        let mut keys: Vec<_> = faces.into_iter().filter(|f| valid_face(f)).map(|f| (f.to_lowercase(), f)).collect();
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        keys.dedup_by(|a, b| a.0 == b.0);
+        keys.into_iter().map(|(_, f)| f).collect()
     }
     static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
     #[cfg(windows)]
@@ -1361,7 +1681,12 @@ pub mod text {
     fn backend() -> Option<&'static Backend> {
         #[cfg(not(windows))]
         BACKEND.get_or_init(|| Backend {
-            enumerate: || vec!["Arial".into(), FALLBACK.into(), "Tahoma".into()],
+            enumerate: || {
+                let mut names = vec!["Arial".into(), FALLBACK.into(), "Tahoma".into()];
+                // Synthetic coverage only: not an assertion about a real Windows font.
+                if cfg!(test) { names.push("XB Niloofar".into()); }
+                names
+            },
             canvas: |w, h| {
                 Some(Box::new(StandIn {
                     w,
@@ -1403,7 +1728,7 @@ pub mod text {
         Some(edges)
     }
     impl Fragment {
-        fn measure(&mut self, canvas: &mut dyn FontCanvas) -> Option<()> {
+        fn measure(&mut self, canvas: &mut dyn FontCanvas, legacy: bool) -> Option<()> {
             let fonts = backend()?.faces();
             // Context and variation controls have no required printable glyph.
             let probe: Vec<_> = self
@@ -1414,7 +1739,8 @@ pub mod text {
                 .collect();
             let mut first = None;
             let mut chosen = None;
-            for name in [self.style.face.as_ref(), FALLBACK, "Tahoma"] {
+            let requested = self.style.face.clone();
+            for name in [requested.as_ref(), FALLBACK, "Tahoma"] {
                 if !fonts.iter().any(|f| f.eq_ignore_ascii_case(name))
                     || canvas.select_weight(name, self.style.size, self.weight).is_none()
                 {
@@ -1429,9 +1755,13 @@ pub mod text {
             // A symbol unsupported by all three faces is left to GDI's linking
             // on the first installed face. Do not lose the rest of the text.
             let face = chosen.or(first)?;
+            self.measure_with(canvas, face, legacy)
+        }
+        fn measure_with(&mut self, canvas: &mut dyn FontCanvas, face: &str, legacy: bool) -> Option<()> {
             self.style.face = Arc::from(face);
             canvas.select_weight(&self.style.face, self.style.size, self.weight)?;
-            let dx = canvas.cumulative(&self.units)?;
+            let (dx, height) = if legacy { (canvas.cumulative(&self.units)?, 0) } else { canvas.extent(&self.units)? };
+            self.glyph_height = height.clamp(0, 2048);
             self.edges = scalar_edges(
                 &self.units,
                 &dx,
@@ -1468,7 +1798,7 @@ pub mod text {
             return None;
         }
         buf.fill(word(paper));
-        let mark = if paper.iter().map(|&v| u16::from(v)).sum::<u16>() < 384 {
+        let mark: Color = if paper.iter().map(|&v| u16::from(v)).sum::<u16>() < 384 {
             [46, 79, 115]
         } else {
             [187, 214, 245]
@@ -1519,6 +1849,7 @@ pub mod text {
             // Artificial coverage holes exercise both levels of substitution.
             Some(match self.face.as_str() {
                 "Arial" => units.iter().all(|u| *u < 128),
+                "XB Niloofar" => units.iter().all(|u| matches!(*u, 32 | 0x620..=0x65f | 0x671..=0x6ef) && *u != 0x652),
                 FALLBACK => !units.contains(&0x2603),
                 _ => true,
             })
@@ -1534,6 +1865,12 @@ pub mod text {
                 dx.extend(std::iter::repeat_n(pos, c.len_utf16()));
             }
             Some(dx)
+        }
+        #[cfg(test)]
+        fn extent(&self, units: &[u16]) -> Option<(Vec<i32>, i32)> {
+            // A private-use glyph adds one row without changing its advance.
+            let height = if units.contains(&0xe397) { 3 * i32::from(self.size) + 1 } else { 0 };
+            Some((self.cumulative(units)?, height))
         }
         fn paint(&mut self, units: &[u16], right: bool, x: i32, y: i32, color: Color) -> Option<()> {
             let dx = self.cumulative(units)?;
@@ -1689,18 +2026,19 @@ pub mod text {
         }
         #[test]
         fn fallback_checks_the_entire_run_but_never_changes_stored_face() {
-            for (s, stored, rendered) in [
-                ("test", "Arial", "Arial"),
-                ("متن", "Arial", FALLBACK),
-                ("x☃", "Arial", "Tahoma"),
-                ("abc", "Missing", FALLBACK),
+            for (s, stored, spans) in [
+                ("test", "Arial", &[(0..4, "Arial")][..]),
+                ("متن", "Arial", &[(0..3, FALLBACK)][..]),
+                ("x☃", "Arial", &[(0..1, "Arial"), (1..2, "Tahoma")][..]),
+                ("abc", "Missing", &[(0..3, FALLBACK)][..]),
             ] {
                 let mut e = typed(s);
                 e.whole = true;
                 e.format(|style| style.face = stored.into());
                 let before = item(&e.doc);
                 let l = measure(&e.doc, 220.).unwrap();
-                assert_eq!(l.fragments[0].style.face.as_ref(), rendered);
+                let resolved: Vec<_> = l.fragments.iter().map(|r| (r.range.clone(), r.style.face.as_ref())).collect();
+                assert_eq!(resolved.as_slice(), spans);
                 assert!(l.preview(&e, before.bounds, [0; 3], 1.).is_some());
                 assert_eq!(item(&e.doc), before);
                 assert_eq!(
@@ -1709,6 +2047,103 @@ pub mod text {
                 );
             }
         }
+        #[test]
+        fn text397_catalogue_and_mixed_persian_coverage_are_independent() {
+            let mut raw = vec!["XB Niloofar".into(), "xb niloofar".into(), "نیلوفر".into(),
+                "@XB Niloofar".into(), "a".repeat(32), "".into()];
+            raw.extend((0..400).map(|i| format!("Family {i}")));
+            let names = family_catalog(raw);
+            assert_eq!(names.len(), 402);
+            assert!(names.iter().any(|s| s == "XB Niloofar"));
+            assert!(names.iter().any(|s| s == "نیلوفر"));
+            for (s, want) in [
+                ("a مَتن۱۲۳ z", &[FALLBACK, "XB Niloofar", "XB Niloofar", "XB Niloofar", "XB Niloofar", "XB Niloofar", FALLBACK, FALLBACK, FALLBACK, "XB Niloofar", FALLBACK][..]),
+                ("مْتن ز", &[FALLBACK, FALLBACK, FALLBACK, FALLBACK, "XB Niloofar", "XB Niloofar"][..]),
+            ] {
+                let mut e = typed(s);
+                e.whole = true;
+                e.format(|style| style.face = "XB Niloofar".into());
+                let saved = item(&e.doc);
+                let l = measure(&e.doc, 300.).unwrap();
+                let mut actual = vec![""; e.doc.len()];
+                for f in &l.fragments { actual[f.range.clone()].fill(f.style.face.as_ref()); }
+                assert_eq!(actual.as_slice(), want);
+                for i in 0..e.doc.len() {
+                    assert_eq!(e.doc.style(i).unwrap().face.as_ref(), "XB Niloofar");
+                    if e.doc.chars[i].0 == '\u{64e}' || e.doc.chars[i].0 == '\u{652}' {
+                        assert!(!l.lines.iter().any(|line| line.stops.iter().any(|p| p.pos == i)));
+                    }
+                }
+                assert_eq!(item(&e.doc), saved);
+            }
+        }
+
+        #[test]
+        fn text397_legacy_projection_grows_without_writing_and_clips_only_preview_work() {
+            let e = typed("Long text العربية\nlong line again\nend");
+            let mut i = item(&e.doc);
+            i.bounds = Rect::new((30., 20.), (160., 44.));
+            let before = i.clone();
+            let (r, p) = projected_picture(&i, &mut 1_000_000, None).unwrap().unwrap();
+            assert_eq!((r.x0, r.y0, r.x1), (i.bounds.x0, i.bounds.y0, i.bounds.x1));
+            assert!(r.y1 > i.bounds.y1 && p.alpha().unwrap().contains(&0));
+            let mut pixels = p.pixels().len();
+            let only_tail = Rect::new((30., i.bounds.y1 + 1.), (160., r.y1));
+            let (tail_bounds, same) = projected_picture(&i, &mut pixels, Some(only_tail)).unwrap().unwrap();
+            assert_eq!(pixels, 0);
+            assert_eq!(tail_bounds, r);
+            assert!(Arc::ptr_eq(&p, &same));
+            assert_eq!(i, before);
+            let l = measure(&e.doc, r.w()).unwrap();
+            let (whole, a) = l.visible_preview(&e, r, [0; 3], 1., None).unwrap();
+            let (part, b) = l.visible_preview(&e, r, [0; 3], 1., Some((30., 70.))).unwrap();
+            let row = ((part.y0 - whole.y0) * SCALE).round() as usize;
+            let src = row * a.width()..(row + b.height()) * a.width();
+            assert_eq!(&a.pixels()[src.clone()], b.pixels());
+            assert_eq!(&a.alpha().unwrap()[src], b.alpha().unwrap());
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn text397_saved_box_falls_back_to_complete_396_layout_at_height_limit() {
+            let lines = 170;
+            let text = "x\u{e397}\n".repeat(lines);
+            let mut e = Editor::default();
+            e.next.face = "Arial".into();
+            assert!(e.paste_plain(text.trim_end_matches('\n')));
+            let mut first = e.doc.clone();
+            first.chars.truncate(2);
+            let modern = measure(&first, 200.).unwrap();
+            assert_eq!(modern.lines[0].height, 43);
+            assert_eq!(modern.fragments.len(), 2);
+            assert!(measure(&e.doc, 200.).is_none());
+
+            let mut i = item(&e.doc);
+            i.bounds = Rect::new((30., 20.), (230., 3602.)); // 7164 rows out of 7200
+            let before = Arc::new(i.clone());
+            let (bounds, legacy) = measure_saved(&before).unwrap();
+            assert_eq!(bounds, i.bounds);
+            assert_eq!(legacy.height, 7164);
+            assert_eq!(legacy.lines.len(), lines);
+            assert_eq!(legacy.fragments.len(), lines);
+            assert!(legacy.fragments.iter().all(|r| r.style.face.as_ref() == FALLBACK));
+            assert_eq!(legacy.position(&e).unwrap().0, lines - 1);
+
+            let tail = Rect::new((bounds.x0, bounds.y1 - 30.), (bounds.x1, bounds.y1));
+            assert_eq!(TextBudget::default().projection_crosses(&before, tail), Some(true));
+            let (page, p) = projected_picture(&before, &mut 4_000_000, Some(tail)).unwrap().unwrap();
+            let (export, q) = projected_picture(&before, &mut 4_000_000, None).unwrap().unwrap();
+            assert_eq!((page, export), (bounds, bounds));
+            assert!(Arc::ptr_eq(&p, &q));
+            assert_eq!((p.width(), p.height()), (400, 7164));
+            let alpha = p.alpha().unwrap();
+            for row in 0..lines {
+                let a = (PAD as usize + row * 42) * p.width() + PAD as usize;
+                assert_eq!((alpha[a], alpha[a + 14]), (255, 255));
+            }
+            assert_eq!(*before, i);
+        }
+
         #[test]
         fn selection_clips_signed_rtl_edges_and_line_height_before_casting() {
             assert_eq!(clip(-7, 13, 2, 10), 0..6);
@@ -2158,6 +2593,27 @@ pub mod text {
 
     /// Menu labels are shaped offscreen too, not painted with a UI font over the box.
     pub fn font_patch(face: &str, w: usize, h: usize, foreground: Color, background: Color) -> Option<Vec<u8>> {
+        type Card = ((u64, String, usize, usize, Color, Color), Vec<u8>);
+        thread_local! { static CARDS: std::cell::RefCell<std::collections::VecDeque<Card>> = Default::default(); }
+        let key = (font_epoch(), face.to_owned(), w, h, foreground, background);
+        CARDS.with_borrow_mut(|cards| {
+            if let Some(i) = cards.iter().position(|(id, _)| id == &key) {
+                let card = cards.remove(i)?;
+                let bytes = card.1.clone();
+                cards.push_back(card);
+                return Some(bytes);
+            }
+            let bytes = font_card(face, w, h, foreground, background)?;
+            if bytes.len() <= 4_000_000 {
+                cards.push_back((key, bytes.clone()));
+                while cards.len() > 32 || cards.iter().map(|(_, pixels)| pixels.len()).sum::<usize>() > 4_000_000 {
+                    cards.pop_front();
+                }
+            }
+            Some(bytes)
+        })
+    }
+    fn font_card(face: &str, w: usize, h: usize, foreground: Color, background: Color) -> Option<Vec<u8>> {
         if !(1..=4096).contains(&w) || !(1..=1024).contains(&h) || !valid_face(face) {
             return None;
         }
@@ -2178,7 +2634,7 @@ pub mod text {
         let mut canvas = (backend()?.canvas)(1, 1)?;
         let mut x = 6;
         for r in &mut runs {
-            r.measure(canvas.as_mut())?;
+            r.measure(canvas.as_mut(), false)?;
             r.x = x;
             r.y = h as i32 / 4;
             x += r.edges.iter().max()?;

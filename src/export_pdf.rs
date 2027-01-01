@@ -105,6 +105,7 @@ fn begin_stream(out: &mut Buffer, offsets: &mut Vec<usize>) -> Result<usize, fmt
 fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> Option<Arc<Picture>>) -> fmt::Result {
     let sheets = plan.sheets().len();
     let image_count = |i| plan.sheet_images(i).len() + usize::from(plan.sheet_heading(i).is_some());
+    let mask_count = |i| plan.sheet_images(i).filter(|image| image.picture.as_ref().is_some_and(|p| p.alpha().is_some())).count();
     let mut next = HOUSE_OBJECTS + 1;
     let mut page_ids = Vec::with_capacity(sheets);
     for i in 0..sheets {
@@ -115,7 +116,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
             forms += usize::from(long_highlight(s));
         }
         page_ids.push((next, streams, forms));
-        next += 1 + streams * OBJECTS_PER_STREAM + forms * OBJECTS_PER_FORM + image_count(i);
+        next += 1 + streams * OBJECTS_PER_STREAM + forms * OBJECTS_PER_FORM + image_count(i) + mask_count(i);
         next += usize::from(pattern::needed(look));
     }
     let count = next - 1;
@@ -158,7 +159,7 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         }
         out.write_str("/Resources << /ExtGState << /HL 3 0 R >>")?;
         if pattern::needed(look) {
-            let id = first_form + forms * OBJECTS_PER_FORM + image_count(i);
+            let id = first_form + forms * OBJECTS_PER_FORM + image_count(i) + mask_count(i);
             write!(out, " /Pattern << /Paper {id} 0 R >>")?;
         }
         if forms > 0 || image_count(i) > 0 {
@@ -221,21 +222,25 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         // collection header here, not a document full of decoded bitmaps.
         let images = plan.sheet_images(i).map(|image|
             image.picture.clone().or_else(|| load(sheet.page_id, image.asset)));
+        let first_mask = first_form + forms * OBJECTS_PER_FORM + image_count(i);
+        let mut next_mask = first_mask;
         for picture in heading.map(|h| h.picture(look)).into_iter().chain(images) {
             out.object(&mut offsets)?;
             let Some(p) = picture else {
                 out.failure = Some(ExportError::InvalidPage { page_id: sheet.page_id });
                 return Err(fmt::Error);
             };
-            let rgb = p.pixels().as_flattened();
-            let compressed = compress(rgb, &mut out.failure)?;
-            let filter = if compressed.is_some() { FILTER } else { "" };
-            let bytes = compressed.as_deref().unwrap_or(rgb);
-            writeln!(out, "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {}{filter} >>\nstream",
-                p.width(), p.height(), bytes.len())?;
-            out.add(bytes)?;
-            out.write_str("\nendstream\nendobj\n")?;
+            let mask = p.alpha().map(|_| { let id = next_mask; next_mask += 1; id });
+            picture_stream(out, &p, p.pixels().as_flattened(), "DeviceRGB", mask)?;
         }
+        debug_assert_eq!(offsets.len(), first_mask);
+        for p in plan.sheet_images(i).filter_map(|image| image.picture.as_ref()) {
+            if let Some(alpha) = p.alpha() {
+                out.object(&mut offsets)?;
+                picture_stream(out, p, alpha, "DeviceGray", None)?;
+            }
+        }
+        debug_assert_eq!(offsets.len(), next_mask);
         if pattern::needed(look) {
             pattern::tile(out, &mut offsets, sheet, look)?;
         }
@@ -252,6 +257,18 @@ fn encode(plan: &ExportPlan, out: &mut Buffer, load: &mut impl FnMut(Id, Id) -> 
         count + 1
     )?;
     Ok(())
+}
+
+fn picture_stream(out: &mut Buffer, p: &Picture, raw: &[u8], space: &str, mask: Option<usize>) -> fmt::Result {
+    let compressed = compress(raw, &mut out.failure)?;
+    let filter = if compressed.is_some() { FILTER } else { "" };
+    let bytes = compressed.as_deref().unwrap_or(raw);
+    write!(out, "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{space} /BitsPerComponent 8",
+        p.width(), p.height())?;
+    if let Some(id) = mask { write!(out, " /SMask {id} 0 R")?; }
+    writeln!(out, " /Length {}{filter} >>\nstream", bytes.len())?;
+    out.add(bytes)?;
+    out.write_str("\nendstream\nendobj\n")
 }
 
 fn compress(data: &[u8], failure: &mut Option<ExportError>) -> Result<Option<Vec<u8>>, fmt::Error> {
@@ -595,6 +612,32 @@ pub(crate) mod tests {
             decoded.push(if dict.contains(FILTER) { flate::decode(body) } else { body.to_vec() });
         }
         decoded
+    }
+
+    #[test]
+    fn text397_legacy_box_has_soft_mask_on_ruled_pdf() {
+        let mut style = PageStyle::default();
+        style.set_lines(crate::model::Lines::Dotted);
+        let item = Item { id: 8, z: 8, bounds: Rect::new((30., 10.), (190., 90.)), shape: None,
+            body: crate::model::Body::Unknown {kind: crate::page_edit::text::KIND, asset: None,
+                data: b"\x01\0\x01\0\x0e\xff\0\0\x05Arial\x01\0X".to_vec()} };
+        let doc = DocumentBuilder::default().push_page(7, &style, &[item], None).unwrap().finish().unwrap();
+        for mode in [ExportMode::A4, ExportMode::Continuous] {
+            let plan = plan(&doc, mode).unwrap();
+            let image = plan.sheet_images(0).next().unwrap().picture.as_ref().unwrap();
+            let mask = image.alpha().unwrap();
+            assert!(mask.contains(&0) && mask.contains(&255));
+            let bytes = encode_pdf(&plan).unwrap();
+            assert!(bytes.windows(b" /SMask ".len()).any(|x| x == b" /SMask "));
+            assert!(bytes.windows(b"/ColorSpace /DeviceGray".len()).any(|x| x == b"/ColorSpace /DeviceGray"));
+            let decoded = streams(&bytes); // also verifies every xref and independent stream length.
+            assert!(decoded.iter().any(|b| b.as_slice() == mask));
+            assert!(decoded.iter().any(|b| b.as_slice() == image.pixels().as_flattened()));
+            let paint = String::from_utf8_lossy(&decoded[0]);
+            assert!(paint.find("/Paper scn").unwrap() < paint.find("/I0 Do").unwrap());
+        }
+        let plain = DocumentBuilder::default().push_page(7, &style, &[], None).unwrap().finish().unwrap();
+        assert!(!encode_pdf(&plan(&plain, ExportMode::A4).unwrap()).unwrap().windows(8).any(|x| x == b" /SMask "));
     }
 
     #[test]

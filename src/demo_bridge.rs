@@ -197,6 +197,8 @@ pub struct Frame {
     pub ink: Vec<VisibleInk>,
     pub images: Vec<PlacedImage>,
     pub text_boxes: Vec<Arc<Item>>,
+    /// A shared-budget retry uses the same saved layout when opening a box.
+    pub legacy_text: bool,
     pub samples: usize,
     index_visits: usize,
     guides: Option<GuideTicket>,
@@ -261,6 +263,14 @@ impl Frame {
 
     /// Lasso only items in this exact, bounded frame. Index shared items without copying samples.
     pub fn lasso(&self, path: &[(f32, f32)]) -> Option<crate::demo_view::Selection> {
+        // Selection tools send one point for a tap. Walk front to back in
+        // paint order, skipping derived text bitmaps. Ink input never comes here.
+        if let &[(x, y)] = path {
+            let image = self.images.iter().rev().find(|i| i.asset >= 0 && i.rect.has(x, y))?;
+            return Some(crate::demo_view::Selection {
+                ids: vec![image.id], bounds: image.rect, has_picture: true,
+            });
+        }
         let mut page = Page::new(self.tag.scope.page);
         for ink in &self.ink {
             page.apply(&[page.change(ink.id(), Some(ink.0.clone()))]);
@@ -2602,9 +2612,13 @@ fn query_frame(editor: &Editor, tag: FrameTag) -> Result<Frame, FrameIssue> {
 }
 
 fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>) -> Result<Frame, FrameIssue> {
+    crate::page_edit::text::with_text_budget(|text| frame_pass(page, paper, tag, delta, text))
+}
+
+fn frame_pass(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>,
+    mut text: crate::page_edit::text::TextBudget<'_>) -> Result<Frame, FrameIssue> {
     let rect = visible_rect(tag.spec)?;
-    let mut text_pixels = crate::image_asset::PAGE_PIXELS;
-    let mut out = Frame { paper_hints: PaperHints::default(), tag, paper, text_boxes: Vec::new(), ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(), heading: None,
+    let mut out = Frame { paper_hints: PaperHints::default(), tag, paper, legacy_text: text.legacy, text_boxes: Vec::new(), ink: Vec::new(), images: Vec::new(), samples: 0, index_visits: 0, guides: None, page_name: String::new(), heading: None,
         lowest: None, scroll_min: page.scroll_min(), outside: None, width_span: None };
     let top = tag.spec.viewport.scroll_y_pt();
     let bottom = top + f64::from(tag.spec.height) / tag.spec.viewport.scale();
@@ -2616,13 +2630,45 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
     if added.clone().any(|item| item.bounds.is_empty()
         || ![item.bounds.x0, item.bounds.x1, item.bounds.y0, item.bounds.y1].into_iter().all(f32::is_finite))
     { return Err(FrameIssue::Unlocatable); }
-    for item in base.chain(added.filter(|item| indexed_in(rect, item.bounds))) {
+    let expanded = |item: &Item| {
+        let b = item.bounds;
+        b.y0 < rect.y1 && b.y0 + crate::page_edit::text::MAX_HEIGHT > rect.y0
+            && !indexed_in(rect, b)
+    };
+    let overhang = page.text_candidates().filter(|item| !delta.contains_key(&item.id) && expanded(item));
+    let added = added.filter(|item| indexed_in(rect, item.bounds)
+        || crate::page_edit::text::is_box(item) && expanded(item));
+    for item in base.chain(overhang).chain(added) {
         if out.index_visits == MAX_INDEX_VISITS { return Err(FrameIssue::Density); }
         out.index_visits += 1;
         // The existing bounded band walk sees both sides before the horizontal cull.
         let b = item.bounds;
-        let text = matches!(item.body, crate::model::Body::Unknown { kind: crate::page_edit::text::KIND, asset: None, .. });
-        if f64::from(b.y1) >= top && f64::from(b.y0) <= bottom && (text || !matches!(item.body, crate::model::Body::Unknown { .. })) {
+        if crate::page_edit::text::is_box(item) {
+            if b.x0 < rect.x1 && b.x1 > rect.x0 {
+                if !b.intersects(&rect) && !text.projection_crosses(item, rect).unwrap_or(false) { continue; }
+                let projected = text.projected_picture(item, Some(rect));
+                let projected = match projected {
+                    Some(Some(p)) => p,
+                    Some(None) => continue,
+                    None => return Err(FrameIssue::Unsupported(item.id)),
+                };
+                if out.text_boxes.len() >= 256 || item.id <= 0 { return Err(FrameIssue::Density); }
+                let (bounds, picture) = projected;
+                if f64::from(bounds.y1) >= top && f64::from(bounds.y0) <= bottom {
+                    let (left, right) = out.width_span.get_or_insert((bounds.x0, bounds.x1));
+                    *left = left.min(bounds.x0);
+                    *right = right.max(bounds.x1);
+                }
+                out.images.push(PlacedImage { id: item.id, asset: -item.id, z: item.z, rect: bounds, picture });
+                out.text_boxes.push(item.clone()); // exact committed preimage; don't mutate bounds
+            } else if f64::from(b.y1) >= top && f64::from(b.y0) <= bottom {
+                let (left, right) = out.width_span.get_or_insert((b.x0, b.x1));
+                *left = left.min(b.x0);
+                *right = right.max(b.x1);
+            }
+            continue;
+        }
+        if f64::from(b.y1) >= top && f64::from(b.y0) <= bottom && !matches!(item.body, crate::model::Body::Unknown { .. }) {
             let (left, right) = out.width_span.get_or_insert((b.x0, b.x1));
             *left = left.min(b.x0);
             *right = right.max(b.x1);
@@ -2640,13 +2686,6 @@ fn query_indexed_frame(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelt
                 // A redo after switching pages reloads its asset before committing.
                 return Err(FrameIssue::Unsupported(item.id));
             }
-            continue;
-        }
-        if text {
-            if out.text_boxes.len() >= 256 || item.id <= 0 { return Err(FrameIssue::Density); }
-            let picture = crate::page_edit::text::picture(item, paper.paper, &mut text_pixels).ok_or(FrameIssue::Unsupported(item.id))?;
-            out.images.push(PlacedImage { id: item.id, asset: -item.id, z: item.z, rect: b, picture });
-            out.text_boxes.push(item.clone());
             continue;
         }
         let stroke = item.stroke().ok_or(FrameIssue::Unsupported(item.id))?;
@@ -2710,6 +2749,136 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod text397_budget {
+        use super::*;
+        use crate::export_layout::{plan, ExportDocument, ExportMode, ExportPageInput};
+        use crate::page_edit::text;
+
+        // 19 short lines, 14 pt, 960 x 822 pixels when saved. The synthetic
+        // native metric makes each line one row taller in the new projection.
+        fn saved() -> Item {
+            let mut editor = text::Editor::default();
+            assert!(editor.paste_plain("x\u{e397}\n".repeat(19).trim_end()));
+            let mut page = Page::new(1);
+            let bounds = Rect::new((10., 10.), (490., 421.));
+            PageEdit::Text(text::ChangeBox { before: None, doc: editor.doc, bounds })
+                .plan(&mut page, &[], || 1).unwrap();
+            let item = page.items[&1].as_ref().clone();
+            assert_eq!(text::measure_saved(&item).unwrap().0.h(), 420.5);
+            item
+        }
+        fn frame(page: &Page) -> Result<Frame, FrameIssue> {
+            let tag = FrameTag { scope: Scope { opening: 1, page: 1, activation: 1 }, generation: 1,
+                spec: ViewSpec { viewport: Viewport::new(1., 0.).unwrap(), width: 800, height: 600 } };
+            query_indexed_frame(page, Look::default(), tag, &ItemDelta::new())
+        }
+        fn items(n: Id) -> Vec<Item> {
+            let item = saved();
+            (1..=n).map(|id| Item { id, z: id, ..item.clone() }).collect()
+        }
+
+        #[test]
+        fn collection_retries_every_page_on_the_same_snapshot() {
+            use crate::store::pdf::Snapshot;
+            let t = Temp::new();
+            let path = t.file();
+            let editor = Editor::open(&path, 0).unwrap();
+            assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+            let db = sqlite::Db::open_existing(&path).unwrap();
+            let section = db.int("SELECT id FROM node WHERE kind=2", &[]).unwrap().unwrap();
+            let (kind, data) = crate::model::encode_body(&saved().body);
+            db.exec("WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<39)
+                INSERT INTO node SELECT 100+i,parent,kind,'Box',i,0,'',0,0,NULL,style FROM node,seq WHERE kind=3").unwrap();
+            db.run("INSERT INTO item SELECT 1000+id,id,?,1,10,10,490,421,0,NULL,0,? FROM node WHERE kind=3",
+                &[kind.into(), data.as_slice().into()]).unwrap();
+            let snapshot = Snapshot::open(&path, PdfTarget::Collection(section)).unwrap();
+            // A new connection or a fresh transaction would now see no pages.
+            db.exec("UPDATE node SET deleted=1 WHERE kind=3").unwrap();
+            let (_, collection) = snapshot.plan(ExportMode::Continuous).unwrap();
+            assert_eq!(collection.pages().len(), 40);
+            assert_eq!(collection.sheets().len(), 40);
+            assert_eq!(db.int("SELECT COUNT(*) FROM item WHERE data=? AND y1=421", &[data.as_slice().into()]).unwrap(), Some(40));
+        }
+
+        #[test]
+        fn dense_frame_retries_even_cached_boxes_and_keeps_saved_preimages() {
+            let all = items(40);
+            let mut page = Page::new(1);
+            page.load(all[..1].to_vec());
+            assert_eq!(frame(&page).unwrap().images[0].picture.height(), 841);
+            page.load(all[1..].to_vec());
+            let full = frame(&page).unwrap();
+            assert!(full.legacy_text);
+            assert_eq!((full.images.len(), full.text_boxes.len()), (40, 40));
+            for i in &full.images {
+                assert_eq!(i.rect, all[0].bounds);
+                assert_eq!((i.picture.width(), i.picture.height()), (960, 822));
+                assert_eq!(i.picture.alpha().unwrap()[(12 + 18 * 42) * 960 + 12], 255);
+            }
+            for item in &all { assert_eq!(page.items[&item.id].as_ref(), item); }
+            let mut small = Page::new(1);
+            small.load(all[..1].to_vec());
+            assert_eq!(frame(&small).unwrap().images[0].picture.height(), 841);
+        }
+
+        #[test]
+        fn heading_can_exhaust_the_shared_budget_but_damage_never_requests_a_retry() {
+            use crate::export_layout::{DocumentBuilder, ExportError};
+            let mut all = items(40);
+            // 31,991,640 modern pixels fit alone, but not with the heading.
+            for i in &mut all { i.bounds.x1 = 485.5; }
+            let style = crate::model::PageStyle::default();
+            let heading = crate::model::PageHeading { name: "Title".into(), clipped: false,
+                created_ms: 0, created: None, created_utc: false, date: None, top_pt: None, export: true };
+            for preview in [true, false] {
+                let mut passes = 0;
+                let doc = DocumentBuilder::build(|doc| {
+                    passes += 1;
+                    doc.push_page(1, &style, &all, None)?.with_heading(Some(heading.clone()), preview)?.finish()
+                }).unwrap();
+                assert_eq!(passes, 2);
+                let output = plan(&doc, ExportMode::Continuous).unwrap();
+                assert!(output.sheet_heading(0).is_some());
+                assert_eq!(output.sheet_images(0).len(), 40);
+                assert!(output.sheet_images(0).all(|p| p.picture.as_ref().unwrap().height() == 822));
+            }
+            let crate::model::Body::Unknown { data, .. } = &mut all[0].body else { panic!() };
+            data.clear();
+            let mut passes = 0;
+            let bad = DocumentBuilder::build(|doc| {
+                passes += 1;
+                doc.push_page(1, &style, &all, None)?.finish()
+            });
+            assert!(matches!(bad, Err(ExportError::InvalidItem { page_id: 1, item_id: 1 })));
+            assert_eq!(passes, 1);
+        }
+
+        #[test]
+        fn complete_plan_remeasures_every_box_and_refuses_overflow_in_both_modes() {
+            let all = items(41);
+            let style = crate::model::PageStyle::default();
+            let inputs: Vec<_> = all.iter().map(|item| ExportPageInput {
+                page_id: item.id, style: &style, items: std::slice::from_ref(item),
+            }).collect();
+            let document = ExportDocument::try_new(&inputs[..40]).unwrap();
+            let output = plan(&document, ExportMode::Continuous).unwrap();
+            assert_eq!(output.sheets().len(), 40);
+            for sheet in 0..40 {
+                let mut images = output.sheet_images(sheet);
+                let image = images.next().unwrap();
+                assert!(images.next().is_none());
+                assert_eq!(image.rect, all[0].bounds);
+                assert_eq!(image.picture.as_ref().unwrap().height(), 822);
+            }
+            assert!(matches!(ExportDocument::try_new(&inputs),
+                Err(crate::export_layout::ExportError::InvalidItem { page_id: 41, item_id: 41 })));
+            let mut page = Page::new(1);
+            page.load(all);
+            assert!(matches!(frame(&page), Err(FrameIssue::Unsupported(_))));
         }
     }
 
@@ -3118,6 +3287,53 @@ mod tests {
         assert_eq!(saved.date, Some(date));
         assert!(saved.export);
         assert!(matches!(editor.close(3800), CloseOutcome::Closed(r) if r.clean()));
+    }
+
+    #[test]
+    fn heading397_date_override_keeps_unusable_creation_through_undo_redo() {
+        use crate::model::PageStyle;
+        let t = Temp::new();
+        let path = t.file();
+        let editor = Editor::open(&path, 0).unwrap();
+        let page = editor.page_id().unwrap();
+        assert!(matches!(editor.close(1), CloseOutcome::Closed(r) if r.clean()));
+        let db = sqlite::Db::open_existing(&path).unwrap();
+        db.run("UPDATE node SET created=? WHERE id=?", &[i64::MAX.into(), page.into()]).unwrap();
+        drop(db);
+        let (mut bridge, owner) = launch(path.clone(), 0).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Open(Ok(_))));
+        present(&mut bridge);
+        assert_eq!(bridge.frame().unwrap().heading().unwrap().effective(), None);
+        let date = PageStyle::decode("date=2027-01-01T10:20").page_date().unwrap();
+        for (now, direction, expected) in [(1, Direction::SetPageDate { before: None, after: Some(date) }, Some(date)),
+            (701, Direction::Undo, None), (1401, Direction::Redo, Some(date))]
+        {
+            let key = bridge.try_history_checked(direction, now, |_| true).unwrap();
+            assert!(matches!(event(&mut bridge), Update::History(k, Ok(true)) if k == key));
+            bridge.drive(now + 600, true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                bridge.try_status(now + 600).unwrap();
+                let Update::Status(s) = event(&mut bridge) else { panic!("expected save proof") };
+                if s.history == Some(HistoryReceipt { key, phase: SavePhase::Durable }) { break; }
+                assert!(Instant::now() < deadline);
+            }
+            present(&mut bridge);
+            let heading = bridge.frame().unwrap().heading().unwrap();
+            assert_eq!(heading.effective(), expected);
+            assert_eq!(heading.created, None);
+            assert_eq!(heading.created_ms, i64::MAX);
+        }
+        bridge.try_close(2101).unwrap();
+        assert!(matches!(event(&mut bridge), Update::Quit(Quit::Clean)));
+        assert!(matches!(owner.join().unwrap(), OwnerExit::Closed { recovery, contact: None, .. } if recovery.clean()));
+        let db = sqlite::Db::open_reader(&path).unwrap();
+        assert_eq!(db.int("PRAGMA user_version", &[]).unwrap(), Some(3));
+        let mut row = db.prepare("SELECT created,style FROM node WHERE id=?").unwrap();
+        row.bind(&[page.into()]).unwrap();
+        assert!(row.next().unwrap());
+        assert_eq!(row.int(0), i64::MAX);
+        assert_eq!(PageStyle::decode(&row.text(1)).page_date(), Some(date));
     }
 
     #[test]

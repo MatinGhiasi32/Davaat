@@ -15,6 +15,8 @@ pub struct Picture {
     width: usize,
     height: usize,
     rgb: Vec<[u8; 3]>,
+    // Only ephemeral text rasters have alpha. TGA and clipboard stay opaque.
+    alpha: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +37,22 @@ impl Picture {
     }
     pub fn pixels(&self) -> &[[u8; 3]] {
         &self.rgb
+    }
+
+    /// Straight alpha for derived text rasters; stored pictures are opaque.
+    pub fn alpha(&self) -> Option<&[u8]> {
+        self.alpha.as_deref()
+    }
+
+    pub(crate) fn from_pixels(width: usize, rgb: Vec<[u8; 3]>, alpha: Option<Vec<u8>>) -> Option<Self> {
+        let count = rgb.len();
+        let height = count.checked_div(width)?;
+        if count == 0 || count > MAX_PIXELS || height * width != count
+            || width > u16::MAX as usize || height > u16::MAX as usize
+            || alpha.as_ref().is_some_and(|a| a.len() != count) {
+            return None;
+        }
+        Some(Self { width, height, rgb, alpha })
     }
 
     #[cfg(test)]
@@ -118,7 +136,7 @@ impl Picture {
             }
             src = &src[bytes + 1..];
         }
-        (rgb.len() == count).then_some(Self { width, height, rgb })
+        (rgb.len() == count).then_some(Self { width, height, rgb, alpha: None })
     }
 }
 
@@ -195,7 +213,7 @@ pub fn parse_dib(data: &[u8]) -> Result<Picture, &'static str> {
             });
         }
     }
-    Ok(Picture { width, height, rgb })
+    Ok(Picture { width, height, rgb, alpha: None })
 }
 
 #[cfg(test)]
@@ -273,7 +291,7 @@ mod tests {
     #[test]
     fn tga_round_trip_mixed_runs_and_clipped_placement() {
         let rgb = (0..1299).map(|i| if i % 433 < 200 { [0, 1, 12] } else { [i as u8, 9, 7] }).collect();
-        let p = Picture { width: 433, height: 3, rgb };
+        let p = Picture { width: 433, height: 3, rgb, alpha: None };
         let encoded = p.encode();
         assert_eq!(Picture::decode(&encoded, 1299).unwrap(), p);
         assert!(Picture::decode(&encoded, 1298).is_none());
@@ -301,7 +319,7 @@ mod tests {
             (rect.w() > 0.0 && rect.h() > 0.0 && view.contains(&rect)).then_some(rect)
         }
         for (width, height) in [(1, 1), (2, 337), (433, 3), (120, 120), (1024, 600)] {
-            let p = Picture { width, height, rgb: vec![[1, 2, 3]; width * height] };
+            let p = Picture { width, height, rgb: vec![[1, 2, 3]; width * height], alpha: None };
             for w in [300., 595.28, 1024., 14400.] {
                 for (left, top, right, bottom) in [(0., 0., 220., 180.), (0., 0., 900., 770.),
                     (145.25, 705., 1200., 880.), (299., 1., 400., 117.), (450., 64., 760., 160.),
@@ -317,7 +335,7 @@ mod tests {
 
     #[test]
     fn custom_sheet_and_off_sheet_fallback_use_only_visible_horizontal_space() {
-        let p = Picture { width: 20, height: 8, rgb: vec![[0, 0, 0]; 160] };
+        let p = Picture { width: 20, height: 8, rgb: vec![[0, 0, 0]; 160], alpha: None };
         for (x0, x1, expected) in [(0., 1200., 650.), (250., 700., 550.), (770., 950., 835.),
             (900., 1100., 1000.), (0., 250., 125.), (2600., 3500., 2836.)] {
             let view = Rect::new((x0, 25.), (x1, 125.));

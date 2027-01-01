@@ -1,6 +1,8 @@
 //! Portable UI state and Store-bridge protocol. No I/O, wall clock, spawned work, or Win32.
 #[path = "laser.rs"]
 pub(crate) mod laser;
+#[path = "precise_pen.rs"]
+pub(crate) mod precise_pen;
 use crate::demo_view::{DemoView, Lift, Progress, ViewSample, Viewport, MAX_DRAFT_SAMPLES};
 use crate::ink::{Sample, Stroke};
 use crate::input_epoch::{older, strictly_after, Epochs, HALF};
@@ -41,7 +43,7 @@ pub(crate) struct RoomPreview {
 }
 
 enum AfterEdit {
-    ShapeShift(Xform),
+    Transform(Xform),
     Text,
     Select,
     Clear,
@@ -180,10 +182,11 @@ pub struct Packet {
 
 // A bounded, newest-first Windows read. Never use a truncated buffer or a prefix
 // of a failed decode. The head is corroboration, not another point to append.
-const MAX_PEN_HISTORY: usize = 64;
+pub(crate) const MAX_PEN_HISTORY: usize = 64;
+const _: () = assert!(MAX_PEN_HISTORY <= u64::BITS as usize); // CheckedHistory::retained
 #[cfg(any(test, all(windows, feature = "nightink_demo")))]
 pub(crate) fn read_pen_history<T: Copy + Default>(
-    count: u32, read: impl FnOnce(&mut [T]) -> Option<u32>, decode: impl Fn(T) -> Option<Packet>,
+    count: u32, read: impl FnOnce(&mut [T]) -> Option<u32>, mut decode: impl FnMut(T) -> Option<Packet>,
 ) -> Vec<Packet> {
     if !(2..=MAX_PEN_HISTORY).contains(&(count as usize)) { return Vec::new(); }
     // One spare entry distinguishes a longer, truncated result from an exact fit.
@@ -237,24 +240,33 @@ pub(crate) struct PaintHit {
 #[derive(Clone, Copy)]
 pub(crate) enum Surface { Canvas, Controls(Option<PaintHit>) }
 
-pub(crate) struct PenEdges {
+pub(crate) struct PenEdges<'a> {
     pub ink_tail: bool, // A bound ink tail never performs a control hit test.
     pub outside: bool,
     exit: Option<usize>, // First chronological exit in newest-first, still untrusted history.
     outside_history: [bool; MAX_PEN_HISTORY],
     crossed_controls: bool,
+    pub(crate) precise_start: Option<precise_pen::Start>,
+    pub(crate) precise_tail: Option<precise_pen::Offset>,
+    pub(crate) precise_history: Option<&'a precise_pen::HistoryOffsets>,
 }
-impl PenEdges {
+impl PenEdges<'_> {
     pub(crate) fn surface(&self, hit_test: impl FnOnce() -> Surface) -> Surface {
         if self.ink_tail { Surface::Canvas } else { hit_test() }
     }
 
     pub(crate) fn may_exit(&self) -> bool { self.outside || self.exit.is_some() }
 }
-impl Default for PenEdges {
+impl Default for PenEdges<'_> {
     fn default() -> Self {
-        Self { ink_tail: false, outside: false, exit: None, outside_history: [false; MAX_PEN_HISTORY], crossed_controls: false }
+        Self { ink_tail: false, outside: false, exit: None, outside_history: [false; MAX_PEN_HISTORY], crossed_controls: false,
+            precise_start: None, precise_tail: None, precise_history: None }
     }
+}
+
+struct CheckedHistory {
+    samples: Vec<Sample>,
+    retained: u64, // Newest-first packet indices, at most MAX_PEN_HISTORY.
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +280,7 @@ enum Binding {
 struct Bound {
     binding: Binding, start: Packet, last: Packet, last_turn: u64,
     occurrence_counter: u64, // Admitted Down / accepted Move only; zero means absent proof.
+    precision: precise_pen::Mode,
 }
 
 /// Sent callback notifications carry an ID, not native sample/occurrence proof.
@@ -494,6 +507,8 @@ pub struct Life<P: Port> {
     edit_cut: u64, // new local edits only, not owner adoption or paint generations
     view: DemoView,
     draft_reset: u64,
+    // One reusable, bounded backup of the ordinary positions for this contact.
+    pen_pixels: Vec<(f64, f64)>,
     contact: Option<Bound>,
     pub(crate) shape: Option<Shape>,
     shape_preview: Vec<Stroke>,
@@ -571,7 +586,7 @@ impl<P: Port> Life<P> {
         let eraser = Eraser { selected: false, whole: port.whole_eraser() };
         Self {
             laser: laser::Laser::new(port.laser_style()),
-            port, scope, recovery_opening, seq: 0, edit_cut: 0, draft_reset: 0, view: DemoView::new(viewport), contact: None, fence: None,
+            port, scope, recovery_opening, seq: 0, edit_cut: 0, draft_reset: 0, pen_pixels: Vec::new(), view: DemoView::new(viewport), contact: None, fence: None,
             ruler: None, ruler_staged: None, ruler_shown: None,
             shape: None, shape_preview: Vec::new(), shape_lift: None, shape_form: None, forms: vec![], pixels_per_dip: 1., eraser, eraser_trail: None,
             selected_ink: SelectedInk::default(),
@@ -935,7 +950,7 @@ impl<P: Port> Life<P> {
     pub(crate) fn start_editor_drag(&mut self, down: Packet) -> bool {
         if !self.editor_down(down) { return false; }
         self.observe_queue(down.queued_ms);
-        self.start(down, Surface::Canvas);
+        self.start(down, Surface::Canvas, None);
         self.bound() == Some(down.device)
     }
 
@@ -1324,7 +1339,7 @@ impl<P: Port> Life<P> {
     /// Only a matching ink tail owns the canvas past its edges. Inspect
     /// raw client pixels before translation, zoom, scrolling or history thinning.
     #[cfg(any(test, all(windows, feature = "nightink_demo")))]
-    pub(crate) fn map_canvas(&self, g: crate::demo_ui::Geometry, p: &mut Packet, history: &mut [Packet]) -> PenEdges {
+    pub(crate) fn map_canvas<'a>(&self, g: crate::demo_ui::Geometry, p: &mut Packet, history: &mut [Packet]) -> PenEdges<'a> {
         let mut edges = PenEdges::default();
         edges.ink_tail = p.kind != Kind::Down && self.bound() == Some(p.device) && (self.pointing() || self.view.draft().is_some());
         if let Some(q) = &mut p.point {
@@ -1351,6 +1366,28 @@ impl<P: Port> Life<P> {
         edges
     }
 
+    #[cfg(any(test, all(windows, feature = "nightink_demo")))]
+    pub(crate) fn pen_precision(&self, id: u32) -> Option<precise_pen::Basis> {
+        let bound = self.contact?;
+        if !matches!(bound.start.device, Device::Pen { id: current, .. } if current == id) { return None; }
+        match bound.precision {
+            precise_pen::Mode::Precise { basis, .. } => Some(basis),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(windows, feature = "nightink_demo"))]
+    pub(crate) fn wants_pen_precision(&self, p: Packet) -> bool {
+        self.contact.is_none() && p.kind == Kind::Down && p.verified_start && p.buttons == PenButtons::default()
+            && !self.laser.selected && !self.eraser.selected && !self.lasso.selected
+            && self.selection.is_none() && self.shape.is_none()
+    }
+
+    fn valid_precise_point(&self, point: ViewSample) -> bool {
+        self.viewport().to_page(point.x, point.y).is_ok_and(|(x, y)|
+            x.abs() <= DEMO_COORD_PT && y.abs() <= DEMO_COORD_PT)
+    }
+
     pub(crate) fn wants_pen_history(&self, p: Packet) -> bool {
         matches!(p.device, Device::Pen { .. }) && p.kind == Kind::Move && p.point.is_some()
             && p.buttons == PenButtons::default()
@@ -1360,15 +1397,21 @@ impl<P: Port> Life<P> {
 
     /// Only the authoritative packet advances the epoch, contact and tool. The
     /// entire optional sequence must fit strictly between the last point and it.
-    fn checked_history(&self, bound: Bound, current: Packet, history: &[Packet], edges: &PenEdges) -> Option<Vec<Sample>> {
+    fn checked_history(&self, bound: Bound, current: Packet, history: &[Packet], edges: &PenEdges<'_>,
+        offsets: Option<&precise_pen::HistoryOffsets>) -> Option<CheckedHistory> {
         if !(2..=MAX_PEN_HISTORY).contains(&history.len()) || history[0] != current
             || !self.wants_pen_history(current) { return None; }
         let mut previous = bound.last;
         let mut anchor = previous.point?;
-        let mut earlier = Vec::new();
-        earlier.try_reserve_exact(history.len() - 1).ok()?;
+        if let (Some(_), precise_pen::Mode::Precise { last_offset, .. }) = (offsets, bound.precision) {
+            anchor = last_offset.apply(anchor);
+        }
+        let refine = |i, raw| offsets.map_or(raw, |o| o.refine(i, raw));
+        let mut earlier = CheckedHistory { samples: Vec::new(), retained: 0 };
+        earlier.samples.try_reserve_exact(history.len() - 1).ok()?;
+        let endpoint = edges.exit.map_or(0, |j| j + 1);
         for (i, &p) in history.iter().enumerate().rev() {
-            let q = p.point?;
+            let raw = p.point?;
             // Missing counts are not zero ticks. Don't bridge a change of clock
             // evidence or guess order from a frame ID or the common queue time.
             let ordered = match (previous.counter, p.counter) {
@@ -1379,24 +1422,25 @@ impl<P: Port> Life<P> {
             if !ordered || p.input_ms.wrapping_sub(bound.start.input_ms) >= HALF
                 || !self.epochs.permits_pen(p, bound.occurrence_counter)
                 || p.device != current.device || p.kind != Kind::Move || p.buttons != current.buttons
-                || p.queued_ms != current.queued_ms || !(0.0..=1.0).contains(&q.pressure)
+                || p.queued_ms != current.queued_ms || !(0.0..=1.0).contains(&raw.pressure)
             { return None; }
             // A discarded off-canvas position is evidence of exit, never a page sample.
             if edges.outside_history[i] {
-                if !q.x.is_finite() || !q.y.is_finite() { return None; }
+                if !raw.x.is_finite() || !raw.y.is_finite() { return None; }
                 previous = p;
                 continue;
             }
+            let q = refine(i, raw);
             let (x, y) = self.viewport().to_page(q.x, q.y).ok()?;
             if x.abs() > DEMO_COORD_PT || y.abs() > DEMO_COORD_PT { return None; }
             // Validate even the discarded suffix. Never thin the last inside point.
-            let endpoint = edges.exit.map_or(0, |j| j + 1);
-            if i > endpoint && !redundant(anchor, q, history[i - 1].point?) {
+            if i > endpoint && !redundant(anchor, q, refine(i - 1, history[i - 1].point?)) {
                 let (x, y) = if let Binding::Canvas { edge: Some(edge), .. } = bound.binding {
                     let projected = self.ruler.as_ref()?.project(q, edge);
                     self.viewport().to_page(projected.x, projected.y).ok()?
                 } else { (x, y) };
-                earlier.push(Sample { x, y, p: q.pressure });
+                earlier.samples.push(Sample { x, y, p: q.pressure });
+                earlier.retained |= 1 << i;
                 anchor = q;
             }
             previous = p;
@@ -1432,7 +1476,7 @@ impl<P: Port> Life<P> {
     }
 
     pub(crate) fn pen_batch_on(&mut self, message: PenMessage, outcome: PenRead, candidate: PenDownVeto,
-        surface: Surface, count: u32, history: &[Packet], edges: PenEdges) {
+        surface: Surface, count: u32, history: &[Packet], edges: PenEdges<'_>) {
         if !self.dispatching || self.packet_used { return; }
         let bound = self.contact.filter(|b| matches!(b.start.device, Device::Pen { id, .. } if id == message.id));
         let outcome = match outcome {
@@ -1492,13 +1536,13 @@ impl<P: Port> Life<P> {
         self.packet_at(p, surface, PenEdges::default());
     }
 
-    pub(crate) fn packet_at(&mut self, p: Packet, surface: Surface, edges: PenEdges) {
+    pub(crate) fn packet_at(&mut self, p: Packet, surface: Surface, edges: PenEdges<'_>) {
         if !self.dispatching || self.packet_used { return; }
         self.consume_packet(p, surface, &[], edges, false);
     }
 
     // Both entry points have checked the one-packet-per-dispatch guard.
-    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet], edges: PenEdges, skipped: bool) {
+    fn consume_packet(&mut self, p: Packet, surface: Surface, history: &[Packet], edges: PenEdges<'_>, skipped: bool) {
         self.packet_used = true;
         let prior_floor = self.fence;
         if self.discard_retrieved {
@@ -1532,7 +1576,7 @@ impl<P: Port> Life<P> {
                 }
                 return;
             }
-            self.start(p, surface);
+            self.start(p, surface, edges.precise_start);
             if skipped { self.view.keep_freehand(); }
             return;
         }
@@ -1567,14 +1611,45 @@ impl<P: Port> Life<P> {
             self.lose_with(if mouse { Loss::Contact } else { Loss::PenEvidence });
             return;
         }
-        let earlier = if !skipped && matches!(surface, Surface::Canvas) {
-            self.checked_history(bound, p, history, &edges)
+        // Geometry is never source, capture, or clock evidence. Refine only after
+        // the ordinary packet has passed those gates and the raw edges are known.
+        let mut ink_point = p.point;
+        let mut precision = bound.precision;
+        let is_precise = matches!(precision, precise_pen::Mode::Precise { .. });
+        let mut replay_pixels = false;
+        if is_precise {
+            ink_point = p.point.zip(edges.precise_tail).map(|(q, d)| d.apply(q));
+            let lasso = p.buttons.barrel && crate::tool::Contact::down(bound.start.buttons, 0.).0
+                .update(p.buttons, f64::from(age)) == crate::tool::Step::TurnIntoLasso;
+            replay_pixels = lasso || (!edges.outside && p.point.is_some() && !ink_point.is_some_and(|q| self.valid_precise_point(q)));
+        }
+        let offsets = edges.precise_history.filter(|o|
+            is_precise && !replay_pixels && edges.precise_tail.is_some() && o.complete(history.len()));
+        let earlier = if !skipped && history.len() >= 2 && matches!(surface, Surface::Canvas) {
+            offsets.and_then(|o| self.checked_history(bound, p, history, &edges, Some(o))).or_else(|| {
+                // If corrections are missing or unusable, verify the very same
+                // raw batch. Bad optional evidence still cannot affect the live packet.
+                let raw = self.checked_history(bound, p, history, &edges, None);
+                replay_pixels |= is_precise && raw.is_some();
+                raw
+            })
         } else { None };
         // Invalid optional history cannot cancel authoritative ink. The shell checked
         // all raw points against the actual control edges, not the thinned path.
         if earlier.is_some() && edges.crossed_controls {
             self.during_dispatch(false, true);
             return;
+        }
+        if replay_pixels {
+            // Replay every accepted sample before using pixels for the rest of
+            // this contact. A real lasso conversion still drops optional samples.
+            if self.view.restore_pixel_draft(&self.pen_pixels).is_err() {
+                self.lose_with(Loss::PenEvidence);
+                return;
+            }
+            self.draft_reset = self.turn;
+            precision = precise_pen::Mode::Pixel;
+            ink_point = p.point;
         }
         self.observe_queue(p.queued_ms);
         if let Binding::Control(control) = bound.binding {
@@ -1606,8 +1681,8 @@ impl<P: Port> Life<P> {
                 self.epochs.record_tail(p);
                 return;
             }
-            for q in earlier.as_deref().unwrap_or_default() {
-                self.laser.push(view, (q.x, q.y), self.pixels_per_dip);
+            if let Some(history) = &earlier {
+                for q in &history.samples { self.laser.push(view, (q.x, q.y), self.pixels_per_dip); }
             }
             let point = if let Some(i) = exit { history.get(i + 1).and_then(|q| q.point) }
                 else if edges.outside { None } else { p.point };
@@ -1663,8 +1738,11 @@ impl<P: Port> Life<P> {
             return;
         }
         if clipped || mouse || skipped || (!history.is_empty() && earlier.is_none()) { self.view.keep_freehand(); }
-        let point = if let Some(i) = exit { history.get(i + 1).and_then(|q| q.point) }
+        let raw_point = if let Some(i) = exit { history.get(i + 1).and_then(|q| q.point) }
             else if edges.outside { None } else { p.point };
+        let point = if let Some(i) = exit {
+            raw_point.map(|q| offsets.filter(|_| !replay_pixels).map_or(q, |o| o.refine(i + 1, q)))
+        } else if edges.outside { None } else { ink_point };
         if let Some(point) = point {
             if !same_sample(p, bound.last) {
                 let point = match edge {
@@ -1680,7 +1758,21 @@ impl<P: Port> Life<P> {
                 if self.view.draft().is_some_and(|d| d.stroke.samples.len() == MAX_DRAFT_SAMPLES) {
                     self.draft_reset = self.turn;
                 }
-                match self.view.update_with_history(point, p.buttons, f64::from(age), earlier.as_deref().unwrap_or_default()) {
+                let samples = earlier.as_ref().map_or(&[][..], |h| h.samples.as_slice());
+                let progress = if let (precise_pen::Mode::Precise { basis, .. }, Some(last_offset), Some(raw)) =
+                    (precision, edges.precise_tail, raw_point)
+                {
+                    precision = precise_pen::Mode::Precise { basis, last_offset };
+                    let retained = earlier.as_ref().map_or(0, |h| h.retained);
+                    let earlier_pixels = history.iter().take(MAX_PEN_HISTORY).enumerate().rev()
+                        .filter(|(i, _)| retained & (1u64 << *i) != 0)
+                        .filter_map(|(_, p)| p.point.map(|q| (q.x, q.y)));
+                    self.view.update_with_pixel_history(point, p.buttons, f64::from(age), samples,
+                        Some((&mut self.pen_pixels, raw)), earlier_pixels)
+                } else {
+                    self.view.update_with_history(point, p.buttons, f64::from(age), samples)
+                };
+                match progress {
                     Ok(progress) => {
                         if progress == Progress::Lasso { edge = None; }
                         self.progress(progress);
@@ -1693,7 +1785,7 @@ impl<P: Port> Life<P> {
             self.epochs.record_tail(p);
             let occurrence_counter = if p.counter == 0 { bound.occurrence_counter } else { p.counter };
             self.contact = Some(Bound { binding: Binding::Canvas { token, waiting, edge },
-                last: p, last_turn: self.turn, occurrence_counter, ..bound });
+                last: p, last_turn: self.turn, occurrence_counter, precision, ..bound });
             return;
         }
         self.finish_canvas(p, age, token, waiting, clipped);
@@ -1836,7 +1928,7 @@ impl<P: Port> Life<P> {
         self.ink_run.is_some_and(|(_, basis)| self.scope == Some(basis.scope)
             && self.viewport() == basis.view.viewport && self.port.ink_basis() == Some(basis))
     }
-    fn start(&mut self, p: Packet, surface: Surface) {
+    fn start(&mut self, p: Packet, surface: Surface, precise: Option<precise_pen::Start>) {
         let Some(point) = p.point.filter(|_| p.verified_start) else {
             self.miss(Missed::CaptureUnverified, Notice::NotReady); return;
         };
@@ -1869,7 +1961,7 @@ impl<P: Port> Life<P> {
             let Some(control) = hit.filter(|hit| Some(hit.tag.generation) == self.shown) else { return };
             if self.provisional.is_some() || p.buttons.barrel || p.buttons.eraser { return; }
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-            self.contact = Some(Bound { binding: Binding::Control(control), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.contact = Some(Bound { binding: Binding::Control(control), start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter, precision: precise_pen::Mode::Pixel });
             self.missed = None;
             return;
         }
@@ -1882,7 +1974,7 @@ impl<P: Port> Life<P> {
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
             self.laser.begin(self.viewport(), point, self.pixels_per_dip);
             self.contact = Some(Bound { binding: Binding::Laser, start: p, last: p,
-                last_turn: self.turn, occurrence_counter: p.counter });
+                last_turn: self.turn, occurrence_counter: p.counter, precision: precise_pen::Mode::Pixel });
             return;
         }
         self.laser.clear();
@@ -1897,7 +1989,7 @@ impl<P: Port> Life<P> {
             if let Some(drag) = ruler.drag_at((point.x, point.y)).filter(|_| edge.is_none()) {
                 if let Some(admission) = pen_admission { self.epochs.admit(admission); }
                 self.contact = Some(Bound { binding: Binding::Ruler(drag), start: p, last: p,
-                    last_turn: self.turn, occurrence_counter: p.counter });
+                    last_turn: self.turn, occurrence_counter: p.counter, precision: precise_pen::Mode::Pixel });
                 self.missed = None;
                 return;
             }
@@ -1908,7 +2000,7 @@ impl<P: Port> Life<P> {
             self.eraser_trail = Some(EraserTrail::default());
             if !self.trace_eraser(point) { self.eraser_trail = None; self.notice = Notice::Invalid; return; }
             if let Some(admission) = pen_admission { self.epochs.admit(admission); }
-            self.contact = Some(Bound { binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+            self.contact = Some(Bound { binding: Binding::Eraser, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter, precision: precise_pen::Mode::Pixel });
             self.missed = None;
             self.notice = Notice::Drawing;
             return;
@@ -1921,6 +2013,21 @@ impl<P: Port> Life<P> {
             Some(edge) => self.ruler.as_ref().unwrap().project(point, edge),
             None => point,
         };
+        // The ordinary Down has already resolved controls, existing items and
+        // the ruler. Keep other tools on the old pixel route; choose a geometry
+        // source once, only for this (not yet admitted) freehand contact.
+        let mut mode = precise_pen::Mode::Pixel;
+        self.pen_pixels.clear();
+        let point = if !select && edge.is_none() && self.shape.is_none() && p.buttons == PenButtons::default() {
+            if let Some((q, d)) = precise.map(|d| (d.offset.apply(point), d))
+                .filter(|(q, _)| self.valid_precise_point(*q))
+                .filter(|_| self.pen_pixels.try_reserve_exact(MAX_DRAFT_SAMPLES).is_ok())
+            {
+                self.pen_pixels.push((point.x, point.y));
+                mode = precise_pen::Mode::Precise { basis: d.basis, last_offset: d.offset };
+                q
+            } else { point }
+        } else { point };
         match self.view.begin_with_lasso(point, p.buttons, 0.0, select) {
             Ok(progress) => {
                 // Lasso and compound shapes use the painted-page edit path.
@@ -1937,7 +2044,7 @@ impl<P: Port> Life<P> {
                 if let Some(admission) = pen_admission { self.epochs.admit(admission); }
                 self.room_pull = self.lasso.in_room() && self.selection.is_none() && !p.buttons.barrel;
                 if edge.is_some() { self.view.keep_freehand(); }
-                self.contact = Some(Bound { binding: Binding::Canvas { token, waiting, edge }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter });
+                self.contact = Some(Bound { binding: Binding::Canvas { token, waiting, edge }, start: p, last: p, last_turn: self.turn, occurrence_counter: p.counter, precision: mode });
                 self.missed = None;
                 self.progress(progress);
             }
@@ -2431,7 +2538,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                     }
                 }
                 match effect {
-                    AfterEdit::ShapeShift(by) => if let Some(selected) = &mut self.selection {
+                    AfterEdit::Transform(by) => if let Some(selected) = &mut self.selection {
                         selected.bounds = by.rect(selected.bounds);
                     },
                     AfterEdit::Select => if let Some(selected) = selection {
@@ -2488,7 +2595,7 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
                     // even after a group resize. Only a grip edit rebuilds the outline.
                     if by != Xform::ID {
                         let ids = self.selection.as_ref().unwrap().ids.clone();
-                        self.submit_page_edit(PageEdit::Transform { ids, by }, AfterEdit::ShapeShift(by));
+                        self.submit_page_edit(PageEdit::Transform { ids, by }, AfterEdit::Transform(by));
                     }
                 } else { self.adjust_shape(drawing); }
                 return;
@@ -2499,7 +2606,11 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             if by != Xform::ID { self.selection_action(SelectionAction::Transform(by)); }
         } else if let Some(g) = self.shown {
             let corners;
-            let polygon = if self.lasso.rectangle && path.len() >= 2 {
+            // Collapse tap jitter before making a rectangle. A loop ending back
+            // on its start is still a loop; check every point, not just the lift.
+            let tap = path.first().is_some_and(|&(x, y)| path.iter().all(|&(u, v)|
+                (x - u).hypot(y - v) <= 3.0 * pt_per_dip));
+            let polygon = if tap { &path[..1] } else if self.lasso.rectangle && path.len() >= 2 {
                 let (x, y) = path[0];
                 let (u, v) = path[path.len() - 1];
                 corners = [(x, y), (u, y), (u, v), (x, v)];
@@ -2565,7 +2676,11 @@ impl<P: crate::demo_adapter::DesktopPort> Life<P> {
             SelectionAction::MenuColor(color) => (PageEdit::Recolor { ids, color }, AfterEdit::MenuColor(color)),
             SelectionAction::Delete => (PageEdit::Delete { ids }, AfterEdit::Clear),
             SelectionAction::Recolor(color) => (PageEdit::Recolor { ids, color }, AfterEdit::Recolor),
-            SelectionAction::Transform(by) => (PageEdit::Transform { ids, by }, AfterEdit::Clear),
+            SelectionAction::Transform(by) => {
+                // Keep a single picture's handles available after moving or resizing.
+                let effect = if selected.has_picture && ids.len() == 1 { AfterEdit::Transform(by) } else { AfterEdit::Clear };
+                (PageEdit::Transform { ids, by }, effect)
+            }
         };
         self.submit_page_edit(edit, effect);
     }

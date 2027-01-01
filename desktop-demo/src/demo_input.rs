@@ -1,15 +1,16 @@
 //! Source-only translation for already retrieved ordinary input. No device opens/injection.
 use crate::demo_lifecycle::{read_pen_history, Device, Kind, Packet, PenFailure, PenMessage, PenRead};
+use crate::demo_lifecycle::precise_pen::{Basis, HistoryOffsets, Offset, RawPosition, Rect, Start};
 use crate::demo_view::ViewSample;
 use crate::tool::PenButtons;
 use crate::view_navigation::{Point, Touch, TouchPhase};
-use windows::Win32::Foundation::{HWND, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::Pointer::{
-    GetPointerPenInfo, GetPointerPenInfoHistory, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_CANCELED,
+    GetPointerDeviceRects, GetPointerPenInfo, GetPointerPenInfoHistory, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_CANCELED,
     POINTER_FLAG_CAPTURECHANGED, POINTER_FLAG_NEW, POINTER_FLAG_UPDATE,
     POINTER_FLAG_CONFIDENCE, POINTER_FLAG_DOWN,
-    POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageExtraInfo, MSG, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
@@ -81,21 +82,50 @@ pub fn touch(hwnd: HWND, msg: &MSG, palm_px: f64) -> Touch {
     }
 }
 
-/// Always obtain the ordinary packet first. Only an active drawing move can
-/// request additional geometry, and it cannot change the original read result.
-/// Preserve the reported count even when history is skipped or decoding fails.
-pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INPUT_TYPE>,
-    wants_history: impl FnOnce(Packet) -> bool) -> (PenRead, u32, Vec<Packet>) {
+fn raw_position(info: POINTER_INFO) -> RawPosition {
+    let xy = |p: POINT| [p.x, p.y];
+    RawPosition { himetric: xy(info.ptHimetricLocationRaw), raw_pixel: xy(info.ptPixelLocationRaw), pixel: xy(info.ptPixelLocation) }
+}
+
+/// Query only on an otherwise eligible pen Down, using the decoded source handle.
+/// Do not keep a handle or a failed/stale rectangle beyond this contact.
+pub(crate) fn precise_start(p: Packet, epoch: u64, raw: RawPosition) -> Option<Start> {
+    let Device::Pen { native_device, .. } = p.device else { return None };
+    if native_device == 0 { return None; }
+    let (mut device, mut display) = (RECT::default(), RECT::default());
+    unsafe { GetPointerDeviceRects(HANDLE(native_device as *mut _), &mut device, &mut display) }.ok()?;
+    let rect = |r: RECT| Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    let basis = Basis::new(p.device, epoch, rect(device), rect(display))?;
+    Some(Start { basis, offset: basis.offset(p.device, epoch, raw)? })
+}
+
+pub(crate) struct PenGeometry {
+    pub(crate) raw: RawPosition,
+    pub(crate) tail: Option<Offset>,
+}
+
+/// Obtain the ordinary packet first. Only an active drawing move can request
+/// additional geometry, and it cannot change the original read result. Preserve
+/// reported count even when history is skipped or decoding/precision fails.
+pub(crate) fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INPUT_TYPE>,
+    basis: Option<Basis>, epoch: u64, history_offsets: &mut Option<HistoryOffsets>,
+    wants_history: impl FnOnce(Packet) -> bool)
+    -> (PenRead, u32, Vec<Packet>, Option<PenGeometry>) {
     let mut pen = POINTER_PEN_INFO::default();
     let outcome = read_pen(hwnd, msg, verified_focus, kind, &mut pen);
-    let PenRead::Decoded(p) = outcome else { return (outcome, 0, Vec::new()) };
+    let PenRead::Decoded(p) = outcome else { return (outcome, 0, Vec::new(), None) };
     let info = pen.pointerInfo;
+    let geometry = (p.point.is_some() && (p.verified_start || basis.is_some())).then(|| {
+        let raw = raw_position(info);
+        PenGeometry { raw, tail: basis.and_then(|b| b.offset(p.device, epoch, raw)) }
+    });
+    let tail = geometry.as_ref().and_then(|q| q.tail);
     if info.historyCount <= 1 || !wants_history(p) || pointer_flags(msg.wParam) & POINTER_MESSAGE_FLAG_INCONTACT == 0
         || pen.penMask & PEN_MASK_PRESSURE == 0
         || pen.penFlags != 0 || info.pointerFlags.0 & POINTER_FLAG_UPDATE.0 == 0
         || info.pointerFlags.0 & (POINTER_FLAG_CAPTURECHANGED.0 | POINTER_FLAG_NEW.0) != 0
         || info.ButtonChangeType.0 != 0
-    { return (outcome, info.historyCount, Vec::new()); }
+    { return (outcome, info.historyCount, Vec::new(), geometry); }
     let history = read_pen_history(info.historyCount, |entries: &mut [POINTER_PEN_INFO]| {
         let mut count = entries.len() as u32;
         unsafe { GetPointerPenInfoHistory(info.pointerId, &mut count, Some(entries.as_mut_ptr())) }.ok()?;
@@ -104,9 +134,13 @@ pub fn pen(hwnd: HWND, msg: &MSG, verified_focus: bool, kind: Option<POINTER_INP
         // Same contact flags (including pointer buttons), no transition, real pressure.
         if entry.pointerInfo.pointerFlags != info.pointerFlags || entry.pointerInfo.ButtonChangeType.0 != 0
             || entry.penFlags != pen.penFlags || entry.penMask & PEN_MASK_PRESSURE == 0 { return None; }
-        match decode_pen(hwnd, msg, false, entry) { PenRead::Decoded(q) => Some(q), _ => None }
+        let PenRead::Decoded(q) = decode_pen(hwnd, msg, false, entry) else { return None };
+        Some(if let (Some(basis), Some(tail)) = (basis, tail) {
+            history_offsets.get_or_insert_with(HistoryOffsets::new).record(basis, epoch, q, raw_position(entry.pointerInfo), p, tail)
+        } else { q })
     });
-    (outcome, info.historyCount, history)
+    if history.is_empty() { *history_offsets = None; }
+    (outcome, info.historyCount, history, geometry)
 }
 
 /// Keep conclusive non-pen and failed evidence distinct. No guessed source/ticks/geometry.

@@ -100,9 +100,9 @@ impl Snapshot {
             let created_ms = style.int(2);
             let raw = String::from_utf8_lossy(style.blob(1));
             let name = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
+            let (created, created_utc) = PageMinute::local_or_utc(created_ms, PageMinute::local(&self.db, created_ms));
             Some(PageHeading { name: name.into(), clipped: name.len() != raw.len(), created_ms,
-                created: PageMinute::local(&self.db, created_ms), date: paper.page_date(),
-                top_pt: None, export })
+                created, created_utc, date: paper.page_date(), top_pt: None, export })
         } else { None };
         drop(style);
 
@@ -155,16 +155,19 @@ impl Snapshot {
         // current UI preferences with the pages from this transaction.
         let export = self.db.int("SELECT typeof(value)='text' AND value='1' FROM setting WHERE key=?",
             &[crate::library::EXPORT_TITLE_DATE.into()]).map_err(|_| "Could not read the library for PDF")? == Some(1);
-        let mut doc = DocumentBuilder::default();
-        for (index, &id) in ids.iter().enumerate() {
-            let describe = |error| match error {
-                ExportError::Limit(_) | ExportError::Allocation => message(self.kind, error),
-                _ => format!("Page {} could not be read or drawn", index + 1),
-            };
-            let (style, items, heading) = self.read_page(id, export).map_err(describe)?;
-            doc = doc.push_page(id, &style, &items, None).and_then(|b| b.with_heading(heading, false)).map_err(describe)?;
-        }
-        let doc = doc.finish().map_err(ExportError::pdf_message)?;
+        // A text-budget retry rereads the same pinned transaction one page at a
+        // time. No retained copy of the collection or partial plan is needed.
+        let doc = DocumentBuilder::build(|mut doc| {
+            for (index, &id) in ids.iter().enumerate() {
+                let describe = |error| match error {
+                    ExportError::Limit(_) | ExportError::Allocation => message(self.kind, error),
+                    _ => format!("Page {} could not be read or drawn", index + 1),
+                };
+                let (style, items, heading) = self.read_page(id, export).map_err(describe)?;
+                doc = doc.push_page(id, &style, &items, None).and_then(|b| b.with_heading(heading, false)).map_err(describe)?;
+            }
+            doc.finish().map_err(ExportError::pdf_message)
+        })?;
         let layout = plan(&doc, mode).map_err(|error| message(self.kind, error))?;
         // Only collections with pictures need this same snapshot through encoding.
         let pictures = (0..layout.sheets().len()).any(|i| layout.sheet_images(i).len() != 0);
