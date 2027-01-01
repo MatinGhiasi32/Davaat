@@ -7,7 +7,7 @@ use crate::demo_lifecycle::{PaintHit, PaintTag};
 use nightink::library::ListRows;
 use LibraryKind::{Notebook, Page, Section};
 
-const HOLD_MS: u32 = 500;
+pub(super) const HOLD_MS: u32 = 500;
 const SCROLL_MS: u32 = 150;
 
 #[path = "drag.rs"]

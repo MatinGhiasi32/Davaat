@@ -53,11 +53,13 @@ impl Lane {
             .map_or(source + 1, |range| range.end);
         let source = source..until;
         let m = scene.geometry.metrics;
-        let area = zone.area(p.geometry);
+        let area = if zone == Zone::Pages { scene.page_scroll_bounds().unwrap_or_else(|| zone.area(p.geometry)) }
+            else { zone.area(p.geometry) };
         let space = if zone == Zone::Tabs { m.px(4) } else { 0 };
         let mut blocks = Vec::new();
         for c in &scene.cells {
-            if !area.contains(c.rect.x.into(), c.rect.y.into()) { continue; }
+            let top = c.clip.map_or(c.rect.y, |clip| c.rect.y.max(clip.y));
+            if !area.contains(c.rect.x.into(), top.into()) { continue; }
             let Some((kind, id)) = identity(c) else { continue };
             if kind != p.row.kind { continue; }
             let index = snapshot.rows.iter().position(|r| r.id == id)?;
@@ -116,12 +118,17 @@ impl Lane {
         // At a row-list edge there may be no travel left for an off-centre
         // grip to cross the dead band. Still require the whole gap to fit.
         if self.zone != Zone::Tabs && p.point.1 < self.start + margin { return 0; }
-        let bottom = self.zone != Zone::Tabs && p.point.1 >= self.end.min(self.limit) - margin;
+        // After the lifted row scrolls away there is no gap displacing
+        // the final visible sibling. Its upper half means Before that row.
+        let at_last = self.zone == Zone::Pages && !self.blocks.iter().any(|r| r.moving)
+            && self.blocks.last().is_some_and(|r| p.point.1 >= r.start);
+        let bottom = at_last || self.zone != Zone::Tabs && p.point.1 >= self.end.min(self.limit) - margin;
         let center = self.lifted(p) + self.size / 2;
         let mut cursor = self.start;
         for (i, r) in self.peers().enumerate() {
             let boundary = cursor + r.size / 2 + if i < previous { -margin } else { self.span + margin };
-            if (!bottom && center < boundary) || cursor + r.span + self.size > self.limit { return i; }
+            let edge_grip = self.zone == Zone::Pages && p.point.1 >= cursor + r.span + self.size - margin;
+            if (!bottom && !edge_grip && center < boundary) || cursor + r.span + self.size > self.limit { return i; }
             cursor += r.span;
         }
         self.peers().count()
@@ -143,6 +150,10 @@ impl Lane {
         let at = if let Some(next) = self.peers().nth(slot) { next.index }
             else { self.blocks.last()?.index + 1 };
         if self.source.contains(&at) { return None; }
+        // The lower edge of the final loaded slot is not the end of the
+        // section if the next owner window has not been admitted.
+        if self.zone == Zone::Pages && at + 1 == s.rows.len() && (s.next_offset.is_some() || s.truncated)
+            && p.point.1 >= self.limit - self.size / 2 { return None; }
         let (place, level) = if let Some(next) = s.rows.get(at) {
             if !s.is_move_anchor(p.row.id, list.parent, next.id) { return None; }
             (Placement::Before(next.id), next.level)
@@ -177,7 +188,8 @@ impl Lane {
         let delta = pos - self.end;
         scene.cells.retain_mut(|c| {
             let mut r = c.rect;
-            if !area.contains(r.x.into(), r.y.into()) { return true; }
+            let top = c.clip.map_or(r.y, |clip| r.y.max(clip.y));
+            if !area.contains(r.x.into(), top.into()) { return true; }
             let old = self.zone.axis(r);
             if old < self.start { return true; }
             let shift = if old < self.end {
@@ -255,15 +267,19 @@ impl Press {
         let gap = lane.gap(self, slot, place.map_or(self.row.level, |(_, level)| level));
         if lane.zone.axis(gap) + lane.size > lane.limit { return; }
         lane.flow(scene, Some(slot));
+        let clip = scene.page_scroll_bounds().filter(|_| lane.zone == Zone::Pages);
         scene.nav(gap, "", Nav::RowGap(place.map(|(at, _)| at)), None, false);
+        if let Some(cell) = scene.cells.last_mut() { cell.clip = clip; }
         let mut card = gap;
-        let pos = lane.lifted(self).clamp(lane.start, lane.limit - lane.size);
+        let top = scene.page_scroll_bounds().filter(|_| lane.zone == Zone::Pages).map_or(lane.start, |r| lane.start.max(r.y));
+        let pos = lane.lifted(self).clamp(top.min(lane.limit - lane.size), lane.limit - lane.size);
         lane.zone.move_to(&mut card, pos);
         let nav = if lane.zone == Zone::Tabs { Nav::LiftedTab(self.row.id, self.row.color) } else {
             let count = self.rows(b).and_then(|list| subpages::group(list.snapshot, self.row.id)).map_or(0, |g| g.descendants);
             Nav::Lifted(self.row.id, count)
         };
         scene.nav(card, pages::name(&self.row), nav, None, false);
+        if let Some(cell) = scene.cells.last_mut() { cell.clip = clip; }
         self.shown = Some((lane, slot));
     }
     pub(super) fn drop_action(&self, b: &Browser, scene: &Chrome) -> Option<Act> {
@@ -289,6 +305,15 @@ impl Press {
     // The local slice can move one item at a time without querying the owner.
     pub(super) fn step(&self, b: &Browser, scene: &Chrome, zone: Zone, forward: bool, count: usize) -> Option<Part> {
         let area = zone.area(self.geometry);
+        if zone == Zone::Pages && self.phase == Phase::Swipe && scene.page_scroll_bounds().is_some() {
+            let rows = b.lists.rows(Page)?;
+            let view = page_scroll::View::new(scene.geometry, 0.);
+            let (lo, hi) = view.visible(&rows);
+            let old = b.first.map(|i| i as f64).or(b.pages_scroll)
+                .unwrap_or_else(|| view.initially(&rows, None, rows.parent == b.position.as_ref().map(|p| p.section.0)));
+            let first = (old + if forward { count as f64 } else { -(count as f64) }).clamp(lo, hi);
+            return (first != old).then_some(Part::Pages { offset: rows.offset, first: first as usize });
+        }
         let pager = if forward { Nav::Later } else { Nav::Earlier };
         let action = scene.cells.iter().find(|c| c.rect.x == area.x && c.nav == Some(pager)
             && matches!(c.action, Some(Act::PagePart(Part::Pages { .. } | Part::Shelf(_)))))
@@ -356,8 +381,23 @@ impl Press {
             } else { return false; }
             return true;
         }
-        let later = self.point.1 >= area.y + area.h - edge;
-        if !later && self.point.1 >= area.y + edge { return false; }
+        let viewport = (zone == Zone::Pages).then(|| scene.page_scroll_bounds()).flatten();
+        let edge_area = viewport.unwrap_or(area);
+        let later = self.point.1 >= edge_area.y + edge_area.h - edge;
+        if !later && self.point.1 >= edge_area.y + edge { return false; }
+        if let Some(viewport) = viewport {
+            if self.phase != Phase::Dragging || self.point.1 < viewport.y { return false; }
+            let Some(rows) = b.lists.rows(Page) else { return false };
+            let view = page_scroll::View::new(scene.geometry, 0.);
+            let (lo, hi) = view.visible(&rows);
+            let old = b.first.map(|i| i as f64).or(b.pages_scroll)
+                .unwrap_or_else(|| view.initially(&rows, None, rows.parent == b.position.as_ref().map(|p| p.section.0)));
+            let next = if later { old.floor() + 1. } else { old.ceil() - 1. };
+            let next = (next as usize).clamp(lo as usize, hi.ceil() as usize + usize::from(rows.snapshot.next_offset.is_none() && !rows.snapshot.truncated));
+            if next as f64 == old { return false; }
+            b.first = Some(next);
+            return true;
+        }
         match self.step(b, scene, zone, later, 1) {
             Some(Part::Shelf(first)) => b.shelf.first = Some(first),
             Some(Part::Pages { first, .. }) => b.first = Some(first),

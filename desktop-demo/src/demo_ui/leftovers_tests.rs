@@ -242,7 +242,7 @@ fn bin_pagers_align_with_names_and_compact_status_ends_with_the_cards() {
         let g = shelf.geometry(Geometry::new(m, m.px(1440), m.px(530)).unwrap());
         let s = a.panel().workspace(g, &a.lists(), &Widths::default(), Some(5), false, &shelf);
         let p = inspect(&s, &mut cache, true);
-        for label in ["Earlier items", "More items", "Earlier pages", "More pages"] {
+        for label in ["Earlier items", "More items"] {
             let x = if label.ends_with("items") { m.px(48) } else { g.panel.x + m.px(44) };
             assert!(p.labels.iter().any(|(r, t, _)| t == label && r.x == x), "{label}");
         }

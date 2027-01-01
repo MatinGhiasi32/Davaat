@@ -2684,7 +2684,7 @@ fn frame_pass(page: &Page, paper: Look, tag: FrameTag, delta: &ItemDelta<'_>,
         if crate::page_edit::text::is_box(item) {
             if b.x0 < rect.x1 && b.x1 > rect.x0 {
                 if !b.intersects(&rect) && !text.projection_crosses(item, rect).unwrap_or(false) { continue; }
-                let projected = text.projected_picture(item, Some(rect));
+                let projected = text.projected_picture_at(item, Some(rect), tag.spec.viewport.scale());
                 let projected = match projected {
                     Some(Some(p)) => p,
                     Some(None) => continue,

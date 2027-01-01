@@ -2,7 +2,7 @@
 //! to a row number in a future reply. The shelf shares these exact rows.
 use super::painter::{Rgb, EDGE};
 use super::*;
-use nightink::library::{LibraryLists, ListRows, MAX_LIBRARY_ROWS};
+use nightink::library::{LibraryLists, ListRows};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Nav {
@@ -159,6 +159,13 @@ impl Panel<'_> {
     }
 
     pub(super) fn workspace(
+        self, g: Geometry, lists: &Lists<'_>, widths: &Widths, first: Option<usize>,
+        warning: bool, shelf: &shelf::Shelf,
+    ) -> Chrome {
+        self.workspace_scrolled(g, lists, widths, first, warning, shelf, None)
+    }
+
+    pub(super) fn workspace_scrolled(
         mut self,
         g: Geometry,
         lists: &Lists<'_>,
@@ -166,6 +173,7 @@ impl Panel<'_> {
         first: Option<usize>,
         warning: bool,
         shelf: &shelf::Shelf,
+        scroll: Option<f64>,
     ) -> Chrome {
         let mut out =
             Chrome { targets: Default::default(), section_line: None, geometry: g, cells: vec![], has_bitmap: true };
@@ -247,7 +255,7 @@ impl Panel<'_> {
                 {
                     self.page_mode(&mut out, rows, shelf, color, first, None);
                 } else {
-                    Self::column(&mut out, position, rows, sections, color, first);
+                    Self::column(&mut out, position, rows, sections, color, first, scroll);
                 }
             } else if let Some(source) = shelf.moving.as_ref().filter(|r| r.kind == LibraryKind::Page) {
                 out.note(g.panel, source, false);
@@ -474,6 +482,7 @@ impl Panel<'_> {
         sections: Option<&ListRows<'_>>,
         color: Rgb,
         first: Option<usize>,
+        scroll: Option<f64>,
     ) {
         let g = out.geometry;
         let m = g.metrics;
@@ -499,7 +508,6 @@ impl Panel<'_> {
         };
         out.page_buttons(list.snapshot, new);
         let mut row = Box2 { y: col.y + m.px(68), h: m.px(44), ..col };
-        let capacity = ((col.h - m.px(68)) / row.h) as usize;
         let s = list.snapshot;
         if s.rows.is_empty() {
             // The lit tab still belongs to the paper, not the browsed empty section.
@@ -517,38 +525,28 @@ impl Panel<'_> {
             }
             return;
         }
-        let base = list.offset;
-        let stop = base + s.rows.len();
-        let has_next = s.next_offset.is_some() || s.truncated;
-        let stride = capacity - 2; // at least three places, including both navigation rows
-        let mut start = first.filter(|i| (base..stop).contains(i)).unwrap_or(base);
-        let folded = s.page_list.as_ref().is_some_and(|p| p.any_folded);
-        let active = s.rows.iter().position(|r| Some(r.id) == s.page).map(|i| base + i);
-        if let Some(index) = active.filter(|_| first.is_none() && current) {
-            let last_fits = stop - base + usize::from(base > 0) + usize::from(has_next) <= capacity;
-            if !last_fits && index - base >= capacity - 1 - usize::from(base > 0) {
-                start = (index - stride / 2).max(base);
-                if !has_next {
-                    start = start.min(stop - (capacity - 1));
-                }
-            }
+        let mut view = page_scroll::View::new(g, 0.);
+        if view.bounds.h == 0 { return; }
+        let (lo, hi) = view.visible(list);
+        view.offset = first.map(|i| i as f64).or(scroll)
+            .unwrap_or_else(|| view.initially(list, None, current)).clamp(lo, if first.is_some() { hi.ceil() + f64::from(u8::from(s.next_offset.is_none() && !s.truncated)) } else { hi });
+        out.targets.page_list = Some(view.bounds);
+        let total = s.page_list.as_ref().filter(|p| p.complete).map_or_else(
+            || list.offset + s.rows.len() + usize::from(s.next_offset.is_some()), |p| p.total);
+        if total as f64 > view.room() {
+            let h = view.bounds.h;
+            let thumb = ((f64::from(h) * view.room() / total as f64).round() as i32).clamp(m.px(12).min(h), h);
+            let progress = (view.offset / (total as f64 - view.room())).clamp(0., 1.);
+            out.targets.page_thumb = Some(Box2 { x: col.x + col.w - m.px(8),
+                y: view.bounds.y + (f64::from(h - thumb) * progress).round() as i32, w: m.px(2), h: thumb });
         }
-        if start > 0 {
-            let offset = if start > base { base } else { base.saturating_sub(MAX_LIBRARY_ROWS) };
-            let first = start.saturating_sub(stride).max(offset);
-            out.nav(
-                row,
-                if folded { "Earlier pages".into() } else { format!("{start} earlier pages") },
-                Nav::Earlier,
-                Some(Act::PagePart(Part::Pages { offset, first })),
-                false,
-            );
-            row.y += row.h;
-        }
-        let room = capacity - usize::from(start > 0);
-        let more = stop - start > room || has_next;
-        let end = stop.min(start + room - usize::from(more));
-        for (_, r) in list.indexed().skip(start - base).take(end - start) {
+        let start = view.offset.floor() as usize;
+        let shift = ((view.offset - start as f64) * f64::from(view.row)).round() as i32;
+        row.y = view.bounds.y - shift;
+        for (_, r) in list.indexed().skip(start - list.offset) {
+            if row.y >= view.bounds.y + view.bounds.h { break; }
+            if row.y + row.h <= view.bounds.y { row.y += row.h; continue; }
+            let before = out.cells.len();
             let open = current && s.page == Some(r.id);
             let nav = Nav::Page { indent: r.level.clamp(0, 2) as i32, flag: color, starred: r.starred };
             let action = Act::Page(LibraryAction::SelectPage { id: r.id });
@@ -558,18 +556,12 @@ impl Panel<'_> {
             out.fold_arrow(row, w, s, r.id, open, start);
             let menu = if open { Act::OpenPageMenu(r.clone()) } else { Act::ExportMenu(r.clone()) };
             out.tile(Box2 { x: row.x + w, w: m.px(44), ..row }, "", shelf::Tile::Dots(open), Some(menu), false);
+            for cell in &mut out.cells[before..] { cell.clip = Some(view.bounds); }
             row.y += row.h;
         }
-        if more {
-            let next = if end < stop { Some(base) } else { s.next_offset };
-            let text = if next.is_none() {
-                "More pages cannot be shown".into()
-            } else if !folded && current && p.total > end {
-                format!("{} more pages", p.total - end)
-            } else {
-                "More pages".into()
-            };
-            out.nav(row, text, Nav::Later, next.map(|offset| Act::PagePart(Part::Pages { offset, first: end })), false);
-        }
     }
+}
+
+impl Chrome {
+    pub(crate) fn page_scroll_bounds(&self) -> Option<Box2> { self.targets.page_list }
 }

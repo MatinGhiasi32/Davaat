@@ -193,6 +193,21 @@ pub(super) fn draw(
     if unsafe { SetBkMode(hdc, TRANSPARENT) } == 0 {
         return Err(());
     }
+    // A row may straddle a fixed header or footer. Clip in private memory
+    // before the one opaque presentation, without changing the screen DC.
+    if let Some(list) = chrome.page_scroll_bounds().filter(|r| area.left >= r.x && area.right <= r.x + r.w) {
+        let cuts = [area.top, list.y.clamp(area.top, area.bottom),
+            (list.y + list.h).clamp(area.top, area.bottom), area.bottom];
+        if cuts[1..3].iter().any(|&y| area.top < y && y < area.bottom) {
+            for pair in cuts.windows(2).filter(|p| p[0] < p[1]) {
+                let r = Box2 { x: area.left, w: area.right - area.left, y: pair[0], h: pair[1] - pair[0] };
+                let layer = Layer::new(r)?;
+                draw(layer.dc, brush, rect(r), true, chrome, cache)?;
+                layer.copy(hdc, r, true)?;
+            }
+            return Ok(());
+        }
+    }
     let mut native = Native { hdc, brush, font: None, metrics: chrome.geometry.metrics, area, covered };
     chrome.draw(&mut native, cache)
 }

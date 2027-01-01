@@ -10,7 +10,9 @@ use nightink::demo_bridge::Frame;
 use nightink::image_asset::Picture;
 use nightink::model::{Look, PageHeading, PageMinute, TitleLook};
 use nightink::page_edit::TitleChange;
-use nightink::page_edit::text::{heading_line, heading_width, title_line, title_row_pt, title_width, Editor, Layout};
+#[cfg(test)]
+use nightink::page_edit::text::heading_line;
+use nightink::page_edit::text::{heading_line_at, heading_width, title_line_at, title_row_pt, title_width, Editor, Layout};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -577,15 +579,15 @@ impl Prepared {
         let date_w = ((date_width + clock_pt) as f64 * scale).round().clamp(1., f64::from(w)) as i32;
         let date_rect = Box2 { x: if right { x + w - date_w } else { x }, y: split, w: date_w, h: row };
         let pt_dip = (dip / scale) as f32;
-        let (layout, name) = title_line(&title, width_pt, paper.paper, edit.map(|_| pt_dip)).ok_or(())?;
+        let (layout, name) = title_line_at(&title, width_pt, paper.paper, edit.map(|_| pt_dip), scale).ok_or(())?;
         // The prompt is not part of the editor document or its caret map.
         let name = if edit.is_some() && empty && zoom >= 0.5 {
-            title_line(&title_editor("Untitled page",right,look,soft),width_pt,paper.paper,None).ok_or(())?.1
+            title_line_at(&title_editor("Untitled page",right,look,soft),width_pt,paper.paper,None,scale).ok_or(())?.1
         } else { name };
-        let (_, stamp) = heading_line(&date, date_width, 400, paper.paper, None).ok_or(())?;
-        // Keep extreme page zoom bounded. The bitmap maps this patch back onto
-        // the full document rectangle. Ordinary 100%/200% DPI is pixel exact.
-        let (pw, ph) = if separate { (w, height) } else { (w.min(2048), height.min(320)) };
+        let (_, stamp) = heading_line_at(&date, date_width, 400, paper.paper, None, scale).ok_or(())?;
+        // Preserve native screen pixels through 400% at 192 dpi on Surface.
+        // Bound extreme views by the same four-megapixel patch limit as Pixels.
+        let (pw, ph) = if separate { (w, height) } else { (w.min(5000), height.min(800)) };
         let mut patch = Pixels::new(pw, ph, paper.paper)?;
         let px = pw as f64 / width_pt as f64;
         let scaled_y = |y: i32| (f64::from(y - top) * f64::from(ph) / f64::from(height)).round() as i32;

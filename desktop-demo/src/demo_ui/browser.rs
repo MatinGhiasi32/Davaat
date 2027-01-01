@@ -143,6 +143,9 @@ pub(crate) struct Browser {
     pub(crate) measured: Option<Metrics>,
     pub(crate) shelf: shelf::Shelf,
     pub(super) first: Option<usize>,
+    pub(super) pages_scroll: Option<f64>,
+    pages_wanted: Option<f64>,
+    pages_from_finger: bool,
     pub(crate) listed: Option<bool>,
     pub(crate) browsing: bool,
     pub(crate) section_pending: Option<Id>,
@@ -308,7 +311,64 @@ impl Browser {
             && self.moving.is_none()
             && (!self.trash || self.shelf.bin)
     }
+    pub(super) fn reset_page_scroll(&mut self) {
+        self.pages_scroll = None;
+        self.pages_wanted = None;
+    }
+    pub(crate) fn cancel_page_motion(&mut self) {
+        // A late owner reply may populate the neighbour cache, but must
+        // not resume a braked flick. Preserve accumulated wheel deltas.
+        if self.pages_from_finger { self.pages_wanted = None; }
+    }
+    pub(crate) fn wheel_pages(&mut self, g: Geometry, delta: i16) -> bool {
+        self.pages_from_finger = false;
+        self.scroll_pages(g, page_scroll::View::wheel(delta))
+    }
+    pub(crate) fn drag_pages(&mut self, g: Geometry, pixels: f64) -> bool {
+        self.pages_from_finger = true;
+        self.scroll_pages(g, pixels / f64::from(g.metrics.px(44)))
+    }
+    pub(crate) fn page_scroll_can_continue(&self, g: Geometry, pixels: f64) -> bool {
+        let Some(rows) = self.lists.rows(LibraryKind::Page) else { return false };
+        let view = page_scroll::View::new(g, 0.);
+        let (lo, hi) = view.visible(&rows);
+        let shown = self.pages_scroll.unwrap_or(lo);
+        if pixels < 0. { shown > lo || rows.offset > 0 }
+        else { shown < hi || rows.snapshot.next_offset.is_some() && rows.offset < nightink::library::MAX_LIBRARY_OFFSET }
+    }
+    fn scroll_pages(&mut self, g: Geometry, delta: f64) -> bool {
+        let Some(rows) = self.lists.rows(LibraryKind::Page) else { return false };
+        let view = page_scroll::View::new(g, 0.);
+        let old = self.pages_scroll.unwrap_or_else(|| view.initially(&rows, self.first, rows.parent == self.position.as_ref().map(|p| p.section.0)));
+        self.pages_wanted = Some(if delta.signum() != (self.pages_wanted.unwrap_or(old) - old).signum() {
+            old + delta
+        } else { self.pages_wanted.unwrap_or(old) + delta });
+        self.first = None;
+        self.resume_page_scroll(g)
+    }
+    pub(crate) fn resume_page_scroll(&mut self, g: Geometry) -> bool {
+        let Some(wanted) = self.pages_wanted else { return false };
+        let Some(rows) = self.lists.rows(LibraryKind::Page) else { return false };
+        let view = page_scroll::View::new(g, 0.);
+        let previous = self.pages_scroll;
+        let mut switched = false;
+        if let Some(offset) = view.replacement(&rows, wanted) {
+            self.lists.prepare_page_window(offset);
+            switched = self.lists.use_page_window(offset);
+        }
+        let rows = self.lists.rows(LibraryKind::Page).unwrap();
+        let (lo, hi) = view.visible(&rows);
+        let shown = wanted.clamp(lo, hi);
+        self.pages_scroll = Some(shown);
+        self.pages_wanted = view.replacement(&rows, wanted).map(|offset| {
+            self.lists.prepare_page_window(offset);
+            // Coalesce rapid wheel input without skipping unseen windows.
+            wanted.clamp(shown - 32., shown + 32.)
+        });
+        switched || previous != self.pages_scroll
+    }
     pub(crate) fn show_section(&mut self, id: Id) {
+        self.reset_page_scroll();
         self.first = None;
         self.listed = Some(true);
         self.lists.show_section(id);
@@ -319,6 +379,7 @@ impl Browser {
         }
     }
     pub(crate) fn follow_page_part(&mut self) {
+        self.reset_page_scroll();
         self.first = None;
         let Some(p) = &self.position else { return };
         let Some(id) = self.scope.and_then(|scope| scope.page) else { return };
@@ -558,13 +619,14 @@ impl Browser {
                 }
                 tools
             } else {
-                panel.workspace(
+                panel.workspace_scrolled(
                     geometry,
                     &Lists::from_owner(&self.lists),
                     &self.widths,
                     self.first,
                     warning,
                     &self.shelf,
+                    self.pages_scroll,
                 )
             }
         } else {
@@ -746,6 +808,12 @@ impl Browser {
             self.study = None;
             self.study_paper = false;
         }
+        let keep_scroll = !self.new_page_pending && self.scope.is_some_and(|s| s.opening == version.scope.opening)
+            && self.position.as_ref().zip(version.position.as_ref()).is_some_and(|(a, b)| a.section.0 == b.section.0)
+            && self.lists.rows(LibraryKind::Page).is_some_and(|r| r.parent == version.position.as_ref().map(|p| p.section.0));
+        let saved_offset = keep_scroll.then(|| self.lists.rows(LibraryKind::Page).map(|r| r.offset)).flatten();
+        self.pages_wanted = None;
+        if !keep_scroll { self.reset_page_scroll(); }
         let follow = changed_scope || self.revision == 0 || self.new_page_pending;
         let anchor = if matches!(self.page_anchor, Some(PageAnchor::Star(_))) { None } else { self.page_anchor.take() };
         if let Some(search) = &mut self.shelf.search {
@@ -787,6 +855,9 @@ impl Browser {
             self.lists.reveal(LibraryKind::Notebook, book);
             self.lists.show_notebook(book);
         }
+        if self.pages_scroll.is_some() {
+            if let Some(offset) = saved_offset { self.lists.show_part(LibraryKind::Page, offset); }
+        }
         self.first = None;
         self.measured = None;
         if follow {
@@ -814,6 +885,7 @@ impl Browser {
                 Some(PageAnchor::Column {section,first}) if self.position.as_ref().is_some_and(|p| p.section.0 == section) => {
                     let limit = nightink::library::MAX_LIBRARY_ROWS;
                     self.lists.show_part(LibraryKind::Page, first / limit * limit);
+                    self.reset_page_scroll();
                     self.first = Some(first);
                     self.clear_list(0);
                     self.focus = self.scope.and_then(|s|s.page);
@@ -1059,6 +1131,7 @@ impl Browser {
                 }
             }
             Act::PagePart(Part::Pages { offset, first }) => {
+                self.reset_page_scroll();
                 self.shelf.picked = None;
                 if self.lists.rows(LibraryKind::Page).is_none_or(|rows| rows.offset != offset) {
                     self.lists.show_part(LibraryKind::Page, offset);
@@ -1217,6 +1290,20 @@ impl Browser {
 mod title39 {
     use super::*;
     use crate::demo_lifecycle::{Messages, SAVE_UNCONFIRMED};
+
+    #[test]
+    fn glide399_cancel_discards_deferred_touch_but_not_wheel_position() {
+        let mut b = Browser::default();
+        b.pages_scroll = Some(48.);
+        b.pages_wanted = Some(51.5);
+        b.pages_from_finger = true;
+        b.cancel_page_motion();
+        assert_eq!((b.pages_scroll, b.pages_wanted), (Some(48.), None));
+        b.pages_from_finger = false;
+        b.pages_wanted = Some(48.025);
+        b.cancel_page_motion();
+        assert_eq!(b.pages_wanted, Some(48.025));
+    }
 
     #[test]
     fn save_clock_stops_on_proof_and_warnings_outlive_actions() {

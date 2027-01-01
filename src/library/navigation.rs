@@ -81,6 +81,7 @@ impl Window {
 pub struct LibraryLists {
     version: Option<(LibraryScope, u64)>,
     windows: [Option<Window>; 3], // indexed by LibraryKind, in path order
+    adjacent_pages: Option<Window>, // one speculative, overlapping 64-row window
     last_pages: HashMap<Id, Id>,
 }
 
@@ -99,6 +100,7 @@ impl LibraryLists {
             self.last_pages.clear();
         }
         self.version = Some(identity);
+        self.adjacent_pages = None;
         let path = version.position.as_ref();
         self.windows = [
             Some(Window::new(None, 0, path.map(|p| p.notebook.0))),
@@ -120,17 +122,20 @@ impl LibraryLists {
 
     /// Browsing a destination or an empty section never changes the open page.
     pub fn show_notebook(&mut self, id: Id) {
+        self.adjacent_pages = None;
         self.windows[LibraryKind::Section as usize] = Some(Window::new(Some(id), 0, None));
         self.windows[LibraryKind::Page as usize] = None;
     }
 
     pub fn show_section(&mut self, id: Id) {
+        self.adjacent_pages = None;
         self.windows[LibraryKind::Page as usize] = Some(Window::new(Some(id), 0, None));
     }
 
     /// Locate a just-created notebook/section even when it is on another
     /// bounded window. Reuse follow's keyed ancestor seek and reply checks.
     pub fn reveal(&mut self, kind: LibraryKind, id: Id) {
+        if kind == LibraryKind::Page { self.adjacent_pages = None; }
         if let Some(window) = &mut self.windows[kind as usize] {
             *window = Window::new(window.parent, 0, Some(id));
         }
@@ -139,6 +144,7 @@ impl LibraryLists {
     /// Retire even an outstanding wrong window, without changing a different
     /// browsed section or re-querying an already visible active page.
     pub fn seek_active(&mut self, section: Id, id: Id) {
+        self.adjacent_pages = None;
         let Some(window) = &mut self.windows[LibraryKind::Page as usize] else { return };
         if window.parent != Some(section) { return; }
         if matches!(&window.state, State::Ready(s) if s.rows.iter().any(|r| r.id == id)) { return; }
@@ -146,11 +152,31 @@ impl LibraryLists {
     }
 
     pub fn show_part(&mut self, kind: LibraryKind, offset: usize) {
+        if kind == LibraryKind::Page { self.adjacent_pages = None; }
         if let Some(window) = &mut self.windows[kind as usize] {
             if offset <= MAX_LIBRARY_OFFSET {
                 *window = Window::new(window.parent, offset, None);
             }
         }
+    }
+
+    /// Keep the currently painted window authoritative until an overlapping
+    /// replacement is both accepted and actually needed by the viewport.
+    pub fn prepare_page_window(&mut self, offset: usize) {
+        let Some(current) = &self.windows[LibraryKind::Page as usize] else { return };
+        if offset <= MAX_LIBRARY_OFFSET && offset != current.offset
+            && !self.adjacent_pages.as_ref().is_some_and(|w| w.offset == offset)
+        {
+            self.adjacent_pages = Some(Window::new(current.parent, offset, None));
+        }
+    }
+
+    pub fn use_page_window(&mut self, offset: usize) -> bool {
+        if !self.adjacent_pages.as_ref().is_some_and(|w| w.offset == offset && matches!(w.state, State::Ready(_))) {
+            return false;
+        }
+        std::mem::swap(&mut self.windows[LibraryKind::Page as usize], &mut self.adjacent_pages);
+        true
     }
 
     pub fn rows(&self, kind: LibraryKind) -> Option<ListRows<'_>> {
@@ -189,6 +215,7 @@ impl LibraryLists {
         };
         let Some((kind, window)) = self.windows.iter_mut().enumerate()
             .filter_map(|(i, w)| Some((i, w.as_mut()?)))
+            .chain(self.adjacent_pages.as_mut().map(|w| (LibraryKind::Page as usize, w)))
             .find(|(_, w)| matches!(w.state, State::Needed))
         else {
             return Ok(false);
@@ -214,6 +241,7 @@ impl LibraryLists {
             .windows
             .iter_mut()
             .flatten()
+            .chain(self.adjacent_pages.as_mut())
             .find(|w| matches!(w.state, State::Pending(key) if key == reply.key))
         else {
             return match reply.result {

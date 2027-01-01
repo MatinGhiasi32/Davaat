@@ -19,6 +19,8 @@ pub(super) struct Targets {
     pub pdf_mode: super::ExportMode,
     pub clean_pen: bool,
     pub ink: Option<Rc<[Id]>>,
+    pub page_list: Option<Box2>,
+    pub page_thumb: Option<Box2>,
     pub section: Option<Id>,
     pub parent: Option<Id>,
     pub trash: bool,

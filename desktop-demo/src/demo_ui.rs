@@ -35,6 +35,7 @@ mod pdf_receipt;
 mod band;
 mod tray;
 mod page_tab;
+pub(crate) mod page_scroll;
 pub(crate) use page_tab::Tab;
 pub(crate) mod pages;
 mod page_paint;
@@ -87,7 +88,7 @@ const MIN_CLIENT_W: i32 = 320;
 const MIN_CLIENT_H: i32 = 232;
 const BUTTON_H: i32 = 40;
 const INFO_H: i32 = 28;
-const BUILD_LABEL: &str = "Davaat · Build 39.8";
+const BUILD_LABEL: &str = "Davaat · Build 39.9";
 const PAD: i32 = 8;
 const GAP: i32 = 4;
 
@@ -437,6 +438,7 @@ pub(crate) struct CellPaint {
     nav: Option<Nav>, art: Option<Art>,
     subtitle: Option<Box<str>>,
     section_name: Option<Box<str>>,
+    pub(super) clip: Option<Box2>,
     pub rect: Box2, pub text: String, pub action: Option<Act>, pub swatch: Option<Swatch>,
     pub role: Role, pub selected: bool, pub divider_after: bool,
 }
@@ -451,7 +453,7 @@ impl CellPaint {
         // a real control repair so its new tap destination gets a receipt.
         (!matches!(self.action, Some(Act::Sheet(..) | Act::TurnSheets(..))) || self.action == other.action)
             && self.preview == other.preview && self.rect == other.rect && self.role == other.role && self.nav == other.nav && self.art == other.art
-            && self.hide_loss_ok == other.hide_loss_ok
+            && self.clip == other.clip && self.hide_loss_ok == other.hide_loss_ok
             && self.selected == other.selected && self.divider_after == other.divider_after
             && self.swatch == other.swatch && self.text == other.text && self.subtitle == other.subtitle && self.section_name == other.section_name
             // The same band pen can select ink or a draft. Rebind its hit on
@@ -481,7 +483,7 @@ impl Chrome {
     }
     pub(crate) fn hit(&self, x: f64, y: f64) -> Option<usize> {
         let loss = self.cells.first().is_some_and(|c| c.role == Role::Loss);
-        let hit = |c: &CellPaint| c.action.is_some() && !c.disabled(loss) && c.rect.contains(x, y);
+        let hit = |c: &CellPaint| c.action.is_some() && !c.disabled(loss) && c.rect.contains(x, y) && c.clip.is_none_or(|clip| clip.contains(x, y));
         if self.format_bounds().is_some_and(|r| r.contains(x, y)) {
             return self.cells.iter().rposition(|c| matches!(c.action, Some(Act::Format(_))) && hit(c));
         }
@@ -502,7 +504,7 @@ impl Chrome {
             let x = x0 + self.geometry.metrics.px(c.left);
             let w = x0 + self.geometry.metrics.px(c.right) - x;
             CellPaint {
-                hide_loss_ok: false,
+                hide_loss_ok: false, clip: None,
                 preview: None, intent: c.intent, nav: c.nav, art: None, subtitle: None, section_name: None, rect: Box2 { x, y, w, h: height }, text: c.text, action: c.action, swatch: c.swatch,
                 role: c.role, selected: c.selected, divider_after: row.divider && i == 0,
             }

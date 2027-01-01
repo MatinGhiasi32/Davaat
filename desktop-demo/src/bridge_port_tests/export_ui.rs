@@ -762,18 +762,21 @@ fn changed_chooser_then_page_part_guards_only_the_transition() {
     let choice = |down| proof.command_hit(&changed, r.x.into(), r.y.into(), Some(down), || 950);
     assert!(choice(699).is_none() && choice(899).is_none() && choice(900).is_some());
     for n in 0..6 {
+        assert!(d.browser.wheel_pages(changed.geometry, if n % 2 == 0 { -400 } else { 400 }));
         let scene = d.scene();
-        let i = scene.cells.iter().position(|c| matches!(c.action, Some(Act::PagePart(_)))
-            && c.text.contains(if n % 2 == 0 { "more pages" } else { "earlier pages" })).unwrap();
-        let (r, action) = (scene.cells[i].rect, scene.cells[i].action.clone().unwrap());
+        let bounds = scene.page_scroll_bounds().unwrap();
+        let i = scene.cells.iter().position(|c| matches!(c.action, Some(Act::Page(nightink::library::LibraryAction::SelectPage { .. })))
+            && c.rect.x == bounds.x && c.rect.y >= bounds.y).unwrap();
+        let r = scene.cells[i].rect;
         let time = if n == 0 { 1500 } else { 1700 + 25 * n };
         proof.presented_commands(&scene, || time);
         let hit = |down| proof.command_hit(&scene, r.x.into(), r.y.into(), Some(down), || time + 250);
-        // Later command changes must neither forget the boundary nor move it.
+        // A newly exposed page is an ordinary command, not the removed
+        // repeatable pager: its own full transition guard must elapse.
         assert_eq!(hit(1499), None);
         assert_eq!(hit(1699), None);
-        assert_eq!(hit(time.max(1700) as u32), Some(i));
-        d.choose(action);
+        assert_eq!(hit((time + 199) as u32), None);
+        assert_eq!(hit((time + 200) as u32), Some(i));
     }
     quit(life, owner);
 }

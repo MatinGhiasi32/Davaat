@@ -104,37 +104,20 @@ fn accepted_sections_pages_status_and_action_ids_share_one_physical_layout() {
 fn page_parts_follow_open_row_and_reach_every_sibling_in_both_directions() {
     let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
     let a = Sample::new(30, 16, 5);
-    let active = a.scene(g, None);
-    assert!(active.cells.iter().any(|c| c.selected && c.text == "Name 16"));
-    let mut first = 0;
-    let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..5 {
-        let scene = a.scene(g, Some(first));
-        validate(&scene);
-        let mut next = None;
-        for c in scene.cells {
-            match c.action {
-                Some(Act::Page(LibraryAction::SelectPage { id })) if matches!(c.nav, Some(Nav::Page { .. })) => {
+    assert!(a.scene(g, None).cells.iter().any(|c| c.selected && c.text == "Name 16"));
+    for starts in [vec![0, 8, 16, 24], vec![24, 16, 8, 0]] {
+        let mut seen = std::collections::BTreeSet::new();
+        for first in starts {
+            let scene = a.scene(g, Some(first));
+            validate(&scene);
+            for c in scene.cells {
+                if let (Some(Nav::Page { .. }), Some(Act::Page(LibraryAction::SelectPage { id }))) = (c.nav, c.action) {
                     seen.insert(id);
                 }
-                Some(Act::PagePart(Part::Pages { offset: 0, first: i })) if i > first => next = Some(i),
-                _ => (),
             }
         }
-        let Some(n) = next else { break };
-        first = n;
+        assert_eq!(seen.len(), 30);
     }
-    assert_eq!(seen.len(), 30);
-    for _ in 0..5 {
-        let scene = a.scene(g, Some(first));
-        let prev = scene.cells.iter().find_map(|c| match c.action {
-            Some(Act::PagePart(Part::Pages { offset: 0, first: i })) if i < first => Some(i),
-            _ => None,
-        });
-        let Some(n) = prev else { break };
-        first = n;
-    }
-    assert_eq!(first, 0);
 }
 
 #[test]
@@ -288,18 +271,26 @@ fn old_menu_keeps_a_measured_path_and_one_action_per_full_height_row() {
 #[test]
 fn page_parts_cross_owner_windows_without_reusing_an_old_screen_offset() {
     let g = Geometry::new(Metrics::new(96), 1440, 880).unwrap();
-    let mut a = Sample::new(70, 0, 1);
-    let rest = a.pages.rows.split_off(64);
-    a.pages.next_offset = Some(64);
-    let end = a.scene(g, Some(56));
-    assert!(end.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart(Part::Pages { offset: 64, first: 64 })))));
-    a.pages.rows = rest;
-    a.pages.next_offset = None;
-    let mut lists = a.lists();
-    lists.pages.as_mut().unwrap().offset = 64;
-    let next = a.panel().notebook(g, &lists, &Widths::default(), Some(64), false);
+    let a = Sample::new(30, 0, 1);
+    let scene = a.panel().workspace_scrolled(g, &a.lists(), &Widths::default(), None, false,
+        &shelf::Shelf::default(), Some(0.5));
+    let bounds = scene.page_scroll_bounds().unwrap();
+    let (index, row) = scene.cells.iter().enumerate().find(|(_, c)| matches!(c.nav, Some(Nav::Page { .. }))).unwrap();
+    assert!(row.rect.y < bounds.y);
+    assert_ne!(scene.hit(row.rect.x.into(), (bounds.y - 1).into()), Some(index));
+    assert_eq!(scene.hit(row.rect.x.into(), bounds.y.into()), Some(index));
+    assert!(!scene.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart(Part::Pages { .. })))));
+    let (last, row) = scene.cells.iter().enumerate().rev().find(|(_, c)| matches!(c.nav, Some(Nav::Page { .. }))).unwrap();
+    let bottom = bounds.y + bounds.h;
+    assert_eq!(scene.hit(row.rect.x.into(), (bottom - 1).into()), Some(last));
+    assert_ne!(scene.hit(row.rect.x.into(), bottom.into()), Some(last));
+    let mut pages = Sample::new(70, 0, 1);
+    let rest = pages.pages.rows.split_off(32);
+    pages.pages.rows = rest;
+    let mut lists = pages.lists();
+    lists.pages.as_mut().unwrap().offset = 32;
+    let next = pages.panel().notebook(g, &lists, &Widths::default(), Some(64), false);
     validate(&next);
-    assert!(next.cells.iter().any(|c| matches!(c.action, Some(Act::PagePart(Part::Pages { offset: 0, first: 50 })))));
     assert!(next.cells.iter().any(|c| matches!(c.action, Some(Act::Page(LibraryAction::SelectPage { id: 1069 })))));
 }
 

@@ -56,7 +56,8 @@ fn queued(hwnd: HWND, first: u32, last: u32) -> bool {
 }
 
 // Yield a wake or a follow-up submission to input. Once the normal pump has
-// dispatched a message, only Down (not an endless stream of Moves) may veto paint.
+// dispatched a message only Down vetoes ordinary navigation. During inertia
+// also yield to pen proximity, before stepping and again before adopting.
 pub(super) fn motion_queued(hwnd: HWND) -> bool {
     queued(hwnd, WM_POINTERUPDATE, WM_POINTERLEAVE) || queued(hwnd, WM_MOUSEFIRST, WM_MOUSELAST)
 }
@@ -78,6 +79,10 @@ pub(super) fn down_queued(hwnd: HWND) -> bool {
     queued(hwnd, WM_POINTERDOWN, WM_POINTERDOWN) || queued(hwnd, WM_LBUTTONDOWN, WM_LBUTTONDOWN)
 }
 
+fn navigation_input(hwnd: HWND, gliding: bool) -> bool {
+    down_queued(hwnd) || gliding && queued(hwnd, WM_POINTERUPDATE, WM_POINTERLEAVE)
+}
+
 // Peeking can dispatch sent notifications. Leave them for the normal loss/rebuild path.
 pub(super) fn interrupted() -> bool {
     CB.with(|cb| cb.lost() || cb.rebuild.get() || cb.close.get() || cb.paint_failed.get()
@@ -95,10 +100,53 @@ impl<P: DesktopPort> Shell<P> {
         Some((canvas, limits.with_content(self.life.scroll_min()).with_heading(self.life.heading_top()).for_start(self.navigation.start)))
     }
 
+    pub(super) fn page_list_at(&self, x: f64, y: f64) -> bool {
+        CB.with(|cb| cb.chrome.borrow().as_ref().is_some_and(|s|
+            self.geometry == Some(s.geometry) && s.page_scroll_bounds().is_some_and(|r| r.contains(x, y))
+                && !s.tab_popup().is_some_and(|r| r.contains(x, y))))
+    }
+
+    pub(super) fn can_scroll_page_list(&mut self, hwnd: HWND, probe: PaintProbe) -> bool {
+        self.text.can_navigate() && !self.text.panel.is_open() && unsafe { GetFocus() } == hwnd
+            && self.life.bound().is_none() && !self.life.editing_overlay() && !self.browser.action_pending
+            && !self.browser.editing_tab() && self.browser.form.is_none() && !self.navigation.active()
+            && self.life.transport().library_version().is_some_and(|v| v.revision == self.browser.revision)
+            && CB.with(|cb| cb.front.get().is_some_and(|f| f.authoritative && !f.controls_only && !f.preview
+                && !cb.destroyed.get() && cb.chrome_painted.permits(probe, f.tag, self.life.shown())))
+    }
+
+    pub(super) fn repaint_page_scroll(&mut self, hwnd: HWND) {
+        if !self.repair_rows(hwnd) { self.dirty = true; }
+    }
+
+    pub(super) fn cancel_page_glide(&mut self) {
+        self.browser.cancel_page_motion();
+        self.editors.page_finger = None;
+        self.editors.page_glide.clear();
+    }
+
+    pub(super) fn tick_page_glide(&mut self, hwnd: HWND, probe: PaintProbe, now: Instant) {
+        if !self.editors.page_glide.active() || navigation_input(hwnd, true) || interrupted() { return; }
+        if !self.can_scroll_page_list(hwnd, probe)
+            || !CB.with(|cb| cb.chrome.borrow().as_ref().is_some_and(|s| s.page_scroll_bounds().is_some()))
+        {
+            self.cancel_page_glide();
+            return;
+        }
+        let Some((_, dy)) = self.editors.page_glide.step(now) else { return };
+        let Some(g) = self.geometry else { self.cancel_page_glide(); return };
+        let pixels = -dy * self.px_per_dip();
+        if pixels == 0. { return; }
+        if self.browser.drag_pages(g, pixels) { self.repaint_page_scroll(hwnd); }
+        if !self.browser.page_scroll_can_continue(g, pixels) { self.editors.page_glide.clear(); }
+    }
+
     pub(super) fn touch(&mut self, hwnd: HWND, msg: &MSG, probe: PaintProbe, crossed: bool) {
         if !self.text.can_navigate() { return; }
         let mut event = demo_input::touch(hwnd, msg, self.normal_scale * 72.0 / 25.4 * 30.0);
         let point = ViewSample { x: event.point.x, y: event.point.y, pressure: 0.5 };
+        let list_down = matches!(event.phase, TouchPhase::Down) && self.page_list_at(point.x, point.y);
+        if matches!(event.phase, TouchPhase::Down) { self.cancel_page_glide(); }
         let formatting = self.text.panel.is_open();
         let surface = self.input_surface(hwnd, Some(point), probe, msg, false, crossed);
         let hit = match surface {
@@ -118,7 +166,36 @@ impl<P: DesktopPort> Shell<P> {
         let geometry = self.navigation_canvas();
         let mut limits = geometry.map(|(_, l)| l).unwrap_or_else(|| Limits::new(1, 1, self.normal_scale));
         if self.browser.studying() { limits.slop = 8. * self.px_per_dip(); }
-        limits.slop = self.row_hold.touch_slop(event.id, (point.x, point.y), limits.slop);
+        let dip = self.px_per_dip();
+        let at = (point.x, point.y);
+        let at_dip = (0., point.y / dip); // horizontal speed cannot launch a list flick
+        let list_contact = focused && !formatting && event.finger && self.life.bound().is_none()
+            && !self.browser.action_pending && self.browser.form.is_none() && !self.browser.editing_tab()
+            && !matches!(event.phase, TouchPhase::Cancel);
+        if let Some(mut f) = self.editors.page_finger.filter(|f| f.id == event.id) {
+            if !list_contact {
+                self.cancel_page_glide();
+            } else if matches!(event.phase, TouchPhase::Move | TouchPhase::Up) {
+                self.editors.page_glide.sample(msg.time, at_dip);
+                let hold_slop = self.geometry.map_or(8. * dip, |g| f64::from(g.metrics.px(8)));
+                let pixels = f.update(at, msg.time, limits.slop, hold_slop);
+                if f.scrolling() {
+                    self.row_hold.cancel();
+                    self.navigation.cancel();
+                    if let (Some(d), Some(g)) = (pixels, self.geometry) {
+                        if d != 0. && self.browser.drag_pages(g, d) { self.repaint_page_scroll(hwnd); }
+                    }
+                    if matches!(event.phase, TouchPhase::Up) {
+                        self.editors.page_finger = None;
+                        self.editors.page_glide.release(msg.time, Instant::now());
+                    } else { self.editors.page_finger = Some(f); }
+                    return;
+                }
+                if matches!(event.phase, TouchPhase::Up) { self.cancel_page_glide(); }
+                else { self.editors.page_finger = Some(f); }
+            }
+        }
+        limits.slop = self.row_hold.touch_slop(event.id, at, limits.slop);
         if self.text.panel.is_open() && focused && event.finger && self.life.bound().is_none() {
             let step = 44. * self.px_per_dip();
             match event.phase {
@@ -156,6 +233,12 @@ impl<P: DesktopPort> Shell<P> {
         let prior = self.life.ruler;
         let ruler = self.life.ruler.as_mut().filter(|_| self.text.ruler_usable(self.browser.studying()));
         let hit = self.navigation.touch_with_ruler(event, viewport, limits, page, hit, bound.is_some(), study_button, ruler);
+        if list_down && list_contact && !crossed && !self.navigation.active()
+            && self.navigation.accepts_finger(event.time) && self.can_scroll_page_list(hwnd, probe) {
+            self.editors.page_finger = Some(crate::demo_ui::page_scroll::Finger::new(event.id, at,
+                msg.time, self.row_hold.owns_pointer(event.id)));
+            self.editors.page_glide.sample(msg.time, at_dip);
+        }
         self.dirty |= prior != self.life.ruler;
         if let Some((id,p,t)) = self.navigation.take_canvas_tap() {
             if let Some((owner,key)) = self.editors.finger.take() {
@@ -171,6 +254,7 @@ impl<P: DesktopPort> Shell<P> {
     }
 
     pub(super) fn stop_navigation(&mut self) {
+        self.cancel_page_glide();
         self.navigation.cancel();
         self.life.transport().cancel_navigation();
     }
@@ -205,6 +289,16 @@ impl<P: DesktopPort> Shell<P> {
     /// Keep the verified front immutable. On cancellation, rejection or a drag
     /// back to the origin, re-prove that exact copy before allowing ink again.
     pub(super) fn drive_navigation(&mut self, hwnd: HWND) {
+        if self.navigation.gliding() {
+            // Peek without removal. The normal input pump (or its next wake)
+            // resumes by elapsed time on a non-pen message, never in a loop.
+            if navigation_input(hwnd, true) || interrupted() { return; }
+            if let Some((_, limits)) = self.navigation_canvas().filter(|_| self.life.can_scroll_page()
+                && !self.browser.action_pending && self.browser.form.is_none() && !self.browser.editing_tab()
+                && !self.text.panel.is_open() && !self.heading.active()) {
+                self.navigation.tick_glide(Instant::now(), self.life.viewport(), limits);
+            } else { self.stop_navigation(); }
+        }
         let pending = self.navigation.request.is_some();
         self.advance_navigation(hwnd);
         // If a slow frame finished with a newer target and no input waiting, submit
@@ -229,7 +323,7 @@ impl<P: DesktopPort> Shell<P> {
         let Some((canvas, _)) = self.navigation_canvas() else { self.stop_navigation(); return };
         let Some(generation) = self.life.navigation_generation() else { self.stop_navigation(); return };
         let Some(scope) = self.life.scope() else { return };
-        if down_queued(hwnd) || interrupted() { return; }
+        if navigation_input(hwnd, self.navigation.gliding()) || interrupted() { return; }
         let old = self.life.viewport();
         let now = Instant::now();
         let shown = CB.with(|cb| cb.motion.get());
@@ -282,14 +376,15 @@ impl<P: DesktopPort> Shell<P> {
                 self.life.navigation_limited = target == latest && matches!(result,
                     Snapshot::Ready(Err(BitmapError::WorkLimit | BitmapError::SampleLimit)));
                 self.life.transport().cancel_navigation();
-                self.navigation.settled(target);
+                if self.navigation.gliding() { self.navigation.cancel(); }
+                else { self.navigation.settled(target); }
                 return;
             }
             Snapshot::Ready(Ok(ready)) => ready,
         };
         // A pen Down may have queued during a dense raster. Leave it in the queue, with
         // the previous pixels still on screen. A projected frame continues to veto starts.
-        if down_queued(hwnd) || interrupted() { return; }
+        if navigation_input(hwnd, self.navigation.gliding()) || interrupted() { return; }
         let Some(raster) = self.raster.checked_add(1) else {
             self.frame_failure(hwnd, "Paint raster sequence exhausted");
             return;

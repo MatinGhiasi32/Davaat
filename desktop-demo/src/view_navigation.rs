@@ -1,6 +1,8 @@
 //! Portable page navigation. Coordinates are physical canvas pixels, not screen pixels.
 //! No touch routed here can produce an ink packet; the panel gets only a qualified tap.
 
+mod glide;
+pub(crate) use glide::Glide;
 mod writing;
 mod jumps;
 mod next_writing;
@@ -308,6 +310,10 @@ pub(crate) struct Navigation {
     // a reusable hit or a page finger that could join a pan or pinch.
     study_holds: std::collections::BTreeSet<u32>,
     moved: bool,
+    flick_id: Option<u32>,
+    glide: Glide,
+    coasting: bool,
+    subpixel: (f64, f64),
     pen: Option<u32>,
     last_pen: Option<u32>,
     pub target: Option<Viewport>,
@@ -348,6 +354,9 @@ impl Navigation {
     }
     pub(crate) fn holding_export(&self) -> bool { self.tap.is_some_and(|tap| tap.hit.export) }
     pub(crate) fn active(&self) -> bool { self.fingers[0].is_some() || self.fingers[1].is_some() }
+    pub(crate) fn accepts_finger(&self, time: u32) -> bool {
+        self.pen.is_none() && !self.last_pen.is_some_and(|last| time.wrapping_sub(last) < AFTER_PEN_MS)
+    }
     pub(crate) fn pen_near(&mut self, id: u32, time: u32) {
         self.pen = Some(id);
         self.last_pen = Some(time);
@@ -370,7 +379,27 @@ impl Navigation {
         self.cancel_page();
     }
     pub(crate) fn take_canvas_tap(&mut self) -> Option<(u32, Point, u32)> { self.canvas_tap.take() }
+    pub(crate) fn gliding(&self) -> bool { self.coasting }
+    pub(crate) fn tick_glide(&mut self, now: Instant, exact: Viewport, limits: Limits) {
+        let Some((dx, dy)) = self.glide.step(now) else { return };
+        let view = self.target.unwrap_or(exact);
+        // Whole physical pixel steps preserve the strip renderer's row phase;
+        // carry the remainder so slow tails and skipped frames lose no distance.
+        let dip = limits.normal * 0.75;
+        let (x, y) = (dx * dip + self.subpixel.0, dy * dip + self.subpixel.1);
+        self.subpixel = (x - x.round(), y - y.round());
+        if x.round() != 0. || y.round() != 0. {
+            let next = limits.bound(view.scale(), view.scroll_x_pt() - x.round() / view.scale(),
+                view.scroll_y_pt() - y.round() / view.scale());
+            if next == view { self.glide.clear(); }
+            self.target = (next != exact).then_some(next);
+        }
+        if !self.glide.active() && self.target.is_none() { self.coasting = false; }
+    }
     fn cancel_page(&mut self) {
+        self.flick_id = None;
+        self.coasting = false;
+        self.glide.clear();
         self.canvas_start = None;
         self.canvas_tap = None;
         self.fingers = [None; 2];
@@ -393,6 +422,7 @@ impl Navigation {
             || self.study_holds.contains(&id)
     }
     pub(crate) fn set_target(&mut self, view: Viewport, exact: Viewport) {
+        if self.coasting { self.cancel_page(); }
         self.motion = None;
         self.jump_from = None;
         self.target = (view != exact).then_some(view);
@@ -404,6 +434,7 @@ impl Navigation {
     }
 
     pub(crate) fn wheel(&mut self, exact: Viewport, limits: Limits, wheel: Wheel, at: Option<Point>) {
+        if self.coasting { self.cancel_page(); }
         let view = self.target.unwrap_or(exact);
         let next = match (wheel, at) {
             (Wheel::Vertical(delta), _) => limits.wheel(view, delta, None),
@@ -456,6 +487,7 @@ impl Navigation {
         self.request = None;
         if self.target != Some(requested) { return None; }
         self.target = None;
+        if !self.glide.active() { self.coasting = false; }
         self.jump_from.take()
     }
 
@@ -481,14 +513,20 @@ impl Navigation {
     ) -> Option<PaintHit> {
         self.canvas_tap = None;
         let Touch { id, phase, point, finger, time } = event;
+        let dip = limits.normal * 0.75;
+        let at = (point.x / dip, point.y / dip);
+        if matches!(phase, TouchPhase::Down) {
+            if self.coasting { self.cancel_page(); return None; }
+            // Any additional contact vetoes inertia, even after it lifts.
+            self.flick_id = None;
+            self.glide.clear();
+        }
         if matches!(phase, TouchPhase::Down) || self.canvas_start == Some(id) && (!page || hit.is_some()) {
             self.canvas_start = None;
         }
         let slot = self.fingers.iter().position(|f| f.is_some_and(|f| f.id == id));
         if pen_contact { self.cancel(); return None; }
-        let pen_near = self.pen.is_some()
-            || self.last_pen.is_some_and(|last| time.wrapping_sub(last) < AFTER_PEN_MS);
-        if pen_near { self.cancel(); return None; }
+        if !self.accepts_finger(time) { self.cancel(); return None; }
         if matches!(phase, TouchPhase::Cancel) || !finger {
             self.capture_lost(id);
             return None;
@@ -540,6 +578,10 @@ impl Navigation {
                         if !other_tap && !self.active() && hit.is_none() && self.ruler_drag.is_none() {
                             self.canvas_start = Some(id);
                         }
+                        if !other_tap && !self.active() && self.ruler_drag.is_none() {
+                            self.flick_id = Some(id);
+                            self.glide.sample(time, at);
+                        }
                         self.fingers[slot] = Some(f);
                         if self.fingers.iter().all(Option::is_some) { self.moved = true; }
                     }
@@ -559,7 +601,19 @@ impl Navigation {
                     }
                     self.ruler_drag = self.active().then_some(Drag::Slide);
                 }
-                if !self.active() { self.moved = false; self.motion = None; }
+                if !self.active() {
+                    if self.moved && self.flick_id == Some(id) {
+                        self.glide.sample(time, at);
+                        self.glide.release(time, Instant::now());
+                        self.coasting = self.glide.active();
+                        self.subpixel = (0., 0.);
+                    }
+                    self.flick_id = None;
+                    self.moved = false;
+                    // A displaced preview cannot authorize pen Down. Coast on
+                    // verified sharp views, never by advancing a projection.
+                    self.motion = None;
+                }
                 if self.canvas_start == Some(id) {
                     self.canvas_start = None;
                     if tap && hit.is_none() { self.canvas_tap = Some((id, f.from, time)); }
@@ -569,6 +623,7 @@ impl Navigation {
             (TouchPhase::Move, Some(slot)) => {
                 let f = self.fingers[slot].unwrap();
                 let other = self.fingers[1 - slot];
+                if self.flick_id == Some(id) { self.glide.sample(time, at); }
                 if !self.moved && f.from.distance(point) < limits.slop {
                     if !page || f.page_hit != hit { self.fingers[slot] = Some(Finger { page_hit: None, ..f }); }
                     return None;
@@ -833,6 +888,35 @@ mod tests {
         let exact = Viewport::with_offset(2.0, 100.0, 120.0).unwrap();
         let hit = nav.touch(touch, exact, Limits::new(900, 600, 2.0), true, None, false);
         assert_eq!(hit, None);
+    }
+
+    #[test]
+    fn glide399_pinch_veto_brake_and_page_limit() {
+        let limits = Limits::new(500, 300, 2.);
+        let view = Viewport::new(2., 120.).unwrap();
+        let drag = |pinch| {
+            let mut n = Navigation::default();
+            let mut send = |id, phase, y, time| {
+                n.touch(Touch { time, ..event(id, phase, 80., y) }, view, limits, true, None, false);
+            };
+            send(1, Down, 40., 100);
+            if pinch { send(2, Down, 120., 105); send(2, Up, 120., 110); }
+            send(1, Move, 145., 140);
+            send(1, Up, 145., 145);
+            n
+        };
+        assert!(!drag(true).gliding());
+        let mut n = drag(false);
+        assert!(n.gliding());
+        page(&mut n, event(2, Down, 30., 30.));
+        page(&mut n, event(2, Up, 30., 30.));
+        assert!(!n.gliding() && n.take_canvas_tap().is_none() && n.target.is_none());
+        let mut n = drag(false);
+        n.tick_glide(Instant::now() + Duration::from_secs(1), view, limits);
+        let top = n.target.unwrap();
+        assert_eq!(top.scroll_y_pt(), 0.);
+        n.settled(top);
+        assert!(!n.gliding());
     }
 
     #[test]

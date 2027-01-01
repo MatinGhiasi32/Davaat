@@ -2705,3 +2705,38 @@ fn text395_verified_down_loss_and_deferred_tool_drag() {
         assert!(t.life.eraser_path().is_none() && t.life.pending().is_none());
     }
 }
+
+#[test]
+fn glide399_pen_down_keeps_first_sample_on_last_verified_view() {
+    use crate::view_navigation::{Limits, Navigation, Point, Touch, TouchPhase::*};
+    use std::time::{Duration, Instant};
+    let mut t = Trace::new();
+    t.paint();
+    let mut n = Navigation::default();
+    let limits = Limits::new(96, 96, 2.);
+    for (phase, y, time) in [(Down, 90., 10), (Move, 10., 50), (Up, 10., 55)] {
+        n.touch(Touch { id: 1, phase, point: Point { x: 8., y }, finger: true, time },
+            t.life.viewport(), limits, true, None, false);
+    }
+    let now = Instant::now();
+    n.tick_glide(now + Duration::from_millis(32), t.life.viewport(), limits);
+    let shown = n.target.unwrap();
+    assert!(t.life.set_viewport(shown));
+    t.paint();
+    n.settled(shown);
+    n.tick_glide(now + Duration::from_millis(70), shown, limits);
+    assert!(n.gliding() && n.next_frame(now + Duration::from_millis(70)).unwrap() != shown);
+    // An Enter or in-range Update precedes Down while a newer view is
+    // already requested. A later wake must not resurrect that request.
+    n.pen_near(8, 120);
+    assert!(!n.gliding() && n.request.is_none() && n.target.is_none());
+    n.tick_glide(now + Duration::from_millis(115), shown, limits);
+    assert!(n.next_frame(now + Duration::from_millis(115)).is_none());
+    assert_eq!(t.life.viewport(), shown);
+    t.event(pen(Kind::Down, 130, 130, 100));
+    assert_eq!(t.life.bound(), Some(PEN));
+    t.event(pen(Kind::Up, 131, 131, 101));
+    let points = samples(&t.life);
+    assert_eq!(points.len(), 1);
+    assert_eq!((points[0].x, points[0].y), shown.to_page(8., 7.).unwrap());
+}

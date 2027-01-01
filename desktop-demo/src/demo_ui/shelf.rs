@@ -230,6 +230,7 @@ impl Browser {
     fn toggle_menu(&mut self, row: LibraryRow) {
         self.shelf.picked = (self.shelf.picked.as_ref() != Some(&row)).then_some(row);
         self.shelf.first = None;
+        self.reset_page_scroll();
         self.first = None;
     }
     pub(super) fn inline_action(&mut self, action: Act) -> Option<LibraryAction> {
@@ -284,6 +285,7 @@ impl Browser {
                         if let Some(page) = self.scope.and_then(|scope| scope.page) {
                             self.lists.reveal(Page, page);
                         }
+                        self.reset_page_scroll();
                         self.first = None;
                     }
                 }

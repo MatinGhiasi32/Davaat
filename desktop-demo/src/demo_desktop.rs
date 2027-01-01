@@ -179,6 +179,8 @@ struct Editors {
     // Never replay a hit or a pixel after an asynchronous editor handoff.
     after_save: Option<AfterEdit>,
     scroll_list: Option<(u32, f64)>,
+    page_finger: Option<crate::demo_ui::page_scroll::Finger>,
+    page_glide: crate::view_navigation::Glide,
     hold: Option<EditorHold>,
     finger: Option<(u32, GuideKey)>,
     empty: Option<crate::demo_ui::text::BoxIntent>,
@@ -383,6 +385,12 @@ impl<P: DesktopPort> Shell<P> {
             // Capture message-local promotion metadata before other user32 operations.
             let promoted = matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
                 && demo_input::promoted_mouse();
+            if msg.hwnd == hwnd && (matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR)
+                || !promoted && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+                    | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL)) {
+                if self.navigation.gliding() { self.stop_navigation(); }
+                self.cancel_page_glide();
+            }
             let loss_state = |shell: &Self| (shell.life.lost_strokes(), shell.life.loss_id(),
                 shell.life.settled_loss(), shell.life.loss_needs_ack().then(|| shell.browser.ok_run()),
                 shell.life.loss_needs_ack() && (shell.life.loss_save_failed()
@@ -599,6 +607,9 @@ impl<P: DesktopPort> Shell<P> {
                     }
                 }
                 self.drive_cuts();
+                if msg.message == WM_TIMER && msg.wParam.0 == WAKE_ID {
+                    self.tick_page_glide(hwnd, probe, Instant::now());
+                }
                 self.drive_navigation(hwnd);
                 self.finish_wheel_and_list(hwnd);
             } else { self.scroll = 0.0; }
@@ -823,6 +834,7 @@ impl<P: DesktopPort> Shell<P> {
                     Ok(false) => {} // A retired final read can also lift the PDF interlock.
                     Ok(true) => {
                         self.browser.measured = None;
+                        if let Some(g) = self.geometry { self.browser.resume_page_scroll(g); }
                         self.browser.query_status = Status::default(); // Current rows, not a retired reply.
                     }
                     Err(LibraryResult::Snapshot(Err(error))) => self.browser.query_status = Status::library_error(&error),
@@ -1556,6 +1568,7 @@ impl<P: DesktopPort> Shell<P> {
         if signal.lost() || signal.focus_lost || signal.close || signal.rebuild || signal.paint_failed {
             self.cut_veto.lost(None);
             self.row_hold.cancel();
+            self.cancel_page_glide();
         }
         if signal.lost() || signal.focus_lost { self.browser.pause_backup(); }
         if signal.focus_lost || signal.close || signal.rebuild || signal.paint_failed {
@@ -1564,6 +1577,7 @@ impl<P: DesktopPort> Shell<P> {
             self.stop_navigation();
         }
         for id in signal.touch_losses.into_iter().filter(|id| *id != 0) {
+            if id == u32::MAX || self.editors.page_finger.is_some_and(|f| f.id == id) { self.cancel_page_glide(); }
             self.cut_veto.lost((id != u32::MAX).then_some(id));
             if id == u32::MAX { self.navigation.cancel(); } else { self.navigation.capture_lost(id); }
             if id == u32::MAX || self.touch_control_id == Some(id) { self.life.cancel_touch_control(); }
@@ -1909,6 +1923,7 @@ impl<P: DesktopPort> Shell<P> {
                     if self.pen_exit(hwnd, msg, None) { self.dirty |= !optical; }
                     else if optical { self.life.laser_departed(id, msg.time); }
                 } else if demo_input::pointer_type(msg.wParam) == Some(PT_PEN) {
+                    self.cancel_page_glide();
                     self.navigation.pen_near(id, msg.time);
                     self.life.transport().cancel_navigation();
                 }
@@ -1920,6 +1935,11 @@ impl<P: DesktopPort> Shell<P> {
                 let source = demo_input::pointer_type(msg.wParam);
                 if msg.message == WM_POINTERDOWN { self.cut_veto.lost(Some(id)); }
                 if source == Some(PT_TOUCH) {
+                    // A brake is not a new control, page tap or editor gesture.
+                    if msg.message == WM_POINTERDOWN && (self.navigation.gliding() || self.editors.page_glide.active()) {
+                        self.stop_navigation();
+                        return true;
+                    }
                     let owner = CutPointer::Finger(id);
                     if self.cut_held(owner) {
                         let event = demo_input::touch(hwnd, msg, self.normal_scale * 72. / 25.4 * 30.);
@@ -1957,6 +1977,7 @@ impl<P: DesktopPort> Shell<P> {
                 if source == Some(PT_PEN) {
                     let flags = demo_input::pointer_flags(msg.wParam);
                     if msg.message == WM_POINTERDOWN || flags & (POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT) != 0 {
+                        self.cancel_page_glide();
                         self.navigation.pen_near(id, msg.time);
                         self.life.transport().cancel_navigation();
                     } else { self.navigation.pen_left(id, msg.time); }
@@ -2080,6 +2101,22 @@ impl<P: DesktopPort> Shell<P> {
                         }
                     }
                     return true;
+                }
+                if let Some(p) = demo_input::screen_point(hwnd, msg.lParam.0) {
+                    if self.page_list_at(p.x, p.y) {
+                        if !promoted && msg.message == WM_MOUSEWHEEL && self.can_scroll_page_list(hwnd, probe)
+                            && !self.row_hold.active() && self.editors.page_finger.is_none()
+                        {
+                            self.editors.page_glide.clear();
+                            let delta = (msg.wParam.0 >> 16) as i16;
+                            if let Some(g) = self.geometry {
+                                if delta != 0 && self.browser.wheel_pages(g, delta) {
+                                    self.repaint_page_scroll(hwnd);
+                                }
+                            }
+                        }
+                        return true; // Never let this wheel reach the paper, even at a list end.
+                    }
                 }
                 if self.heading.active() && !promoted { self.editors.finish = Some(false); }
                 if promoted || !self.text.can_navigate() || !self.life.can_scroll_page() || self.browser.action_pending || self.browser.form.is_some() || self.browser.editing_tab() {

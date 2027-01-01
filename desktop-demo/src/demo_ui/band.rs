@@ -69,7 +69,7 @@ impl Chrome {
         action: Option<Act>,
     ) -> &mut CellPaint {
         self.cells.push(CellPaint {
-            hide_loss_ok: false,
+            hide_loss_ok: false, clip: None,
             preview: None,
             rect,
             text: text.into(),

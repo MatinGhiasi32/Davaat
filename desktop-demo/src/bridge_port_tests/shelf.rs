@@ -804,9 +804,10 @@ fn rtl_shelf_list_forms_bin_and_compact_tools_keep_the_same_page() {
             assert!(d.browser.form.is_some());
             check(&mut d, &mut nav);
             d.choose(d.browser.dismissal().unwrap());
-            d.tap(|c| matches!(c.action, Some(Act::PagePart(_))) && c.text.ends_with("more pages"));
+            let g = d.scene().geometry;
+            assert!(d.browser.wheel_pages(g, -1000));
             assert!(d.scene().cells.iter().any(|c| c.text == "Page 23"));
-            d.tap(|c| matches!(c.action, Some(Act::PagePart(_))) && c.text.ends_with("earlier pages"));
+            assert!(d.browser.wheel_pages(g, 1000));
             d.choose(Act::Shelf);
             let g = check(&mut d, &mut nav);
             assert_eq!((g.canvas.x, g.panel.w), (280, if width < 1000 { 0 } else { 240 }));
@@ -1320,8 +1321,8 @@ fn page_edge_drag(dpi: u32, count: usize, group: bool, reverse: bool) {
         // More would query another owner window. Stop above it, before
         // the last loaded row; never substitute an unproved End.
         assert!(matches!(h.finish(&d.browser, &s, hit), Some(None)));
-        let more = s.cells.iter().find(|c| c.rect.x == g.panel.x && c.text.contains("more pages")).unwrap();
-        h.track(&d.browser, &s, hit.tag, None, (start.0, (more.rect.y - 2).into()), 12000);
+        let last = s.cells[held_row(&s, ids[63])].rect;
+        h.track(&d.browser, &s, hit.tag, None, (start.0, (last.y + last.h / 4).into()), 12000);
         s = scene(&d.browser);
         h.decorate(&d.browser, &mut s, hit.tag);
         Placement::Before(ids[63])
@@ -1335,7 +1336,9 @@ fn page_edge_drag(dpi: u32, count: usize, group: bool, reverse: bool) {
     assert!(gap.y + gap.h <= g.client().h);
     if reverse { assert_eq!(gap.y + gap.h, s.cells[held_row(&s, first)].rect.y); }
     else if count == 16 {
-        assert_eq!(steps, 10); // 9 regular scroll steps and one for the gap
+        let visible = s.page_scroll_bounds().unwrap().h / m.px(44);
+        assert_eq!(visible, 8); // The former More slot now holds a page.
+        assert_eq!(steps, count as u32 - visible as u32 + 1); // one extra step for the gap
         assert_eq!(gap.y, s.cells[held_row(&s, last)].rect.y + gap.h);
     }
     d.browser.page_anchor = h.drop_anchor(&d.browser, &act);
@@ -1531,8 +1534,8 @@ fn short_panel_pagers_are_never_drop_targets() {
             let area = |c: &&CellPaint| (c.rect.x == g.panel.x) == (kind == Page) && c.rect.y >= g.canvas.y;
             let pager = |c: &&CellPaint| area(c) && matches!(c.action, Some(Act::PagePart(_)));
             if kind == Page {
-                let more = before.cells.iter().find(pager).unwrap().action.clone().unwrap();
-                d.browser.route_at(g, more, false, None);
+                assert!(!before.cells.iter().any(|c| pager(&c)));
+                assert!(d.browser.wheel_pages(g, -80));
             }
             let s = scene(&d.browser, g);
             let rows: Vec<_> = s.cells.iter().enumerate().filter(|(_, c)| area(c) && match &c.action {
@@ -1543,6 +1546,26 @@ fn short_panel_pagers_are_never_drop_targets() {
             }).map(|(i, _)| i).collect();
             assert!(rows.len() >= 3, "{kind:?} {dpi}");
             let pagers: Vec<_> = s.cells.iter().filter(pager).collect();
+            if kind == Page {
+                assert!(pagers.is_empty());
+                // The two old pager positions are now real page rows.
+                // A held reorder must reach both edges, not the header.
+                for (source, target, top) in [(rows[0], *rows.last().unwrap(), false), (*rows.last().unwrap(), rows[0], true)] {
+                    let hit = d.browser.control_hit(&s, source, PaintTag { generation: 1, raster: 2 }).unwrap();
+                    let mut h = RowHold::default();
+                    h.begin(&d.browser, &s, hit, None, at_center(&s, source), 1000);
+                    let r = s.cells[target].rect;
+                    let y = if top { r.y + m.px(3) } else { r.y + r.h - m.px(3) };
+                    h.track(&d.browser, &s, hit.tag, None, ((r.x + 12).into(), y.into()), 1600);
+                    let mut shown = scene(&d.browser, g);
+                    h.decorate(&d.browser, &mut shown, hit.tag);
+                    assert!(matches!(h.finish(&d.browser, &shown, hit), Some(Some(Act::Page(_)))));
+                    assert_eq!(shown.cells[shown.cells.len() - 2].rect.y, r.y);
+                    h.track(&d.browser, &shown, hit.tag, None, ((r.x + 12).into(), (g.panel.y + 1).into()), 1601);
+                    assert!(matches!(h.finish(&d.browser, &shown, hit), Some(None)));
+                }
+                continue;
+            }
             assert_eq!(pagers.len(), 2, "{kind:?} {dpi}");
             for (end, control) in pagers.iter().enumerate() {
                 let (source, target) = if end == 0 { (*rows.last().unwrap(), rows[0]) }

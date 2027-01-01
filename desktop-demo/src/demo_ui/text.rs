@@ -75,6 +75,7 @@ struct PreviewKey {
     paper: Color,
     pt: f32,
     clip: Option<(f64, f64)>,
+    px_per_pt: f64,
     prompt: bool,
 }
 struct Active {
@@ -419,7 +420,7 @@ impl State {
         let pt = (bitmap.px_per_dip / view.scale()) as f32;
         let lo = view.scroll_y_pt();
         let hi = lo + f64::from(height) / view.scale();
-        self.overlay_in(&mut bitmap.images, bitmap.paper.paper, pt, Some((lo, hi)));
+        self.overlay_in(&mut bitmap.images, bitmap.paper.paper, pt, Some((lo, hi)), view.scale());
     }
     pub(crate) fn saving(&self) -> bool { self.active.as_ref().is_some_and(|a| a.pending) }
     pub(crate) fn has_checkpoint(&self) -> bool { self.active.as_ref().is_some_and(|a| a.checkpoint.is_some()) }
@@ -1076,9 +1077,9 @@ impl State {
     }
     #[cfg(test)]
     pub(crate) fn overlay(&self, images: &mut Vec<PlacedImage>, paper: Color, pt: f32) {
-        self.overlay_in(images, paper, pt, None);
+        self.overlay_in(images, paper, pt, None, 2.);
     }
-    fn overlay_in(&self, images: &mut Vec<PlacedImage>, paper: Color, pt: f32, clip: Option<(f64, f64)>) {
+    fn overlay_in(&self, images: &mut Vec<PlacedImage>, paper: Color, pt: f32, clip: Option<(f64, f64)>, px_per_pt: f64) {
         let Some(a) = &self.active else { return };
         let mut cache = a.preview.borrow_mut();
         let prompt = self.prompt();
@@ -1088,7 +1089,7 @@ impl State {
             return;
         }
         let key = PreviewKey { rect: a.rect, caret: a.layout.cursor(&a.e), selection: a.e.range(),
-            whole: a.e.whole, color: a.e.next.color, size: a.e.next.size, paper, pt, clip, prompt };
+            whole: a.e.whole, color: a.e.next.color, size: a.e.next.size, paper, pt, clip, px_per_pt, prompt };
         if cache.as_ref().is_none_or(|(old, _)| old != &key) {
             // Prompt and draft are derived projections, not owner items.
             let prompt = prompt.then(|| {
@@ -1098,9 +1099,9 @@ impl State {
                 e.paste_plain("Type here");
                 e.mark(0, false);
                 e.next = a.e.next.clone();
-                text::measure(&e.doc, a.rect.w())?.visible_preview(&e, a.rect, paper, pt, clip)
+                text::measure(&e.doc, a.rect.w())?.visible_preview_at(&e, a.rect, paper, pt, clip, px_per_pt)
             }).flatten();
-            let picture = prompt.or_else(|| a.layout.visible_preview(&a.e, a.rect, paper, pt, clip));
+            let picture = prompt.or_else(|| a.layout.visible_preview_at(&a.e, a.rect, paper, pt, clip, px_per_pt));
             let Some((rect, picture)) = picture else { return };
             a.drawn_checkpoint.set(None);
             *cache = Some((key, PlacedImage { id: 0, asset: 0, z: i64::MAX, rect, picture }));
@@ -3056,7 +3057,7 @@ pub(crate) mod gdi {
         font: HFONT,
         old_font: HGDIOBJ,
         face: String,
-        size: u8,
+        em: i32,
         weight: u16,
     }
     impl Drop for Dib {
@@ -3107,7 +3108,7 @@ pub(crate) mod gdi {
                     font: HFONT::default(),
                     old_font: HGDIOBJ::default(),
                     face: String::new(),
-                    size: 0,
+                    em: 0,
                     weight: 0,
                 };
                 let mut bits = std::ptr::null_mut();
@@ -3129,12 +3130,15 @@ pub(crate) mod gdi {
             self.select_weight(face, size, FW_NORMAL.0 as u16)
         }
         fn select_weight(&mut self, face: &str, size: u8, weight: u16) -> Option<()> {
-            if self.face == face && self.size == size && self.weight == weight {
+            // Layout is always 144 dpi; painting may select a larger em.
+            self.select_pixels(face, 2 * i32::from(size), weight)
+        }
+        fn select_pixels(&mut self, face: &str, em: i32, weight: u16) -> Option<()> {
+            if self.face == face && self.em == em && self.weight == weight {
                 return Some(());
             }
-            // All layout is in a 144 dpi coordinate system, independent of zoom.
             let mut query = LOGFONTW {
-                lfHeight: -2 * i32::from(size),
+                lfHeight: em.checked_neg()?,
                 lfWeight: i32::from(weight),
                 lfCharSet: DEFAULT_CHARSET,
                 lfQuality: ANTIALIASED_QUALITY,
@@ -3172,7 +3176,7 @@ pub(crate) mod gdi {
                 }
                 self.face.clear();
                 self.face.push_str(face);
-                self.size = size;
+                self.em = em;
                 self.weight = weight;
                 return Some(());
             }

@@ -187,6 +187,10 @@ impl Chrome {
         }
         for cell in &self.cells {
             if patch.is_some_and(|r| r != cell.rect) { continue; }
+            if let (Some(list), Some(area)) = (cell.clip, out.clip()) {
+                if area.x < list.x || area.y < list.y || area.x + area.w > list.x + list.w
+                    || area.y + area.h > list.y + list.h { continue; }
+            }
             if cell.role == Role::HeadingBand { continue; }
             if let Some(Art::Format(art)) = &cell.art {
                 super::format::draw(out, cache, m, cell, art, cell.disabled(loss))?;
@@ -312,6 +316,9 @@ impl Chrome {
                 out.patch(dot, cache.get(Picture { art: Art::CutDot(bg), metrics: m, w, h: w,
                     selected: false, disabled: false, captions: false })?)?;
             }
+        }
+        if patch.is_none() {
+            if let Some(thumb) = self.targets.page_thumb { out.fill(thumb, SOFT)?; }
         }
         self.rail(out)
     }
@@ -696,7 +703,8 @@ impl Chrome {
                 }
                 true
             }) || previous.next().is_some();
-            if loss(self) != loss(next) || area == header && self.section_line != next.section_line || changed {
+            if loss(self) != loss(next) || area == header && self.section_line != next.section_line
+                || area == g.panel && self.targets.page_thumb != next.targets.page_thumb || changed {
                 damage.truncate(start);
                 damage.push(area);
             }
