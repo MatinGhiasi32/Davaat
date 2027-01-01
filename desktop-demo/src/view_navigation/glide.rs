@@ -51,10 +51,10 @@ impl Glide {
     }
     pub(crate) fn step(&mut self, now: Instant) -> Option<(f64, f64)> {
         let (start, x, y, speed) = self.flight?;
-        // Integral of v0 * exp(-5.5 t), cut off at 30 DIP/s (< 0.9 s).
-        let v = speed * (-5.5 * now.saturating_duration_since(start).as_secs_f64()).exp();
+        // Integral of v0 * exp(-5.5/1.7 t), cut off at 30 DIP/s (< 1.6 s).
+        let v = speed * (-5.5 / 1.7 * now.saturating_duration_since(start).as_secs_f64()).exp();
         if v <= 30. { self.flight = None; }
-        let total = (speed - v.max(30.)) / 5.5;
+        let total = (speed - v.max(30.)) / (5.5 / 1.7);
         let d = total - self.travelled;
         self.travelled = total;
         Some((d * x, d * y))
@@ -83,7 +83,7 @@ mod tests {
         let first = g.step(now + Duration::from_millis(50)).unwrap().1;
         let next = g.step(now + Duration::from_millis(100)).unwrap().1;
         assert!(first > next && next > 0.);
-        let end = now + Duration::from_secs(1);
+        let end = now + Duration::from_secs(2);
         let last = g.step(end).unwrap().1;
         assert!((first + next + last - slow_frame.step(end).unwrap().1).abs() < 1e-8);
         assert!(!g.active() && g.step(end).is_none());

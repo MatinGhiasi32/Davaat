@@ -912,7 +912,7 @@ mod tests {
         page(&mut n, event(2, Up, 30., 30.));
         assert!(!n.gliding() && n.take_canvas_tap().is_none() && n.target.is_none());
         let mut n = drag(false);
-        n.tick_glide(Instant::now() + Duration::from_secs(1), view, limits);
+        n.tick_glide(Instant::now() + Duration::from_secs(2), view, limits);
         let top = n.target.unwrap();
         assert_eq!(top.scroll_y_pt(), 0.);
         n.settled(top);

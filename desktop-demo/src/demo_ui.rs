@@ -88,7 +88,7 @@ const MIN_CLIENT_W: i32 = 320;
 const MIN_CLIENT_H: i32 = 232;
 const BUTTON_H: i32 = 40;
 const INFO_H: i32 = 28;
-const BUILD_LABEL: &str = "Davaat · Build 39.9";
+const BUILD_LABEL: &str = "Davaat · Build 39.91";
 const PAD: i32 = 8;
 const GAP: i32 = 4;
 
